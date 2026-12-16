@@ -69,7 +69,11 @@ def install(conn, _context):
         ) BEGIN SELECT RAISE(ABORT,'Relationship revision changed its subject'); END''')
     for owner, column in COLUMNS.items():
         conn.execute(f'ALTER TABLE {owner} ADD COLUMN {column}')
-    save(conn, REVISION, '0')
+    conn.execute(
+        'INSERT INTO settings(key,value) VALUES (?,?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        (REVISION, '0'),
+    )
 
 
 def validate(conn):

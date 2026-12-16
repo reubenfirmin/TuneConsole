@@ -26,28 +26,10 @@ def inbox_path(database, memory_key=None):
     return root_for_database(database, memory_key, 'playback-feedback') / 'inbox.json'
 
 
-def empty():
-    return {'format': 1, 'sequence': 0, 'captures': []}
-
-
 def read(path):
-    """Read-only inspection, including a pre-upgrade queue in a frozen library."""
-    try:
-        return decode(fao.read(path).bytes)
-    except FileNotFoundError:
-        root = path.parent / 'records'
-        rows = [json.loads(fao.read(record).bytes) for record in sorted(root.glob('*.json'))]
-        return {'format': 3, 'sequence': max((row['sequence'] for row in rows), default=0),
-                'captures': rows}
-
-
-def decode(data):
-    queue = json.loads(data)
-    if (not isinstance(queue, dict) or queue.get('format') != 1
-            or type(queue.get('sequence')) is not int or queue['sequence'] < 0
-            or not isinstance(queue.get('captures'), list)):
-        raise ValueError('Invalid playback feedback queue')
-    return queue
+    """Inspect the published observations without taking an admission lock."""
+    inbox = InboxFile(path)
+    return {'format': 3, 'sequence': inbox._sequence(), 'captures': list(inbox.rows(ordered=True))}
 
 
 def validate_capture(row):
@@ -85,8 +67,6 @@ class InboxFile:
         self.path = path
         self.records = path.parent / 'records'
         self.sequence = path.parent / 'sequence'
-        self.version = path.parent / 'format'
-        self._upgrade()
 
     @contextmanager
     def admission(self):
@@ -101,42 +81,6 @@ class InboxFile:
         validate_capture(row)
         fao.write(self._record(row), fao.Content(json.dumps(row, allow_nan=False,
             separators=(',', ':')).encode()))
-
-    def _upgrade(self):
-        if self.version.exists() and fao.read(self.version).bytes == b'3':
-            return
-        with self.admission():
-            queue = decode(fao.read(self.path).bytes) if self.path.exists() else empty()
-            sequences = [row['sequence'] for row in queue['captures']]
-            captures = [row['capture_id'] for row in queue['captures']]
-            if len(set(sequences)) != len(sequences) or len(set(captures)) != len(captures):
-                raise ValueError('Duplicate playback journal identity or sequence')
-            self.records.mkdir(parents=True, exist_ok=True)
-            for row in queue['captures']:
-                self._publish(row)
-            self._save_sequence(max(queue['sequence'], self._sequence(), max(sequences, default=0)))
-            saved = {row['capture_id']: row for row in self.rows()}
-            if any(saved.get(row['capture_id']) != row for row in queue['captures']):
-                raise ValueError('Playback journal upgrade did not preserve its observations')
-            # Only the old envelope reader lives here. New records and all
-            # lookups share body.data, so replay and retention cannot diverge.
-            for row in saved.values():
-                if 'data' in row['body']:
-                    row['body'] = {'data': row['body']['data']}
-                    self._publish(row)
-            if self.path.exists():
-                fao.delete(self.path)
-            fao.write(self.version, fao.Content(b'3'))
-
-    def upgrade_records(self, transform):
-        """Rewrite pending observations in place during an application upgrade.
-
-        Identities and ordering are unchanged. Each atomic publication is a
-        complete event, so interrupted migrations can repeat this conversion.
-        """
-        with self.admission():
-            for row in self.rows():
-                self._publish(transform(row))
 
     def _sequence(self):
         try:
@@ -203,10 +147,24 @@ class InboxFile:
             return False
         return any(name.endswith('.json') and name[21:].split('-', 1)[0] in kinds for name in found)
 
+    def has_observations(self):
+        """Check whether any queued non-rating-delivery observation exists."""
+        try:
+            found = os.listdir(self.records)
+        except FileNotFoundError:
+            return False
+        return any(name.endswith('.json') and name[21:].split('-', 1)[0] != 'recording_rating' for name in found)
+
     def acknowledge(self, capture):
+        removed = []
         with self.admission():
             for path in self.records.glob(f'*-{capture}.json'):
                 self._delete(path)
+                removed.append(path.name)
+        return removed
+
+    def still_pending(self, row):
+        return self._record(row).is_file()
 
     def discard(self, row):
         """Acknowledge a record already in hand, without searching for it."""

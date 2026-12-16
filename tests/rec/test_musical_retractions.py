@@ -32,13 +32,18 @@ def settled(store):
 
 
 def source_rows(store):
-    entities = {source_key('fixture-retraction', 'artist', entity): entity for entity in ('a', 'b')}
+    entities = dict(
+        store.conn.execute(
+            "SELECT id,entity_id FROM rec_musical_sources "
+            "WHERE provider='fixture-retraction' AND scope='artist' AND entity_id IN ('a','b')"
+        )
+    )
     result = {}
-    for key, _, version, digest, owner, publication, size in profile_file_references.reference_rows(
-            store.conn, 'source', entities):
-        reference = metadata_native.source_reference(store.conn, key)
-        document = metadata_runtime_files.read(store.conn, 'native', (key,), reference['revision'])
-        result[entities[key]] = {'source_key': key, 'owner': owner, 'version': version, 'digest': digest,
+    for source_id, _, version, digest, owner, publication, size in profile_file_references.reference_rows(
+            store.conn, 'source', list(entities)):
+        reference = metadata_native.source_reference(store.conn, source_id)
+        document = metadata_runtime_files.read(store.conn, 'native', (reference['key'],), reference['revision'])
+        result[entities[source_id]] = {'source_id': source_id, 'owner': owner, 'version': version, 'digest': digest,
             'publication': publication, 'size': size,
             'field_sources': document['field_sources']}
     return result
@@ -69,7 +74,7 @@ def test_delivery_contraction_and_replacement_rebuild_from_current_links(store, 
     entry = store.tracks.upsert_track('video', 'Song', 'Artist', '', 200)
     deliver(store, entry, initial, 'initial')
     settled(store)
-    before, counters = source_rows(store), store.prepared_content.counters()
+    before, serial = source_rows(store), store.prepared_content.serial()
     assert set(versions(store)) == {row['digest'] for row in before.values()}
     deliver(store, entry, corrected, 'corrected')
     assert [row[0] for row in store.prepared_content.pending(32)] == ['song|artist']
@@ -91,5 +96,5 @@ def test_delivery_contraction_and_replacement_rebuild_from_current_links(store, 
     assert current[corrected[0]]['field_sources'] == {
         'tags': ['initial' if len(initial) == 2 else 'corrected', 10 if len(initial) == 2 else 11]}
     assert all(current[entity] == row for entity, row in expected.items())
-    assert store.prepared_content.counters() == counters
+    assert store.prepared_content.serial() == serial
     assert store.enrichment_state.metadata_observations('song|artist') == observations

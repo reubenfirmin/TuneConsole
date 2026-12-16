@@ -65,19 +65,19 @@ read/write, prepared publication, deletion and content materialization.
 
 ## Preparation commands
 
-Runtime preparation is scheduled by `rec/progressive.py`. It receives bounded
-source commands from `library/preparation_composition.py` and publishes through
+Runtime preparation is scheduled by `rec/progressive.py`. It uses bounded
+source commands to publish through
 feature controllers and their SQL and file capabilities. The storage CLI in
 `core/migrations/__main__.py` frames connections and results for read-only audit
 and bounded regular upgrade. The pre-release preparation CLI, its conversion
 controllers and source adapters were retired.
 
 `controllers/musical_profiles.py` and `controllers/embeddings.py` own current
-profile and vector publication. Their repositories reserve and publish SQL
-references; `core/profile_files.py` and `core/embedding_files.py` encode and
-read the bodies. The file readers retain supported installed formats and the
-reference helpers support snapshot export before cutover. Connection-ownership
-checks exercise the active Settings and profile repositories.
+profile and vector publication. Their repositories publish SQL references.
+`repos/profile_files.py` identifies profiles by receipt ID and
+`repos/embedding_files.py` identifies vector packs by content digest.
+The database upgrade converts earlier file layouts. Snapshot capture uses
+the upgrade readers when copying a library before conversion.
 
 ## Runtime retention
 

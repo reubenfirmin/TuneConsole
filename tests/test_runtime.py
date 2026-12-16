@@ -108,7 +108,8 @@ def test_accounts_import_once_and_setup_uses_sqlite_after_restart(store, monkeyp
     main = store.accounts.upsert_account('main', None, True)
     brand = store.accounts.upsert_account('Previous brand', 'UC9', False)
     removed = store.accounts.upsert_account('Previously removed', 'UC8', False)
-    store.conn.execute('UPDATE accounts SET active=0,auth_expired=1 WHERE id=?', (removed,))
+    with store.conn:
+        store.conn.execute('UPDATE accounts SET active=0,auth_expired=1 WHERE id=?', (removed,))
     store.settings.set_setting('bridge_paired', '1')
     config = tmp_path / 'config.toml'
     content = ('[providers.musicbrainz]\ncontact="example@test.invalid"\n'

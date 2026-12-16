@@ -3,17 +3,23 @@ from yt_playlist.repos import mood, taste_axes
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, synchronized
 
+MOOD_EVENT_CAP = 200
+
+
 class RecSignalsRepo(Repo):
     @synchronized
-    def record_mood(self, keys, direction, now, *, cap, prune_before=None) -> None:
+    def record_mood(self, keys, direction, now, *, cap=None, prune_before=None) -> None:
         """Persist a signal and prune to the caller's explicit bounds atomically."""
-        mood.record(self.conn, keys, direction, now, cap=cap, prune_before=prune_before)
+        cap = MOOD_EVENT_CAP if cap is None else cap
+        with self.conn.atomic(join=True):
+            mood.record(self.conn, keys, direction, now, cap=cap, prune_before=prune_before)
         self.conn.commit()
 
     @synchronized
-    def recent_mood_events(self, limit) -> list:
+    def recent_mood_events(self, limit=None) -> list:
         """Recent mood events, newest-first: [(created_at, direction, [keys])]. Persistent, recency is
         the caller's concern (interaction-rank weighting), not a time window."""
+        limit = MOOD_EVENT_CAP if limit is None else limit
         with keyed_reads(self._store, 'player_events', (mood.PLAYER_EVENT,)):
             return mood.recent(self.conn, limit)
 
@@ -60,14 +66,17 @@ class RecSignalsRepo(Repo):
         {id, axis, source, score, factor, new_weight, created_at}."""
         conditions, args = [], []
         if since is not None:
-            conditions.append("created_at>=?")
+            conditions.append("g.created_at>=?")
             args.append(since)
         if until is not None:
-            conditions.append("created_at<=?")
+            conditions.append("g.created_at<=?")
             args.append(until)
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
-        query = (f'SELECT id,axis,source,score,factor,new_weight,created_at FROM {taste_axes.GRADUATIONS}'
-                 f' {where} ORDER BY created_at DESC,id DESC')
+        query = (
+            f'SELECT g.id,{taste_axes.token_expression()} AS axis,g.source,g.score,'
+            f'g.factor,g.new_weight,g.created_at FROM {taste_axes.GRADUATIONS} g '
+            f'JOIN taste_axes a ON a.id=g.axis_id {where} ORDER BY g.created_at DESC,g.id DESC'
+        )
         if limit is not None:
             query += ' LIMIT ?'
             args.append(limit)
@@ -76,7 +85,10 @@ class RecSignalsRepo(Repo):
     @synchronized
     def graduation_audit_rows(self) -> list:
         """Every graduation log row's (axis, source, factor), oldest-first, for source audits."""
-        return self.conn.execute(f'SELECT axis,source,factor FROM {taste_axes.GRADUATIONS} ORDER BY id').fetchall()
+        return self.conn.execute(
+            f'SELECT {taste_axes.token_expression()} AS axis,g.source,g.factor '
+            f'FROM {taste_axes.GRADUATIONS} g JOIN taste_axes a ON a.id=g.axis_id ORDER BY g.id'
+        ).fetchall()
 
     @synchronized
     def graduation_log_counts(self) -> dict:

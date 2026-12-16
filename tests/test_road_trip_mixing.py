@@ -406,3 +406,165 @@ def test_draft_tracks_are_ordered_playable_rows(store, monkeypatch):
 
     assert [t["video_id"] for t in tracks] == state["picks"]
     assert all(t["title"] and t["artist"] and t["duration"] for t in tracks)
+
+
+def test_artist_targets_steers_passenger_share_without_starving_other_genres():
+    import random
+    from yt_playlist.rec import road_trip_mix
+
+    pool = []
+    for i in range(10):
+        s_row = candidates._candidate(f"s-{i}", f"Sasha {i}", "Sasha", "", None, 300, "theirs", "Electronic", 1999)
+        s_row.update(score=1.0, fam=0.5)
+        d_row = candidates._candidate(f"d-{i}", f"Digweed {i}", "Digweed", "", None, 300, "theirs", "Electronic", 1999)
+        d_row.update(score=1.0, fam=0.5)
+        e_row = candidates._candidate(f"e-{i}", f"Related {i}", f"Related {i}", "", None, 300, "theirs", "Electronic", 1999)
+        e_row.update(score=0.9, fam=0.5)
+        j_row = candidates._candidate(f"j-{i}", f"Jazz {i}", "Miles", "", None, 300, "theirs", "Jazz", 1999)
+        j_row.update(score=1.0, fam=0.5)
+        pool.extend((s_row, d_row, e_row, j_row))
+
+    def run_mix(targets, minutes=100):
+        req = road_trip_mix.MixRequest(
+            candidates=pool, own_pct=0, familiarity_pct=50, target_minutes=minutes, seed=4,
+            artists=["Sasha", "Digweed"], genres=["Electronic", "Jazz"],
+            targets={"theirs": targets}, banned=[], previous=[], building=False,
+        )
+        return Counter(r["artist"] for r in road_trip_mix.construct(req, random.Random(4)).picked["theirs"])
+
+    half = run_mix({"artist:Sasha": 0.5, "artist:Digweed": 0.5})
+    assert half["Sasha"] + half["Digweed"] == 10
+    assert half["Sasha"] == 5 and half["Digweed"] == 5
+
+    full = run_mix({"artist:Sasha": 1.0, "artist:Digweed": 1.0})
+    assert full["Sasha"] + full["Digweed"] == 19
+
+    asymmetric = run_mix({"artist:Sasha": 0.1, "artist:Digweed": 0.9})
+    assert asymmetric["Digweed"] == 9 and asymmetric["Sasha"] == 1
+
+    zeroed = run_mix({"artist:Sasha": 0.0, "artist:Digweed": 1.0,
+                      "genre:Electronic": 2 / 3, "genre:Jazz": 1 / 3}, minutes=60)
+    assert zeroed["Sasha"] == 0 and zeroed["Digweed"] == 6 and zeroed["Miles"] == 4
+
+
+def test_artist_tracks_survive_pinned_eras_and_provisional_artist_refs():
+    import random
+    from yt_playlist.rec import road_trip_mix
+    from yt_playlist.rec.road_trip_artists import selected_artist
+
+    refs = {
+        "@youtube-artist:UCSasha:Sasha": {"name": "Sasha", "browse_id": "UCSasha"},
+        "@artist:2": {"name": "John Digweed", "browse_id": "UCDigweed"},
+    }
+    artists = list(refs)
+    collab = {"artist": "John Digweed & Nick Muir", "artist_browse_id": "UCDigweed", "artist_ids": []}
+    assert selected_artist(collab, artists, refs) == "@artist:2"
+    assert selected_artist({"artist": "Other", "artist_browse_id": "UCSasha"}, ["@youtube-artist:UCSasha:Sasha"], {}) == "@youtube-artist:UCSasha:Sasha"
+    assert selected_artist({"artist": "Other", "artist_ids": [2]}, ["@artist:2"], refs) == "@artist:2"
+
+    pool = []
+    for i in range(4):
+        s_row = candidates._candidate(f"s-{i}", f"Sasha {i}", "Sasha", "", None, 300, "theirs", "Electronic", 1995)
+        s_row.update(artist_browse_id="UCSasha", input="@youtube-artist:UCSasha:Sasha", score=1.0, fam=0.5)
+        d_row = candidates._candidate(f"d-{i}", f"Digweed {i}", "John Digweed", "", None, 300, "theirs", "", None)
+        d_row.update(artist_browse_id="UCDigweed", input="@artist:2", score=1.0, fam=0.5)
+        b_row = candidates._candidate(f"b-{i}", f"Broad {i}", "Aphex Twin", "", None, 300, "theirs", "Electronic", 2022)
+        b_row.update(broad_genre="Electronic", score=0.9, fam=0.5)
+        pool.extend((s_row, d_row, b_row))
+
+    req = road_trip_mix.MixRequest(
+        candidates=pool, own_pct=0, familiarity_pct=50, target_minutes=50, seed=4,
+        artists=artists, genres=["Electronic", "Dance"], broad_genres=["Electronic"],
+        artist_refs=refs,
+        targets={"theirs": {
+            "artist:@youtube-artist:UCSasha:Sasha": 0.24,
+            "artist:@artist:2": 0.76,
+            "genre:Electronic": 0.34,
+            "genre:Dance": 0.33,
+            "genre:broad:Electronic": 0.33,
+            "era:1990": 0.43,
+            "era:2010": 0.0,
+            "era:2020": 0.57,
+        }},
+        banned=[], previous=[], building=False,
+    )
+    res = road_trip_mix.construct(req, random.Random(4))
+    counts = Counter(r["artist"] for r in res.picked["theirs"])
+    assert counts["John Digweed"] > 0
+
+
+def test_blend_promotes_library_owned_passenger_artist_and_resolves_joint_axis_conflicts():
+    import random
+    from yt_playlist.rec import road_trip_mix
+
+    refs = {
+        "@artist:1": {"name": "Sasha", "browse_id": "UCSasha"},
+        "@artist:2": {"name": "John Digweed", "browse_id": "UCDigweed"},
+    }
+    artists = list(refs)
+    pool = []
+    # Library duplicates Digweed tracks with low fam so ordinary ranking would bury them under 40 other Electronic library tracks.
+    for i in range(6):
+        own_d = candidates._candidate(f"od-{i}", f"Digweed Own {i}", "John Digweed", "", None, 300, "mine", "Electronic", 2005)
+        own_d.update(key=f"digweed-rec-{i}", artist_ids=[2], score=0.1, fam=0.05)
+        their_d = candidates._candidate(f"td-{i}", f"Digweed Own {i}", "John Digweed", "", None, 300, "theirs", "Electronic", 2005)
+        their_d.update(key=f"digweed-rec-{i}", artist_browse_id="UCDigweed", input="@artist:2", score=1.0, fam=0.9)
+        pool.extend((own_d, their_d))
+    for i in range(40):
+        other_own = candidates._candidate(f"oo-{i}", f"Library Elec {i}", f"Lib Artist {i}", "", None, 300, "mine", "Electronic", 2020)
+        other_own.update(key=f"lib-rec-{i}", score=1.0, fam=1.0)
+        pool.append(other_own)
+    for i in range(6):
+        s_row = candidates._candidate(f"s-{i}", f"Sasha {i}", "Sasha", "", None, 300, "theirs", "Electronic", 1995)
+        s_row.update(artist_browse_id="UCSasha", input="@artist:1", score=1.0, fam=0.8)
+        e_row = candidates._candidate(f"e-{i}", f"Peer {i}", f"Peer {i}", "", None, 300, "theirs", "Electronic", 2022)
+        e_row.update(score=0.9, fam=0.8)
+        pool.extend((s_row, e_row))
+
+    req = road_trip_mix.MixRequest(
+        candidates=pool, own_pct=50, familiarity_pct=100, target_minutes=60, seed=4,
+        artists=artists, genres=["Electronic"], artist_refs=refs,
+        targets={"theirs": {"artist:@artist:1": 0.24, "artist:@artist:2": 0.76}},
+        banned=[], previous=[], building=False,
+    )
+    res = road_trip_mix.construct(req, random.Random(4))
+    assert sum(1 for r in res.picked["blend"] if r["artist"] == "John Digweed") >= 2
+
+    zeroed_req = road_trip_mix.MixRequest(
+        candidates=pool, own_pct=50, familiarity_pct=100, target_minutes=60, seed=4,
+        artists=artists, genres=["Electronic"], artist_refs=refs,
+        targets={"theirs": {"artist:@artist:1": 0.50, "artist:@artist:2": 0.0}},
+        banned=[], previous=[], building=False,
+    )
+    zeroed_res = road_trip_mix.construct(zeroed_req, random.Random(4))
+    assert sum(1 for r in zeroed_res.picked["blend"] if r["artist"] == "John Digweed") == 0
+
+    # Joint era + genre conflict: Digweed tracks each satisfy only one pinned axis (Dance/2010s vs Ambient/2020s).
+    conflict_pool = [
+        {**candidates._candidate("dc-1", "Digweed Dance 2010", "John Digweed", "", None, 300, "theirs", "Dance", 2015),
+         "artist_browse_id": "UCDigweed", "score": 1.0, "fam": 0.5},
+        {**candidates._candidate("dc-2", "Digweed Ambient 2020", "John Digweed", "", None, 300, "theirs", "Ambient", 2022),
+         "artist_browse_id": "UCDigweed", "score": 1.0, "fam": 0.5},
+        *[
+            {**candidates._candidate(f"s-{i}", f"Sasha {i}", "Sasha", "", None, 300, "theirs", "Electronic", 1995),
+             "artist_browse_id": "UCSasha", "score": 1.0, "fam": 0.5}
+            for i in range(4)
+        ],
+        *[
+            {**candidates._candidate(f"r-{i}", f"Rel {i}", f"Rel {i}", "", None, 300, "theirs", "Electronic", 2022),
+             "score": 0.9, "fam": 0.5}
+            for i in range(4)
+        ],
+    ]
+    conflict_req = road_trip_mix.MixRequest(
+        candidates=conflict_pool, own_pct=0, familiarity_pct=50, target_minutes=45, seed=4,
+        artists=artists, genres=["Electronic", "Dance"], artist_refs=refs,
+        targets={"theirs": {
+            "artist:@artist:1": 0.24, "artist:@artist:2": 0.76,
+            "genre:Dance": 0.33, "genre:Electronic": 0.67,
+            "era:1990": 0.43, "era:2010": 0.0, "era:2020": 0.57,
+        }},
+        banned=[], previous=[], building=False,
+    )
+    conflict_res = road_trip_mix.construct(conflict_req, random.Random(4))
+    assert any(r["artist"] == "John Digweed" for r in conflict_res.picked["theirs"])

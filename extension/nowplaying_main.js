@@ -35,6 +35,8 @@
       listening.seconds = 0;
       listening.active = false;
       listening.finished = false;
+      listening.sentId = null;
+      listening.sentSeconds = null;
     }
     // Count advancing audio, bounded by elapsed real time, never a seek jump or
     // the song's length. Media events close intervals at pause/mute/buffer/seek.
@@ -54,9 +56,14 @@
   }
 
   function reportListening() {
-    if (listening.id && (listening.seconds > 0 || listening.active)) post('listening', {
-      listeningId: listening.id, audibleSeconds: listening.seconds
-    });
+    if (!listening.id) return;
+    if (!listening.active && listening.sentId === listening.id &&
+        !(listening.seconds > (listening.sentSeconds || 0))) return;
+    if (listening.seconds > 0 || listening.active) {
+      post('listening', { listeningId: listening.id, audibleSeconds: listening.seconds });
+      listening.sentId = listening.id;
+      listening.sentSeconds = listening.seconds;
+    }
   }
 
   function adPlaying() {
@@ -243,8 +250,10 @@
       // rating target still identifies the player. It can bind these credits only when BOTH
       // exactly agree with that same player's fresh title/author; a target alone is insufficient.
       // Existing conflicting bar IDs must never be bypassed by matching text.
+      var infoArtist = (info && info.artist || "").replace(/\s*-\s*Topic$/i, "");
       if (!ids.length && info && info.videoId && bar.ratingVideoId === info.videoId &&
-          bar.title && bar.artist && bar.title === info.title && bar.artist === info.artist) {
+          bar.title && bar.artist && bar.title === info.title &&
+          (bar.artist === info.artist || bar.artist === infoArtist)) {
         bar.videoId = info.videoId;
       }
       if (rating && bar.ratingVideoId) {

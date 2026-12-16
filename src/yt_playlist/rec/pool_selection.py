@@ -15,15 +15,6 @@ def library_values(tracks, owned, blocked, muted, weights, axes, parameters, cut
     return mode_surfaces._diversify(tracks, artist_cap, album_cap)
 
 
-def unique_fresh(candidates, blocked, muted):
-    unique = {}
-    for track in candidates:
-        key = track.get('key')
-        if key and track.get('video_id') and key not in blocked and track.get('artist') not in muted:
-            unique.setdefault(key, track)
-    return list(unique.values())
-
-
 def deal_streams(streams, size, artist_cap):
     """Consume each rank stream only until the requested preview is filled."""
     streams = dict(streams)

@@ -32,4 +32,11 @@
     </tbody>
   </table>
 </div>
+{% if pages|default(1) > 1 %}
+<nav class="local-track-pages" aria-label="Artist pages">
+  {% if page > 1 %}<a class="btn btn-ghost" href="/artists?page={{ page - 1 }}">Previous</a>{% endif %}
+  <span>Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a class="btn btn-ghost" href="/artists?page={{ page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

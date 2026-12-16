@@ -28,15 +28,6 @@ def _contexts(store, now):
     return list(_weighted_contexts(store, projection, now))
 
 
-def transient_active(store, projection, now):
-    """Use the same evidence filters and decay as serving, with scalar-only context rows."""
-    active = False
-    for row in _weighted_contexts(store, projection, now):
-        if sum(row['layer_weights'][layer] for layer in ('now', 'session', 'recent')) >= .001:
-            active = True
-    return active
-
-
 def _weighted_contexts(store, projection, now):
     if not projection.get('contexts'):
         return

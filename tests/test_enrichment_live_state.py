@@ -72,7 +72,10 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
         assert "Old title" not in html and "Old genre" not in html
         assert "Edited title" in html and "Edited artist" in html
         assert 'class="like-btn on"' in html
-        assert ':aria-pressed="status === \'LIKE\'"' in html
+        if scope == "album":
+            assert ':aria-pressed="status === \'LIKE\'"' in html
+        else:
+            assert 'aria-pressed="true"' in html and 'data-rating-status="LIKE"' in html
         launcher = json.loads(re.search(r"data-song='([^']*)'", html).group(1))
         assert (launcher['video_id'], launcher['title'], launcher['artist']) == (
             'video', 'Edited title', 'Edited artist')
@@ -85,7 +88,7 @@ def test_delivery_and_reconnect_render_current_authoritative_row(store, scope):
                               'href': f'/artist?artist_id={artist_id}'}],
         }
         if scope == "generated":
-            assert 'x-data="{ mood: 1 }"' in html
+            assert 'data-mood="1"' in html and 'has-mood-more' in html
 
 
 def test_replayed_event_for_removed_track_cannot_restore_a_row(store):

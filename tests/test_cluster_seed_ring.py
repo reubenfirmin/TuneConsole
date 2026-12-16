@@ -65,7 +65,7 @@ def _tracks(store, titles, artist, angle=0, album="", genre=""):
     v = np.array([math.cos(math.radians(angle)), math.sin(math.radians(angle))], dtype=np.float32)
     with store.conn:
         store.conn.executemany('UPDATE track_sources SET thumbnail=? WHERE video_id=?',
-                               [('/static/nag/intro.png', item['video_id']) for item in items])
+                               [('/static/nag/intro.webp', item['video_id']) for item in items])
         embeddings.publish(store.conn, 'rec_vectors', [(item['key'], v.tobytes()) for item in items],
                            model_version='test-ring')
     return [item['key'] for item in items]
@@ -218,7 +218,7 @@ def test_local_only_recordings_can_fill_a_cluster_ring(store, cluster_client, tm
     vector = np.array([1, 0], dtype=np.float32).tobytes()
     with store.conn:
         store.conn.executemany('UPDATE track_sources SET thumbnail=? WHERE local_id=?',
-                               [('/static/nag/intro.png', local_id) for local_id in files])
+                               [('/static/nag/intro.webp', local_id) for local_id in files])
         embeddings.publish(store.conn, 'rec_vectors', [(key, vector) for key in keys],
                            model_version='test-local-ring')
 

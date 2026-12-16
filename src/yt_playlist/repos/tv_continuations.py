@@ -1,16 +1,10 @@
 """Completed TV requests on the playlist membership they continued."""
-import json
 
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import TV
 
 
-COLUMN = 'tv_continuations'
-DECLARATION = f"{COLUMN} TEXT CHECK({COLUMN} IS NULL OR json_type({COLUMN}) IS 'array')"
+DOCUMENT = 'continuations'
 UNRESOLVED = 'tv_unresolved_continuations'
-ROWS = """SELECT m.id AS membership, j.value AS document
-        FROM playlists m JOIN json_each(m.tv_continuations) j
-        WHERE m.tv_continuations IS NOT NULL
-        UNION ALL SELECT NULL, j.value FROM settings s JOIN json_each(s.value) j WHERE s.key=?"""
 
 
 def _membership(conn, source):
@@ -18,29 +12,41 @@ def _membership(conn, source):
     return row[0] if row else None
 
 
-def entries(conn, membership):
-    if membership is None:
-        raw = worker_settings.read(conn, UNRESOLVED)
+def _load(conn):
+    if not TV.available(conn):
+        return []
+    return list(TV.read(conn, DOCUMENT) or [])
+
+
+def _store(conn, rows):
+    if rows:
+        TV.write(conn, DOCUMENT, list(rows))
     else:
-        row = conn.execute(f'SELECT {COLUMN} FROM playlists WHERE id=?', (membership,)).fetchone()
-        raw = row[0] if row else None
-    return json.loads(raw) if raw is not None else []
+        TV.clear(conn, DOCUMENT)
+
+
+def _public_row(row):
+    return {key: value for key, value in row.items() if key != 'membership'}
+
+
+def entries(conn, membership):
+    return [_public_row(row) for row in _load(conn) if row.get('membership') == membership]
 
 
 def save(conn, membership, rows):
-    encoded = json.dumps(rows) if rows else None
-    if membership is None:
-        worker_settings.save(conn, UNRESOLVED, encoded)
-    else:
-        conn.execute(f'UPDATE playlists SET {COLUMN}=? WHERE id=?', (encoded, membership))
+    kept = [row for row in _load(conn) if row.get('membership') != membership]
+    kept.extend({**row, 'membership': membership} for row in rows)
+    kept.sort(key=lambda row: int(row['id']))
+    _store(conn, kept)
 
 
 def header(conn, key, source):
     membership = _membership(conn, source)
+    rows = _load(conn)
     for owner in dict.fromkeys((membership, None)):
-        for row in entries(conn, owner):
-            if row['request_key'] == key:
-                return row
+        for row in rows:
+            if row.get('membership') == owner and row['request_key'] == key:
+                return _public_row(row)
     return None
 
 
@@ -50,36 +56,49 @@ def complete(conn, key, address, value, at, items, limit, previous):
     target = value['playlist_id']
     source_ref = membership
     target_ref = _membership(conn, target)
+    rows = _load(conn)
     if previous is not None:
-        if membership is not None and all(r['id'] != previous['id'] for r in entries(conn, membership)):
+        if membership is not None and all(
+            row['id'] != previous['id'] for row in rows if row.get('membership') == membership
+        ):
             membership = None
-        row = previous
+        row = dict(previous)
     else:
-        identity = conn.execute("SELECT coalesce(max(document->>'id'),0)+1 FROM (" + ROWS + ')', (UNRESOLVED,)).fetchone()[0]
-        row = dict(id=identity, request_key=key, source_playlist_id=source, source_ref=source_ref,
-                   source_resolution=None if source_ref else 'missing_playlist', input_stream=stream,
-                   request_id=request, target_stream=value['stream'], created_at=None)
-    row.update(status='complete', target_playlist_id=target, target_ref=target_ref,
-               target_resolution=None if target_ref else 'missing_playlist', built_at=at, items=items)
-    save(conn, membership, [r for r in entries(conn, membership) if r['id'] != row['id']] + [row])
-    for owner, identity in conn.execute("SELECT membership,document->>'id' FROM (" + ROWS + ') '
-            "WHERE document->>'status'='complete' ORDER BY document->>'id' DESC LIMIT -1 OFFSET ?",
-            (UNRESOLVED, limit)).fetchall():
-        save(conn, owner, [r for r in entries(conn, owner) if r['id'] != identity])
+        identity = max((int(row['id']) for row in rows), default=0) + 1
+        row = dict(
+            id=identity, request_key=key, source_playlist_id=source, source_ref=source_ref,
+            source_resolution=None if source_ref else 'missing_playlist', input_stream=stream,
+            request_id=request, target_stream=value['stream'], created_at=None,
+        )
+    row.update(
+        membership=membership,
+        status='complete', target_playlist_id=target, target_ref=target_ref,
+        target_resolution=None if target_ref else 'missing_playlist', built_at=at, items=items,
+    )
+    rows = [existing for existing in rows if existing['id'] != row['id']] + [row]
+    complete_ids = sorted(
+        (int(existing['id']) for existing in rows if existing.get('status') == 'complete'),
+        reverse=True,
+    )
+    evicted = set(complete_ids[limit:])
+    if evicted:
+        rows = [existing for existing in rows if int(existing['id']) not in evicted]
+    rows.sort(key=lambda existing: int(existing['id']))
+    _store(conn, rows)
 
 
 def read_all(conn):
-    return (json.loads(raw) for raw, in conn.execute('SELECT document FROM (' + ROWS + ") "
-        "WHERE document->>'status'='complete' ORDER BY document->>'id'", (UNRESOLVED,)))
+    rows = [row for row in _load(conn) if row.get('status') == 'complete']
+    rows.sort(key=lambda row: int(row['id']))
+    return (_public_row(row) for row in rows)
 
 
 def present(conn):
-    return conn.execute('SELECT 1 FROM (' + ROWS + ") WHERE document->>'status'='complete' LIMIT 1",
-                        (UNRESOLVED,)).fetchone() is not None
+    return any(row.get('status') == 'complete' for row in _load(conn))
 
 
 def clear(conn):
-    if conn.execute('SELECT 1 FROM (' + ROWS + ") WHERE document->>'status'='pending' LIMIT 1", (UNRESOLVED,)).fetchone():
+    rows = _load(conn)
+    if any(row.get('status') == 'pending' for row in rows):
         raise ValueError('Cannot replace unconfirmed TV creations')
-    conn.execute(f'UPDATE playlists SET {COLUMN}=NULL WHERE {COLUMN} IS NOT NULL')
-    worker_settings.save(conn, UNRESOLVED, None)
+    _store(conn, [])

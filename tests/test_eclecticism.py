@@ -10,6 +10,7 @@ from tests.derived_rating_support import seed_like
 from tests.taste_support import _client
 from yt_playlist.library import eclecticism
 from yt_playlist.rec import musical_profiles
+from yt_playlist.repos import track_sources
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL
 
 
@@ -31,7 +32,7 @@ def test_reading_keeps_unresolved_likes_and_restricts_feature_reads_to_shared_sc
     for key in keys[:2] + ['missing|artist']:
         seed_like(store, key, 1)
     with store.conn:
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL WHERE video_id=?', (keys[2],))
+        track_sources.remove_from_library(store.conn, keys[2])
     scope = {row['identity_key'] for row in store.conn.execute(ENRICHMENT_SQL)}
     assert keys[2] not in scope
     assert set(store.listening_analytics.eclecticism_catalog()) == scope
@@ -120,9 +121,10 @@ def test_audible_confirmation_preserves_daily_listening_in_served_profile(
     before = reading()
     assert before['score'] == pytest.approx(expected_score)
     assert before['listening']['qualified_plays'] == 3
-    for _ in range(2):
-        assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True)
-        assert reading() == before
+    assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True) is True
+    assert reading() == before
+    assert store.history.record_browser_duration(account, 'soft', 'first', 40, audible=True) is False
+    assert reading() == before
     record_property('eclecticism_confirmation', json.dumps({
         'entry': '/taste/panels/profile', 'seconds_before_midnight': before_midnight,
         'score_before_and_after': before['score'], 'listening': before['listening']}))

@@ -1,3 +1,4 @@
+{% from "charts/meters.html" import meter_fill %}
 {% macro pattern_row(item, compact=false) %}
 <div class="listening-pattern-row{% if compact %} listening-pattern-row--preview{% endif %}">
   <div class="listening-pattern-row-head">
@@ -7,7 +8,7 @@
   <p class="listening-pattern-lead">{{ item.lead }}</p>
   <div class="listening-pattern-support"><strong>{{ item.support_primary }}</strong>{% if item.support_secondary %}<span>· {{ item.support_secondary }}</span>{% endif %}</div>
   <div class="listening-pattern-meter" aria-label="{{ item.support_day_label }}: {{ item.support_days }}. Compared with other ideas in this box.">
-    <span class="listening-pattern-meter-fill" style="width: {{ item.evidence_width }}%"></span>
+    {{ meter_fill(item.evidence_width, 'listening-pattern-meter-fill') }}
   </div>
   <span class="learning-context">{{ item.support_day_label }}: {{ item.support_days }}{% if item.show_total_days and item.support_days != item.days %} of {{ item.days }} days with listening{% endif %}{% if item.contrast is not none %} · Difference from usual: {{ '%.2f'|format(item.contrast) }}{% endif %}</span>
   {% if item.validation_days %}<div class="learning-context">Validated on {{ item.validation_days }} {{ 'day' if item.validation_days == 1 else 'days' }}</div>{% endif %}

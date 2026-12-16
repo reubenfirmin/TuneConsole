@@ -6,9 +6,8 @@ import uuid
 import numpy as np
 import pytest
 
-from yt_playlist.composition import mode_composition
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import candidate_refresh, group_home, mode_inputs, ppr, surfaces, vibe_pools, mode_selection as ms
+from yt_playlist.rec import group_home, recording_ranking, mode_selection as ms
 from yt_playlist.util.matching import identity_key
 from tests.group_support import publish_keyed
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
@@ -34,7 +33,7 @@ def _library(store, monkeypatch, years, *, modes=1):
     # in one transaction; all SQL constraints and the genre projection stay real.
     with store._lock, store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
-        store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
+        store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,has_saved_source) VALUES (?,?,?,?,1)',
             [(rid, key, title, artist) for rid, _, _, title, artist, _, _, key, _ in rows])
         store.conn.executemany('INSERT INTO track_sources(id,video_id,recording_id,title,artist,'
             'orig_title,orig_artist,album,duration_s,mb_year,source_type) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
@@ -47,6 +46,8 @@ def _library(store, monkeypatch, years, *, modes=1):
         genres = {name.casefold(): key for key, name in store.conn.execute('SELECT key,name FROM genre_catalog')}
         store.conn.executemany('UPDATE recordings SET genre_key=? WHERE id=?',
             [(genres['house' if mid == 1 else 'techno'], rid) for rid, *_, mid in rows])
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, [row[1] for row in rows])
     tracks = [row[1] for row in rows]
     pid = store.playlists.upsert_playlist(iid, "PL_library", "Library", len(tracks), "h", 0)
     store.playlists.set_playlist_tracks(pid, tracks)
@@ -57,47 +58,39 @@ def _library(store, monkeypatch, years, *, modes=1):
     # This date-card fixture needs more independently selectable groups than
     # Home lanes. Split each coherent source region into three current groups;
     # the ranked pool remains shared and contains the entire Library.
+    from yt_playlist.repos import live_group_queries
+
     with store.conn:
+        extras = live_group_queries._read_extras(store.conn)
         for mid in range(1, modes + 1):
             base = membership[next(row[7] for row in rows if row[8] == mid)]
-            source = store.conn.execute('SELECT current_definition FROM taste_groups WHERE external_key=?',
-                                        (base,)).fetchone()[0]
+            source_name, source_display = store.conn.execute(
+                'SELECT name,display FROM taste_groups WHERE external_key=?', (base,)
+            ).fetchone()
+            base_extra = dict(extras.get(base) or {})
             for part in (1, 2):
-                definition = json.loads(source)
-                definition['name'] = f"{definition['name']} {part + 1}"
                 group = uuid.uuid4().hex
-                created = store.conn.execute('INSERT INTO taste_groups(external_key,created_at,current_definition) '
-                    'VALUES(?,?,?)', (group, 1, json.dumps(definition)))
+                created = store.conn.execute(
+                    'INSERT INTO taste_groups(external_key,created_at,name,display) VALUES(?,?,?,?)',
+                    (group, 1, f'{source_name} {part + 1}', 1 if source_display is None else source_display),
+                )
+                if base_extra:
+                    extras[group] = dict(base_extra)
                 keys = [row[7] for row in rows if row[8] == mid and
                         int(row[3].split()[-1]) // 3 % 3 == part]
                 store.conn.executemany('UPDATE group_members SET group_id=? WHERE recording_id='
                     '(SELECT id FROM recordings WHERE identity_key=?)',
                     [(created.lastrowid, key) for key in keys])
                 membership.update((key, group) for key in keys)
-    _temporal_fallback(monkeypatch)
+        live_group_queries._write_extras(store.conn, extras)
     return membership
 
-
-def _temporal_fallback(monkeypatch):
-    # Date bands, publication and group assembly stay real. The independent
-    # ranker supplies every Library recording in a stable order.
-    def ranked(store, now, limit, *, listening):
-        rows = store.conn.execute('SELECT video_id,title,artist,album,genre,mb_year '
-                                  'FROM catalog_tracks ORDER BY id')
-        tracks = [surfaces.ForYouItem(title, artist, album, video, None, 0,
-            'Catalog ranking', key=identity_key(title, artist), genre=genre,
-            year=int(year) if year and str(year).isdecimal() else None)
-            for video, title, artist, album, genre, year in rows]
-        assert len(tracks) <= limit
-        return {'wheelhouse': tracks, 'explore': tracks, 'comfort': [], 'fresh': []}
-
-    monkeypatch.setattr(mode_inputs, '_rank_pools', ranked)
-    monkeypatch.setattr(ppr, 'build_transition', lambda *args, **kwargs: ppr.transition_from_baskets([]))
-    monkeypatch.setattr(vibe_pools, 'prepare', lambda *args, **kwargs: None)
-    # Date selection does not consume model/listening fingerprints. Keep real
-    # files and publication references; their producers have independent owners.
-    monkeypatch.setattr(candidate_refresh, 'prepared_settings', lambda *args, **kwargs:
-                        {'rec_candidate_preferences': 'temporal-fixture'})
+def finish_rankings(store, now):
+    recording_ranking.run_batch(store, now)
+    while store.recommendations.repository.sweep_underway():
+        recording_ranking.run_batch(store, now)
+    pool = store.recommendations.pool('home', 'all', 'explore')
+    return [pool['year_low'], pool['year_high']] if pool['year_low'] is not None else None
 
 
 def _date_cards(store, epoch):
@@ -120,7 +113,7 @@ def temporal_templates(_pristine_current_schema):
                 def build(source):
                     with pytest.MonkeyPatch.context() as patch:
                         membership = _library(source, patch, key[0], modes=2)
-                        payload = mode_composition.prepare_bundles(source, now=1000) if prepared else None
+                        payload = finish_rankings(source, now=1000) if prepared else None
                     return membership, payload
 
                 templates[key] = resources.enter_context(
@@ -134,16 +127,12 @@ def temporal_templates(_pristine_current_schema):
 def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, years):
     store = temporal_store
     membership = _library(store, monkeypatch, list(years) * 40, modes=2)
-    payload = mode_composition.prepare_bundles(store, now=1000)
-    cuts = payload["_meta"]["year_cuts"]
+    cuts = finish_rankings(store, 1000)
     assert years[0] <= cuts[0] < years[1] <= cuts[1] < years[2]
     with store.read_view() as reader:
-        head = reader.recommendations.head("home")
-        assert head["status"] == "published"
-        framing = reader.recommendations.framing("home", generation=head["id"])
-        assert framing["generation_id"] == head["id"]
-        assert framing["presence"] & 2
-        assert [framing["year_low"], framing["year_high"]] == cuts
+        head = reader.recommendations.pool('home', 'all', 'explore')
+        assert head['eligible_count'] == len(membership)
+        assert [head["year_low"], head["year_high"]] == cuts
 
     for epoch, (year, label) in enumerate(zip(years, ("Throwback", "Time Flies", "Recent Picks"))):
         cards = _date_cards(store, epoch)
@@ -153,7 +142,7 @@ def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, 
         assert len(card["tracks"]) == ms.PROTO_SIZE
         assert {track["year"] for track in card["tracks"]} == {year}
         assert {membership[track["key"]] for track in card["tracks"]} == {card["group_id"]}
-        assert {track["serving_context"]["recommendation_generation_id"]
+        assert {track["serving_context"]["recommendation_pool_id"]
                 for track in card["tracks"]} == {head["id"]}
     assert store.history.play_events_since(0) == []
 
@@ -162,7 +151,7 @@ def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, 
 def test_credible_date_bands_survive_a_bucket_full_of_older_tracks(temporal_store, monkeypatch, epoch, year):
     store = temporal_store
     membership = _library(store, monkeypatch, [1970] * 40 + [1995] * 40 + [2020] * 40, modes=2)
-    mode_composition.prepare_bundles(store, now=1000)
+    finish_rankings(store, now=1000)
     cards = _date_cards(store, epoch)
     assert len(cards) == 1, f"The full library has 40 releases per mode from {year}"
     assert {track["year"] for track in cards[0]["tracks"]} == {year}
@@ -198,16 +187,16 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
     membership = _library(store, monkeypatch,
         [None] * 60 + [2020] * 60 + [1995] * 60 + [1970] * 60, modes=2)
     with store.read_view() as reader:
-        assert reader.recommendations.head('home') is None
+        assert not reader.recommendations.available('home')
     from yt_playlist.rec import rec_params
     rec_params.set_param(store, 'modes_cand_per_mode', cap)
-    payload = mode_composition.prepare_bundles(store, now=1000)
+    payload = finish_rankings(store, now=1000)
 
     # One shared pool keeps the complete catalog; date and current membership
     # are applied when Home assembles the card.
     assert len(set(membership.values())) == 6
-    assert len(payload['all']['explore']) == 480
-    assert 'temporal' not in payload['all']
+    assert len(store.recommendations.page('home', 'all', 'explore', limit=500)) == 480
+    assert not store.recommendations.pool('home', 'all', 'temporal')
 
     for epoch, year in enumerate((1970, 1995, 2020)):
         cards = _date_cards(store, epoch)
@@ -224,17 +213,17 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
 def test_missing_years_do_not_make_a_sparse_library_credible(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [1990] * 29 + [None] * 50)
-    payload = mode_composition.prepare_bundles(store, now=1000)
-    assert len(payload["all"]["explore"]) == 79
-    assert payload["_meta"]["year_cuts"] is None
+    payload = finish_rankings(store, now=1000)
+    assert len(store.recommendations.page('home', 'all', 'explore', limit=100)) == 79
+    assert payload is None
     assert all(_date_cards(store, epoch) == [] for epoch in range(3))
 
 
 def test_single_year_catalog_omits_empty_bands_and_unknown_dates(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [2024] * 40 + [None] * 20)
-    payload = mode_composition.prepare_bundles(store, now=1000)
-    assert payload["_meta"]["year_cuts"] == [2024, 2024]
+    payload = finish_rankings(store, now=1000)
+    assert payload == [2024, 2024]
     cards = _date_cards(store, 0)
     assert len(cards) == 1 and len(cards[0]["tracks"]) == ms.PROTO_SIZE
     assert {track["year"] for track in cards[0]["tracks"]} == {2024}
@@ -279,7 +268,7 @@ def test_temporal_template_restores_private_catalog_vectors_payload_and_files(
             retained.append((source, first, second, original))
     assert retained
     membership.clear()
-    payload['_meta']['year_cuts'][0] = -1
+    payload[0] = -1
     store.tracks.set_track_title(expected[0][0], 'Private temporal catalog mutation')
     assert [tuple(row) for row in store.conn.execute(sql)] != expected
     store.rec_model.replace_rec_content_vectors([(key, bytes(len(blob))) for key, blob in vectors])

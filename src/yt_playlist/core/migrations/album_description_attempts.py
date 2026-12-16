@@ -34,6 +34,8 @@ def install(conn, _context):
 
 def validate(conn):
     installed = definitions(conn, (TABLE, OLD_POLICY_INDEX, ALBUM_INDEX, OWNER_TRIGGER))
-    if (set(installed) != {TABLE, ALBUM_INDEX, OWNER_TRIGGER}
+    removed = conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_paid_description_guards'").fetchone()
+    expected = {TABLE, ALBUM_INDEX} if removed else {TABLE, ALBUM_INDEX, OWNER_TRIGGER}
+    if (set(installed) != expected
             or 'prompt_key TEXT' not in installed[TABLE] or _FOREIGN_KEY in installed[TABLE]):
         raise MigrationError('Album description attempt storage is missing')

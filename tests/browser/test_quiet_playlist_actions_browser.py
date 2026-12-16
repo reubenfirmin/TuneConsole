@@ -43,7 +43,7 @@ def prepare_playlist(case, operation):
     store.playlists.set_playlist_tracks(pid, ids)
     store.playlists.set_playlist_track_count(pid, len(ids), 100)
     provider._playlist_metadata['SOURCE'] = {'playlistId': 'SOURCE', 'title': 'Source mix'}
-    store.playlists.repository.seed_import_baseline(pid, 'Source mix', [
+    store.youtube.repository.seed_import_baseline(pid, 'Source mix', [
         {'video_id': track['videoId'], 'handle': track['setVideoId']}
         for track in provider.get_playlist('SOURCE')['tracks']])
     target = store.playlists.upsert_playlist(case['main_id'], 'COPY-DEST', 'Copy destination', 0, '', 100)
@@ -328,18 +328,18 @@ def test_completed_real_mutation_with_lost_receipt_is_only_reconciled_with_get(
     assert videos == ['owned-song', 'owned-live', 'next-song']
     assert provider.added == []
     wake.assert_called()
-    assert target in store.playlists.repository.mirror_batch()
-    assert store.playlists.playback_plan(target) == {'kind': 'local'}
+    assert target in store.youtube.mirror_batch()
+    assert store.youtube.playback_plan(target) == {'kind': 'local'}
 
     # This fixture disables background work. Start only the real mirror worker
     # after observing the local commit and GET recovery, then drain it before
     # releasing the fixture's Store.
     ctx = case['app'].state.ctx
     ctx.work.run_worker('playlist_mirror', BackgroundJobs(ctx)._mirror)
-    assert store.playlists.playback_plan(target) == {'kind': 'local'}
+    assert store.youtube.playback_plan(target) == {'kind': 'local'}
     # Sending the update and observing it are separate ordinary mirror turns.
     ctx.work.run_worker('playlist_mirror', BackgroundJobs(ctx)._mirror)
-    assert store.playlists.playback_plan(target) == {
+    assert store.youtube.playback_plan(target) == {
         'kind': 'provider', 'provider_id': 'SOURCE', 'first_video_id': 'owned-song'}
     assert provider.added == [('SOURCE', ['owned-live'])]
     assert [track['videoId'] for track in provider.get_playlist('SOURCE')['tracks']] == videos

@@ -1,5 +1,6 @@
 """Exercise the mixed queue with real browser media and controlled sources."""
 
+from tests.browser.playback_socket import mock_playback
 from functools import lru_cache
 from io import BytesIO
 import json
@@ -18,15 +19,15 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect
 from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
 from tests.live_server import LiveServer
 from tests.metadata_provenance_support import provider_result
+from tests.playback_script_support import load_playback_controller
 from yt_playlist.integrations.acoustid import FingerprintMatch
-from yt_playlist.composition import mode_composition
-from yt_playlist.library import local_identification, local_music
+from yt_playlist.composition import pool_composition
+from yt_playlist.library import local_identification, local_audio_files, local_music
 from yt_playlist.providers import acoustid, coverart, musicbrainz
 from yt_playlist.web.app import create_app
 
 
 pytestmark = pytest.mark.browser
-PLAYER_SCRIPT = Path(__file__).parents[2] / 'src/yt_playlist/web/static/playback-controller.js'
 
 
 @lru_cache(maxsize=16)
@@ -42,20 +43,20 @@ def audio_fixture(seconds, *, silent=False):
 @pytest.mark.parametrize('feature', ['radio'])
 def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, monkeypatch, page, pytestconfig, feature):
     from tests.home_fixture_support import returning_listener
-    from yt_playlist.rec import mode_inputs as mode_surfaces
+    from yt_playlist.rec import mode_rules as mode_surfaces
     from yt_playlist.repos import recording_selection
 
     music = tmp_path / 'music'
     music.mkdir()
     for index in range(8):
         (music / f'Song {index}.wav').write_bytes(audio_fixture(60 + index, silent=True))
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def tagged_audio(root, row, probe):
         tags = read_tags(root, row, probe)
         return {**tags, 'artist': Path(row['file']).stem.replace('Song', 'Artist'), 'album': 'Local album'}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', tagged_audio)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', tagged_audio)
     if feature == 'radio':
         store.settings.set_setting('onboard_listening_format', 'radio')
     # Exercise an already reached listening feature. Fresh-user First sounds and
@@ -72,7 +73,6 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             page.get_by_label('Music folder', exact=True).fill(str(music))
             page.get_by_role('button', name='Scan folder').click()
             expect(page.get_by_role('tabpanel', name='Local music').get_by_role('status')).to_have_text('Folder scanned.')
-            recording_selection.prepare(store)
             if feature == 'radio':
                 page.goto(f'{base}/?panel=radio')
                 expect(page.locator('.radio-seed-start').first).to_be_visible()
@@ -168,7 +168,7 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
                 page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'ordinary-recording-radio.png')
                 assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
                 return
-            assert mode_composition.prepare_bundles(store, 2200) is not None
+            assert pool_composition.scheduled(store, 2200) is not None
             page.goto(f'{base}/?panel=directions')
             card = page.locator('#gen-explore')
             selected = card.locator('[data-tracks]').evaluate('card => JSON.parse(card.dataset.tracks)')
@@ -231,6 +231,90 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
 
 
+def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tmp_path, monkeypatch, page):
+    from tests.home_fixture_support import returning_listener
+    from yt_playlist.repos import recording_selection
+
+    music = tmp_path / 'music'
+    music.mkdir()
+    for index in range(8):
+        (music / f'Song {index}.wav').write_bytes(audio_fixture(60, silent=True))
+    read_tags = local_audio_files.read_audio_tags
+
+    def tagged_audio(root, row, probe):
+        tags = read_tags(root, row, probe)
+        return {**tags, 'artist': Path(row['file']).stem.replace('Song', 'Artist'), 'album': 'Local album'}
+
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', tagged_audio)
+    store.settings.set_setting('onboard_listening_format', 'radio')
+    returning_listener(store, 'radio')
+    app = create_app(store, dict, background_work=False, now_fn=time)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, port=port, log_level='warning'))
+        with LiveServer(server, sockets=[sock]):
+            base = f'http://127.0.0.1:{port}'
+            page.goto(f'{base}/setup?tab=local-music')
+            page.get_by_label('Music folder', exact=True).fill(str(music))
+            page.get_by_role('button', name='Scan folder').click()
+            expect(page.get_by_role('tabpanel', name='Local music').get_by_role('status')).to_have_text('Folder scanned.')
+
+            rows = store.conn.execute(
+                "SELECT id AS source_id, recording_id FROM track_sources WHERE source_type='local' ORDER BY id"
+            ).fetchall()
+            assert len(rows) >= 8
+            members = [(row['source_id'], row['recording_id'], None) for row in rows[:8]]
+            first_playlist = store.playlists.create_device_playlist('Set One', members[:4])
+            second_playlist = store.playlists.create_device_playlist('Set Two', members[4:8])
+
+            page.set_viewport_size({'width': 1440, 'height': 1000})
+            page.goto(f'{base}/?panel=radio')
+            page.wait_for_function('window.playbackController !== undefined')
+            first_start = page.request.post(
+                f'{base}/api/music/radio/start', data={'playlist_id': first_playlist}).json()
+            assert first_start.get('status') in ('playing', 'dispatched'), first_start
+            page.wait_for_function('''() => {
+                const state = window.playbackController.state();
+                return state?.entry?.radio?.episode_id && !state.paused && !state.starting
+                    && [...document.querySelectorAll('audio')].some(a => !a.paused && a.currentTime > .25);
+            }''')
+            first_state = page.evaluate('window.playbackController.state()')
+            first_episode = first_state['entry']['radio']['episode_id']
+            first_occurrence = first_state['entry']['occurrenceId']
+
+            page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
+            page.wait_for_function('''prev => {
+                const state = window.playbackController.state();
+                return state?.entry?.occurrenceId && state.entry.occurrenceId !== prev
+                    && !state.paused && !state.starting
+                    && [...document.querySelectorAll('audio')].some(a => !a.paused && a.currentTime > .25);
+            }''', arg=first_occurrence)
+            second_occurrence = page.evaluate('window.playbackController.state().entry.occurrenceId')
+
+            page.goto(f'{base}/playlist/{second_playlist}')
+            expect(page.get_by_role('heading', name='Set Two', exact=True)).to_be_visible()
+            page.wait_for_function('window.playbackController !== undefined')
+            with page.expect_response('**/radio/stop'):
+                second_start = page.request.post(
+                    f'{base}/api/music/radio/start', data={'playlist_id': second_playlist}).json()
+            assert second_start.get('status') in ('playing', 'dispatched'), second_start
+            page.wait_for_function('''prevEpisode => {
+                const state = window.playbackController.state();
+                return state?.entry?.radio?.episode_id && state.entry.radio.episode_id !== prevEpisode
+                    && !state.paused && !state.starting;
+            }''', arg=first_episode)
+            assert app.state.ctx.radio.work.wait(10)
+
+            archived = store.radio_checkpoints.journal(first_episode)
+            assert archived and archived['archived'] and not archived['partial']
+            plays = [event for event in archived['journal'] if event['kind'] == 'play']
+            assert [play['occurrence'] for play in plays] == [first_occurrence, second_occurrence]
+            assert [play['exit'] for play in plays] == ['skip', 'interrupted']
+            assert all(play['audible_s'] and play['audible_s'] > 0 for play in plays), plays
+
+
+
 def fixture_acoustid(monkeypatch, recordings_by_duration):
     monkeypatch.setattr(local_identification, 'fingerprint', lambda *_: 'fixture-fingerprint')
     monkeypatch.setattr(acoustid, 'lookup', lambda _, duration, **__: [
@@ -280,7 +364,7 @@ def test_mixed_queue_waits_for_one_audio_owner_at_each_boundary(page, sources):
 
     page.route('https://mixed.test/**', response)
     page.goto('https://mixed.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''sources => {
         const media = [...document.querySelectorAll('audio')];
         const events = window.recorded = [];
@@ -338,7 +422,7 @@ def test_missing_playlist_sources_keep_the_failed_occurrence_until_retry_or_next
 
     page.route('https://missing-source.test/**', respond)
     page.goto('https://missing-source.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''({source, count}) => {
         const adapter = {
             async start(entry, ended) { window.started.push(entry.occurrenceId); window.endSong = ended; },
@@ -398,7 +482,7 @@ def test_local_listen_survives_a_temporary_backend_outage(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({
             youtube: {pauseIfPlaying() {}},
@@ -440,7 +524,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
@@ -461,7 +545,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
 
     page.reload()
     recovered[0] = True
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
     assert submissions[-1]['capture'] == capture
     assert not page.locator('audio').count()  # Replaying evidence does not restart playback.
@@ -485,7 +569,7 @@ def test_local_listen_waits_for_source_recovery(page):
 
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''() => {
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
@@ -523,7 +607,7 @@ def test_local_listen_retains_an_older_capture_until_source_recovers(page):
             pending: {capture, recording: 'recording', audible: 2, generated: false,
                 completed: false, timezone: 'America/Costa_Rica'}}))''', capture)
     with page.expect_response('**/playback/local-listen/fixture'):
-        page.add_script_tag(path=PLAYER_SCRIPT)
+        load_playback_controller(page, use_path=True)
     page.wait_for_function('window.playbackController !== undefined')
     for step in (400, 800):
         with page.expect_response('**/playback/local-listen/fixture'):
@@ -554,7 +638,7 @@ def test_local_listen_discards_a_confirmed_invalid_capture(page):
         JSON.stringify({mediaUrl: '/local-audio/fixture', pending: {
             capture, recording: 'recording', audible: 2, generated: false,
             completed: false, timezone: 'America/Costa_Rica'}}))''', capture)
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
     assert len(submissions) == 1
     assert submissions[0]['capture'] == capture
@@ -564,7 +648,7 @@ def test_pause_during_handoff_defers_the_next_source_until_play(page):
     page.route('http://localhost/', lambda route: route.fulfill(content_type='text/html', body='<main></main>'))
     page.route('http://localhost/radio/status', lambda route: route.fulfill(json={'active': False}))
     page.goto('http://localhost/')
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    load_playback_controller(page, use_path=True)
     page.evaluate('''async () => {
         window.started = [];
         const stop = new Promise(resolve => { window.finishStop = resolve; });
@@ -614,7 +698,7 @@ def mixed_app(store, tmp_path, monkeypatch):
     (nested / 'First local.wav').write_bytes(audio_fixture(3))
     (nested / 'Second local.wav').write_bytes(audio_fixture(2))
     ids = {duration: f'4068ba5d-9d37-4fed-880c-f4b9987274d{duration}' for duration in (2, 3)}
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def tagged_fixture(root, row, probe):
         tags = read_tags(root, row, probe)
@@ -625,7 +709,7 @@ def mixed_app(store, tmp_path, monkeypatch):
                     'album': 'Local release', 'recording_tag': ids[3]}
         return tags
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', tagged_fixture)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', tagged_fixture)
     fixture_acoustid(monkeypatch, ids)
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'length': 3000 if reference == ids[3] else 2000,
@@ -822,98 +906,13 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
     expect(page.get_by_role('dialog', name='Recording match')).to_be_visible()
 
 
-def test_playlist_source_picker_keeps_pin_and_offers_recovery(mixed_app, page, store, request):
-    base, playlist, _ = mixed_app
-    page.set_viewport_size({'width': 1440, 'height': 900})
-    occurrence = store.playlists.device_playlist(playlist)['entries'][0]['id']
-    page.goto(f'{base}/playlist/{playlist}')
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.hover()
-    row.get_by_role('button', name='More actions for First YouTube').click()
-    expect(page.get_by_role('menuitem', name='Repeat after this')).to_have_count(0)
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    dialog = page.get_by_role('dialog', name='Choose audio source')
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_text('Choose how this recording plays.', exact=False)).to_be_visible()
-    dialog.get_by_text('Pin one specific copy').click()
-    dialog.get_by_label('This YouTube source').check()
-    with page.expect_navigation():
-        with page.expect_response(lambda response: response.url.endswith(f'/playlist/{playlist}/source/{occurrence}')
-                                  and response.request.method == 'POST') as saved_response:
-            dialog.get_by_role('button', name='Use this source').click()
-    assert saved_response.value.status == 200, saved_response.value.text()
-    saved = store.playlists.device_playlist(playlist)['entries'][0]
-    assert saved['id'] == occurrence and saved['source_pin_id'] == saved['track_source_id']
-
-    store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
-    page.reload()
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    page.wait_for_function("document.querySelector('[role=dialog][aria-label=\"Choose audio source\"]') !== null")
-    missing = row.get_by_role('button', name='Chosen audio unavailable · Review choice')
-    expect(missing).to_be_visible()
-    row.hover()
-    row.locator('button.pl-play').click()
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_text('No audio copy of this recording is available right now.', exact=False)).to_be_visible()
-    expect(dialog.get_by_label('Local music only')).to_be_hidden()
-    expect(dialog.get_by_label('YouTube only')).to_be_hidden()
-    dialog.get_by_label('Automatic · clear saved choice').check()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-source-recovery.png', full_page=True)
-    with page.expect_navigation():
-        with page.expect_response(lambda response: response.url.endswith(f'/playlist/{playlist}/source/{occurrence}')
-                                  and response.request.method == 'POST') as reset_response:
-            dialog.get_by_role('button', name='Clear saved choice').click()
-    assert reset_response.value.status == 200, reset_response.value.text()
-    expect(row.get_by_role('button', name='Chosen audio unavailable · Review choice')).to_have_count(0)
-    expect(row.get_by_text('No playable audio copy available')).to_be_visible()
-    assert page.request.get(f'{base}/playback/playlist/{playlist}/{occurrence}').json()['entry'] is None
-    assert store.playlists.device_playlist(playlist)['entries'][0]['source_pin_id'] is None
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-audio-unavailable.png', full_page=True)
-
-
-def test_unavailable_source_policy_cannot_be_saved_again_as_playable(mixed_app, page, store, request):
-    base, playlist, _ = mixed_app
-    occurrence = store.playlists.device_playlist(playlist)['entries'][0]['id']
-    page.goto(f'{base}/playlist/{playlist}')
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.hover()
-    row.get_by_role('button', name='More actions for First YouTube').click()
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    dialog = page.get_by_role('dialog', name='Choose audio source')
-    dialog.get_by_label('YouTube only').check()
-    with page.expect_navigation():
-        dialog.get_by_role('button', name='Use this source').click()
-    assert store.playlists.device_playlist(playlist)['entries'][0]['playback_source_policy'] == 'youtube'
-
-    store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
-    page.reload()
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    row.get_by_role('button', name='Chosen audio unavailable · Review choice').click()
-    expect(dialog).to_be_visible()
-    expect(dialog.get_by_label('YouTube only')).to_be_disabled()
-    expect(dialog.get_by_text('No audio copy of this recording is available right now.', exact=False)).to_be_visible()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'playlist-unavailable-policy.png', full_page=True)
-    expect(dialog.get_by_role('button', name='Use this source')).to_be_disabled()
-    dialog.get_by_label('Automatic · clear saved choice').check()
-    clear = dialog.get_by_role('button', name='Clear saved choice')
-    expect(clear).to_be_enabled()
-    with page.expect_navigation():
-        clear.click()
-    assert store.playlists.device_playlist(playlist)['entries'][0]['playback_source_policy'] is None
-    row = page.locator(f'#playlist-track-body tr[data-occurrence="{occurrence}"]')
-    expect(row.get_by_text('No playable audio copy available')).to_be_visible()
-
-
 def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(mixed_app, page, store):
-    from yt_playlist.repos import recording_selection
-
     base, _, music = mixed_app
     for index, path in enumerate(sorted(music.rglob('*.wav'))):
         path.write_bytes(audio_fixture(60 + index))
     scan_folder(page, base, music)
     page.goto(f'{base}/library/local')
-    recording_selection.prepare(store)
-    tracks = sorted(store.tracks.repository.local_playback_sources(), key=lambda row: row['id'])
+    tracks = sorted(store.tracks.local_sources.local_playback_sources(), key=lambda row: row['id'])
     assert len(tracks) == 2
     assert len({row['recording_id'] for row in tracks}) == 2
     data = {'name': 'Generated local order', 'tracks': json.dumps([
@@ -1121,7 +1120,7 @@ def test_flatpak_folder_recovery_is_available_in_local_and_setup(mixed_app, page
 def test_related_local_and_youtube_versions_render_without_editor(mixed_app, page, store, request):
     base, _, music = mixed_app
     scan_folder(page, base, music)
-    local = store.tracks.repository.local_playback_sources()[0]
+    local = store.tracks.local_sources.local_playback_sources()[0]
     store.tracks.edit_recording_relationships('video-a', 'link', now=20,
                                                kind='remix_of', other_recording=local['recording_id'])
     page.goto(f'{base}/track/video-a')
@@ -1160,7 +1159,7 @@ def test_identification_progress_leaves_local_file_controls_available(mixed_app,
 @pytest.mark.parametrize('width,named', [(1440, True)])
 def test_local_identification_shows_candidates_and_confirms_selected_recording(mixed_app, page, monkeypatch, request, store, width, named):
     base, _, music = mixed_app
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def tagged_second(root, row, probe):
         tags = read_tags(root, row, probe)
@@ -1168,7 +1167,7 @@ def test_local_identification_shows_candidates_and_confirms_selected_recording(m
         # Keep the two named alternatives available for the listener to review.
         return {**tags, 'title': 'Second local', 'artist': '', 'tagged': True} if tags.get('duration') == 2 else tags
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', tagged_second)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', tagged_second)
     lookup = acoustid.lookup
     details = musicbrainz.recording_details
     other = 'c4a023d2-dafb-4ef7-9cb4-ef1a85b971d0'
@@ -1318,7 +1317,7 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
     available = Event()
     verified = Event()
     confirming = False
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def tagged_second(root, row, probe):
         tags = read_tags(root, row, probe)
@@ -1326,7 +1325,7 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
 
     # Missing artist tags leave the identity unresolved after metadata arrives;
     # complete matching names would now correctly identify it automatically.
-    monkeypatch.setattr(local_music, 'read_audio_tags', tagged_second)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', tagged_second)
     monkeypatch.setattr(local_music, 'LOOKUP_RETRY_SECONDS', .2)
     monkeypatch.setattr(local_identification, 'LOOKUP_RETRY_SECONDS', .2)
 
@@ -1489,7 +1488,7 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
     expect(versions.locator('tr[data-vid=""]')).to_have_count(1)
     expect(versions.get_by_role('link', name=reference, exact=True)).to_be_visible()
     youtube_recording = store.tracks.recording_for_source('video-a')
-    local, = (row for row in store.tracks.repository.local_playback_sources()
+    local, = (row for row in store.tracks.local_sources.local_playback_sources()
               if row['recording_id'] == youtube_recording)
     page.goto(f'{base}/library/local')
     local_row = page.locator('.local-track-table tbody tr').filter(has_text='First YouTube')
@@ -1526,14 +1525,8 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
     source_row = page.locator('.srow').first
     source_row.hover()
     source_row.get_by_role('button', name='More actions for First YouTube').click()
-    page.get_by_role('menuitem', name='Choose audio source').click()
-    source_dialog = page.get_by_role('dialog', name='Choose audio source')
-    expect(source_dialog.get_by_label('Local music only')).to_be_visible()
-    expect(source_dialog.get_by_label('YouTube only')).to_be_visible()
-    expect(source_dialog.get_by_role('radio')).to_have_count(3)
-    expect(source_dialog.get_by_text('This local file')).to_be_hidden()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'dual-source-choice.png', full_page=True)
-    source_dialog.get_by_role('button', name='Cancel').click()
+    expect(page.get_by_role('menuitem', name='Choose audio source')).to_have_count(0)
+    page.keyboard.press('Escape')
     store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
     page.goto(f'{base}{saved["href"]}')
     row = page.locator('.srow').first
@@ -1565,6 +1558,7 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
         remote.append(body['url'].split('=')[-1])
         # The app names its own playback intent; actual output reports that identity.
         playback['id'] = body.get('playbackId') or 'fallback-playback'
+        push()
         route.fulfill(json={'ok': True, 'playback_id': playback['id']})
 
     def video_sample():
@@ -1572,13 +1566,8 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
                 'title': 'First YouTube', 'artist': 'Artist',
                 'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0} if remote else None
 
-    def video_state(route):
-        route.fulfill(json={'connected': True, 'seen_at': monotonic(), 'playing': video_sample()})
-
     page.route(f'{base}/play', play_video)
-    page.route('**/bridge/track-end', video_state)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
-        'connected': True, 'now_playing': video_sample()}))
+    push = mock_playback(page, lambda: {'connected': True, 'now_playing': video_sample()})
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     # No saved source restriction prevents using another exact copy.
     store.tracks.upsert_track('video-a', 'First YouTube', 'Artist', '', 1, available=0)
@@ -1699,7 +1688,7 @@ def test_unavailable_youtube_video_uses_local_copy_without_source_controls(mixed
     recording = store.tracks.track_detail('matching-video')['recording_id']
     store.tracks.edit_recording_relationships('matching-video', 'confirm_musicbrainz_recording',
         now=10, reference=reference, candidate=None, expected_recording=recording)
-    local, = (row for row in store.tracks.repository.local_playback_sources()
+    local, = (row for row in store.tracks.local_sources.local_playback_sources()
               if row['recording_id'] == recording)
     pid = store.playlists.repository.create_device_playlist('Ordinary recording',
         [(local['id'], recording, reference)])
@@ -1737,7 +1726,6 @@ def test_playback_does_not_start_without_cross_tab_ownership(mixed_app, page, st
 
 def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, page):
     base, _, music = mixed_app
-    setup = f'{base}/setup?tab=local-music'
     scan_folder(page, base, music)
     page.goto(f'{base}/library/local')
 
@@ -1778,22 +1766,26 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
     position.press('ArrowRight')
     other.wait_for_function("Math.abs(document.querySelector('audio').currentTime - 1) < 0.05")
     other.close()
-    page.wait_for_function('''() => {
+    # The seek can reach storage while the closing tab still owns playback.
+    page.wait_for_function('''async () => {
         const state = window.playbackController.state();
-        return state?.restored && Math.abs(state.position - 1) < 0.05;
-    }''')
+        if (!state?.restored || Math.abs(state.position - 1) >= 0.05) return false;
+        return !(await navigator.locks.query()).held.some(lock => lock.name === 'tuneconsole-playback');
+    }''', timeout=5000)
     dock.get_by_role('button', name='Play', exact=True).click()
-    expect(dock.get_by_role('button', name='Pause', exact=True)).to_be_visible()
     try:
+        # Setting currentTime and calling play() can both precede the first audio bytes.
         page.wait_for_function('''() => {
             const audio = document.querySelector('audio');
-            return audio && !audio.paused && audio.currentTime >= 1;
-        }''', timeout=5000)
+            return audio && !audio.paused && !audio.seeking && audio.currentTime > 1;
+        }''', timeout=10000)
     except PlaywrightTimeoutError:
         pytest.fail(str(page.evaluate('''() => ({state: window.playbackController.state(),
             audio: [...document.querySelectorAll('audio')].map(audio => ({paused: audio.paused,
                 position: audio.currentTime, source: audio.currentSrc})),
             html: document.querySelector('.global-now-playing')?.outerHTML.slice(0, 1500)})''')))
+
+    expect(dock.get_by_role('button', name='Pause', exact=True)).to_be_visible()
 
     # A native request without handoff cannot bypass the current audio owner.
     attempt = page.context.new_page()
@@ -1820,53 +1812,39 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
 
 def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_app, page, store, record_property):
     base, playlist, music = mixed_app
-    remote = {'id': 'before-local', 'start': None, 'end': None, 'sequence': 0, 'commands': []}
-
-    def extension_state(route):
-        video = remote['id']
-        if video == 'before-local':
-            route.fulfill(json={'connected': True, 'playing': None})
-            return
-        if video and monotonic() - remote['start'] >= 0.8 and remote['end'] is None:
-            remote['sequence'] += 1
-            remote['end'] = {'video_id': video, 'sequence': remote['sequence'], 'playback_id': remote['playback_id']}
-            remote['end_at'] = monotonic()
-        route.fulfill(json={'connected': True, 'last_end': remote['end'], 'seen_at': monotonic(),
-                            'playing': {'video_id': video, 'playback_id': remote['playback_id'],
-                                        'paused': False, 'position': 0.1,
-                                        'output_ready': True} if video else None})
+    remote = {'id': 'before-local', 'end': None, 'commands': []}
 
     def start_youtube(route):
         assert page.evaluate('Array.from(document.querySelectorAll("audio")).every(audio => audio.paused)')
         if 'local_end_to_youtube_command_ms' not in remote:
             remote['local_end_to_youtube_command_ms'] = page.evaluate('performance.now() - window.localAudioEnded')
         remote['id'] = route.request.post_data_json['url'].split('=')[-1]
-        remote['start'] = monotonic()
         remote['end'] = None
         remote['commands'].append(('play', remote['id']))
         # Play is one-way: the app names its own intent and the extension
         # reports that identity back with the media it actually plays.
         remote['playback_id'] = (route.request.post_data_json.get('playbackId')
                                  or f'playback-{len(remote["commands"])}')
+        push()
         route.fulfill(json={'ok': True, 'playback_id': remote['playback_id']})
 
     def stop_youtube(route):
         remote['commands'].append(('stop', remote['id']))
         remote['id'] = None
+        push()
         route.fulfill(json={'ok': True})
 
     remote_titles = {'video-a': 'First YouTube', 'video-b': 'Second YouTube'}
 
-    def bridge_status(route):
+    def bridge_status():
         video = remote['id']
         playing = ({'video_id': video, 'playback_id': remote['playback_id'],
                     'title': remote_titles.get(video, video), 'artist': 'Artist',
                     'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0}
                    if video and video != 'before-local' else None)
-        route.fulfill(json={'connected': True, 'now_playing': playing})
+        return {'connected': True, 'now_playing': playing, 'last_end': remote['end']}
 
-    page.route('**/bridge/status', bridge_status)
-    page.route('**/bridge/track-end', extension_state)
+    push = mock_playback(page, bridge_status)
     page.route(f'{base}/play', start_youtube)
     page.route('**/home/tv/takeover', stop_youtube)
     page.add_init_script("document.addEventListener('ended', event => {"
@@ -1883,7 +1861,7 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
     expect(local_music).to_have_attribute('aria-selected', 'true')
     page.get_by_label('Music folder', exact=True).fill(str(music))
     page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
+    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible(timeout=10_000)
     connect_acoustid(page)
     open_local_tracks(page)
     wait_for_tagged_file(page)
@@ -1892,7 +1870,7 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
     expect(page.get_by_role('link', name='Local release', exact=True)).to_be_visible()
     assert page.evaluate('window.originalController === window.playbackController')
     sources = {store.tracks.recording_detail(row['recording_id'])['title']: row
-               for row in store.tracks.repository.local_playback_sources()}
+               for row in store.tracks.local_sources.local_playback_sources()}
     selections = []
     for title, video in [('First local', None), (None, 'video-a'), ('Second local', None), (None, 'video-b')]:
         row = sources[title] if title else store.tracks.track_detail(video)
@@ -1926,6 +1904,9 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
     page.get_by_role('link', name='Playlists', exact=True).click()
     expect(page.get_by_role('heading', name='Playlists', exact=True)).to_be_visible()
     expect(dock.locator('.hs-now-title')).to_have_text('First YouTube')
+    remote['end_at'] = monotonic()
+    remote['end'] = {'video_id': remote['id'], 'sequence': 1, 'playback_id': remote['playback_id']}
+    push()
     expect(dock.locator('.hs-now-title')).to_have_text('Second local')
     page.wait_for_function('document.querySelector("audio")?.currentTime > 0')
     record_property('local_end_to_youtube_command_ms', round(remote['local_end_to_youtube_command_ms']))
@@ -1948,13 +1929,13 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     }
     by_reference = {reference: title for title, reference in recordings.items()}
     durations = {reference: 2 + index for index, reference in enumerate(recordings.values())}
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def wav_tags(root, row, probe):
         tags = read_tags(root, row, probe)
         return {**tags, 'duration': tags.get('duration') or _wav_duration(root, row)}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', wav_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', wav_tags)
     fixture_acoustid(monkeypatch, {duration: reference for reference, duration in durations.items()})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': by_reference[reference], 'length': durations[reference] * 1000,
@@ -1980,7 +1961,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
         url='https://music.youtube.com/fixture.wav?audible=true'))
     harness.eventually(lambda: (harness.bridge.now_playing or {}).get('video_id') == 'prior')
     sources = {harness.store.tracks.recording_detail(row['recording_id'])['title']: row
-               for row in harness.store.tracks.repository.local_playback_sources()}
+               for row in harness.store.tracks.local_sources.local_playback_sources()}
     remote_track = harness.store.tracks.track_detail(video)
     selected = [sources['A Local'], remote_track, sources['B Local']]
     created = page.request.post(f'{base}/api/music/playlists', data={'name': 'Mixed extension test',
@@ -2032,7 +2013,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     harness.eventually(lambda: len(harness.store.history.play_events_since(0)) >= 4)
     events = harness.store.history.play_events_since(0)
     local = [event for event in events if event['video_id'] is None]
-    assert len(local) == 2 and all(event['account_id'] is None for event in local)
+    assert len(local) == 2 and all(event['account_id'] is None for event in local), json.dumps(events)
     videos = [event for event in events if event['video_id'] == video]
     assert len(videos) == 1 and videos[0]['account_id'] == harness.brand
 

@@ -1,7 +1,6 @@
 """Playback continuity, local listening days and confidence-gated fast taste readings."""
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
-import json
 
 import numpy as np
 
@@ -56,17 +55,13 @@ def active_session(activity, now):
 def advance_session(sessions, row):
     account, at, kind = row.get('account_id'), row['at'], row.get('kind')
     if kind is not None:
-        try:
-            facts = json.loads(row.get('payload') or '{}')
-        except (TypeError, ValueError):
-            facts = None
         if kind == 'bye':
-            if not isinstance(facts, dict) or facts.get('continuation') is not True:
+            if not row.get('continuation'):
                 sessions.pop(account, None)
             return None
-        if (not isinstance(facts, dict) or facts.get('paused') or facts.get('muted')
-                or facts.get('tabMuted') or facts.get('volume') == 0
-                or (kind == 'state' and facts.get('state') != 'playing')):
+        if (row.get('paused') or row.get('muted')
+                or row.get('tab_muted') or row.get('volume') == 0
+                or (kind == 'state' and row.get('playback_state') != 'playing')):
             return None
     previous = sessions.get(account)
     started = previous.started_at if previous and at < previous.expires_at else at

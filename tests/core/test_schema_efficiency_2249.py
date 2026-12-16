@@ -1,55 +1,58 @@
 """Focused verification for schema trigger consolidation, view optimization, and dead-column drops."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from tests.audio_model_support import save_measured_vibe
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import (
+    catalog_metadata_storage_cutover,
     consolidate_schema_triggers,
     drop_dead_schema_columns,
     migrate,
     optimize_schema_views,
     regular,
     schema_bootstrap,
+    remove_recovery_operation_triggers,
+    remove_recovery_reference_triggers,
+    remove_catalog_refresh_triggers,
+    remove_domain_integrity_guards,
+    remove_remaining_schema_triggers,
 )
 from yt_playlist.composition.store import Store
 from yt_playlist.repos import album_catalog as albums
+from yt_playlist.repos import catalog_keys, collection_file_writes, content_work, genre_classifications, metadata_runtime
 from yt_playlist.repos import collection_recovery_epoch as recovery_epoch
 from yt_playlist.repos import undo_retention
+from yt_playlist.repos import sync_state, track_sources
 
 
 def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(store):
     conn = store.conn
     present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-    assert not (set(consolidate_schema_triggers.DROPPED_TRIGGERS) & present)
-    assert set(consolidate_schema_triggers.CONSOLIDATED_TRIGGERS) <= present
+    assert present == set()
+    assert not (set(remove_remaining_schema_triggers.NAMES) & present)
 
-    # 1. track_sources insert/update/delete enqueue content_pending once per subject (not duplicated)
+    # 1. Source repository updates enqueue content work once per subject.
     entry = store.tracks.upsert_track('vid1', 'Song', 'Artist', None, 180)
-    rec_id = store.tracks.recording_for_source('vid1')
     key = store.tracks.identity_key_for_video('vid1')
     with conn:
-        refresh_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
-        pending_before = int(store.settings.get_setting('content_pending_serial') or '0')
-        conn.execute("UPDATE track_sources SET title='Renamed Song' WHERE id=?", (entry,))
-    assert int(store.settings.get_setting('recommendation_refresh_revision')) == refresh_before + 1
-    assert int(store.settings.get_setting('content_pending_serial')) == pending_before + 1
+        refresh_before = store.rec_refresh.revision()
+        serial = "SELECT seq FROM sqlite_sequence WHERE name='content_refresh_queue'"
+        pending_before = conn.execute(serial).fetchone()[0]
+        track_sources.write_field(conn, entry, 'title', 'Renamed Song')
+    assert store.rec_refresh.revision() == refresh_before + 1
+    assert conn.execute(serial).fetchone()[0] == pending_before + 1
     assert conn.execute('SELECT count(*) FROM content_refreshes WHERE identity_key=?', (key,)).fetchone()[0] == 1
 
-    # 2. Paired rec_capture_* bumps both recommendation_refresh_revision and recommendation_evidence_revision
-    refresh_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
-    evidence_before = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
-    with conn:
-        conn.execute(
-            "INSERT INTO rec_feedback(item_key,recording_id,surface,kind,created_at) VALUES (?,?,'home','dismiss',10)",
-            (key, rec_id),
-        )
-    assert int(store.settings.get_setting('recommendation_refresh_revision')) == refresh_before + 1
-    assert int(store.settings.get_setting('recommendation_evidence_revision')) == evidence_before + 1
+    # 2. The feedback repository requests one refresh after its complete write.
+    refresh_before = store.rec_refresh.revision()
+    store.rec_model.record_feedback('home', key, 'dismiss', now=10.)
+    assert store.rec_refresh.revision() == refresh_before + 1
+    assert store.settings.get_setting('recommendation_evidence_revision') is None
 
-    # 3. Consolidated settings guards preserve every exact abort message
+    # 3. Repository settings guards preserve every exact abort message
     cases = (
         ('radio_current_session', 'Collection state requires its domain owner'),
         ('playlist_gc_retry:abc', 'Workflow settings require their explicit owner'),
@@ -58,57 +61,50 @@ def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(st
         ('taste_settings_checkpoint_v1', 'Taste controls require their domain owner'),
     )
     for bad_key, message in cases:
-        with pytest.raises(sqlite3.IntegrityError, match=message), conn:
-            conn.execute('INSERT INTO settings(key,value) VALUES (?,?)', (bad_key, '{}'))
+        with pytest.raises(sqlite3.IntegrityError, match=message):
+            store.settings.repository.set_setting(bad_key, '{}')
 
-    # 4. Consolidated collection_file_writes guards preserve every exact abort message
+    # 4. Repository collection_file_writes guards preserve every exact abort message without triggers
     digest = '0' * 64
     with pytest.raises(sqlite3.IntegrityError, match='Invalid file receipt owner or size'), conn:
-        conn.execute(
-            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
-            "VALUES ('profile','bad',?,1,'pending')",
-            (digest,),
-        )
+        collection_file_writes.reserve(conn, 'profile', 'bad', (digest, 1))
     with pytest.raises(sqlite3.IntegrityError, match='Invalid recommendation file receipt'), conn:
-        conn.execute(
-            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
-            "VALUES ('recommendation-output','not-json',?,1,'pending')",
-            (digest,),
-        )
+        collection_file_writes.reserve(conn, 'recommendation-output', 'not-json', (digest, 1))
     with pytest.raises(sqlite3.IntegrityError, match='Invalid shared Vibe model file identity'), conn:
-        conn.execute(
-            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
-            "VALUES ('vibe-model','abc',?,1,'pending')",
-            (digest,),
-        )
+        collection_file_writes.reserve(conn, 'vibe-model', 'abc', (digest, 1))
 
-    # 5. Consolidated collection_recovery_changed_settings_* tracks only recovery-owning settings
+    # 4b. Content refresh queue updates directly via owning repository paths with zero triggers
+    with conn:
+        metadata_runtime.select(conn, entry, 'bpm', 128, 'musicbrainz', now=11.)
+        genre_classifications.write(conn, 'recordings', store.tracks.catalog_subject(entry)['recording_id'], 'House')
+        orphan_rec = conn.execute(
+            "INSERT INTO recordings(identity_key,title,artist) VALUES ('orphan|key','Orphan','Artist')"
+        ).lastrowid
+        catalog_keys.delete_recording(conn, orphan_rec)
+    assert conn.execute("SELECT count(*) FROM content_refreshes WHERE identity_key='orphan|key'").fetchone()[0] == 1
+
+    # 5. Recovery owners publish reference changes; unrelated settings stay quiet.
     rev0 = recovery_epoch.revision(conn)
     with conn:
         conn.execute("INSERT INTO settings(key,value) VALUES ('plain-setting','1')")
         conn.execute("UPDATE settings SET value='2' WHERE key='plain-setting'")
     assert recovery_epoch.revision(conn) == rev0
-    with conn:
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES ('library_sync_attempt',?)",
-            ('{"recovery_filename":"sync-a.json"}',),
-        )
+    with conn.atomic():
+        sync_state.save_head(conn, {'recovery_filename': 'sync-a.json'})
     assert recovery_epoch.revision(conn) == rev0 + 1
-    with conn:
-        conn.execute(
-            "UPDATE settings SET value=? WHERE key='library_sync_attempt'",
-            ('{"recovery_filename":"sync-b.json"}',),
-        )
+    with conn.atomic():
+        sync_state.save_head(conn, {'recovery_filename': 'sync-b.json'})
     assert recovery_epoch.revision(conn) == rev0 + 2
-    with conn:
-        conn.execute("DELETE FROM settings WHERE key='library_sync_attempt'")
+    with conn.atomic():
+        from yt_playlist.repos import worker_documents
+        worker_documents.put(conn, {'library_sync_attempt': None})
     assert recovery_epoch.revision(conn) == rev0 + 3
 
 
 def test_optimized_views_and_query_plans_push_down_predicates(store):
     conn = store.conn
     indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
-    assert set(optimize_schema_views.INDEXES) <= indexes
+    assert (set(optimize_schema_views.INDEXES) - set(catalog_metadata_storage_cutover.DROPPED_INDEXES)) <= indexes
 
     # album_tracks by entry_id uses ix_album_occurrence_entry instead of scanning album_track_occurrences
     plan = ' '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN SELECT * FROM album_tracks WHERE entry_id=1'))
@@ -120,7 +116,10 @@ def test_optimized_views_and_query_plans_push_down_predicates(store):
         row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM served_vibe_fits WHERE recording_id IN (1,2) AND vibe='relax'")
     )
     assert 'SEARCH recording_vibes USING PRIMARY KEY (recording_id=? AND vibe=?)' in vibe_plan
-    assert 'SEARCH l USING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+    assert (
+        'SEARCH l USING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+        or 'SEARCH l USING COVERING INDEX ix_musical_links_acousticbrainz_classifiers (recording_id=?)' in vibe_plan
+    )
 
     # fit_scores and ranking_fits push down requested IDs and return accurate values
     store.tracks.upsert_track('v1', 'Track One', 'Artist One')
@@ -133,10 +132,10 @@ def test_optimized_views_and_query_plans_push_down_predicates(store):
     assert ranking[key]['score'] == pytest.approx(0.77)
     assert ranking[key]['source'] == 'audio_measurement'
 
-    # discovered_albums handles empty discovery_views as offered_count=0 and prunable_album_rows matches
+    # discovered_albums handles unshown candidate albums as offered_count=0 and prunable_album_rows matches
     with conn:
         album_id = albums.observe(conn, 'MPREb_test_empty', artist='Artist', title='Album')
-        conn.execute("UPDATE albums SET discovery_found_at=100, discovery_views='{}' WHERE id=?", (album_id,))
+        conn.execute('UPDATE albums SET discovery_found_at=100 WHERE id=?', (album_id,))
     row = conn.execute("SELECT browse_id,offered_count,first_shown,last_shown FROM discovered_albums WHERE browse_id='MPREb_test_empty'").fetchone()
     assert tuple(row) == ('MPREb_test_empty', 0, None, None)
     assert store.discovery.repository.prunable_album_rows() == [
@@ -150,12 +149,13 @@ def test_dead_columns_dropped_and_dependent_paths_work(store):
         present = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
         assert not (set(cols) & present), (table, set(cols) & present)
 
-    # vibe_accuracy_head still bumps accuracy_revision on joint_head updates
+    # Historical joint-head data remains writable after its unused hook retires.
     before = conn.execute('SELECT accuracy_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0]
     with conn:
         conn.execute("UPDATE vibe_definitions SET joint_head=? WHERE vibe='relax'", ('a' * 64,))
     after = conn.execute('SELECT accuracy_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0]
-    assert after == before + 1
+    assert after == before
+    assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='vibe_accuracy_head'").fetchone()
 
     # album_feedback.account_id remains nullable for legacy unknown-author rows
     with conn:

@@ -270,3 +270,10 @@ def decode(encoded, *, keys=None, project=None, profile_fields=None, preserve_pr
     return _finish(value, profiles, keys, project, max_bytes=max_bytes)
 
 
+def encode_proposals(surface, value):
+    """Encode recommendation documents with shared large profile values."""
+    if surface not in {'mode_bundles', 'fresh_pool'}:
+        return json.dumps(value)
+    return encode(value, group_pools=surface == 'mode_bundles')
+
+

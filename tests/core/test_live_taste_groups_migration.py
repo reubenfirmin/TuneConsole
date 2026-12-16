@@ -1,5 +1,5 @@
 """The flat cutover keeps current membership and unrelated historical picks."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +73,17 @@ def test_flat_upgrade_keeps_leaf_identity_and_ungrouped_library_gaps(monkeypatch
     live_taste_groups.install(conn, None)
     live_taste_groups.validate(conn)
 
+    from yt_playlist.core.migrations import taste_group_and_graduation_cutover
+
+    conn.executescript('''
+        CREATE TABLE taste_axes(id INTEGER PRIMARY KEY, graduation_history TEXT NOT NULL DEFAULT '[]');
+        CREATE VIEW taste_axis_graduations AS SELECT 1;
+    ''')
+    with conn:
+        taste_group_and_graduation_cutover.install(conn, None)
+        taste_group_and_graduation_cutover.validate(conn)
+        live_taste_groups.validate(conn)
+
     assert conn.execute('SELECT recording_id,group_id,exploration_cursor FROM group_members '
                         'ORDER BY recording_id').fetchall() == [(1, 10, 0), (2, None, 0)]
     assert live_group_queries.member_keys(conn) == {'one': 'leaf'}
@@ -111,8 +122,8 @@ def test_flat_upgrade_keeps_leaf_identity_and_ungrouped_library_gaps(monkeypatch
     assert 'group_generation_id' not in [row[1] for row in
                                          conn.execute('PRAGMA table_info(recommendation_generations)')]
 
-    conn.execute("INSERT INTO taste_groups(id,external_key,created_at,current_definition) "
-                 "VALUES (40,'neighbor',2.,'{\"name\":\"Neighbor\"}')")
+    conn.execute("INSERT INTO taste_groups(id,external_key,created_at,name,display) "
+                 "VALUES (40,'neighbor',2.,'Neighbor',1)")
     conn.execute("INSERT INTO recordings VALUES(3,'three'),(4,'outside-library')")
     live_group_queries.ensure_scoped_rows(conn)
     assert conn.execute('SELECT recording_id FROM group_members ORDER BY recording_id').fetchall() == [
@@ -154,9 +165,11 @@ def test_flat_upgrade_keeps_leaf_identity_and_ungrouped_library_gaps(monkeypatch
     monkeypatch.setattr(recommendation_pool_membership, 'RECORDINGS_SQL',
                         'SELECT id recording_id,identity_key FROM recordings WHERE id<>4')
     conn.execute('''CREATE TABLE recommendation_candidates(pool_id INTEGER,recording_id INTEGER,
-        rank INTEGER,score REAL,intensity_band INTEGER,genre_key TEXT)''')
+        order_key REAL,score REAL,intensity_band INTEGER,genre_key TEXT)''')
+    conn.execute(next(sql for sql in destination_schema.statements()
+                      if sql.startswith('CREATE VIEW resolved_recommendation_candidates ')))
     conn.execute('''CREATE INDEX ix_recommendation_radio_band
-        ON recommendation_candidates(pool_id,intensity_band,genre_key,rank)
+        ON recommendation_candidates(pool_id,intensity_band,genre_key,order_key,recording_id)
         WHERE intensity_band IS NOT NULL''')
     conn.executemany('INSERT INTO recommendation_candidates VALUES(?,?,?,?,?,?)',
                      [(7, 4, 0, .99, 12, 'house'), (7, 3, 1, .8, 12, 'house'),

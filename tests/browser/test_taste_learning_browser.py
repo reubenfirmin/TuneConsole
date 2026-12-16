@@ -151,15 +151,15 @@ def test_learning_empty_state(live_app, page):
 
 
 def test_listening_patterns_show_the_published_evidence(live_app, store, page, request):
-    from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SCHEMA, SURFACE
+    from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SURFACE
     from yt_playlist.library.listening_window import choice_timezone
     from yt_playlist.rec import musical_character
     from yt_playlist.util import genre_catalog
 
-    document = {'schema': SCHEMA, 'watermark': 'test-evidence', 'generation': None,
+    document = {'watermark': 'test-evidence', 'generation': None,
                 'timezone': choice_timezone(store), 'context_policy': CONTEXT_POLICY, 'at': .5, 'expires_at': 2.,
                 'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION,
-                'listening_inputs': [0, 0, 0, 0], 'mix_facets': {},
+                'listening_inputs': [0] * 9, 'mix_facets': {},
                 'vibe_selections': {'choices': 0, 'days': 0, 'developing': []},
                 'live_checks': {key: {'choices': 0, 'days': 0, 'ordinary_rank': None,
                                       'pattern_rank': None, 'offered_options': None}

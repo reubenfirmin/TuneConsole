@@ -1,19 +1,24 @@
 """Retain source descriptions while retiring the preview/confirmation workflow."""
 import json
 
-from yt_playlist.core import collection_recovery
-from yt_playlist.repos import spotify_records
+from yt_playlist.repos import collection_documents, spotify_records, worker_settings
+from .collection_file_layout import read_old
 
 NAME = 'spotify_import_actual_results'
 
 
+def _records(conn):
+    prefix = spotify_records.IMPORT
+    return conn.execute('SELECT key,value FROM settings WHERE substr(key,1,?)=?', (len(prefix), prefix)).fetchall()
+
+
 def install(conn, _context):
-    for key, raw in list(spotify_records.matching(conn, spotify_records.IMPORT)):
+    for key, raw in _records(conn):
         if key == spotify_records.IMPORT + 'next_id':
             continue
         row = json.loads(raw)
-        document = collection_recovery.read(*(row[field] for field in spotify_records.REFERENCE),
-                                            kind='spotify-import', owner=row['id'])
+        document = read_old(*(row[field] for field in spotify_records.REFERENCE),
+                            kind='spotify-import', owner=row['id'])
         prepared = document.pop('prepared', None)
         document.pop('preview_token', None)
         if prepared:
@@ -24,12 +29,13 @@ def install(conn, _context):
                            for album in prepared.get('albums', ())]}
         if row['status'] == 'preview':
             row['status'] = 'interrupted'
-        reference = collection_recovery.publish(conn, 'spotify-import', row['id'], document)
-        spotify_records.save(conn, key, {**row, **dict(zip(spotify_records.REFERENCE, reference))})
+        reference = collection_documents.publish(conn, 'spotify-import', row['id'], document)
+        # This historical schema still owns reference notifications in SQL.
+        worker_settings.save(conn, key, json.dumps({**row, **dict(zip(spotify_records.REFERENCE, reference))}))
 
 
 def validate(conn):
     if any(json.loads(raw)['status'] == 'preview'
-           for key, raw in spotify_records.matching(conn, spotify_records.IMPORT)
+           for key, raw in _records(conn)
            if key != spotify_records.IMPORT + 'next_id'):
         raise ValueError('Retired Spotify import preview remains')

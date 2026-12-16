@@ -1,12 +1,12 @@
 """Installed evidence survives conversion to the compact runtime owners."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import runpy
 from pathlib import Path
 import re
 import pytest
 
-from yt_playlist.core.migrations import metadata_runtime_cutover, retire_metadata_evidence
+from yt_playlist.core.migrations import metadata_file_layout, metadata_runtime_cutover, retire_metadata_evidence
 from yt_playlist.core.migrations import migrate
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.core.migrations.runner import Context
@@ -14,7 +14,7 @@ from yt_playlist.composition.store import Store
 from yt_playlist.core import destination_schema
 from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.migrations.metadata_runtime_cutover import NATIVE_FORMAT
-from yt_playlist.repos import metadata_runtime, metadata_native
+from yt_playlist.repos import metadata_runtime, metadata_native, track_sources
 from yt_playlist.core.migrations import (
     legacy_metadata_attempts as metadata_attempts,
     legacy_metadata_evidence as metadata_evidence,
@@ -22,7 +22,14 @@ from yt_playlist.core.migrations import (
     legacy_metadata_delivery_storage as metadata_delivery_storage,
 )
 from yt_playlist.repos.metadata_observations import MetadataObservation
-from tests.core.test_metadata_runtime import entry
+from tests.core.predecessor_catalog import seed_entry
+from tests.core.test_metadata_runtime import entry as current_entry
+
+
+def installed_metadata_entry(store, video='video'):
+    identity = seed_entry(store.conn, video, 'Song', 'Artist', duration_s=200)
+    return identity, store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?',
+                                         (identity,)).fetchone()[0]
 
 
 @pytest.fixture
@@ -79,11 +86,17 @@ def old_native(store, track, recording, *, run, at, value):
             (key, recording, run))
 
 
+def _read_predecessor_file(conn, kind, owner, revision):
+    reference = metadata_file_layout._legacy_reference(conn, kind, owner, revision)
+    return metadata_runtime_files.RuntimeMetadataFiles(metadata_runtime_files.directory(conn)).read(
+        kind, owner, revision, reference=reference)
+
+
 def test_cutover_retains_provider_conflict_choice_and_native_provenance(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    track, recording = entry(store)
-    assert not metadata_runtime.active(store.conn)
+    track, recording = installed_metadata_entry(store)
+    assert not metadata_runtime_cutover.runtime_active(store.conn)
     old_write(store, metadata_attempts.record, track, 'provider-a', {'genre': 'Rock'},
         cycle=0, now=100, run_id='first')
     old_write(store, metadata_attempts.record, track, 'provider-b', {'genre': 'Pop'},
@@ -103,27 +116,26 @@ def test_cutover_retains_provider_conflict_choice_and_native_provenance(predeces
     with store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
         metadata_runtime_cutover.convert(store.conn)
-    assert metadata_runtime.active(store.conn)
+    assert metadata_runtime_cutover.runtime_active(store.conn)
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
     conflicts = store.conn.execute('SELECT runtime_id,runtime_revision,status FROM metadata_conflicts').fetchall()
     assert len(conflicts) == 1 and conflicts[0]['status'] == 'unresolved'
-    document = metadata_runtime_files.read(store.conn, 'conflicts', (conflicts[0]['runtime_id'],),
-                                           conflicts[0]['runtime_revision'])
+    document = _read_predecessor_file(store.conn, 'conflicts', (conflicts[0]['runtime_id'],),
+                                      conflicts[0]['runtime_revision'])
     assert {(item['provider'], item['value']) for item in document['candidates']} == {
         ('provider-a', 'Rock'), ('provider-b', 'Pop')}
     assert store.conn.execute('SELECT source FROM recording_field_sources WHERE recording_id=? AND field=?',
                               (recording, 'genre')).fetchone()[0] == 'provider-a'
     provider_id = metadata_runtime.provider_id(store.conn, 'provider-a', create=False)
-    answer = metadata_runtime_files.read(store.conn, 'alternatives', (recording, provider_id), 100.0)
+    answer = _read_predecessor_file(store.conn, 'alternatives', (recording, provider_id), 100.0)
     assert answer['fields']['genre'] == 'Rock'
     choice = store.conn.execute('SELECT id,revision FROM current_runtime_choices WHERE entry_id=? AND field=?',
                                 (track, metadata_runtime.code('title'))).fetchone()
-    decision = metadata_runtime_files.read(store.conn, 'choices', (choice['id'],), choice['revision'])
+    decision = _read_predecessor_file(store.conn, 'choices', (choice['id'],), choice['revision'])
     assert decision['value'] == 'Chosen title' and decision['source'] == 'user'
-    source = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
-    assert metadata_native.source_values(store.conn, source)['mood_party']['value'] == .4
-    revision = store.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source,)).fetchone()[0]
-    native = metadata_runtime_files.read(store.conn, 'native', (source,), revision)
+    source, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    native = _read_predecessor_file(store.conn, 'native', (source,), revision)
+    assert native['observations']['mood_party']['value'] == .4
     assert native['history'] == [
         ['mood_party', .2, 'prediction', 'classifier_probability', 'native-earlier', 103.5,
          'native-earlier', 103.5, 1],
@@ -133,8 +145,8 @@ def test_cutover_retains_provider_conflict_choice_and_native_provenance(predeces
 def test_cutover_keeps_item_answer_on_its_original_source(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    first, recording = entry(store, 'first-video')
-    second, _ = entry(store, 'second-video')
+    first, recording = installed_metadata_entry(store, 'first-video')
+    second, _ = installed_metadata_entry(store, 'second-video')
     with store.conn:
         store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?', (recording, second))
     old_write(store, metadata_attempts.record, second, 'provider-a', {'mb_year': '2001'},
@@ -145,9 +157,10 @@ def test_cutover_keeps_item_answer_on_its_original_source(predecessor_store):
         metadata_runtime_cutover.convert(store.conn)
 
     provider_id = metadata_runtime.provider_id(store.conn, 'provider-a', create=False)
-    answer = metadata_runtime_files.read(store.conn, 'alternatives', (recording, provider_id), 100.0)
+    answer = _read_predecessor_file(store.conn, 'alternatives', (recording, provider_id), 100.0)
     assert answer['entry_id'] == second
     assert answer['input_video_id'] == 'second-video'
+    store.init_schema()
     assert store.enrichment_state.enrichment_provider_state(
         recording, include_previous=True, entry_id=second)['provider-a']['fields'] == {'mb_year': '2001'}
     assert store.enrichment_state.enrichment_provider_state(
@@ -161,8 +174,8 @@ def test_cutover_keeps_item_answer_on_its_original_source(predecessor_store):
 def test_cutover_retains_each_fields_input_across_partial_source_updates(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    first, recording = entry(store, 'first-video')
-    second, _ = entry(store, 'second-video')
+    first, recording = installed_metadata_entry(store, 'first-video')
+    second, _ = installed_metadata_entry(store, 'second-video')
     with store.conn:
         store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?', (recording, second))
     old_write(store, metadata_attempts.record, first, 'provider-a', {'bpm': 120, 'mb_year': '1990'},
@@ -175,10 +188,11 @@ def test_cutover_retains_each_fields_input_across_partial_source_updates(predece
         metadata_runtime_cutover.convert(store.conn)
 
     provider_id = metadata_runtime.provider_id(store.conn, 'provider-a', create=False)
-    answer = metadata_runtime_files.read(store.conn, 'alternatives', (recording, provider_id), 200.0)
+    answer = _read_predecessor_file(store.conn, 'alternatives', (recording, provider_id), 200.0)
     assert answer['entry_id'] == second
     assert answer['inputs']['mb_year'] == [first, 'first-video']
     assert answer['inputs']['album'] == [second, 'second-video']
+    store.init_schema()
     assert store.enrichment_state.enrichment_provider_state(
         recording, include_previous=True, entry_id=first)['provider-a']['fields'] == {'bpm': 120, 'mb_year': '1990'}
     assert store.enrichment_state.enrichment_provider_state(
@@ -190,8 +204,8 @@ def test_cutover_retains_each_fields_input_across_partial_source_updates(predece
 def test_cutover_empty_check_does_not_move_retained_year_to_another_source(predecessor_store, retry):
     store = predecessor_store
     predecessor(store)
-    first, recording = entry(store, 'first-video')
-    second, _ = entry(store, 'second-video')
+    first, recording = installed_metadata_entry(store, 'first-video')
+    second, _ = installed_metadata_entry(store, 'second-video')
     with store.conn:
         store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?', (recording, second))
     old_write(store, metadata_attempts.record, first, 'provider-a', {'mb_year': '1990'},
@@ -203,6 +217,7 @@ def test_cutover_empty_check_does_not_move_retained_year_to_another_source(prede
         store.conn.execute('BEGIN IMMEDIATE')
         metadata_runtime_cutover.convert(store.conn)
 
+    store.init_schema()
     assert store.enrichment_state.enrichment_provider_state(
         recording, include_previous=True, entry_id=first)['provider-a']['fields'] == {'mb_year': '1990'}
     assert store.enrichment_state.enrichment_provider_state(
@@ -212,7 +227,7 @@ def test_cutover_empty_check_does_not_move_retained_year_to_another_source(prede
 def test_cutover_keeps_a_chosen_conflict_resolved(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    track, recording = entry(store)
+    track, recording = installed_metadata_entry(store)
     old_write(store, metadata_conflicts.upsert, track, 'genre', [
         {'provider': 'provider-a', 'value': 'Rock'},
         {'provider': 'provider-b', 'value': 'Pop'},
@@ -229,19 +244,19 @@ def test_cutover_keeps_a_chosen_conflict_resolved(predecessor_store):
     assert store.conn.execute('SELECT status FROM metadata_conflicts').fetchone()[0] == 'user_resolved'
     assert store.conn.execute("SELECT count(*) FROM enrichment_conflict WHERE resolved=0").fetchone()[0] == 0
     conflict = store.conn.execute('SELECT runtime_id,runtime_revision FROM metadata_conflicts').fetchone()
-    retained = metadata_runtime_files.read(store.conn, 'conflicts', (conflict['runtime_id'],),
-                                          conflict['runtime_revision'])
+    retained = _read_predecessor_file(store.conn, 'conflicts', (conflict['runtime_id'],),
+                                      conflict['runtime_revision'])
     assert retained['resolution'] == ['provider-a', 'Rock', 101]
     choice = store.conn.execute('SELECT id,revision FROM current_runtime_choices WHERE entry_id=? AND field=?',
                                 (track, metadata_runtime.code('genre'))).fetchone()
-    decision = metadata_runtime_files.read(store.conn, 'choices', (choice['id'],), choice['revision'])
+    decision = _read_predecessor_file(store.conn, 'choices', (choice['id'],), choice['revision'])
     assert decision['source'] == 'conflict_resolution' and decision['value'] == 'Rock'
 
 
 def test_cutover_keeps_open_offer_after_provider_returns_no_metadata(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    track, recording = entry(store)
+    track, recording = installed_metadata_entry(store)
     old_write(store, metadata_attempts.record, track, 'provider-a', {'genre': 'Rock'},
         cycle=0, now=100, run_id='first')
     old_write(store, metadata_conflicts.upsert, track, 'genre', [
@@ -257,19 +272,19 @@ def test_cutover_keeps_open_offer_after_provider_returns_no_metadata(predecessor
 
     conflict = store.conn.execute('SELECT runtime_id,runtime_revision,status FROM metadata_conflicts').fetchone()
     assert conflict['status'] == 'unresolved'
-    document = metadata_runtime_files.read(store.conn, 'conflicts', (conflict['runtime_id'],),
-                                           conflict['runtime_revision'])
+    document = _read_predecessor_file(store.conn, 'conflicts', (conflict['runtime_id'],),
+                                      conflict['runtime_revision'])
     assert {(item['provider'], item['value']) for item in document['candidates']} == {
         ('provider-a', 'Rock'), ('provider-b', 'Pop')}
     provider_id = metadata_runtime.provider_id(store.conn, 'provider-a', create=False)
-    answer = metadata_runtime_files.read(store.conn, 'alternatives', (recording, provider_id), 200.0)
+    answer = _read_predecessor_file(store.conn, 'alternatives', (recording, provider_id), 200.0)
     assert answer['history'] == [['genre', 'Rock', 100, 100, 1]]
 
 
 def test_retirement_removes_old_evidence_and_keeps_runtime_answers(predecessor_store):
     store = predecessor_store
     predecessor(store)
-    track, recording = entry(store)
+    track, recording = installed_metadata_entry(store)
     old_write(store, metadata_attempts.record, track, 'provider-a', {'genre': 'Rock'},
         cycle=0, now=100, run_id='first')
     old_write(store, metadata_conflicts.upsert, track, 'genre', [
@@ -298,14 +313,14 @@ def test_retirement_removes_old_evidence_and_keeps_runtime_answers(predecessor_s
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
     assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN "
         "('metadata_observations','native_metadata_observations','provider_attempts','metadata_deliveries')").fetchone()
-    history = metadata_runtime_files.read(store.conn, 'history', (1,), 1)['rows']
+    history = _read_predecessor_file(store.conn, 'history', (1,), 1)['rows']
     assert len(history) == old_count
     assert any(row[1] == 'selection_snapshot' and row[8] == 'Historical album' and row[15] == 'import'
                for row in history)
     assert store.conn.execute('SELECT status FROM metadata_conflicts').fetchone()[0] == 'unresolved'
     assert store.conn.execute('SELECT effective_title FROM recordings WHERE id=?', (recording,)).fetchone()[0] == 'Chosen title'
-    assert metadata_native.source_values(store.conn,
-        store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0])['mood_party']['value'] == .4
+    source, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    assert _read_predecessor_file(store.conn, 'native', (source,), revision)['observations']['mood_party']['value'] == .4
 
 
 def test_fresh_database_has_only_runtime_metadata_storage():
@@ -333,24 +348,25 @@ def test_catalog_metadata_writes_after_install_or_upgrade(installation, request,
     store = request.getfixturevalue('predecessor_store') if installation == 'upgrade' else Store(tmp_path / 'fresh.db')
     try:
         store.init_schema()
-        track, recording = entry(store)
+        track, recording = current_entry(store)
         store.metadata_choices.choose(track, 'title', 'Listener title', now=10)
         store.metadata_choices.choose(track, 'album', 'Listener album', now=11)
         store.tracks.upsert_track('video', 'Provider title', 'Artist', 'Provider album', 210)
         assert tuple(store.conn.execute('SELECT title,album,duration_s '
             'FROM catalog_tracks WHERE id=?', (track,)).fetchone()) == ('Listener title', 'Listener album', 210)
 
-        # Exercise recording refresh, source reassignment and source deletion,
-        # not just startup admission of trigger declarations.
+        # Exercise recording refresh, source reassignment and source deletion
+        # through the owning repository operations.
         with store.conn:
-            store.conn.execute('UPDATE recordings SET bpm=120 WHERE id=?', (recording,))
+            metadata_runtime.select(store.conn, track, 'bpm', 120, 'provider-a', now=12)
         assert store.conn.execute('SELECT effective_bpm FROM recordings WHERE id=?', (recording,)).fetchone()[0] == 120
-        _, other_recording = entry(store, 'other')
+        _, other_recording = current_entry(store, 'other')
         with store.conn:
-            other = store.conn.execute("INSERT INTO track_sources(recording_id,source_ref,source_type) "
-                "VALUES (?,?,?)", (other_recording, 'test:unreferenced', 'unresolved')).lastrowid
-            store.conn.execute('UPDATE track_sources SET recording_id=? WHERE id=?', (recording, other))
-            store.conn.execute('DELETE FROM track_sources WHERE id=?', (other,))
+            other = track_sources.create(
+                store.conn, other_recording, 'other-video', None, 'Other', 'Artist'
+            )
+            track_sources.reassign(store.conn, 'other-video', recording)
+            track_sources.delete(store.conn, other)
         assert store.conn.execute('SELECT effective_title FROM recordings WHERE id=?', (recording,)).fetchone()[0] == 'Listener title'
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
     finally:

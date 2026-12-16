@@ -1,6 +1,6 @@
 """SQL receipts preserve incomplete work and bind selected metadata revisions."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -51,6 +51,7 @@ def test_abandoned_choice_identity_is_not_reused():
     with closing(sqlite3.connect(':memory:')) as conn:
         install_file_receipts(conn)
         conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
+        conn.execute('CREATE TABLE source_metadata_choices(entry_id INTEGER,field INTEGER,id INTEGER)')
         with conn:
             first = runtime_metadata_choices.next_identity(conn)
             writes.reserve(conn, describe('choices', (first,), 1, {'value': 'abandoned'}))

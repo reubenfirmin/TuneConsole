@@ -6,13 +6,13 @@ from pathlib import Path
 
 from . import fao
 from .bounded_json import decode_json
-from .document_paths import record_id, record_path
+from .file_paths import document_record_id as record_id, document_record_path as record_path
 from .evidence_ledger import canonical
 
 FORMAT = 'prepared-recommendation-output-1'
 MAX_BYTES = 1024 * 1024
 FILE_KIND = 'recommendation-output'
-FILE_IDENTITY = "json_extract(owner_id,'$[0]')"
+FILE_IDENTITY = 'subject_id'
 
 
 def finite(value):
@@ -43,7 +43,7 @@ def decode(encoded, surface=None, chunk_key=None, *, require_canonical=True):
 
 
 def read_preview_part(filename, size, chunk_key):
-    if type(size) is not int or not 0 < size <= MAX_BYTES:
+    if record_id(filename) is None or type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid preview part size')
     encoded = fao.read_cache(filename, max_bytes=size)
     if len(encoded) != size:
@@ -62,11 +62,16 @@ def describe(encoded):
 
 
 def read_encoded(filename, digest, size, *, surface=None, chunk_key=None, with_age=False, validate_document=True):
+    if record_id(filename) is None:
+        raise ValueError('Invalid prepared output path')
+    return read_document(filename, digest, size, surface=surface, chunk_key=chunk_key,
+                         with_age=with_age, validate_document=validate_document)
+
+
+def read_document(filename, digest, size, *, surface=None, chunk_key=None, with_age=False, validate_document=True):
     if type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid prepared output byte range')
     path = Path(filename)
-    if record_id(path) is None and path.stem != digest:
-        raise ValueError('Prepared output does not match its digest')
     try:
         with fao.read(path, max_bytes=size, digest=digest) as stream:
             age = stream.info

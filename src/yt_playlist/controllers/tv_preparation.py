@@ -24,6 +24,17 @@ class TVPreparation:
     def record_draw(self, videos):
         self.repository.record_draw(videos)
 
+    def tuning(self):
+        return self.repository.tuning()
+
+    @finalizer
+    def save_tuning(self, genres, until):
+        self.repository.save_tuning(genres, until)
+
+    @finalizer
+    def clear_tuning(self):
+        self.repository.clear_tuning()
+
 
 class TVPoolPreparation:
     def __init__(self, *, snapshot, cached, requested, publish, record, prepare, expiry, tuning,

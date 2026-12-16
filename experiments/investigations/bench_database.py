@@ -20,7 +20,7 @@ from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.composition.store import Store
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.rec import trend_rollups
-from yt_playlist.repos import research_benchmarks as storage
+from . import research_benchmarks as storage
 
 
 def test_representative_trend_queries(tmp_path, monkeypatch):

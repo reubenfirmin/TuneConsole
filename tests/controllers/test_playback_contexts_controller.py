@@ -93,3 +93,27 @@ def test_album_reads_the_current_queue(playback):
     playback.repository.album_context_values.return_value = value
     assert playback.album() == value
     playback.collection.ensure_album_identity.assert_not_called()
+
+
+def test_album_selection_survives_restart_and_is_replaced_only_after_save(playback):
+    restored = dict(opportunity_id='menu', browse='one', playlist='queue', at=10, videos=['v'])
+    playback.repository.album_context_values.return_value = restored
+    selected = playback.watch_album()
+    assert selected() == restored
+    next_album = dict(restored, browse='two', playlist='other', at=20)
+    playback.repository.put_album_context.side_effect = OSError('full')
+    with pytest.raises(OSError):
+        playback.remember_album(next_album)
+    assert selected() == restored
+
+    playback.repository.put_album_context.side_effect = None
+    playback.remember_album(next_album)
+    captured = selected()
+    playback.bind_album(restored, 1)
+    assert selected() == next_album
+    playback.bind_album(captured, 2)
+    assert selected() == dict(next_album, account_id=2)
+    assert captured == next_album
+    playback.remember_album(None)
+    assert selected() is None
+    playback.repository.album_context_values.assert_called_once_with()

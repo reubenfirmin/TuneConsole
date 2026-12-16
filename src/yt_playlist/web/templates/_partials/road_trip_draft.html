@@ -6,14 +6,18 @@
      · ✕ on a row         -> /road_trip/draft/{id}/slot/{i}, refilled from the same side
    Save creates an ordinary playlist. Bars reuse the Home taste-bar styles (.fp-*), but not
    its semantics: there a bar is a 0-2 steering weight, here it is the actual proportion. #}
-{% from "_partials/song_menu_button.html" import song_menu %}
 {% set s = draft.state %}
 {% set rid = draft.recipe_id %}
 {% set stats = s.stats %}
 <section id="rt-draft-{{ rid }}" class="card rt-draft{{ ' is-building' if s.building }}">
+  <div class="rt-control-deck{{ ' is-building' if s.building }}">
+    {% set embedded = true %}
+    {% include "_partials/road_trip_form.html" %}
+  </div>
   <header class="rt-draft-head">
     <div class="rt-draft-title">
       <h2>{{ s.name }}</h2>
+      <button type="button" class="btn-ghost btn-sm rt-rename-btn" @click="$dispatch('road-trip-rename')">Rename</button>
     </div>
     <div class="rt-draft-metrics">
       <span><strong>{{ stats.own_count + stats.their_count }}</strong> songs</span>
@@ -30,45 +34,35 @@
     {% else %}
     <span class="rt-status is-ready">Ready</span>
     {% endif %}
-    {# The two that act on the draft in place sit together on the left; the one that sends it
-       somewhere is set apart on the right, where it can't be hit by accident. #}
-    <span class="rt-draft-actions">
-      <button type="button" class="btn-ghost rt-delete" hx-delete="/road_trip/draft/{{ rid }}"
-              hx-target="#road-trip-body" hx-swap="innerHTML"
-              hx-confirm="Discard this playlist?">Discard</button>
-    </span>
   </header>
   {% if s.building %}
-  {# Their half is still arriving. Poll until the worker marks the draft done; the list, the counts
-     and the sliders all grow with each pass. Controls stay out until then: the worker owns the
-     draft while it runs. #}
-  <p class="section-note rt-building" hx-get="/road_trip/draft/{{ rid }}/progress"
-     hx-trigger="every 900ms" hx-target="#road-trip-body" hx-swap="innerHTML">
-    <span class="spinner"></span>
-    {% if s.phase == 'mine' %}
-    Tagging your tracks, so your half gets sliders too…
-    {% else %}
-    Adding their tracks{% if s.pending %} — {{ s.pending[0].name }} next{% endif %}…
-    <span class="muted">{{ s.done_inputs | length }} of
-      {{ (s.done_inputs | length) + (s.pending | length) }} done</span>
+  {% set progress_rev = (s.building|int)|string ~ ':' ~ (s.phase or '') ~ ':' ~ (s.done_inputs|length)|string ~ ':' ~ (s.pending|length)|string ~ ':' ~ (stats.own_count|string) ~ ':' ~ (stats.their_count|string) %}
+  {% set bp = s.get('build_progress') or {} %}
+  {% set bp_stage = bp.get('stage') or ('mine' if s.phase == 'mine' else ('widen' if s.pending and s.pending[0].get('widen_key') else ('related' if s.pending and s.pending[0].get('related') else 'seeds'))) %}
+  {% set bp_done = bp.get('done', 0) %}
+  {% set bp_total = bp.get('total', 0) %}
+  {# Refresh the list, counts and sliders together until the build finishes. #}
+  <div class="rt-building" role="status" hx-get="/road_trip/draft/{{ rid }}/progress?rev={{ progress_rev }}"
+     hx-trigger="every 1.5s [document.visibilityState === 'visible']" hx-target="#road-trip-body" hx-swap="innerHTML">
+    <span class="spinner" aria-hidden="true"></span>
+    <span class="rt-building-label">{% if s.phase == 'mine' or bp_stage == 'mine' %}Tagging your tracks…{% elif bp_stage == 'related' %}Adding their tracks — similar artists{% if s.pending %} ({{ s.pending[0].name }}){% endif %}…{% else %}Adding their tracks{% if s.pending %} — {{ s.pending[0].name }}{% endif %}…{% endif %}</span>
+    {% if bp_total > 0 %}
+    <span class="rt-building-count">{{ bp_done }} / {{ bp_total }}</span>
     {% endif %}
-  </p>
-  {% else %}
+  </div>
   {% endif %}
   {% if s.build_error %}
   <p class="muted rt-error">Couldn't finish adding their tracks. What's here is still yours to edit and save.</p>
   {% endif %}
-  <div class="rt-control-deck{{ ' is-building' if s.building }}">
-  {% set embedded = true %}
-  {% include "_partials/road_trip_form.html" %}
-  </div>
 
   {# One track per row, laid out as columns rather than a stacked title/subtitle: every row uses the
      same track, so title, artist, genre and year line up down the list and the ✕ sits right after
      the last column instead of across a gulf of empty space. #}
   <div class="rt-queue-toolbar">
-    <div><h3>Track list</h3><span>{{ stats.own_count + stats.their_count }} songs · {{ stats.minutes }} min</span></div>
+    <div><h3>Track list</h3></div>
     {% if not s.building %}
+    <button type="button" class="btn-ghost rt-rebuild-btn" hx-post="/road_trip/recipes/{{ rid }}/build"
+            hx-target="#road-trip-body" hx-swap="innerHTML" hx-disabled-elt="this">Rebuild</button>
     <button type="button" class="btn-ghost" hx-post="/road_trip/draft/{{ rid }}/shuffle"
             hx-target="#road-trip-body" hx-swap="innerHTML" hx-disabled-elt="this"
             title="Another draw from the same candidates">Shuffle</button>
@@ -81,28 +75,6 @@
     {% endif %}
   </div>
   <div id="rt-save-result-{{ rid }}" role="status"></div>
-  {% if not s.building %}
-  <div class="rt-queue-notes">
-    {% if stats.get('version_short') %}
-    <p class="muted rt-short">There weren’t enough different songs to fill the requested time without repeating versions.</p>
-    {% endif %}
-    <p class="section-note">Swap anything you don't want and the recipe fills the slot back in.
-      </p>
-    {% if stats.short.theirs or stats.short.mine %}
-    <p class="muted rt-short">
-      {% if stats.short.theirs %}Theirs is short of the requested share by about
-        {{ stats.short.theirs }} min. Add another artist or genre for more options.{% endif %}
-      {% if stats.short.mine %}Yours is short of the requested share by about {{ stats.short.mine }} min
-        with the current library and genre choices.{% endif %}
-    </p>
-    {% endif %}
-    {% if stats.get('mix_targets', {}).get('blend', 0) > stats.get('blend_count', 0) %}
-    <p class="muted rt-blend-short">Blend has {{ stats.blend_count }} of the
-      {{ stats.mix_targets.blend }} songs needed for its requested share with the current choices.
-      Other pools fill the remaining slots where possible.</p>
-    {% endif %}
-  </div>
-  {% endif %}
   <div class="rt-queue-head">
     <span></span><span></span><span>Track</span><span>Artist</span><span>Genre</span><span>Year</span><span>Source</span><span></span>
   </div>
@@ -118,12 +90,11 @@
       <span class="rt-c-genre" title="{{ t.genre }}">{{ t.genre }}</span>
       <span class="rt-c-year">{{ t.year or '' }}</span>
       <span class="rt-c-src is-{{ mix_source }}"{% if mix_source == 'blend' %} title="Music that fits both tastes"{% endif %}>{{ mix_source | capitalize }}</span>
-      <span class="song-inline-actions rt-track-actions">
-      {% if t.video_id %}{{ song_menu(t) }}{% endif %}
+      <span class="rt-track-actions">
       {% if not s.building %}
       <button type="button" class="rt-x" title="Swap this song"
               aria-label="Swap this song" hx-post="/road_trip/draft/{{ rid }}/slot/{{ loop.index0 }}"
-              hx-target="#road-trip-body" hx-swap="innerHTML"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 1-2.3-5.7"/></svg></button>
+              hx-target="#road-trip-body" hx-swap="innerHTML" hx-disabled-elt="this"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 1-2.3-5.7"/></svg></button>
       {% endif %}
       </span>
     </li>

@@ -1,6 +1,7 @@
 """Collection commands, including confirmed-action effects."""
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.library.album_writes import saved_album, confirm_saved
+from yt_playlist.library.album_writes import saved_album
+from yt_playlist.controllers.youtube.ratings import confirm_saved
 
 class CollectionCommands:
     def __init__(self, collection, access, *, now, respond):

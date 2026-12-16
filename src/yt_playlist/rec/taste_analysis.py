@@ -1,7 +1,6 @@
 """Taste analysis: summaries of the library's taste, covering breadth, era spread,
 the Home fingerprint, and per-playlist facets/diversity. A leaf below scoring (imports no scoring)."""
 import math
-import json
 
 from yt_playlist.rec import mix_tuning, rec_params, transient
 
@@ -11,6 +10,22 @@ def library_summary(store):
         'breadth': {'families': {}, 'breadth': 0, 'n_families': 0, 'n_tagged': 0},
         'eras': [], 'genre_plays': {}, 'genre_options': [],
     }
+
+
+def prepared_breadth(store) -> dict:
+    """Use the precomputed Job.LIBRARY_TASTE breadth summary when present, else compute live."""
+    summary = store.rec_proposals.library_taste_summary()
+    if summary and isinstance(summary.get('breadth'), dict):
+        return summary['breadth']
+    return taste_breadth(store)
+
+
+def prepared_eras(store) -> list:
+    """Use the precomputed Job.LIBRARY_TASTE era distribution when present, else compute live."""
+    summary = store.rec_proposals.library_taste_summary()
+    if summary and 'eras' in summary:
+        return summary['eras']
+    return era_distribution(store)
 
 
 def prepare_library_summary(store, now):
@@ -225,12 +240,12 @@ def liked_landscape(rows, *, family_labels):
     """
     families, groups = {}, {}
     total = 0
-    for family, group_id, definition, count in rows:
+    for family, group_id, group_name, count in rows:
         total += count
         if family:
             families[family] = families.get(family, 0) + count
-        if group_id is not None and definition:
-            group = groups.setdefault(group_id, {'name': json.loads(definition)['name'], 'count': 0})
+        if group_id is not None and group_name:
+            group = groups.setdefault(group_id, {'name': group_name, 'count': 0})
             group['count'] += count
     known = sum(families.values())
     mapped = sum(group['count'] for group in groups.values())
@@ -262,8 +277,8 @@ def liked_group_graph(landscape, definitions, crossings):
     imply liked territory or supply indirect comparisons between liked groups.
     """
     counts = {row['id']: row['count'] for row in landscape['groups']}
-    nodes = [{'id': group_id, 'name': json.loads(definition)['name'], 'likes': counts.get(group_id, 0)}
-             for group_id, definition in definitions]
+    nodes = [{'id': group_id, 'name': group_name, 'likes': counts.get(group_id, 0)}
+             for group_id, group_name in definitions]
     ids = {node['id'] for node in nodes}
     edges = [[left, right, likeness, support]
              for left, right, likeness, support in crossings

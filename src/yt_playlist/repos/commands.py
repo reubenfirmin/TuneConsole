@@ -1,9 +1,20 @@
-"""Read existing entities for command input; commands own no SQL storage."""
+"""Command definitions in files and existing entity reads for script input."""
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
 from yt_playlist.repos.base import Repo, snapshot_read
+from yt_playlist.repos.base import synchronized
+from yt_playlist.repos.state_document_files import COMMANDS
 
 
 class CommandsRepo(Repo):
+    @snapshot_read
+    def definitions(self):
+        return COMMANDS.read(self.conn, 'definitions') or []
+
+    @synchronized
+    def save_definitions(self, definitions):
+        with self.conn.atomic():
+            COMMANDS.write(self.conn, 'definitions', definitions)
+
     @snapshot_read
     def already_liked(self, recording_id):
         return self.conn.execute('''SELECT 1 FROM recordings r JOIN rec_feedback f

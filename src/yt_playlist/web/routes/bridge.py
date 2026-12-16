@@ -4,7 +4,6 @@ The browser stamps extension origins; web pages cannot forge them. Observations
 update presentation and listening history without scheduling playlist work.
 """
 import asyncio
-import json
 import logging
 import re
 import time
@@ -13,12 +12,11 @@ from uuid import uuid4
 
 from anyio import CancelScope
 from contextlib import nullcontext
-from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
 
-from yt_playlist.core.activity import activity_for
 from yt_playlist.core.db_context import RequestRead, sql_only_request_read
 from yt_playlist.controllers.playback_observations import player_snapshot as _now_playing_snapshot
 from yt_playlist.web.context import Ctx
@@ -72,28 +70,41 @@ def _record_connection(ctx):
     return Ctx.bridge_connection(ctx).record()
 
 
+def playback_snapshot(ctx, *, monotonic):
+    if getattr(ctx, 'store', None) is None:
+        return Ctx.playback_commands(ctx, monotonic=monotonic).status()
+    with sql_only_request_read(), ctx.store.read_view() as reader:
+        commands = Ctx.playback_commands(ctx, monotonic=monotonic, reader=reader)
+        return commands.status(reader=reader)
+
+
 def build(ctx, *, observations=None) -> APIRouter:
     router = APIRouter()
-    bridge = ctx.bridge
     if observations is None:
         observations = Ctx.bridge_observations(ctx, connected=lambda: _record_connection(ctx))
     # Drain the previous socket's admitted observations before replacement.
     # Transport lifecycle never owns the application's playlist/session.
-    lifecycle_lock = asyncio.Lock()
+    playback = PlaybackHTTP(ctx)
+    endpoint = BridgeEndpoint(ctx, observations)
+    router.get("/bridge/status")(playback.bridge_status)
+    router.post("/play")(playback.play)
+    router.post("/playlists/playing-slot")(playback.playlist_playing_slot)
+    router.post("/now-playing/rate")(playback.now_playing_rate)
+    router.post("/now-playing/next")(playback.now_playing_next)
+    router.post("/now-playing/seek")(playback.now_playing_seek)
+    router.post("/now-playing/toggle")(playback.now_playing_toggle)
+    router.websocket("/bridge/ws")(endpoint.bridge_ws)
+    return router
 
-    @router.get("/bridge/status")
-    def bridge_status(response: Response):
-        live = getattr(ctx, 'live_events', None)
-        if live is not None:
-            response.headers['X-Live-Version'] = str(live.version('playback'))
-        if getattr(ctx, 'store', None) is None:
-            return Ctx.playback_commands(ctx, monotonic=time.monotonic).status()
-        with sql_only_request_read(), ctx.store.read_view() as reader:
-            commands = Ctx.playback_commands(ctx, monotonic=time.monotonic, reader=reader)
-            return commands.status(reader=reader)
 
-    @router.post("/play")
-    async def play(request: Request):
+class PlaybackHTTP:
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def bridge_status(self):
+        return playback_snapshot(self.ctx, monotonic=time.monotonic)
+
+    async def play(self, request: Request):
         try:
             payload = await request.json()
             url = payload.get("url") or ""
@@ -113,69 +124,47 @@ def build(ctx, *, observations=None) -> APIRouter:
         else:
             playback_id = None
         client_asset = request.headers.get('x-playback-client', 'unreported')[:200]
-        templates = getattr(ctx, 'templates', None)
+        templates = getattr(self.ctx, 'templates', None)
         shell_v = templates.env.globals.get('shell_v') if templates is not None else None
         if shell_v and client_asset != 'unreported' and f'v={shell_v}' not in client_asset:
             logger.info('Playback dispatch from retained shell: client=%r current_shell=%s', client_asset, shell_v)
         else:
             logger.debug('Playback dispatch: client=%r', client_asset)
-        commands = Ctx.playback_commands(ctx)
+        commands = Ctx.playback_commands(self.ctx)
         intent = commands.admit(url, playback_id=playback_id, playlist_id=payload.get('playlistId'))
-        def dispatch():
-            store = getattr(ctx, 'store', None)
-            with (sql_only_request_read() if store is not None else nullcontext()), (
-                    RequestRead(store).entered() if store is not None else nullcontext()):
-                # A prepared occurrence needs only a read and a player command.
-                # Never put its audio behind recommendation preparation.
-                return commands.play(url, intent,
-                    continuation=payload.get('continuation') is True,
-                    generated=payload.get('generated') is True,
-                    playback_id=playback_id,
-                    playlist_id=payload.get('playlistId'), occurrence_id=payload.get('occurrenceId'),
-                    album_id=payload.get('albumId'),
-                    radio_launch_id=payload.get('radioLaunchId'))
-        return await run_in_threadpool(dispatch)
+        return await run_in_threadpool(self.dispatch, commands, url, intent, playback_id, payload)
 
-    @router.post('/playlists/playing-slot')
-    async def playlist_playing_slot(data: PlaylistPlayingSlot):
+    def dispatch(self, commands, url, intent, playback_id, payload):
+        store = getattr(self.ctx, 'store', None)
+        with (sql_only_request_read() if store is not None else nullcontext()), (
+                RequestRead(store).entered() if store is not None else nullcontext()):
+            # A prepared occurrence needs only a read and a player command.
+            # Never put its audio behind recommendation preparation.
+            return commands.play(url, intent,
+                continuation=payload.get('continuation') is True,
+                generated=payload.get('generated') is True,
+                playback_id=playback_id,
+                playlist_id=payload.get('playlistId'), occurrence_id=payload.get('occurrenceId'),
+                album_id=payload.get('albumId'),
+                radio_launch_id=payload.get('radioLaunchId'))
+
+    async def playlist_playing_slot(self, data: PlaylistPlayingSlot):
         # The ordinary queue adapter owns this app event, including local
         # playback. It only admits a reader task for the retained First Sounds
         # playlist; the worker validates the saved occurrence and tail again.
-        first_sounds = getattr(ctx, 'first_sounds', None)
+        first_sounds = getattr(self.ctx, 'first_sounds', None)
         return {'ok': first_sounds is not None and first_sounds.played(data.playlist_id, data.occurrence_id)}
 
-    @router.get("/bridge/track-end")
-    def track_end():
-        if hasattr(bridge, 'player_snapshot'):
-            playing, seen, retained, retained_at = bridge.player_snapshot()
-        else:
-            playing, seen = bridge.now_playing, bridge.now_playing_seen_at
-            retained, retained_at = bridge.resumable_player, bridge.resumable_player_seen_at
-        if playing and (seen is None or time.monotonic() - seen > 8):
-            playing = None
-        if not playing:
-            if (bridge.connected and retained and retained.get('paused') and retained.get('ended') is True
-                    and retained.get('playback_id') and retained_at is not None
-                    and time.monotonic() - retained_at < 300):
-                playing, seen = retained, retained_at
-        fields = ("video_id", "playback_id", "paused", "position", "muted", "tab_muted", "output_ready", "ended",
-                  "playlist_ytm_id", "playback_failure")
-        sample = {field: playing.get(field) for field in fields} if playing else None
-        if sample is not None:
-            with sql_only_request_read():
-                commands = Ctx.playback_commands(ctx)
-                native_entry = commands.native_playlist_entry(playing)
-                if native_entry is not None:
-                    sample['queue_entry'] = native_entry
-                album_entry = commands.native_album_entry(playing)
-                if album_entry is not None:
-                    sample['album_entry'] = album_entry
-        return {"connected": bridge.connected, "last_end": bridge.last_track_end,
-                "uncertain_end": bridge.last_uncertain_end, "seen_at": seen,
-                "playing": sample}
+    def requested_rating(self, video_id, status, action):
+        tracks = self.ctx.store.tracks
+        recording = tracks.recording_for_source(video_id)
+        if recording is not None and status is None:
+            want = 'LIKE' if action == 'like' else 'DISLIKE'
+            current = tracks.recording_rating_status(recording)
+            status = 'INDIFFERENT' if current == want else want
+        return recording, status
 
-    @router.post("/now-playing/rate")
-    async def now_playing_rate(request: Request):
+    async def now_playing_rate(self, request: Request):
         try:
             data = await request.json()
             action, video_id = data.get("action"), data.get("videoId")
@@ -194,20 +183,12 @@ def build(ctx, *, observations=None) -> APIRouter:
         if not isinstance(advance, bool):
             return {'ok': False}
         try:
-            commands = Ctx.playback_commands(ctx)
-
-            def requested_rating():
-                recording = ctx.store.tracks.recording_for_source(video_id)
-                status = like_status
-                if recording is not None and status is None:
-                    want = 'LIKE' if action == 'like' else 'DISLIKE'
-                    current = ctx.store.tracks.recording_rating_status(recording)
-                    status = 'INDIFFERENT' if current == want else want
-                return recording, status
+            commands = Ctx.playback_commands(self.ctx)
 
             # Resolve the displayed state through this request's independent
             # reader. Only the subsequent mutation belongs on the coordinator.
-            recording, like_status = await run_in_threadpool(requested_rating)
+            recording, like_status = await run_in_threadpool(
+                self.requested_rating, video_id, like_status, action)
             if recording is not None:
                 result = await commands.rate_recording(
                     recording, like_status, advance=advance)
@@ -220,14 +201,14 @@ def build(ctx, *, observations=None) -> APIRouter:
             return {"ok": False}
         return result
 
-    @router.post("/now-playing/next")
-    async def now_playing_next(request: Request):
+    async def now_playing_next(self, request: Request):
         video_id = None
         try:
-            video_id = (await request.json()).get("videoId")
+            body = await request.json()
+            video_id = body.get("videoId")
             if not isinstance(video_id, str) or not video_id:
                 return {"ok": False, "error": "displayed video ID is required"}
-            result = await Ctx.playback_commands(ctx).skip(video_id)
+            result = await Ctx.playback_commands(self.ctx).controls.skip(video_id, rating_advance=body.get('ratingAdvance') is True)
             if not result.get("ok"):
                 logger.warning("skip dispatch failed: video=%s reason=%s", video_id, result.get("error"))
             return result
@@ -235,269 +216,111 @@ def build(ctx, *, observations=None) -> APIRouter:
             logger.warning("skip failed: video=%s", video_id, exc_info=True)
             return {"ok": False}
 
-    @router.post('/now-playing/seek')
-    async def now_playing_seek(videoId: str, position: float):
-        return await Ctx.playback_commands(ctx).seek(videoId, position)
+    async def now_playing_seek(self, videoId: str, position: float):
+        return await Ctx.playback_commands(self.ctx).controls.seek(videoId, position)
 
-    @router.post("/now-playing/toggle")
-    async def now_playing_toggle(action: str = "toggle", resume: bool = False, videoId: str = "",
+    async def now_playing_toggle(self, action: str = "toggle", resume: bool = False, videoId: str = "",
                                  playlist: str | None = None, queueIndex: int | None = None):
-        return await Ctx.playback_commands(ctx, monotonic=time.monotonic).toggle(
+        return await Ctx.playback_commands(self.ctx, monotonic=time.monotonic).controls.toggle(
             action, resume, videoId, playlist=playlist, queue_index=queueIndex)
 
-    @router.websocket("/bridge/ws")
-    async def bridge_ws(ws: WebSocket):
+
+class BridgeEndpoint:
+    def __init__(self, ctx, observations):
+        self.ctx, self.observations = ctx, observations
+        self.lifecycle_lock = asyncio.Lock()
+
+    async def bridge_ws(self, ws: WebSocket):
         if ws.headers.get("origin") not in EXTENSION_ORIGINS:
             logger.warning("bridge handshake rejected (origin %r)", ws.headers.get("origin"))
             await ws.close(code=1008)
             return
         await ws.accept()
-        loop = asyncio.get_running_loop()
-        send_lock = asyncio.Lock()
-        send_failed = asyncio.Event()
-        radio_launch = None
-        radio_playing = False
+        socket = BridgeSocket(ws, self.ctx, self.observations)
+        await socket.serve(self.lifecycle_lock)
 
-        async def send(frame):
-            nonlocal radio_launch, radio_playing
-            async with send_lock:
-                launch_id = frame.get('radioLaunchId')
-                sent_at = time.time_ns() // 1_000_000 if launch_id else None
-                try:
-                    await ws.send_json(frame)
-                except Exception:
-                    send_failed.set()
-                    raise
-                if frame.get('type') == 'navigate':
-                    radio_launch = None
-                    radio_playing = False
-                    if launch_id:
-                        query = parse_qs(urlsplit(frame['url']).query)
-                        if query.get('v') and query.get('list'):
-                            video, playlist = query['v'][0], query['list'][0]
-                            radio_launch = (launch_id, video, playlist, sent_at)
-                            logger.info('Radio launch timing: launch=%r stage=websocket_sent at_ms=%d playlist=%s video=%s',
-                                        launch_id, sent_at, playlist, video)
 
-        async def receive():
-            frame = asyncio.create_task(ws.receive_json())
-            lost = asyncio.create_task(send_failed.wait())
+class BridgeSocket:
+    def __init__(self, ws, ctx, observations):
+        self.ws = ws
+        self.bridge = ctx.bridge
+        self.observations = observations
+        self.messages = BridgeMessages(ctx, observations)
+        self.send_lock = asyncio.Lock()
+        self.send_failed = asyncio.Event()
+
+    async def send(self, frame):
+        async with self.send_lock:
+            launch_id = frame.get('radioLaunchId')
+            sent_at = time.time_ns() // 1_000_000 if launch_id else None
             try:
-                done, _ = await asyncio.wait({frame, lost}, return_when=asyncio.FIRST_COMPLETED)
-                if lost in done:
-                    raise WebSocketDisconnect()
-                return frame.result()
-            finally:
-                frame.cancel()
-                lost.cancel()
-                # Preserve the original scope cancellation while joining both
-                # children; another cancellation at gather can replace it with
-                # an unscoped CancelledError and leak through ASGI shutdown.
-                with CancelScope(shield=True):
-                    await asyncio.gather(frame, lost, return_exceptions=True)
-
-        async def keepalive():
-            # MV3 service workers otherwise sleep after about 30 seconds without messages.
-            try:
-                while True:
-                    await asyncio.sleep(20)
-                    await send({"ping": 1})
+                await self.ws.send_json(frame)
             except Exception:
-                pass
+                self.send_failed.set()
+                raise
+            if frame.get('type') == 'navigate':
+                self.messages.radio_launch = None
+                self.messages.radio_playing = False
+                if launch_id:
+                    query = parse_qs(urlsplit(frame['url']).query)
+                    if query.get('v') and query.get('list'):
+                        video, playlist = query['v'][0], query['list'][0]
+                        self.messages.radio_launch = (launch_id, video, playlist, sent_at)
+                        logger.info('Radio launch timing: launch=%r stage=websocket_sent at_ms=%d playlist=%s video=%s',
+                                    launch_id, sent_at, playlist, video)
 
+    async def receive(self):
+        frame = asyncio.create_task(self.ws.receive_json())
+        lost = asyncio.create_task(self.send_failed.wait())
+        try:
+            done, _ = await asyncio.wait({frame, lost}, return_when=asyncio.FIRST_COMPLETED)
+            if lost in done:
+                raise WebSocketDisconnect()
+            return frame.result()
+        finally:
+            frame.cancel()
+            lost.cancel()
+            # Preserve the original scope cancellation while joining both
+            # children; another cancellation at gather can replace it with
+            # an unscoped CancelledError and leak through ASGI shutdown.
+            with CancelScope(shield=True):
+                await asyncio.gather(frame, lost, return_exceptions=True)
+
+    async def keepalive(self):
+        # MV3 service workers otherwise sleep after about 30 seconds without messages.
+        try:
+            while True:
+                await asyncio.sleep(20)
+                await self.send({"ping": 1})
+        except Exception:
+            pass
+
+    async def serve(self, lifecycle_lock):
+        bridge, observations = self.bridge, self.observations
+        loop = asyncio.get_running_loop()
         async with lifecycle_lock:
-            conn_id = bridge.connect(send, loop)
-        ping_task = asyncio.create_task(keepalive())
-        store = getattr(ctx, "store", None)
-        last_duration = None
+            conn_id = bridge.connect(self.send, loop)
+        ping_task = asyncio.create_task(self.keepalive())
         try:
             observations.connection()
             logger.info("extension bridge connected")
             # A concurrent command/keepalive can fail while pairing or play
             # persistence runs off-thread. Starlette then marks the socket
             # disconnected before receive_json can observe a disconnect frame.
-            while ws.application_state == WebSocketState.CONNECTED:
-                msg = await receive()
+            while self.ws.application_state == WebSocketState.CONNECTED:
+                msg = await self.receive()
                 # No await separates this check from presence updates or reply
                 # resolution. Only this event loop installs socket owners.
                 if bridge.connection_id != conn_id:
                     break
-                if not isinstance(msg, dict):
-                    logger.warning("malformed bridge frame, ignoring: %r", msg)
-                    continue
-                kind = msg.get("type")
-                if kind == 'radio-launch-timing':
-                    if radio_launch and msg.get('launchId') == radio_launch[0] and msg.get('method') in (
-                            'loaded-tab', 'tab-update', 'new-tab', 'failed'):
-                        stamps = [msg.get(key) for key in ('receivedAt', 'admittedAt', 'selectedAt', 'dispatchedAt')]
-                        if all(type(stamp) is int and 0 < stamp < 2**53 for stamp in stamps[:3]) and (
-                                stamps[3] is None or type(stamps[3]) is int and 0 < stamps[3] < 2**53):
-                            logger.info('Radio launch timing: launch=%r stage=browser method=%s '
-                                        'received_at_ms=%s lock_at_ms=%s tab_at_ms=%s dispatch_returned_at_ms=%s',
-                                        radio_launch[0], msg['method'], *stamps)
-                    continue
-                if kind == 'queue-report':
-                    # Log-only extension diagnostic. No application decision,
-                    # retry or completion reads this.
-                    logger.info('Extension queue report: %s', {key: (str(value)[:200] if not isinstance(value, bool) else value)
-                        for key, value in msg.items() if key != 'type'})
-                    continue
-                if kind == 'radio-launch-recovery':
-                    action = msg.get('action')
-                    if radio_launch and msg.get('launchId') == radio_launch[0] and action in (
-                            'confirmed-native', 'confirmed-heartbeat', 'navigate', 'activate'):
-                        version = msg.get('extensionVersion')
-                        if not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}', version):
-                            version = 'unknown'
-                        logger.info('Radio launch timing: launch=%r stage=recovery action=%s extension_version=%s',
-                                    radio_launch[0], action, version)
-                    continue
-                if kind == 'pevent' and msg.get('kind') == 'native-playing':
-                    player_playlist, video_id = msg.get('playlist'), msg.get('videoId')
-                    at, source = msg.get('playingAt'), msg.get('playingSource')
-                    now_ms = time.time_ns() // 1_000_000
-                    confirmed = (isinstance(video_id, str) and isinstance(player_playlist, str)
-                                 and type(at) is int and 0 < at <= now_ms
-                                 and source in ('media-event', 'media-sample')
-                                 and not (msg.get('paused') or msg.get('muted') or msg.get('volume') == 0))
-                    if radio_launch and not radio_playing:
-                        launch_id, video, playlist, sent_at = radio_launch
-                        if (confirmed and video_id == video and player_playlist.removeprefix('RDAMPL') == playlist
-                                and sent_at <= at):
-                            logger.info('Radio launch timing: launch=%r stage=playing at_ms=%d websocket_to_playing_ms=%d '
-                                        'player_to_server_ms=%d source=%s', launch_id, at, at - sent_at, now_ms - at, source)
-                            radio_playing = True
-                    if (store is not None and confirmed and msg.get('activePlayback') is True
-                            and msg.get('brandKnown') is True and isinstance(msg.get('brandId', ''), str)
-                            and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id) and player_playlist):
-                        try:
-                            await run_in_threadpool(observations.receive, 'live', {
-                                'videoId': video_id, 'playlist': player_playlist,
-                                'brandId': msg.get('brandId', ''), 'brandKnown': True, 'videoVerified': True,
-                                'metadataVerified': False,
-                                'nativeRadioStart': msg.get('newQueueStart') is not True,
-                                'newQueueStart': msg.get('newQueueStart') is True,
-                                'listeningId': msg.get('listeningId'),
-                                'timeZone': msg.get('timeZone')},
-                                getattr(ctx, 'now_fn', time.time)())
-                        except Exception:
-                            logger.warning('failed to persist native Radio start', exc_info=True)
-                    continue
-                if kind == "sensor-health":
-                    try:
-                        counts = {key: max(0, int(msg.get(field) or 0)) for key, field in (
-                            ("ytm_tabs", "ytmTabs"), ("responding_tabs", "respondingTabs"),
-                            ("reinjected_tabs", "reinjectedTabs"), ("reloaded_tabs", "reloadedTabs"))}
-                    except (TypeError, ValueError):
-                        logger.warning("malformed sensor-health frame, ignoring: %r", msg)
-                        continue
-                    health = {**counts, "healthy": bool(msg.get("healthy")),
-                        "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
-                    versions = msg.get("versions")
-                    if isinstance(versions, list):
-                        health["versions"] = [
-                            {"ok": bool(item.get("ok")), **{
-                                key: value if type(value := item.get(key)) is int and 0 <= value < 2**53 else None
-                                for key in ("tabId", "receiverRevision", "mainVersion", "mainRevision", "mainAgeMs")},
-                             "capture": _capture_diagnostics(item.get("capture"))}
-                            for item in versions[:8] if isinstance(item, dict)]
-                    bridge.update_sensor_health(health, clear_resumable=counts["ytm_tabs"] == 0)
-                    continue
-                if kind == "player-closed":
-                    bridge.clear_players()
-                    continue
-                if kind == "now-heartbeat":
-                    snapshot = None
-                    if msg.get("videoId") or msg.get("title"):
-                        previous, *_ = bridge.player_snapshot()
-                        snapshot = bridge.observe_player(
-                            _now_playing_snapshot(msg, previous), seen_at=time.monotonic())
-                    else:
-                        bridge.touch_now_playing(seen_at=time.monotonic())
-                    if snapshot is not None:
-                        if snapshot.get('duration_verified') and store is not None:
-                            duration_key = (snapshot.get('video_id') or msg.get('videoId'), snapshot.get('duration'))
-                            if duration_key != last_duration:
-                                last_duration = duration_key
-                                await run_in_threadpool(observations.receive, 'duration', msg,
-                                                        getattr(ctx, 'now_fn', time.time)())
-                    continue
-                if kind == "play":
-                    bridge.observe_player(_now_playing_snapshot(msg), seen_at=time.monotonic())
-                    if (msg.get("paused") or msg.get("muted") or msg.get("tabMuted")
-                            or msg.get("volume") == 0):
-                        continue
-                    now = getattr(ctx, "now_fn", time.time)()
-                    if store is not None:
-                        try:
-                            await run_in_threadpool(observations.receive, 'live', msg, now)
-                        except Exception:
-                            logger.warning("failed to persist play event", exc_info=True)
-                    continue
-                if kind == "playback_ended":
-                    video_id = msg.get("videoId")
-                    playback_id = msg.get("playbackId")
-                    playlist = msg.get("playlist") if isinstance(msg.get("playlist"), str) else ""
-                    brand_id = msg.get("brandId") if isinstance(msg.get("brandId"), str) else ""
-                    brand_known = msg.get("brandKnown") is True
-                    output_ended = msg.get("outputEnded") is True
-                    if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
-                        if output_ended and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-                            bridge.track_ended(video_id, playback_id)
-                        radio = getattr(ctx, "radio", None)
-                        if radio is not None and hasattr(radio, "handle_playback_ended"):
-                            try:
-                                await run_in_threadpool(
-                                    radio.handle_playback_ended,
-                                    video_id=video_id,
-                                    playlist=playlist,
-                                    playback_id=playback_id,
-                                    brand_id=brand_id,
-                                    brand_known=brand_known,
-                                )
-                            except Exception:
-                                logger.warning("failed to handle playback_ended", exc_info=True)
-                    continue
-                if kind == "pevent":
-                    now = getattr(ctx, "now_fn", time.time)()
-                    if msg.get("kind") == "mixed-ended":
-                        video_id, playback_id = msg.get("videoId"), msg.get("playbackId")
-                        if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-                            bridge.track_ended(video_id, playback_id)
-                        continue
-                    if msg.get('kind') == 'ended' and msg.get('outputEnded') is True:
-                        video_id = msg.get('videoId')
-                        if isinstance(video_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
-                            bridge.track_ended(video_id, msg.get('playbackId'))
-                    if msg.get("kind") == "state":
-                        bridge.update_player_state(
-                            msg.get("playbackId"), msg.get("videoId"),
-                            paused=msg.get("state") == "paused",
-                            ended=(msg["ended"] is True) if "ended" in msg else None,
-                            seen_at=time.monotonic(),
-                        )
-                    elif msg.get("kind") == "bye":
-                        bridge.bye_player(msg.get("playbackId"))
-                    if store is not None:
-                        try:
-                            await run_in_threadpool(observations.receive, 'player', msg, now)
-                        except Exception:
-                            logger.warning("failed to persist player event", exc_info=True)
-                    continue
-                try:
-                    req_id, status, body = int(msg["id"]), int(msg["status"]), msg["body"]
-                except (KeyError, ValueError, TypeError):
-                    logger.warning("malformed bridge frame, ignoring: %r", msg)
-                    continue
-                bridge.resolve(req_id, status, body, source_timezone=msg.get("timeZone"),
-                               response_headers=msg.get("headers"))
+                self.messages.handle(msg)
         except WebSocketDisconnect:
             pass
         finally:
             ping_task.cancel()
             # Socket cancellation must not skip its admitted observations.
             with CancelScope(shield=True):
-                await asyncio.gather(ping_task, return_exceptions=True)
+                await asyncio.gather(ping_task, *self.messages.radio_tasks, return_exceptions=True)
                 async with lifecycle_lock:
                     if bridge.disconnect(conn_id):
                         try:
@@ -506,4 +329,196 @@ def build(ctx, *, observations=None) -> APIRouter:
                             logger.warning("failed to drain bridge observations on disconnect", exc_info=True)
                         logger.info("extension bridge disconnected")
 
-    return router
+
+class BridgeMessages:
+    """Interpret frames for one socket after its ownership has been checked."""
+
+    def __init__(self, ctx, observations):
+        self.ctx, self.observations = ctx, observations
+        self.bridge = ctx.bridge
+        self.store = getattr(ctx, 'store', None)
+        self.radio_launch = None
+        self.radio_playing = False
+        self.last_duration = None
+        self.radio_tasks = set()
+        self.radio_end_lock = asyncio.Lock()
+
+    def handle(self, msg):
+        if not isinstance(msg, dict):
+            logger.warning("malformed bridge frame, ignoring: %r", msg)
+            return
+        kind = msg.get("type")
+        if kind in ('radio-launch-timing', 'queue-report', 'radio-launch-recovery'):
+            self.diagnostics(kind, msg)
+        elif kind == 'pevent' and msg.get('kind') == 'native-playing':
+            self.native_playing(msg)
+        elif kind == 'sensor-health':
+            self.sensor_health(msg)
+        elif kind == 'player-closed':
+            self.bridge.clear_players()
+        elif kind == 'now-heartbeat':
+            self.heartbeat(msg)
+        elif kind == 'play':
+            self.live_play(msg)
+        elif kind == 'playback_ended':
+            self.playback_ended(msg)
+        elif kind == 'pevent':
+            self.player_event(msg)
+        else:
+            self.reply(msg)
+
+    def diagnostics(self, kind, msg):
+        if kind == 'radio-launch-timing':
+            if self.radio_launch and msg.get('launchId') == self.radio_launch[0] and msg.get('method') in (
+                    'loaded-tab', 'tab-update', 'new-tab', 'failed'):
+                stamps = [msg.get(key) for key in ('receivedAt', 'admittedAt', 'selectedAt', 'dispatchedAt')]
+                if all(type(stamp) is int and 0 < stamp < 2**53 for stamp in stamps[:3]) and (
+                        stamps[3] is None or type(stamps[3]) is int and 0 < stamps[3] < 2**53):
+                    logger.info('Radio launch timing: launch=%r stage=browser method=%s '
+                                'received_at_ms=%s lock_at_ms=%s tab_at_ms=%s dispatch_returned_at_ms=%s',
+                                self.radio_launch[0], msg['method'], *stamps)
+            return
+        if kind == 'queue-report':
+            # Log-only extension diagnostic. No application decision,
+            # retry or completion reads this.
+            logger.info('Extension queue report: %s', {key: (str(value)[:200] if not isinstance(value, bool) else value)
+                for key, value in msg.items() if key != 'type'})
+            return
+        if kind == 'radio-launch-recovery':
+            action = msg.get('action')
+            if self.radio_launch and msg.get('launchId') == self.radio_launch[0] and action in (
+                    'confirmed-native', 'confirmed-heartbeat', 'navigate', 'activate'):
+                version = msg.get('extensionVersion')
+                if not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}', version):
+                    version = 'unknown'
+                logger.info('Radio launch timing: launch=%r stage=recovery action=%s extension_version=%s',
+                            self.radio_launch[0], action, version)
+
+    def native_playing(self, msg):
+        player_playlist, video_id = msg.get('playlist'), msg.get('videoId')
+        at, source = msg.get('playingAt'), msg.get('playingSource')
+        now_ms = time.time_ns() // 1_000_000
+        confirmed = (isinstance(video_id, str) and isinstance(player_playlist, str)
+                     and type(at) is int and 0 < at <= now_ms
+                     and source in ('media-event', 'media-sample')
+                     and not (msg.get('paused') or msg.get('muted') or msg.get('volume') == 0))
+        if self.radio_launch and not self.radio_playing:
+            launch_id, video, playlist, sent_at = self.radio_launch
+            if (confirmed and video_id == video and player_playlist.removeprefix('RDAMPL') == playlist
+                    and sent_at <= at):
+                logger.info('Radio launch timing: launch=%r stage=playing at_ms=%d websocket_to_playing_ms=%d '
+                            'player_to_server_ms=%d source=%s', launch_id, at, at - sent_at, now_ms - at, source)
+                self.radio_playing = True
+        if (self.store is not None and confirmed and msg.get('activePlayback') is True
+                and msg.get('brandKnown') is True and isinstance(msg.get('brandId', ''), str)
+                and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id) and player_playlist):
+            self.observations.receive('live', {
+                'videoId': video_id, 'playlist': player_playlist,
+                'brandId': msg.get('brandId', ''), 'brandKnown': True, 'videoVerified': True,
+                'metadataVerified': False,
+                'nativeRadioStart': msg.get('newQueueStart') is not True,
+                'newQueueStart': msg.get('newQueueStart') is True,
+                'listeningId': msg.get('listeningId'),
+                'timeZone': msg.get('timeZone')},
+                getattr(self.ctx, 'now_fn', time.time)())
+
+    def sensor_health(self, msg):
+        try:
+            counts = {key: max(0, int(msg.get(field) or 0)) for key, field in (
+                ("ytm_tabs", "ytmTabs"), ("responding_tabs", "respondingTabs"),
+                ("reinjected_tabs", "reinjectedTabs"), ("reloaded_tabs", "reloadedTabs"))}
+        except (TypeError, ValueError):
+            logger.warning("malformed sensor-health frame, ignoring: %r", msg)
+            return
+        health = {**counts, "healthy": bool(msg.get("healthy")),
+            "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
+        versions = msg.get("versions")
+        if isinstance(versions, list):
+            health["versions"] = [
+                {"ok": bool(item.get("ok")), **{
+                    key: value if type(value := item.get(key)) is int and 0 <= value < 2**53 else None
+                    for key in ("tabId", "receiverRevision", "mainVersion", "mainRevision", "mainAgeMs")},
+                 "capture": _capture_diagnostics(item.get("capture"))}
+                for item in versions[:8] if isinstance(item, dict)]
+        self.bridge.update_sensor_health(health, clear_resumable=counts["ytm_tabs"] == 0)
+
+    def heartbeat(self, msg):
+        snapshot = None
+        if msg.get("videoId") or msg.get("title"):
+            previous, *_ = self.bridge.player_snapshot()
+            snapshot = self.bridge.observe_player(
+                _now_playing_snapshot(msg, previous), seen_at=time.monotonic())
+        else:
+            self.bridge.touch_now_playing(seen_at=time.monotonic())
+        if snapshot is not None:
+            if snapshot.get('duration_verified') and self.store is not None:
+                duration_key = (snapshot.get('video_id') or msg.get('videoId'), snapshot.get('duration'))
+                if duration_key != self.last_duration:
+                    self.last_duration = duration_key
+                    self.observations.receive('duration', msg, getattr(self.ctx, 'now_fn', time.time)())
+
+    def live_play(self, msg):
+        self.bridge.observe_player(_now_playing_snapshot(msg), seen_at=time.monotonic())
+        if (msg.get("paused") or msg.get("muted") or msg.get("tabMuted")
+                or msg.get("volume") == 0):
+            return
+        now = getattr(self.ctx, "now_fn", time.time)()
+        if self.store is not None:
+            self.observations.receive('live', msg, now)
+
+    def playback_ended(self, msg):
+        video_id = msg.get("videoId")
+        playback_id = msg.get("playbackId")
+        playlist = msg.get("playlist") if isinstance(msg.get("playlist"), str) else ""
+        brand_id = msg.get("brandId") if isinstance(msg.get("brandId"), str) else ""
+        brand_known = msg.get("brandKnown") is True
+        output_ended = msg.get("outputEnded") is True
+        if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+            if output_ended and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                self.bridge.track_ended(video_id, playback_id)
+            radio = getattr(self.ctx, "radio", None)
+            if radio is not None and hasattr(radio, "handle_playback_ended"):
+                # Continuation can send a command back over this same socket.
+                task = asyncio.create_task(self.continue_radio(radio, video_id=video_id,
+                    playlist=playlist, playback_id=playback_id, brand_id=brand_id, brand_known=brand_known))
+                self.radio_tasks.add(task)
+                task.add_done_callback(self.radio_tasks.discard)
+
+    async def continue_radio(self, radio, **event):
+        try:
+            async with self.radio_end_lock:
+                await run_in_threadpool(radio.handle_playback_ended, **event)
+        except Exception:
+            logger.warning("failed to handle playback_ended", exc_info=True)
+
+    def player_event(self, msg):
+        now = getattr(self.ctx, "now_fn", time.time)()
+        if msg.get("kind") == "mixed-ended":
+            video_id, playback_id = msg.get("videoId"), msg.get("playbackId")
+            if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                self.bridge.track_ended(video_id, playback_id)
+            return
+        if msg.get('kind') == 'ended' and msg.get('outputEnded') is True:
+            video_id = msg.get('videoId')
+            if isinstance(video_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                self.bridge.track_ended(video_id, msg.get('playbackId'))
+        if msg.get("kind") == "state":
+            self.bridge.update_player_state(
+                msg.get("playbackId"), msg.get("videoId"),
+                paused=msg.get("state") == "paused",
+                ended=(msg["ended"] is True) if "ended" in msg else None,
+                seen_at=time.monotonic(),
+            )
+        elif msg.get("kind") == "bye":
+            self.bridge.bye_player(msg.get("playbackId"))
+        if self.store is not None:
+            self.observations.receive('player', msg, now)
+
+    def reply(self, msg):
+        try:
+            req_id, status, body = int(msg["id"]), int(msg["status"]), msg["body"]
+        except (KeyError, ValueError, TypeError):
+            logger.warning("malformed bridge frame, ignoring: %r", msg)
+            return
+        self.bridge.resolve(req_id, status, body, source_timezone=msg.get("timeZone"),
+                            response_headers=msg.get("headers"))

@@ -258,12 +258,12 @@ def test_youtube_hints_preserve_file_artist_version_and_length(monkeypatch, titl
     ('ROD MODELL - Psychic Attack', 200, False),
 ])
 def test_local_upload_hints_use_the_shared_video_description(title, seconds, accepted):
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.accounts import account_access
 
     upload = {'videoId': 'nTPowpLULsw', 'title': title,
               'artists': [{'name': 'AIXELENT', 'id': 'UC-uploader', 'pageType': 'MUSIC_PAGE_TYPE_USER_CHANNEL'}],
               'duration_seconds': seconds, 'videoType': 'MUSIC_VIDEO_TYPE_UGC'}
-    client = YouTubeMusicAccess.for_client(
+    client = account_access(
         SimpleNamespace(search=lambda query, filter, **options: [upload] if filter == 'videos' else []))
     progress = {}
     row = {'title': 'Psychic Attack', 'artist': 'Rod Modell', 'duration': 366.106}

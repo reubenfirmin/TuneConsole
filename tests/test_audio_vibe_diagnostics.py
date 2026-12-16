@@ -56,3 +56,43 @@ def test_audio_vibes_parse_handles_client_disconnect_without_error_traceback(cap
             asyncio.run(parse(DisconnectingRequest(), BrowserDiagnostic))
     assert exc_info.value.status_code == 499
     assert not caplog.records
+
+
+def test_2638_extension_owned_playback_diagnostic_ignores_paused_video_flapping():
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    node = shutil.which('node')
+    assert node is not None
+    src = Path('src/yt_playlist/web/static/audio-vibe-collection.js').read_text(encoding='utf-8')
+    fn_start = src.index('function playbackHint() {')
+    fn_end = src.index('\nfunction ', fn_start + 1)
+    fn_src = src[fn_start:fn_end]
+    script = f"""
+const assert = require('node:assert/strict');
+const posted = [];
+const diagnostics = new Map();
+let port = {{}};
+let status = {{phase: 'ready'}};
+let closed = false;
+let run = null;
+let receivedAt = 1000;
+const window = {{playbackStatus: {{snapshot: null}}, tvPlaybackControls: null}};
+function diagnose(event, detail = {{}}, signature = JSON.stringify(detail), slot = event) {{
+  if (closed || diagnostics.get(slot) === signature) return;
+  diagnostics.set(slot, signature);
+  posted.push({{event, detail}});
+}}
+{fn_src}
+window.playbackStatus.snapshot = {{connected: true, now_playing: {{video_id: 'v1', paused: true, snapshot_age: 0.1}}}};
+playbackHint();
+window.playbackStatus.snapshot = {{connected: true, now_playing: null}};
+playbackHint();
+window.playbackStatus.snapshot = {{connected: true, now_playing: {{video_id: 'v1', paused: true, snapshot_age: 0.1}}}};
+playbackHint();
+assert.equal(posted.length, 1);
+assert.equal(posted[0].detail.reason, 'extension_owned');
+"""
+    res = subprocess.run([node, '-e', script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stdout + res.stderr

@@ -6,7 +6,7 @@ import shutil
 import uuid
 
 from yt_playlist.core import collection_files, fao
-from yt_playlist.core.migrations import repair_compaction_file_paths
+from yt_playlist.core.migrations import collection_file_layout, repair_compaction_file_paths, migrate, regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
 
@@ -108,11 +108,20 @@ def _seed_stale_compaction_rows(store: Store, *, delete_staging_before_migration
     }
 
 
-def test_2261_migration_preserves_intact_compaction_files_and_rewrites_paths(tmp_path):
+def _init_predecessor(store, monkeypatch):
+    with store.conn.atomic():
+        schema_bootstrap.install_release(store.conn, 1.)
+    with monkeypatch.context() as prior:
+        prior.setattr(regular, 'CHANGES', regular.CHANGES[:339])
+        migrate(store.conn)
+    store._bind_repositories()
+
+
+def test_2261_migration_preserves_intact_compaction_files_and_rewrites_paths(tmp_path, monkeypatch):
     db_path = tmp_path / 'state.db'
     store = Store(db_path)
     try:
-        store.init_schema()
+        _init_predecessor(store, monkeypatch)
         seeded = _seed_stale_compaction_rows(store, delete_staging_before_migration=False)
 
         store.conn.execute('BEGIN IMMEDIATE')
@@ -123,7 +132,11 @@ def test_2261_migration_preserves_intact_compaction_files_and_rewrites_paths(tmp
         # Delete the old compaction staging dir just like #2229 does.
         shutil.rmtree(seeded['staging'])
 
-        # Every live reader now succeeds against canonical state.db.collections / state.db.recommendations!
+        # Current readers receive numeric references after the later file
+        # upgrade. It must be possible to convert using only the repaired paths.
+        with store.conn.atomic():
+            collection_file_layout.install(store.conn, None)
+            collection_file_layout.validate(store.conn)
         discovered = store.discovery.get_discovered_artists()
         assert len(discovered) == 1
         assert discovered[0]['because'] == ['Ambient']
@@ -140,11 +153,11 @@ def test_2261_migration_preserves_intact_compaction_files_and_rewrites_paths(tmp
         store.conn.close()
 
 
-def test_2261_migration_heals_already_deleted_compaction_files_without_file_not_found(tmp_path):
+def test_2261_migration_heals_already_deleted_compaction_files_without_file_not_found(tmp_path, monkeypatch):
     db_path = tmp_path / 'state.db'
     store = Store(db_path)
     try:
-        store.init_schema()
+        _init_predecessor(store, monkeypatch)
         seeded = _seed_stale_compaction_rows(store, delete_staging_before_migration=True)
 
         store.conn.execute('BEGIN IMMEDIATE')

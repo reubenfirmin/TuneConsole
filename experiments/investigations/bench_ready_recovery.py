@@ -16,7 +16,7 @@ import pytest
 
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, home_prepared
-from yt_playlist.repos.research_benchmarks import clear_prepared_home_proposals
+from .research_benchmarks import clear_prepared_home_proposals
 
 SNAPSHOT = Path('/tmp/tuneconsole-ready-snapshot.db')
 

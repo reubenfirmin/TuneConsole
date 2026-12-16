@@ -33,7 +33,7 @@ def test_delete_batch_queues_each_unique_playlist_without_provider_write(store, 
 
 def test_delete_batch_keeps_a_failed_local_item_visible_and_queues_the_other(store, library, monkeypatch):
     from yt_playlist.controllers import library_actions
-    from yt_playlist.library.playlist_deletion import queue_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import queue_playlist_delete
 
     client, first, second = library
     def fail_first(source, pid, now):

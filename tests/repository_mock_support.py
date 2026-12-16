@@ -1,5 +1,5 @@
 """Explicit repository results for service tests that must not open SQLite."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from unittest.mock import Mock
 
 import pytest

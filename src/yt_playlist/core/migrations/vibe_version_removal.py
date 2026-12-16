@@ -112,7 +112,12 @@ def without_labels(statements):
 
 def install(conn, _context):
     from .optimize_schema_views import predecessor as before_view_optimization
-    statements = grooming(before_view_optimization(destination_schema.definition()['destination_statements']))
+    from .remove_vibe_calculation_guards import predecessor as before_calculation_guard_removal
+    from .retire_vibe_intervals import predecessor as before_interval_retirement
+    from .remove_vibe_artist_snapshots import predecessor as before_artist_snapshot_removal
+    statements = grooming(before_view_optimization(before_calculation_guard_removal(
+        before_interval_retirement(before_artist_snapshot_removal(
+            destination_schema.definition()['destination_statements'])))))
     destination = {_OBJECT.match(sql).group(1): sql for sql in statements}
     objects = conn.execute("SELECT type,name,sql FROM sqlite_schema "
         "WHERE type IN ('view','trigger') AND sql IS NOT NULL ORDER BY type,name").fetchall()

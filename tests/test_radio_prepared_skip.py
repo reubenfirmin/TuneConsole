@@ -34,7 +34,7 @@ def test_committed_successor_does_not_wait_for_planner_or_append(store, tmp_path
             pytest.fail('A saved successor must not run feedback or forward planning')
 
         monkeypatch.setattr(radio.policy, 'feedback', unexpected)
-        monkeypatch.setattr(radio.recordings, 'fill_forward', unexpected)
+        monkeypatch.setattr(radio.queue, 'fill_forward', unexpected)
         finished, results = Event(), []
 
         def continue_playback():

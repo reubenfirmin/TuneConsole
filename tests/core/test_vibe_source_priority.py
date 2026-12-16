@@ -3,8 +3,10 @@ from contextlib import closing
 
 from tests.audio_model_support import save_measured_vibe
 from tests.genre_catalog_support import bound_catalog
-from tests.musical_support import record_acousticbrainz
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
+from tests.core.predecessor_catalog import seed_entry
+from yt_playlist.core import metadata_file_contract
+from yt_playlist.core.migrations import metadata_file_layout, migrate, regular, schema_bootstrap
+from yt_playlist.core.native_metadata_policy import source_key as native_source_key
 from yt_playlist.composition.store import Store
 
 
@@ -19,12 +21,35 @@ def test_upgrade_prefers_saved_prediction_and_preserves_refresh_progress(tmp_pat
             predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:283])
             migrate(conn)
         store._bind_repositories()
-        entry = store.tracks.upsert_track('target', 'Target', 'Artist')
+        entry = seed_entry(conn, 'target', 'Target', 'Artist')
         recording = store.tracks.catalog_subject(entry)['recording_id']
-        record_acousticbrainz(store, entry, {'mood_relaxed': .2})
+        mbid = '11111111-2222-3333-4444-555555555555'
+        source_key = native_source_key('acousticbrainz', 'recording', mbid)
+        native_file = metadata_file_layout.metadata_path(
+            path.with_name(path.name + '.metadata-runtime'), 'native', (source_key,), 1
+        )
+        native_file.parent.mkdir(parents=True, exist_ok=True)
+        native_file.write_bytes(
+            metadata_file_contract.encode('native', (source_key,), 1, {'field_sources': {}, 'history': []})
+        )
         with conn.atomic():
-            conn.execute("UPDATE rec_musical_links SET acousticbrainz_classifiers='[0.2]' "
-                         'WHERE recording_id=?', (recording,))
+            conn.execute('UPDATE recordings SET mb_recording_id=?,effective_mb_recording_id=? WHERE id=?',
+                         (mbid, mbid, recording))
+            conn.execute(
+                "INSERT INTO recording_identifiers(recording_id,scheme,entity_type,value,source,status) "
+                "VALUES (?,'musicbrainz','recording',?,'musicbrainz','accepted')",
+                (recording, mbid),
+            )
+            conn.execute(
+                "INSERT INTO rec_musical_sources(source_key,provider,scope,entity_id) "
+                "VALUES (?,'acousticbrainz','recording',?)",
+                (source_key, mbid),
+            )
+            conn.execute(
+                "INSERT INTO rec_musical_links(source_key,recording_id,delivery_id,acousticbrainz_classifiers) "
+                "VALUES (?,?,'run-1','[0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2]')",
+                (source_key, recording),
+            )
             conn.execute("UPDATE recordings SET acousticbrainz_estimates=? WHERE id=?",
                          ('{"relax":[0.9,"provider-input"]}', recording))
             version = conn.execute("INSERT INTO vibe_versions(value) VALUES ('saved-prediction')").lastrowid

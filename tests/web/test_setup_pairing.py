@@ -15,6 +15,7 @@ def test_bridge_status_reports_connection(store):
     app.include_router(build_bridge_route(ctx))
     client = TestClient(app)
     assert client.get("/bridge/status").json() == {"connected": False, "now_playing": None,
+                                                   "radio_episode": None, "last_end": None, "uncertain_end": None,
                                                    "sensor_health": None,
                                                    "radio": False, "radio_ready": False,
                                                    "resumable_player": None}
@@ -28,6 +29,7 @@ def test_bridge_status_true_while_extension_connected(store):
     client = TestClient(app)
     with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}):
         assert client.get("/bridge/status").json() == {"connected": True, "now_playing": None,
+                                                       "radio_episode": None, "last_end": None, "uncertain_end": None,
                                                        "sensor_health": None,
                                                        "radio": False, "radio_ready": False,
                                                        "resumable_player": None}

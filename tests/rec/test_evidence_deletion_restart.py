@@ -1,7 +1,7 @@
 """Real unlink and reconciliation cutoffs must finish on a fresh ledger."""
 from contextlib import closing, contextmanager
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -9,8 +9,8 @@ from tests.file_content_support import age_file
 from tests.store_fixture_support import _file_consumer_store
 from yt_playlist.core import fao
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.core.evidence_paths import KINDS
+from tests.rec.evidence_files import EvidenceLedger
+from yt_playlist.core.evidence_paths import KINDS, maintenance_path
 from yt_playlist.controllers.playback_inbox import PlaybackInbox
 from yt_playlist.core.playback_inbox_file import InboxFile
 
@@ -211,14 +211,14 @@ def test_restart_repairs_accounting_if_slice_ends_before_budget_save(tmp_path, m
     monkeypatch.setattr(ledger, '_budget', cutoff)
     with pytest.raises(WorkBudgetExceeded):
         ledger.maintain(10)
-    assert not list(tmp_path.glob('*/*/*.json'))
+    assert not ledger.paths()
     restarted = EvidenceLedger(tmp_path, 1_000_000)
     exact_bytes(restarted, restarted.maintain(10))
 
 
 def test_damaged_retirement_intent_is_not_silently_discarded(tmp_path, ledger_prefix):
     ledger, _ = ledger_prefix('expired', tmp_path)
-    fao.write(tmp_path / '.retention-retirements', b'{"schema":1,"offers":false}')
+    fao.write(maintenance_path(tmp_path, 1, 'retirements'), b'{"schema":1,"offers":false}')
     with pytest.raises(ValueError, match='retirement intent'):
         ledger.maintain(10)
     assert ledger.get('opportunity', 'expired')

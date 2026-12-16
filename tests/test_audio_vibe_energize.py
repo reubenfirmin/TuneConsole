@@ -8,7 +8,7 @@ from tests.audio_vibe_fixture_support import assert_only_playback_annotations, s
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
 from yt_playlist.core import features
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release, audio_vibe_relax as relax
 from yt_playlist.rec import audio_vibe_uplift as uplift, audio_vibe_energize as energize

@@ -178,7 +178,7 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
             'result': result,
             'player': page.evaluate('window.playbackController.state()'),
             'bridge': harness.bridge.now_playing,
-            'mirror': harness.store.playlists.mirror_state(result['playlist_id']),
+            'mirror': harness.store.youtube.mirror_state(result['playlist_id']),
             'responses': responses,
             'console': console,
             'tabs': harness.worker.evaluate('chrome.tabs.query({})'),
@@ -297,14 +297,14 @@ def test_stdio_local_album_keeps_the_order_shown_in_the_app(mixed_app, page, mon
     pytest.importorskip('mcp')
     from mcp import Client
     from mcp.client.stdio import StdioServerParameters
-    from yt_playlist.library import local_music
+    from yt_playlist.library import local_audio_files
 
-    read_tags = local_music.read_audio_tags
+    read_tags = local_audio_files.read_audio_tags
 
     def album_tags(*args):
         return {**read_tags(*args), 'artist': 'Artist', 'album': 'Local release'}
 
-    monkeypatch.setattr(local_music, 'read_audio_tags', album_tags)
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', album_tags)
     base, _, music = mixed_app
     page.goto(base + '/setup?tab=local-music')
     page.get_by_label('Music folder', exact=True).fill(str(music))

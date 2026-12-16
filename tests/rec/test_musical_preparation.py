@@ -6,8 +6,8 @@ import pytest
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
 from yt_playlist.repos import schema_inspection
-from yt_playlist.repos import metadata_runtime
-from yt_playlist.repos import catalog_writes as catalog
+from yt_playlist.core.migrations import metadata_runtime_cutover
+from tests import catalog_write_support as catalog
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.composition.store import Store
@@ -90,13 +90,13 @@ def test_shared_artist_fanout_is_paged_and_does_not_admit_content_refits(store):
     for tid in tids:
         observe(store, tid, [{'name': 'Metal', 'count': 10}])
     drain(store, batch=2)
-    before = store.prepared_content.counters()
+    before = store.prepared_content.serial()
     observe(store, tids[0], [{'name': 'Ambient', 'count': 10}], run='changed')
     assert musical_preparation.source_step(store, 1001, batch=2)
     assert store.conn.execute('SELECT pending_cursor FROM rec_musical_sources WHERE pending_position IS NOT NULL').fetchone()[0] > 0
     assert len(store.prepared_content.pending(32)) == 2
     drain(store, batch=2)
-    assert store.prepared_content.counters() == before
+    assert store.prepared_content.serial() == before
     values = store.musical_profiles.by_keys([f'song {i}|artist' for i in range(5)])
     assert len(values) == 5
     assert all(value['dimensions']['intensity']['value'] < .5 for value in values.values())
@@ -111,10 +111,16 @@ def test_source_slice_tracks_only_its_source_and_referenced_metadata(store, monk
         captures.append(dependencies)
         return original(dependencies)
     monkeypatch.setattr(store._snapshot_revisions, 'capture', capture)
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
     assert musical_preparation.source_step(store, 1000)
-    expected = {(table, 'key:' + key) for table in (
-        'rec_musical_sources', 'rec_musical_links')}
-    expected.add(('collection_file_writes', 'key:' + owner_key('native', (key,))))
+    provider, scope, entity = store.conn.execute(
+        'SELECT provider,scope,entity_id FROM rec_musical_sources WHERE id=?', (key,)
+    ).fetchone()
+    expected = {
+        ('rec_musical_sources', f'key:{key}'),
+        ('rec_musical_links', f'key:source:{key}'),
+        ('collection_file_writes', 'key:' + owner_key('native', (native_source_key(provider, scope, entity),))),
+    }
     # Pinning records a scalar serial; only publication seeks consumed inputs.
     assert captures == [expected]
 
@@ -132,7 +138,7 @@ def test_unrelated_metadata_arrival_does_not_discard_a_source_slice(store, monke
     with monkeypatch.context() as patch:
         patch.setattr(profiles, 'source_profile', change)
         assert musical_preparation.source_step(store, 1000)
-    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE source_key=?',
+    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE id=?',
                               (key,)).fetchone()[0]
     drain(store)
     assert get(store, 'one|artist')['intensity']['value'] > .5
@@ -142,7 +148,7 @@ def test_unrelated_metadata_arrival_does_not_discard_a_source_slice(store, monke
 def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_error(store, monkeypatch):
     # The installed current schema already serves native metadata files.
     # Replacing its views here would invalidate this Store's schema admission.
-    assert metadata_runtime.active(store.conn)
+    assert metadata_runtime_cutover.runtime_active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     observe(store, tid, [{'name': 'Metal'}])
     original = MusicalProfilesRepo.source_dependencies
@@ -161,14 +167,14 @@ def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_
 
 def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelated_writes(store, monkeypatch):
     from contextlib import closing
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
-    from yt_playlist.repos import audio_vibe_metadata, metadata_runtime_files
+    from yt_playlist.repos import audio_vibe_metadata
     from yt_playlist.repos import metadata_native
     from yt_playlist.repos import audio_vibe_inputs
     from yt_playlist.core.metadata_file_contract import record_path
 
-    assert metadata_runtime.active(store.conn)
+    assert metadata_runtime_cutover.runtime_active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     other = store.tracks.upsert_track('other', 'Other', 'Other', '', 200)
     observe(store, tid, .9, field='mood_aggressive', scope='recording')
@@ -179,7 +185,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     assert reference.get('file')
     root = store.musical_profiles.metadata.runtime_root
     assert record_path(root, reference['file'][0]).is_file()
-    assert not (root / metadata_runtime_files.relative('native', (key,), reference['revision'])).exists()
+    assert not (root / 'native').exists()
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         assert metadata_native.source_reference(observer, key) == reference
@@ -196,7 +202,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     with monkeypatch.context() as patch:
         patch.setattr(profiles, 'source_profile', unrelated)
         assert musical_preparation.source_step(store, 1000)
-    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE source_key=?',
+    assert store.conn.execute('SELECT musical_profile_version FROM rec_musical_sources WHERE id=?',
                               (key,)).fetchone()[0]
 
 
@@ -286,7 +292,7 @@ def test_recording_capture_keeps_newer_null_override_queued_and_blocks_fallback(
     assert get(store)['relaxed']['override']
     assert dict(store.prepared_content.pending())['song|artist'] > pending['song|artist']
     drain(store)
-    assert get(store)['intensity']['value'] is None
+    assert get(store).get('intensity', {}).get('value') is None
     assert get(store)['relaxed']['value'] is None
     assert get(store)['relaxed']['override']
     assert not store.prepared_content.has_pending()
@@ -311,7 +317,7 @@ def test_restart_budget_exhaustion_empty_tag_retraction_and_version_rebuild(stor
             store.init_schema()
         with reuse_reporting_reader(store, monkeypatch), schema_inspection.reuse_tables(store.conn):
             drain(store)
-            assert get(store)['intensity']['value'] is None
+            assert get(store).get('intensity', {}).get('value') is None
             with store.conn:
                 store.conn.execute("UPDATE recordings SET musical_profile_version='old' WHERE musical_profile_version IS NOT NULL")
                 store.conn.execute("UPDATE rec_musical_sources SET musical_profile_version='old' "
@@ -319,7 +325,7 @@ def test_restart_budget_exhaustion_empty_tag_retraction_and_version_rebuild(stor
             assert musical_preparation.due(store)
             drain(store, batch=1)
             assert not any(store.musical_profiles.stale(profiles.VERSION))
-            assert get(store)['intensity']['value'] is None
+            assert get(store).get('intensity', {}).get('value') is None
     finally:
         store.conn.close()
 
@@ -338,7 +344,7 @@ def test_interrupted_profile_publication_keeps_batch_queued_for_retry(store, mon
             Preparation(store).capture(1000)
     assert store.prepared_content.has_pending()
     assert store.musical_profiles.by_keys(['song|artist'])
-    assert store.prepared_content.counters()[0] == 0
+    assert store.prepared_content.serial() == 0
     drain(store)
     assert get(store)['intensity']['value'] > .5
 

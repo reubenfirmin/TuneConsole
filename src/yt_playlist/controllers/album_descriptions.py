@@ -37,10 +37,6 @@ class AlbumDescriptions:
         raw = self.repository.successful_result(album_id)
         return json.loads(raw) if raw else None
 
-    def legacy_result(self, identity):
-        request_id = self.repository.legacy_request(identity)
-        return self.result(request_id) if request_id is not None else None
-
     def requests_today(self, now):
         return self.repository.usage(policy.period(now))
 

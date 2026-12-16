@@ -1,5 +1,6 @@
 <section id="local-track-results" aria-label="Local tracks"
-         hx-get="{{ refresh_url }}" hx-trigger="every 4s, local-tracks-changed from:body"
+         hx-get="{{ refresh_url }}"
+         hx-trigger="every 4s [document.visibilityState === 'visible'], local-tracks-changed from:body"
          hx-swap="outerHTML" hx-sync="this:replace" hx-request='{"timeout": 5000}'>
   {% include "_partials/local_acoustid_warning.html" %}
   <nav class="local-track-filters" aria-label="Track identification">

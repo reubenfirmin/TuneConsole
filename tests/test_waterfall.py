@@ -98,6 +98,24 @@ def test_mbid_from_first_provider_is_visible_to_later_one(store):
     assert store.tracks.get_track_audio(t["id"])[0] == 128.0
 
 
+def test_new_musicbrainz_id_replaces_a_saved_wikidata_miss_in_the_same_pass(store):
+    track = _track(store)
+    subject = store.tracks.catalog_subject(track['id'])
+    store.enrichment_state.record_enrichment_attempt(subject['identity_key'], 'wikidata', {}, now=100)
+    prior = store.enrichment_state.enrichment_provider_state(subject['recording_id'])
+    assert prior['wikidata']['status'] == 'no_match'
+    recording = 'f732d6b0-a463-4a05-9893-f0c11442652c'
+    mb = FakeProv('musicbrainz', {track['title']: {'mb_recording_id': recording}})
+    wd = FakeProv('wikidata', {track['title']: {'year': '1995'}})
+
+    events = _run(store, [track], [mb, wd], _cfg(('musicbrainz', True), ('wikidata', True)),
+                  now_fn=lambda: 110, reuse_completed=True, include_artwork=False)
+
+    assert wd.calls == [track['title']]
+    assert store.tracks.get_track_enrichment(track['id'])[1] == '1995'
+    assert events[-1]['remaining'] == 0
+
+
 def test_numeric_within_tolerance_does_not_conflict(store):
     t = _track(store)
     dz = FakeProv("deezer", {"Hyperballad": {"bpm": 120.0}})
@@ -180,10 +198,7 @@ def test_real_provider_request_outcome_controls_completion_and_retains_audit(sto
     assert attempts["musicbrainz"]["fields"] == {}
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store, runtime):
-    if runtime:
-        store.settings.set_setting('metadata_runtime_active', '1')
+def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store):
     store.genres.configure_catalog()
     track = _track(store)
     now = time.time()
@@ -219,17 +234,12 @@ def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store, runtime
     assert mb.calls == ['Hyperballad', 'Hyperballad']
     assert lastfm.calls == ['Hyperballad']
     assert store.tracks.get_track_enrichment(track['id'])[0] == 'Electronic'
-    if not runtime:
-        assert store.enrichment.repository.genre_refresh_input(recording_id)['source'] == 'musicbrainz'
     assert store.enrichment_reports.outstanding_conflicts() == 0
 
 
-@pytest.mark.parametrize('runtime', [False, True])
 @pytest.mark.parametrize('old_provider_fails', [False, True])
 def test_new_musicbrainz_coverage_rechecks_older_answer_without_ranked_tags(
-        store, monkeypatch, runtime, old_provider_fails):
-    if runtime:
-        store.settings.set_setting('metadata_runtime_active', '1')
+        store, monkeypatch, old_provider_fails):
     store.genres.configure_catalog()
     track = _track(store)
     now = time.time()

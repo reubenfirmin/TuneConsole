@@ -113,7 +113,7 @@ def test_album_companions_search_past_a_page_of_collaborations_and_fill_scarce_p
                 'exhausted': after + limit >= len(tracks)}
 
     store = SimpleNamespace(_read_only=True, recommendations=SimpleNamespace(
-        head=lambda _surface: {'id': 1}, recording_metadata_page=page))
+        available=lambda _surface: True, recording_metadata_page=page))
     monkeypatch.setattr(album_choices.rec_params, 'get_param', lambda *_args: 2)
     keys = {track['key']: index for index, track in enumerate(tracks)}
     # Scores decrease with the key and preserve the first-page priority.

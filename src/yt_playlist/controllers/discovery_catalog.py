@@ -1,4 +1,8 @@
 """Bounded provider catalog commands; selection uses detached provider responses."""
+from collections import OrderedDict
+import threading
+import time
+
 from yt_playlist.core.activity import check_stopping, WorkClosing
 from yt_playlist.core.album_aliases import _text, fingerprint
 from yt_playlist.util.matching import identity_key
@@ -17,16 +21,24 @@ def alias_pairs(artist, discography, candidates):
                 yield bid, other
 
 
+_ARTIST_CACHE_MAX = 256
+_ARTIST_CACHE_TTL_S = 900.0
+
+
 class DiscoveryCatalog:
     def __init__(self, *, catalog, radio_client, collection, discovery, query, tracks, charts,
-                 settings, rebuild, remember_album, now, logger, observe_album=None):
+                 settings, rebuild, remember_album, now, logger, observe_album=None,
+                 schedule_aliases=None):
         self.catalog, self.radio_client, self.collection = catalog, radio_client, collection
         self.discovery, self.query, self.tracks = discovery, query, tracks
         self.charts, self.settings, self.rebuild = charts, settings, rebuild
         self.now, self.logger = now, logger
         self.remember_album = remember_album
         self.observe_album = observe_album or collection.observe_album_representation
+        self.schedule_aliases = schedule_aliases
         self._album_cursor = ''
+        self._artist_cache = OrderedDict()
+        self._artist_cache_lock = threading.Lock()
 
     def aliases(self, client, artist, albums):
         if not client.can_read_albums:
@@ -58,9 +70,29 @@ class DiscoveryCatalog:
             client = self.catalog()
             if client is None:
                 return None
+            provider = getattr(client, '_provider', client)
+            get_artist = getattr(provider, 'get_artist', None)
+            fn_identity = getattr(get_artist, '__func__', get_artist)
+            now = time.monotonic()
+            with self._artist_cache_lock:
+                entry = self._artist_cache.get(browse_id)
+                if entry is not None:
+                    cached_fn, cached_profile, expires_at = entry
+                    if cached_fn == fn_identity and now < expires_at:
+                        self._artist_cache.move_to_end(browse_id)
+                        return {**cached_profile, 'name': cached_profile['name'] or name}
+                    self._artist_cache.pop(browse_id, None)
             profile = client.artist_profile(browse_id)
+            with self._artist_cache_lock:
+                self._artist_cache[browse_id] = (fn_identity, profile, time.monotonic() + _ARTIST_CACHE_TTL_S)
+                self._artist_cache.move_to_end(browse_id)
+                while len(self._artist_cache) > _ARTIST_CACHE_MAX:
+                    self._artist_cache.popitem(last=False)
             if profile['albums']:
-                self.aliases(client, name, profile['albums'])
+                if self.schedule_aliases is not None:
+                    self.schedule_aliases(name, profile['albums'])
+                else:
+                    self.aliases(client, name, profile['albums'])
             return {**profile, 'name': profile['name'] or name}
         except WorkClosing:
             raise

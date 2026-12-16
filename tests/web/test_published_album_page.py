@@ -9,10 +9,10 @@ from tests.conftest import FakeClient
 from tests.home_fixture_support import home_page_bytecode, without_metadata_providers
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, without_query_timing
+from tests import catalog_write_support as catalog
 from yt_playlist.repos import (
     album_catalog as albums,
     artist_catalog as artists,
-    catalog_writes as catalog,
 )
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.library.album_catalog import remember_album

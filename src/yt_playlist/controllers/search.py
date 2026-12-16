@@ -1,9 +1,11 @@
 """Omnisearch selection and presentation over repository results."""
+from collections import defaultdict
 import random
 from urllib.parse import quote
 from yt_playlist.util.navigation import album_url, artist_url, playlist_url, track_url
 from yt_playlist.util.music_matching import relevance
 from yt_playlist.util.music_catalog import section_order
+from yt_playlist.util.version_policy import VersionSelection
 
 MIN_QUERY = 2
 CANDIDATE_CAP = 50
@@ -13,6 +15,24 @@ GENERATED_GROUP = 'Generated'
 def _sample(rows, query, count):
     rows = list(rows)
     return rows if len(rows) <= count else random.Random(query.lower()).sample(rows, count)
+
+
+def _distinct_song_versions(repository, ranked):
+    """Keep the highest ranked copy when Versions links identical song listings."""
+    matches = defaultdict(list)
+    for row in ranked:
+        if row.get('duration_s'):
+            matches[row['artist'], row['title'], row['duration_s']].append(row)
+    repeated = [rows for rows in matches.values() if len(rows) > 1]
+    if not repeated:
+        return ranked
+    memberships = repository.search_version_memberships(
+        [row['recording_id'] for rows in repeated for row in rows])
+    hidden = set()
+    for rows in repeated:
+        selection = VersionSelection({'confirmed_memberships': memberships})
+        hidden.update(row['key'] for row in rows if not selection.take(row['key']))
+    return [row for row in ranked if row['key'] not in hidden]
 
 
 def _tracks(rows):
@@ -91,8 +111,9 @@ class Search:
         candidates = {row['key']: row for row in artist_tracks}
         candidates.update((row['key'], row) for row in repository.song_matches(
             query, limit=CANDIDATE_CAP))
-        songs = sorted(candidates.values(),
-                       key=lambda row: relevance(query, row['title'], row['artist']), reverse=True)[:per_section]
+        ranked = sorted(candidates.values(),
+                        key=lambda row: relevance(query, row['title'], row['artist']), reverse=True)
+        songs = _distinct_song_versions(repository, ranked)[:per_section]
         if songs:
             sections.insert(1 if artists else 0, {'kind': 'songs', 'title': 'Songs', 'rows': _tracks(songs)})
         playlists = _sample([row for row in repository.playlist_matches(

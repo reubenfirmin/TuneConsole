@@ -92,13 +92,13 @@ def receipts(conn,kind,account,*,token=False):
 
 def documents(conn, kind, account):
     prefix = spotify_records.transfer_prefix(kind, account)
-    return sorted((json.loads(raw) for _, raw in spotify_records.matching(conn, prefix)), key=lambda row: row['id'])
+    return sorted((value for _, value in spotify_records.matching(conn, prefix)), key=lambda row: row['id'])
 
 
 def owners(conn):
-    keys = conn.execute('SELECT key FROM settings WHERE key GLOB ?',
-                        (spotify_records.TRANSFER + '*:*:*',))
-    owners = dict.fromkeys(tuple(key[len(spotify_records.TRANSFER):].split(':', 2)[:2]) for key, in keys)
+    keys = [key for key, _ in spotify_records.matching(conn, spotify_records.TRANSFER)
+            if key != spotify_records.TRANSFER + 'next_id']
+    owners = dict.fromkeys(tuple(key[len(spotify_records.TRANSFER):].split(':', 2)[:2]) for key in keys)
     for kind, account in owners:
         yield kind, None if account == 'None' else int(account)
 

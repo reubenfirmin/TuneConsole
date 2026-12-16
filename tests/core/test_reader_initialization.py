@@ -1,5 +1,5 @@
 """Opening a read must leave its budget available for useful library work."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest
@@ -46,7 +46,11 @@ def test_reader_setup_work_is_bounded_on_a_large_schema(file_backed_store, monke
 
 def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_store, monkeypatch):
     from yt_playlist.rec import musical_character, vibe_intensity
+    from tests import catalog_write_support as catalog_writes
 
+    track = file_backed_store.tracks.upsert_track('choice', 'Song', 'Artist', '', 100)
+    with file_backed_store.conn:
+        catalog_writes.choose_field(file_backed_store.conn, track, 'bpm', 120)
     configure = Store._configure_connection
 
     def guarded_configuration(reader):
@@ -58,22 +62,18 @@ def test_short_lived_reader_binds_and_reads_without_catalog_queries(file_backed_
         assert reader.settings.get_setting('reader-layout-probe') is None
         assert reader.rec_model.recording_state().generation is None
         path = metadata_runtime_files.reference_path(reader.conn, 'choices', (1,), 1)
-        assert path.name == '1.json'
+        assert path.is_file() and path.parent.parent.name == 'by-id'
         intensity = vibe_intensity.SOURCES
-        assert reader.radio_catalog.tuning_ranks(1, 'radio', 'membership', intensity=intensity) == []
+        assert reader.radio_catalog.tuning_ranks('radio', 'membership', intensity=intensity) == []
 
 
-@pytest.mark.parametrize('prepared', [False, True], ids=['pending-metadata', 'prepared-metadata'])
-def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed_store, prepared):
-    from yt_playlist.repos import metadata_writes as metadata, metadata_runtime
-    from yt_playlist.repos import catalog_writes as catalog
+def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed_store):
+    from yt_playlist.repos import metadata_writes as metadata
+    from tests import catalog_write_support as catalog
 
     store = file_backed_store
     store.genres.configure_catalog()
     conn = store.conn
-    if prepared:
-        with conn:
-            metadata_runtime.activate(conn)
 
     conn.set_authorizer(deny_schema_access)
     try:
@@ -102,7 +102,7 @@ def test_current_track_writes_choices_and_tuning_use_admitted_owners(file_backed
 
     with store.read_view() as reader:
         reader.conn.set_authorizer(deny_schema_access)
-        ranks = reader.radio_catalog.tuning_ranks(1, 'radio', 'membership', pinned_genre='jazz')
+        ranks = reader.radio_catalog.tuning_ranks('radio', 'membership', pinned_genre='jazz')
         assert [(row['video_id'], row['genre']) for row in ranks] == [('recovered', 'Jazz')]
 
 

@@ -7,7 +7,7 @@ from collections import OrderedDict
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.enrichment import EnrichmentCommands
+from yt_playlist.controllers.enrichment import EnrichmentCommands, start_or_rejoin_enrichment
 from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.controllers.enrichment_drain import EnrichmentBatch, EnrichmentDrain
 from yt_playlist.providers.artwork import Artwork
@@ -22,16 +22,20 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 def test_configuration_saves_before_waking_and_rejects_invalid_order():
     settings = create_autospec(Settings, instance=True, spec_set=True)
-    settings.get_setting.return_value = None
+    settings.get_settings.return_value = {}
     vocabulary = Mock(spec_set=['enabled_matcher', 'taxonomy', 'get_genre_whitelist'])
-    wake = Mock()
+    wake = Mock(side_effect=lambda: settings.set_values.assert_called_once())
     command = EnrichmentConfiguration(settings, vocabulary, wake=wake)
     with pytest.raises(ValueError):
         command.save([{'name': 'acousticbrainz'}, {'name': 'musicbrainz'}])
-    settings.set_setting.assert_not_called()
+    settings.set_values.assert_not_called()
     wake.assert_not_called()
     command.save([{'name': 'musicbrainz', 'enabled': False}])
-    settings.set_setting.assert_called_once()
+    settings.set_values.assert_called_once()
+    saved = settings.set_values.call_args.args[0]
+    assert saved['enrichment:musicbrainz:position'] == '0'
+    assert saved['enrichment:musicbrainz:enabled'] == '0'
+    assert len(saved) == 14 and all(isinstance(value, str) and value.isdecimal() for value in saved.values())
     wake.assert_called_once()
     assert command.query()[0]['name'] == 'musicbrainz'
 
@@ -284,7 +288,7 @@ def test_job_command_rejoins_without_loading_tracks_or_starting_work():
     jobs = Mock(spec_set=['create_or_rejoin_playlist'])
     jobs.create_or_rejoin_playlist.return_value = job, False
     # A joined command requires neither storage nor a thread capability.
-    assert waterfall.start_or_rejoin_enrichment(jobs, None, None, None, playlist_id=4) is job
+    assert start_or_rejoin_enrichment(jobs, None, None, None, playlist_id=4) is job
     jobs.create_or_rejoin_playlist.assert_called_once_with(4)
 
 
@@ -294,8 +298,8 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
     jobs.create_or_rejoin_album.return_value = job, True
     tracks = Mock(spec_set=['entries_for_waterfall'])
     tracks.entries_for_waterfall.return_value = [{'id': 7}]
-    settings = Mock(spec_set=['get_setting'])
-    settings.get_setting.return_value = None
+    settings = Mock(spec_set=['get_settings'])
+    settings.get_settings.return_value = {}
     store = SimpleNamespace(tracks=tracks, settings=settings, genres=None)
     def run(acquired_store, acquired_tracks, config, progress):
         assert acquired_store is store and acquired_tracks == [{'id': 7}]
@@ -303,7 +307,7 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
         progress({'type': 'done', 'total': 1})
     monkeypatch.setattr(waterfall, 'run_waterfall', run)
     entries = Mock(return_value=[7])
-    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
+    assert start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
         album_browse='album', album_entries=entries) is job
     entries.assert_called_once_with('album')
     tracks.entries_for_waterfall.assert_called_once_with([7])

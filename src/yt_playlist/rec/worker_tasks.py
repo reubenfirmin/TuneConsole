@@ -4,6 +4,18 @@ class ServingTasks:
         self.ctx, self.stage = ctx, stage
         self.checkpoint = checkpoint
 
+    def observations_pending(self):
+        return self.ctx.store.choice_capture.has_choice_captures()
+
+    def evidence(self, *, should_yield):
+        from yt_playlist.core import worker_phases
+        from yt_playlist.rec import choice_evidence
+        result = self.stage('listening evidence storage', choice_evidence.maintain_storage,
+                            self.ctx.store, self.ctx.now_fn(), should_yield=should_yield)
+        if isinstance(result, dict) and result.get('skipped'):
+            worker_phases.skip_current_record()
+        return result
+
     def ratings(self):
         from yt_playlist.library import ratings
         keys = set()
@@ -43,7 +55,7 @@ class ServingTasks:
         self.stage("artist images", discover.repair_artist_images, self.ctx, artist_ids, self.ctx.now_fn())
 
     def tv(self):
-        from yt_playlist.core.accounts import catalog_client
+        from yt_playlist.controllers.youtube.accounts import catalog_client
         from yt_playlist.rec import tv, tv_artwork
         client = catalog_client(self.ctx.client_provider())
         if client is None:
@@ -54,23 +66,28 @@ class ServingTasks:
         names = [item['source_artist'] for item in (tv.cached(self.ctx.store) or {}).get('items', [])]
         art_pending = self.stage('TV artist artwork', tv_artwork.prepare,
             self.ctx.store, client, names, self.ctx.now_fn())
-        return more or art_pending
+        still_more = more or art_pending
+        return still_more, bool(still_more and len(tv.queue(self.ctx.store, self.ctx.now_fn())) < tv.QUEUE_SIZE)
 
     def choices(self):
         from yt_playlist.rec import choice_evidence, daily_model_selection, model_selection
         from yt_playlist.composition import recurring_choice_composition
         now = self.ctx.now_fn()
+        before = self.ctx.store.settings.get_setting('rec_selection_active_run')
         self.stage('recurring NOW choices', recurring_choice_composition.prepare, self.ctx.store, now)
         daily = choice_evidence.daily_due(self.ctx.store, now)
         if not daily and not daily_model_selection.due(self.ctx.store, now):
-            return False
-        self.stage('model selection storage', self.ctx.store.model_selection.maintain_selection, now)
-        if daily:
-            self.stage("daily listening choices", choice_evidence.daily, self.ctx.store, now)
-        self.stage("daily model forecasts", model_selection.update_followup, self.ctx.store,
-                   now, now_fn=self.ctx.now_fn)
-        return self.stage('daily model decision', daily_model_selection.maintain, self.ctx.store, now,
-                          checkpoint=self.checkpoint)
+            result = False
+        else:
+            self.stage('model selection storage', self.ctx.store.model_selection.maintain_selection, now)
+            if daily:
+                self.stage("daily listening choices", choice_evidence.daily, self.ctx.store, now)
+            self.stage("daily model forecasts", model_selection.update_followup, self.ctx.store,
+                       now, now_fn=self.ctx.now_fn)
+            result = self.stage('daily model decision', daily_model_selection.maintain, self.ctx.store, now,
+                                checkpoint=self.checkpoint)
+        after = self.ctx.store.settings.get_setting('rec_selection_active_run')
+        return before != after or bool(result and result.get('published_vectors'))
 
     def stories(self):
         from yt_playlist.composition import into_recently

@@ -12,11 +12,11 @@ import logging
 import math
 import sys
 import time
+from types import SimpleNamespace
 import uuid
 
-from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded
+from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded, WorkClosing
 from yt_playlist.repos import embeddings
-from yt_playlist.repos import content_work
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.controllers.recommendation_refresh import VERSION as REFRESH_VERSION
@@ -24,6 +24,21 @@ from yt_playlist.rec import content_character, content_model, musical_preparatio
 from yt_playlist.rec import vibe_preparation
 from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.util import genre_catalog
+
+
+def _source_commands(preparation):
+    store, budget = preparation.store, preparation.budget
+    return SimpleNamespace(
+        capturing=lambda: preparation._capturing is not None,
+        advance=preparation._advance_capture,
+        repair=preparation._repair_for_capture,
+        vibe=lambda: vibe_preparation.step(store, preparation.batch),
+        pending=lambda: store.prepared_content.pending(preparation.batch),
+        start=preparation._start_capture,
+        musical=lambda now: musical_preparation.source_step(
+            store, now, batch=preparation.batch, seconds=budget.capture_seconds),
+        musical_pending=lambda: store.musical_profiles.pending(),
+    )
 
 log = logging.getLogger(__name__)
 
@@ -33,10 +48,11 @@ BASIS_STATE = 'rec_preparation_basis'
 FULL_STATE = 'rec_preparation_full'
 FIT_STATE = 'rec_preparation_fit'
 MAINTENANCE_INTERVAL = 15 * 60
+REPAIR_CAPTURE_BATCH = 512
 # Repair reads only these whole-table anti-joins. Capture their counters rather
 # than copying every per-record revision in the application for each small slice.
 REPAIR_INPUTS = frozenset({('recordings', ''), ('prepared_recording_inputs', 'group:repair'),
-                           ('settings', 'key:' + content_work.SEQUENCE)})
+                           ('content_refresh_queue', '')})
 
 
 @dataclass(frozen=True)
@@ -112,14 +128,14 @@ def maintenance_values(state, has_model):
             'has_model': has_model}
 
 
-def _delta(reader, decoded, raw_model, character):
+def _delta(reader, decoded, raw_model, character, *, state=None):
     """Serialize bounded changes against one already published, fixed basis."""
     if not raw_model:
         return {}
-    if not reader.rec_model.content_generation(keys=[])['coherent']:
+    if not reader.rec_model.content_generation(keys=[], state=state, encoder=raw_model)['coherent']:
         return {}
     keys = [key for key, _payload in decoded]
-    pools = reader.rec_model.content_vector_pools(keys)
+    pools = reader.rec_model.content_vector_pools(keys, encoder=raw_model)
     axes = reader.genres.feature_axes(features['genre'] for _key,payload in decoded
                                       for features in payload.values() if isinstance(features,dict) and 'genre' in features)
     return reader.rec_model.prepare_training_deltas(content_deltas(decoded, raw_model, pools, axes, character))
@@ -175,7 +191,7 @@ def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_
 
 def full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now):
     saved = previous.get('config')
-    if saved is None or config[:4] != saved[:4] or not fitted:
+    if config != saved or not fitted:
         return True
     if not artist_fitted:
         last_at = previous.get('at')
@@ -256,6 +272,8 @@ class Preparation:
         self._capturing_pending = None
         self._capturing_expires_at = 0
         self._capturing_kind = None
+        source = getattr(store, '_evidence_source', store)
+        source._vibe_refresh_captured = set()
 
     def close(self):
         if self._capturing is not None:
@@ -304,21 +322,27 @@ class Preparation:
                 self._record('deferred', 'input-audit-budget', phase=INPUT_PHASE)
         return self._repair_needed
 
-    def repair(self, now):
+    def _repair_for_capture(self, now):
+        if self.store.prepared_content.has_pending():
+            return False
+        return self.repair(now, limit=max(self.budget.batch, REPAIR_CAPTURE_BATCH))
+
+    def repair(self, now, *, limit=None):
         """One bounded audit/repair slice in the existing preparation worker job."""
         if not self._maintenance_due(now):
             return False
+        batch = self.budget.batch if limit is None else max(1, int(limit))
         try:
             with self.store.read_snapshot(
                     dependencies=REPAIR_INPUTS) as snapshot:
                 keys = snapshot.store.prepared_content.missing_unqueued(
-                    self.budget.batch, after=self._repair_after)
+                    batch, after=self._repair_after)
                 snapshot.release_reader()
                 if not snapshot.publish(lambda: self.store.prepared_content.enqueue_missing(keys),
                                         validate_inputs=True):
                     self._repair_after = None
                     return False
-            self._repair_needed = len(keys) == self.budget.batch
+            self._repair_needed = len(keys) == batch
             # A new audit starts at the beginning, including lost work behind
             # this cursor. Advance only after a guarded, successful enqueue.
             self._repair_after = keys[-1] if self._repair_needed else None
@@ -348,8 +372,7 @@ class Preparation:
                 or (now >= self.retry_fit_at and self._basis_reason(now) is not None))
 
     def capture(self, now):
-        from yt_playlist.composition.preparation_composition import source_commands
-        return self.turns.capture(source_commands(self), now)
+        return self.turns.capture(_source_commands(self), now)
 
     def _start_capture(self, pending, now):
         self._capturing_pending = pending
@@ -371,6 +394,16 @@ class Preparation:
         except WorkBudgetExceeded:
             self._record('deferred', 'capture-budget', phase=INPUT_PHASE)
             published = False
+        except WorkClosing:
+            self.close()
+            raise
+        except Exception:
+            pending = self._capturing_pending
+            self.close()
+            # Split a failing batch so a single broken input cannot block its neighbours.
+            self.batch = max(1, self.batch // 2)
+            self.store.prepared_content.rotate(pending)
+            raise
         except BaseException:
             self.close()
             raise
@@ -395,8 +428,9 @@ class Preparation:
             musical = musical_preparation.recordings(rows, inputs=source_inputs)
             musical, vibe_updates = yield from vibe_preparation.recording_steps(
                 reader, rows, musical, source_inputs=source_inputs)
-            raw_model = reader.rec_model.recording_encoder()
-            revision = reader.rec_model.recording_state().genre_revision
+            recording_state = reader.rec_model.recording_state()
+            raw_model = reader.rec_model.recording_encoder(state=recording_state)
+            revision = recording_state.genre_revision
             decoded = [(key, json.loads(raw)) for key, _revision, raw, _digest, _different in rows]
             character = {key: content_character.evidence(json.loads(payload)) if payload else ({}, {})
                          for key, payload, _version, _digest in musical}
@@ -405,34 +439,48 @@ class Preparation:
                 digest = (content_character.fingerprint(catalog_digest, character[key])
                           if any(character[key]) else catalog_digest)
                 accepted.append((key, position, raw, digest, previous.get(key) != digest))
-            changes = _delta(reader, decoded, raw_model if revision == genre_catalog.REVISION else None, character)
+            changes = _delta(reader, decoded, raw_model if revision == genre_catalog.REVISION else None,
+                             character, state=recording_state)
+            reader.musical_profiles.stage_recordings(musical, owners=owners, target=self.store.musical_profiles)
             stage_started = time.monotonic()
             vibe_plan = reader.vibe_predictions.prepare_publication(*vibe_updates, now)
             installed = False
             def publish():
                 nonlocal installed
                 if self.store.prepared_content.recording_owners(keys) != owners:
+                    self.store.musical_profiles._staged_recordings = None
                     return
                 self.store.musical_profiles.publish_recordings(musical, now)
                 self.store.vibe_predictions.publish_prepared(vibe_plan)
                 # A replacement encoder cannot consume vectors from the old basis.
                 # The accepted inputs below remain available for its next fit.
-                if (changes and self.store.rec_model.recording_encoder() == raw_model
-                        and self.store.rec_model.recording_state().genre_revision == revision):
-                    self.store.rec_model.publish_training_generation(changes)
-                    # A partial update invalidates the full-corpus fingerprint.
-                    self.store.rec_model.publish_model_state(recording=RecordingModelUpdate(
-                        generation=uuid.uuid4().hex, input_fingerprint=''))
+                if changes:
+                    current_state = self.store.rec_model.recording_state()
+                    same_model = (current_state.reference == recording_state.reference
+                                  or self.store.rec_model.recording_encoder(state=current_state) == raw_model)
+                    if same_model and current_state.genre_revision == revision:
+                        self.store.rec_model.publish_training_generation(changes)
+                        # A partial update invalidates the full-corpus fingerprint.
+                        self.store.rec_model.publish_model_state(recording=RecordingModelUpdate(
+                            generation=uuid.uuid4().hex, input_fingerprint=''))
                 self.store.prepared_content.publish_capture(accepted, now)
+                source = getattr(self.store, '_evidence_source', self.store)
+                for attr in ('_vibe_refresh_captured', '_vibe_next_refresh_captured'):
+                    seen = source.__dict__.get(attr)
+                    if seen is not None and len(seen) < 65536:
+                        seen.update(key for key, *_ in accepted)
                 installed = True
-            with closing(vibe_plan):
-                publish_started = time.monotonic()
-                # Publish completed calculations; newer evidence remains queued
-                # through revision-conditional acknowledgement for the next pass.
-                published = snapshot.publish_ordered(publish, validate_inputs=False) and installed
-                log.debug('Vibe recording publication recordings=%d published=%s stage_seconds=%.6f publication_seconds=%.6f',
-                    len(rows), published, publish_started - stage_started, time.monotonic() - publish_started)
-                return published
+            try:
+                with closing(vibe_plan):
+                    publish_started = time.monotonic()
+                    # Publish completed calculations; newer evidence remains queued
+                    # through revision-conditional acknowledgement for the next pass.
+                    published = snapshot.publish_ordered(publish, validate_inputs=False) and installed
+                    log.debug('Vibe recording publication recordings=%d published=%s stage_seconds=%.6f publication_seconds=%.6f',
+                        len(rows), published, publish_started - stage_started, time.monotonic() - publish_started)
+                    return published
+            finally:
+                self.store.musical_profiles._staged_recordings = None
 
     def fit(self, now):
         """Fit a coherent basis only after useful accumulated changes, within a budget."""
@@ -528,21 +576,18 @@ class Preparation:
         artist_fitted = self.store.rec_model.artist_state().fit_fingerprint
         if full_due_values(previous, config, fitted, artist_fitted, 0, 0, now):
             return True
-        _content, evidence = self.store.prepared_content.counters()
         changed = self.store.prepared_content.changed_since(previous['content'])
-        evidence_changed = evidence - previous['evidence']
+        evidence_changed = self.store.rec_refresh.pending_count()
         due = full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now)
         if not due and (changed or evidence_changed):
             self._record('waiting', 'accumulating-evidence')
         return bool(due)
 
     def full_checkpoint(self, now=None):
-        content, evidence = self.store.prepared_content.counters()
         return {
-            'content': content, 'evidence': evidence, 'at': now,
+            'content': self.store.prepared_content.serial(), 'at': now,
             'rows': self.store.prepared_content.changed_since(-1),
-            # The installed checkpoint format still reserves three legacy columns.
-            'config': [*_config(self.store), None, None, None]}
+            'config': _config(self.store)}
 
     def completed_full(self, checkpoint):
         self.store.settings.set_setting(FULL_STATE, json.dumps(checkpoint))

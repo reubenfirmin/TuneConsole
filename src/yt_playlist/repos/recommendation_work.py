@@ -1,24 +1,14 @@
 """Fixed work-state contracts for daily model selection and TV preparation."""
 import json
-import math
 import re
 
-from yt_playlist.repos import worker_settings
-from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.core.recommendation_content import finite
 
 SURFACES = ('daily_model_schedule', 'tv_preparation')
 TV_POOL_LIMIT = 60
 TV_QUEUE_LIMIT = 12
 TV_DRAW_KEY = 'tv_draw'
-TV_DRAW_COLUMNS = (
-    'pool_state_present INTEGER NOT NULL DEFAULT 1 CHECK(pool_state_present IN (0,1))',
-    "draw_number INTEGER NOT NULL DEFAULT 0 CHECK(typeof(draw_number)='integer' AND draw_number>=0)",
-    "recent_videos TEXT NOT NULL DEFAULT '[]' CHECK(json_type(recent_videos) IS 'array' "
-    f'AND json_array_length(recent_videos)<={TV_POOL_LIMIT})',
-    "last_videos TEXT NOT NULL DEFAULT '[]' CHECK(json_type(last_videos) IS 'array' "
-    f'AND json_array_length(last_videos)<={TV_QUEUE_LIMIT})',
-)
 _VIDEO = re.compile(r'^[A-Za-z0-9_-]{11}$')
 
 
@@ -53,22 +43,24 @@ def write(conn, surface, value, built_at):
         document = {'next_at': row[0], 'saved_at': row[1]} if row is not None else None
     else:
         document = {**value, 'saved_at': built_at} if row is not None else None
-    worker_settings.save(conn, surface, json.dumps(document) if document is not None else None)
+    if document is None:
+        WORKERS.clear(conn, surface)
+    else:
+        WORKERS.write(conn, surface, document)
 
 
 def present(conn, surface):
     if surface not in SURFACES:
         raise ValueError('Unknown recommendation work owner')
-    with setting_reads(conn, (surface,)):
-        return conn.execute('SELECT 1 FROM settings WHERE key=?', (surface,)).fetchone() is not None
+    return WORKERS.reference(conn, surface) is not None
 
 
 def read(conn, surface):
     if surface not in SURFACES:
         raise ValueError('Unknown recommendation work owner')
-    raw = worker_settings.read(conn, surface)
-    if raw is None:
+    document = WORKERS.read(conn, surface)
+    if document is None:
         return None
-    document = json.loads(raw)
-    document.pop('saved_at')
-    return document
+    result = dict(document)
+    result.pop('saved_at')
+    return result

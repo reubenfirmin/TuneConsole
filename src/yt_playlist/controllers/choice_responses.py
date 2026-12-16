@@ -10,9 +10,9 @@ logger = logging.getLogger(__name__)
 
 
 class ChoiceResponses:
-    def __init__(self, ledger, *, capture, paused, admission, pending, persist):
+    def __init__(self, ledger, *, capture, paused, admission, persist):
         self.ledger, self.capture, self.paused = ledger, capture, paused
-        self.admission, self.pending = admission, pending
+        self.admission = admission
         self.persist = persist
 
     def opportunity(self, identity):
@@ -20,7 +20,10 @@ class ChoiceResponses:
         if saved is not None:
             return saved
         pending = self.capture.get(identity)
-        return self.ledger.project_opportunity(pending) if pending else None
+        if pending is not None:
+            return self.ledger.project_opportunity(pending)
+        # The worker may have saved the menu and removed it from the inbox between reads.
+        return self.ledger.get('opportunity', identity)
 
     def respond(self, opportunity_id, kind, now, *, option_id=None, action_id=None,
                 visible=(), details=None, synchronous=False):

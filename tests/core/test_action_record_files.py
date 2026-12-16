@@ -2,13 +2,13 @@
 from contextlib import closing
 import json
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from tests.store_fixture_support import file_consumer_store, native_sql_calls, without_query_timing
 from yt_playlist.core.collection_files import record_path
-from yt_playlist.core import action_backup_files, fao
+from yt_playlist.core import fao, file_paths
 from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
@@ -124,7 +124,7 @@ def test_interrupted_backup_copy_keeps_the_prior_action_and_can_retry_after_rest
         source.unlink()
         row, = restarted.actions.repository.backups(identity)
         retained = row['retained_filename']
-        assert action_backup_files.record_id(retained) is not None
+        assert file_paths.action_backup_record_id(retained) is not None
         assert fao.read(retained).bytes == encoded
         assert json.loads(restarted.actions.get_action(identity).undo_json)['backups'] == [retained]
         assert len(restarted.actions.repository.backups(identity)) == 1

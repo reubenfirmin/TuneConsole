@@ -3,7 +3,8 @@ from contextlib import closing
 from dataclasses import replace
 import hashlib
 import json
-import sqlite3
+import shutil
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -11,6 +12,7 @@ from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
 from yt_playlist.core.migrations import MigrationError, migrate, rebuild_history, registry, regular, runner, schema_bootstrap
 from yt_playlist.composition.store import Store
+from yt_playlist.repos.state_document_files import HISTORY, PROVIDERS
 
 
 def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch):
@@ -21,6 +23,8 @@ def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch)
             conn.execute('BEGIN IMMEDIATE')
             schema_bootstrap.install_release(conn, 1.)
             conn.execute("INSERT INTO settings VALUES ('retained-setting','original')")
+            conn.execute("INSERT INTO settings VALUES ('home_shown',?)",
+                         (json.dumps({'epoch': 1, 'signatures': ['seen'], 'built_at': 1}),))
             conn.executemany('INSERT INTO settings VALUES (?,?)', (
                 ('rec_group_shadow', '0'), ('rec_group_serving', 'legacy'),
             ))
@@ -34,7 +38,9 @@ def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch)
         store.init_schema()
 
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='schema_migrations'").fetchone()
-        assert json.loads(store.settings.get_setting(rebuild_history.KEY)) == {
+        assert store.onboarding_progress.read()['setup_complete']
+        assert store.settings.get_setting(rebuild_history.KEY) is None
+        assert HISTORY.read(conn, 'previous') == {
             'schema_changes': [], rebuild_history.NUMBERED_ARCHIVE: numbered_history,
         }
         applied = [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')]
@@ -49,7 +55,7 @@ def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch)
         assert not conn.execute('PRAGMA foreign_key_check').fetchone()
         receipt_lookup = [detail for _, _, _, detail in conn.execute(
             'EXPLAIN QUERY PLAN DELETE FROM recommendation_pools WHERE id=?', (1,))]
-        assert any('ix_recommendation_chunk_receipt_pool_fk' in detail for detail in receipt_lookup)
+        assert any('recommendation_candidates' in detail and 'SEARCH' in detail for detail in receipt_lookup)
         assert 'SCAN collection_file_writes' not in receipt_lookup
         store.settings.set_setting('continuing-write', 'accepted')
         assert store.settings.get_setting('continuing-write') == 'accepted'
@@ -59,9 +65,9 @@ def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch)
         assert [tuple(row) for row in restarted.execute('SELECT * FROM schema_changes ORDER BY version')] == applied
         with closing(sqlite3.connect(tmp_path / 'retired-history-backup.db')) as backup:
             restarted.backup(backup)
+            shutil.copytree(HISTORY.directory(restarted), HISTORY.directory(backup))
             migrate(backup)
-            assert json.loads(backup.execute('SELECT value FROM settings WHERE key=?',
-                                             (rebuild_history.KEY,)).fetchone()[0]) == {
+            assert HISTORY.read(backup, 'previous') == {
                 'schema_changes': [], rebuild_history.NUMBERED_ARCHIVE: numbered_history,
             }
 
@@ -99,13 +105,20 @@ def test_release_upgrade_keeps_paid_attempts_and_unlinks_recommendation_history(
                 'reservation_key,provider,period,usage_kind,units,created_at) '
                 "VALUES (?,?,1,?,'deepseek',0,'requests',1,10)",
                 [(i, request, f'old-usage-{i}') for i, request in enumerate((20, 21, 22), start=1)])
-        rows = [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
+        rows = [dict(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
 
         migrate(conn)
         assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='album_description_requests'").fetchone()[0] == root
         store.init_schema()
         assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
-        assert [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')] == rows
+        current = [dict(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
+        for before, after in zip(rows, current, strict=True):
+            before['prompt_key'] = before.pop('policy_version')
+            raw = before.pop('outcome_json')
+            assert after.pop('outcome_status') == (json.loads(raw).get('status') if raw else None)
+            assert after == before
+            if raw:
+                assert PROVIDERS.read(conn, f"description:{before['id']}") == json.loads(raw)
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
 
@@ -114,7 +127,7 @@ def test_release_upgrade_keeps_paid_attempts_and_unlinks_recommendation_history(
         owner = store.album_descriptions
         assert owner.cached(album_ids[0], configuration) == ready
         assert owner.claim(album_ids[0], {'model': 'next-model'}, 'key', 0, 100) == {'status': 'cached', 'record': ready}
-        assert owner.legacy_result('legacy-album') == ready
+        assert owner.result(23) == ready
         assert owner.claim(album_ids[1], configuration, 'key', 5, 100) == {'status': 'uncertain'}
         assert owner.repository.request(21)['claim_token'] == 'retained-token'
         assert owner.requests_today(100) == 3

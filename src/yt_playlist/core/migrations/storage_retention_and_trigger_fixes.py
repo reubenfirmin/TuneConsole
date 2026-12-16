@@ -116,8 +116,15 @@ def install(conn, _context):
 
 
 def validate(conn):
-    if set(ADDED_INDEXES) != definitions(conn, ADDED_INDEXES).keys():
+    from . import managed_layout, metadata_file_layout
+    required = set(ADDED_INDEXES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', (managed_layout.NAME,)).fetchone():
+        required.difference_update(metadata_file_layout.INDEXES)
+    if required != definitions(conn, required).keys():
         raise MigrationError('Required storage retention index is missing')
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?',
+                    ('remove_recommendation_input_triggers',)).fetchone():
+        return
     rows = dict(conn.execute(
         "SELECT name, sql FROM sqlite_schema WHERE type='trigger' AND name IN ("
         "'rec_capture_playlist_items_delete','rec_capture_playlist_items_insert',"

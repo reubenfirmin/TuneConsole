@@ -174,9 +174,8 @@ def private_payload_fixture(tmp_path, monkeypatch):
     receipt_expected = files.describe(receipt_encoded)
     receipt_filename, receipt_checksum, receipt_size = files.publish_reserved(
         1, receipt_encoded, expected=receipt_expected)
-    hash_filename, hash_checksum, hash_size = recommendation_outputs.publish(
-        tmp_path / 'original-recommendations',
-        recommendation_outputs.encode('radio', 'framing', {'tracks': ['a', 'b']}))
+    radio = recommendation_outputs.encode('radio', 'framing', {'tracks': ['a', 'b']})
+    radio_filename, radio_checksum, radio_size = files.publish_reserved(2, radio, expected=files.describe(radio))
     with sqlite3.connect(database) as conn:
         conn.execute('CREATE TABLE collection_file_writes(id INTEGER PRIMARY KEY,owner_id TEXT,'
                      'content_digest TEXT,byte_size INTEGER,chunk_id INTEGER,chunk_filename TEXT)')
@@ -191,13 +190,14 @@ def private_payload_fixture(tmp_path, monkeypatch):
                 (1, json.dumps([1, 'prepared_outputs', 'mix', 'relax']),
                  receipt_checksum, receipt_size, 1, receipt_filename),
                 (2, json.dumps([2, 'prepared_outputs', 'radio', 'framing']),
-                 hash_checksum, hash_size, 2, hash_filename),
+                 radio_checksum, radio_size, 2, radio_filename),
             ])
     return database, campaign
 
 
 def test_consumer_payload_copy_survives_original_collection_and_enforces_read_boundary(tmp_path, monkeypatch):
     from yt_playlist.repos import recommendation_outputs
+    from yt_playlist.core.recommendation_files import RecommendationFiles
     database, campaign = private_payload_fixture(tmp_path, monkeypatch)
     with sqlite3.connect(database) as conn:
         before = replay_storage.owned_rows(conn)
@@ -224,8 +224,9 @@ def test_consumer_payload_copy_survives_original_collection_and_enforces_read_bo
         # Another valid archive under the research root is still a different
         # campaign; it cannot supply a missing file for this run.
         sibling = campaign.with_name('paired-slices-other') / 'recommendations'
-        other_file, checksum, size = recommendation_outputs.publish(
-            sibling, recommendation_outputs.encode('radio', 'framing', {'tracks': ['z']}))
+        files = RecommendationFiles(sibling)
+        encoded = recommendation_outputs.encode('radio', 'framing', {'tracks': ['z']})
+        other_file, checksum, size = files.publish_reserved(1, encoded, expected=files.describe(encoded))
         with pytest.raises(ValueError, match='unarchived payload read'):
             recommendation_outputs.read(other_file, checksum, size, surface='radio', chunk_key='framing')
         assert calls == {'prepared_output_reads': 2, 'outside_boundary_reads': 2}

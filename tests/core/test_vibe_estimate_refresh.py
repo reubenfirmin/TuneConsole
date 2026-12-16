@@ -31,7 +31,7 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
             if cursor is not None:
                 conn.execute("INSERT INTO rec_vibe_pending(group_key,cursor) VALUES ('*',?)", (cursor,))
         measurement_fields = 'id,recording_id,vibe,score,support,source,input_digest,measured_at,used_by_model'
-        fit_fields = 'recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance'
+        fit_fields = 'recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance'
         before_measurements = list(map(tuple, conn.execute(f'SELECT {measurement_fields} FROM measurements')))
         before_fits = list(map(tuple, conn.execute(f'SELECT {fit_fields} FROM recording_vibes')))
         before_history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
@@ -50,7 +50,19 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
         assert [(version, name) for version, name, _at in added] == [
             (change.version, change.name) for change in regular.CHANGES[277:]]
         assert {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == (
-            before_tables - {'mood_events'})
+            before_tables - {'mood_events', 'vibe_versions', 'recommendation_generations',
+                             'recommendation_surface_pools', 'recommendation_generation_surfaces'} | {
+                'content_refresh_queue', 'recommendation_exposure_counts',
+                'genre_catalog_state', 'genre_default_baseline',
+                'playlist_merge_dismissals', 'playlist_merge_dismissal_members',
+                'player_event_seeds', 'play_event_sources',
+                'mix_choice_options', 'mix_choice_descriptor_genres',
+                'artist_credit_members', 'source_association_events',
+                'field_metadata_selections', 'recording_enrichment_runs',
+                'recording_metadata_events', 'source_metadata_choices',
+                'discovery_impressions', 'discovery_origin_fetches',
+                'enrichment_provider_outcomes', 'paid_description_access',
+                'track_source_artwork_releases', 'taste_axis_graduations'})
 
         # Simulate worker progress before shutting down. Reopen must retain it.
         with conn.atomic():

@@ -1,6 +1,6 @@
 """The last group-root cutover preserves recommendation custody and saved facts."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.migrations import retire_group_evidence_views
 

@@ -5,6 +5,18 @@ from types import SimpleNamespace
 import pytest
 
 from tests import bench_progressive_recovery as audit
+from tests.rec.test_progressive import catalog, drain
+
+
+def test_recovery_audit_checks_the_published_character_vectors(store):
+    catalog(store, n=3)
+    preparation = audit.progressive.Preparation(store)
+    costs = audit._Costs()
+    with audit._capture_costs(costs):
+        drain(preparation)
+    assert costs.stages['capture.vibe_profiles']['calls'] > 0
+    assert preparation.fit(1000)
+    assert audit._verify_vectors(store) == {'library': 3, 'discovered': 0}
 
 
 def _preparation(monkeypatch, *, finish_after=None, fail_after=None):

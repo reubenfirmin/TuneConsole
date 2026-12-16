@@ -116,6 +116,10 @@ def retained_access(store, area):
     return destination in store.onboarding_progress.read()['unlocked']
 
 
+def vibes_allowed(store, now):
+    return retained_access(store, 'vibes')
+
+
 def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, format_usage,
             has_starts, has_collection, has_artist_picks, first_ready, foundation_ready,
             discover_ready, revisit_ready, recent_ready, tv_ready, tv_used, takeout,

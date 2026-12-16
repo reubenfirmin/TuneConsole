@@ -97,7 +97,7 @@ def test_track_albums_have_complete_metadata_without_multiplying_videos_or_plays
     response = songs['http'].get('/track/owned-song')
     album, = response.context['albums']
     assert {key: album[key] for key in ('album', 'year', 'thumb', 'songs', 'n_pls', 'plays', 'saved', 'browse')} == {
-        'album': 'Album', 'year': '2023', 'thumb': '/static/nag/identities.png', 'songs': 2,
+        'album': 'Album', 'year': '2023', 'thumb': '/static/nag/identities.webp', 'songs': 2,
         'n_pls': 2, 'plays': 3, 'saved': True, 'browse': 'MPRE_track'}
     artist_album, = songs['store'].collection.artist_albums('Artist & Friends')
     assert {key: album[key] for key in ('thumb', 'songs', 'n_pls', 'plays', 'saved')} == {
@@ -115,7 +115,7 @@ def test_album_artwork_does_not_leak_from_another_release_of_the_same_recording(
     plain = store.tracks.track_ids_for_videos(['owned-song'])['owned-song']
     illustrated = store.tracks.upsert_track(
         'illustrated-video', 'Owned Song', 'Artist & Friends', 'Illustrated release', 180,
-        thumbnail='/static/nag/identities.png')
+        thumbnail='/static/nag/identities.webp')
     store.tracks.associate_youtube_item(
         'illustrated-video', recording, source='test',
         evidence={'verified': True}, now=1, same_recording=True)
@@ -127,7 +127,7 @@ def test_album_artwork_does_not_leak_from_another_release_of_the_same_recording(
         entries=[{'entry_id': illustrated}])
 
     albums = {row['album']: row for row in store.tracks.recording_albums([recording])}
-    assert albums['Illustrated release']['thumb'] == '/static/nag/identities.png'
+    assert albums['Illustrated release']['thumb'] == '/static/nag/identities.webp'
     assert albums['Plain release']['thumb'] is None
 
 
@@ -144,9 +144,9 @@ def test_track_albums_cover_displayed_versions_with_distinct_release_metadata(so
     by_browse = {row['browse']: row for row in albums}
     assert set(by_browse) == {'MPRE_track', 'MPRE_live', 'MPRE_remastered', 'MPRE_shared'}
     expected = {
-        'MPRE_track': ('2023', '/static/nag/identities.png', 2, 2, 3, True),
-        'MPRE_live': ('1998', '/static/nag/intro.png', 1, 0, 0, False),
-        'MPRE_remastered': ('2025', '/static/nag/update.png', 1, 0, 0, False),
+        'MPRE_track': ('2023', '/static/nag/identities.webp', 2, 2, 3, True),
+        'MPRE_live': ('1998', '/static/nag/intro.webp', 1, 0, 0, False),
+        'MPRE_remastered': ('2025', '/static/nag/update.webp', 1, 0, 0, False),
         'MPRE_shared': ('2000', None, 2, 0, 0, False),
     }
     for browse, values in expected.items():
@@ -301,12 +301,13 @@ def test_musical_evidence_uses_saved_profiles_without_foreground_preparation(son
     before = store.conn.total_changes
     body = songs['http'].get('/track/owned-song').text
     evidence = body.split('class="track-musical-evidence"')[1].split('</section>')[0]
-    assert 'Used by On Air and Mix Tapes' in evidence
+    assert 'Sources and musical character' in evidence and 'Musical estimates' in evidence
+    assert 'Used by On Air and Mix Tapes' not in evidence
     assert 'Model prediction' in evidence and 'AcousticBrainz (recording)' in evidence
     assert 'mood aggressive: 0.9 (probability)' in evidence
     assert 'native-v1' in evidence and 'mood-aggressive' in evidence
-    assert 'Recording ID lookup' in evidence and 'not been manually verified' in evidence
-    assert 'Unknown' in evidence and 'confidence that the recording matches' in evidence
+    assert 'Recording ID lookup' in evidence and 'not been manually verified' not in evidence
+    assert 'Unknown' in evidence and 'confidence that the recording matches' not in evidence
     assert store.conn.total_changes == before
     profile = store.musical_profiles.by_keys([key])[key]
     # A source cache can advance before the recording resolver gets its next turn.
@@ -314,8 +315,10 @@ def test_musical_evidence_uses_saved_profiles_without_foreground_preparation(son
     with store.conn:
         store.conn.execute("UPDATE rec_musical_sources SET musical_profile_digest='newer-source' "
                            "WHERE musical_profile_version IS NOT NULL")
-    body = songs['http'].get('/track/owned-song').text
-    assert 'Some source details are unavailable or awaiting refresh.' in body
+    response = songs['http'].get('/track/owned-song')
+    body = response.text
+    assert response.context['musical']['truncated']
+    assert 'Some source details are unavailable or awaiting refresh.' not in body
     assert 'mood aggressive: 0.9 (probability)' not in body
     assert store.musical_profiles.by_keys([key])[key] == profile
 
@@ -331,7 +334,7 @@ def test_track_page_explains_older_saved_musical_profile(songs):
         store.tracks.track_ids_for_videos(['owned-song'])['owned-song'])['recording_id']
     profile = musical_profiles.resolve([])
     profile['version'] = 'previous-musical-profile'
-    profile['dimensions']['relaxed'].update(value=.8, support=1)
+    profile['dimensions'].setdefault('relaxed', {}).update(value=.8, support=1)
     raw = json.dumps(profile)
     store.musical_profiles.publish_recordings(
         [(key, raw, profile['version'], hashlib.sha256(raw.encode()).hexdigest())], 1000)
@@ -348,7 +351,7 @@ def test_track_page_explains_older_saved_musical_profile(songs):
 
 def test_musical_evidence_distinguishes_genre_hints_corrections_and_unknowns(songs):
     from tests.musical_support import prepare_profiles
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
     store = songs['store']
     tid = store.tracks.track_ids_for_videos(['owned-song'])['owned-song']
     store.tracks.set_track_genre(tid, 'Ambient')
@@ -381,7 +384,7 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
         entry = store.tracks.upsert_track(f'contributor-{i}', f'Contributor {i}', 'Artist & Friends', '', 180)
         contributors.append(store.tracks.identity_key_for_video(f'contributor-{i}'))
     credits = store.tracks.artists.track_credits(entry)
-    artist = json.dumps([credit['artist_id'] for credit in credits])
+    artist = [credit['artist_id'] for credit in credits]
     # Controlled scores travel through the real normalized serving repository,
     # including three distinct original contributors for the inherited estimate.
     def measured(vibe, score, source):
@@ -411,7 +414,7 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
     assert '63/100' in inherited and 'Artist estimate' in inherited and '3 other recordings' in inherited
     assert 'Unknown' in unknown and '50/100' not in unknown
     assert 'Estimate versions' not in body and 'Prediction policy:' not in body
-    assert 'not your ratings' in body and store.conn.total_changes == before
+    assert 'not your ratings' not in body and store.conn.total_changes == before
 
 
 @pytest.mark.parametrize('dimension,support', [('tempo', 1), ('intensity', 0), ('intensity', 1)])
@@ -420,7 +423,7 @@ def test_vibe_evidence_does_not_use_heuristic_fits(dimension, support):
     from yt_playlist.web.musical_evidence import describe
 
     profile = musical_profiles.resolve([])
-    profile['dimensions'][dimension].update(value=.5, support=support)
+    profile['dimensions'].setdefault(dimension, {}).update(value=.5, support=support)
     profile['vibes'] = {'fits': {'energize': {'score': .5, 'support': 0, 'source': 'heuristic'}}}
     rows = describe(profile)['vibes']
     assert next(row for row in rows if row['name'] == 'energize')['description'] == 'Unknown'
@@ -601,7 +604,7 @@ def test_saved_album_and_song_titles_link_to_details(songs):
     playlist = songs['http'].get(f"/playlist/{songs['source']}").text
     recording = store.tracks.track_detail('owned-song')['recording_id']
     assert f'class="ptitle" href="/track/recording/{recording}"' in playlist
-    assert f"tcPlayPlaylist({songs['source']}, 0)" in playlist
+    assert f'data-play-playlist="{songs["source"]}"' in playlist and 'data-play-index="0"' in playlist
     search = songs['http'].get('/search/omni?q=Owned').text
     assert f'href="/track/recording/{recording}"' in search
 

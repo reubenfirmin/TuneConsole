@@ -164,10 +164,10 @@ def test_flat_home_inputs_and_completed_card_keep_stable_identity(monkeypatch):
     monkeypatch.setattr(group_home.mode_rules, 'bundle_metadata',
                         lambda _store, **_kwargs: {'comfort_pool': 0})
     store = SimpleNamespace(conn=object(), recommendations=SimpleNamespace(
-        head=lambda _surface: {'id': 7}))
+        available=lambda _surface: True))
     data = group_home.inputs(store, 100., {
         'group_head': head, 'vibe_rank': SimpleNamespace(preset=None)})
-    assert data['recommendation_generation'] == 7
+    assert 'recommendation_generation' not in data
     assert data['by_version']['current']['name'] == 'Current group'
     assert 'generation' not in data['preview']
     assert data['context']['musical_groups'] == [
@@ -199,7 +199,7 @@ def test_cached_rank_batch_reads_current_membership_after_a_move(monkeypatch):
     source.read_view = read_view
     cards = home_cards.HomeCards(source, None, None)
     ranked = object()
-    original = home_cards.MixBatch({'preview': {'groups': []}}, 3, ranked)
+    original = home_cards.MixBatch({'preview': {'groups': []}}, ranked)
     updated = cards._current_flat_batch(original, 100., {
         'vibe_rank': SimpleNamespace(preset=None)})
     assert observed == [current]

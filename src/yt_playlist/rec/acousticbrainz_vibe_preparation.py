@@ -34,7 +34,7 @@ def step(store):
             examples = {}
             for recording, classifiers, vibe, score, support in rows:
                 if recording not in examples:
-                    examples[recording] = (json.loads(classifiers), {})
+                    examples[recording] = (classifiers, {})
                 examples[recording][1][vibe] = score, support
             coefficients = model.adjusted(model.bundled(), list(examples.values()))
         state = json.dumps({'seed': model.bundled()['identity'], 'checked_at': now,
@@ -64,17 +64,15 @@ def rescore(store, limit):
         coefficients = model.coefficients(model.saved_model(raw))
         rows = reader.vibe_predictions.acousticbrainz_estimate_page(pending['cursor'], limit)
         updates, sources, count, last = [], {}, 0, None
-        for (recording, source_key, mbid, classifiers), fits in groupby(
-                rows, key=lambda row: (row['recording_id'], row['source_key'], row['mbid'], row['classifiers'])):
+        for (recording, source_id, mbid, classifiers), fits in groupby(
+                rows, key=lambda row: (row['recording_id'], row['source_id'], row['mbid'], row['classifiers'])):
             count += 1
             last = recording
-            sources[recording] = (source_key, mbid, classifiers)
-            fits = list(fits)
+            sources[recording] = (source_id, mbid, classifiers)
             saved = {fit['vibe']: fit['score'] for fit in fits}
-            labeled = {fit['vibe'] for fit in fits if fit['labeled']}
-            scores = model.score(json.loads(classifiers), {vibe: coefficients[vibe] for vibe in saved})
+            scores = model.score(classifiers, {vibe: coefficients[vibe] for vibe in saved})
             updates.extend((score, recording, vibe) for vibe, score in scores.items()
-                           if score != saved[vibe] or vibe in labeled)
+                           if score != saved[vibe])
         cursor = str(last) if count == limit else None
         published = False
 

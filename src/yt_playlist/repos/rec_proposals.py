@@ -1,12 +1,10 @@
 """Current proposal state and the inputs required to refresh it."""
-import json
-
 from yt_playlist.repos import home_outputs, home_revisit_progress
-from yt_playlist.repos import worker_settings
 from . import choice_learning_publications as choice_learning_state
 from yt_playlist.repos import home_display_records, library_taste_summary, recommendation_requests
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos import proposal_storage
+from yt_playlist.repos.state_document_files import PREPARATION
 
 
 class RecProposalsRepo(Repo):
@@ -51,33 +49,33 @@ class RecProposalsRepo(Repo):
         return home_outputs.checkpoint(self.conn)
 
     @lookup_read
-    def preview_recommendations(self, generation, schema):
-        return home_display_records.preview_recommendations(self.conn, generation, schema)
-
-    @lookup_read
     def vibe_request(self):
-        raw = worker_settings.read(self.conn, recommendation_requests.HOME_VIBE)
-        return json.loads(raw) if raw is not None else None
+        return PREPARATION.read(self.conn, recommendation_requests.HOME_VIBE)
 
     @synchronized
     def save_vibe_request(self, request):
         with self.conn.atomic(join=True):
-            raw = None
+            value = None
             if request is not None:
                 if request['id'] is None or request['phase'] not in recommendation_requests.VIBE_PHASES:
                     raise ValueError('Invalid Home Vibe request')
-                raw = json.dumps({field: request[field] for field in ('id', 'vibe', 'phase')})
-            worker_settings.save(self.conn, recommendation_requests.HOME_VIBE, raw)
+                value = {field: request[field] for field in ('id', 'vibe', 'phase')}
+            if value is None:
+                PREPARATION.clear(self.conn, recommendation_requests.HOME_VIBE)
+            else:
+                PREPARATION.write(self.conn, recommendation_requests.HOME_VIBE, value)
 
     @synchronized
     def finish_vibe_request(self, request_id, phase):
         with self.conn.atomic(join=True):
             if phase not in recommendation_requests.VIBE_PHASES:
                 raise ValueError('Invalid Home Vibe request phase')
-            result = self.conn.execute("UPDATE settings SET value=json_set(value,'$.phase',?) "
-                                       "WHERE key=? AND json_extract(value,'$.id')=?",
-                                       (phase, recommendation_requests.HOME_VIBE, request_id))
-            return result.rowcount == 1
+            self.conn.execute('UPDATE collection_file_writes SET id=id WHERE 0')
+            value = PREPARATION.read(self.conn, recommendation_requests.HOME_VIBE)
+            if value is None or value['id'] != request_id:
+                return False
+            PREPARATION.write(self.conn, recommendation_requests.HOME_VIBE, {**value, 'phase': phase})
+            return True
 
     @synchronized
     def publish_prepared_home(self, payload, now, *, surface, input_revision=None) -> None:

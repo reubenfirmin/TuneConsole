@@ -127,21 +127,33 @@ def validate(conn):
     scope_sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='playlist_scopes'").fetchone()
     if SCOPE_CHECK not in scope_sql or OLD_SCOPE_CHECK in scope_sql:
         raise MigrationError('App playlist mirrors are unavailable')
-    for name in ('playlists_scope_insert', 'playlists_scope_update'):
-        sql, = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
-        if APP_GUARD not in sql:
-            raise MigrationError('App playlist ownership guard is stale')
-    sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='immutable_playlist_scope_identity'").fetchone()
-    if SCOPE_IDENTITY_GUARD not in sql:
-        raise MigrationError('App playlist mirror identity guard is stale')
-    sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='playlists_membership_update'").fetchone()
-    if MEMBERSHIP_GUARD not in sql:
-        raise MigrationError('App playlist account adoption is unavailable')
-    for name in ('playlist_items_active_owner_insert', 'playlist_items_active_owner_update'):
-        sql, = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
-        if OWNER_GUARD not in sql:
-            raise MigrationError('Mirrored playlist occurrences lack an owner')
-    for table, columns in (('playlist_items', ITEM_COLUMNS), ('playlists', PLAYLIST_COLUMNS)):
+    if not conn.execute("SELECT 1 FROM schema_changes WHERE name='remove_domain_integrity_guards'").fetchone():
+        for name in ('playlists_scope_insert', 'playlists_scope_update'):
+            sql, = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
+            if APP_GUARD not in sql:
+                raise MigrationError('App playlist ownership guard is stale')
+        sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='immutable_playlist_scope_identity'").fetchone()
+        if SCOPE_IDENTITY_GUARD not in sql:
+            raise MigrationError('App playlist mirror identity guard is stale')
+        sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='playlists_membership_update'").fetchone()
+        if MEMBERSHIP_GUARD not in sql:
+            raise MigrationError('App playlist account adoption is unavailable')
+        for name in ('playlist_items_active_owner_insert', 'playlist_items_active_owner_update'):
+            sql, = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
+            if OWNER_GUARD not in sql:
+                raise MigrationError('Mirrored playlist occurrences lack an owner')
+    cutover = conn.execute("SELECT 1 FROM schema_changes WHERE name='playback_state_cutover'").fetchone() is not None
+    retired_source_choices = conn.execute(
+        "SELECT 1 FROM schema_changes WHERE name='retire_playlist_item_source_choices'"
+    ).fetchone() is not None
+    playlist_columns = (
+        ('mirror_baseline_revision', 'mirror_attempt_active', 'local_revision')
+        if cutover else tuple(column.split()[0] for column in PLAYLIST_COLUMNS)
+    )
+    checks = [('playlists', set(playlist_columns))]
+    if not retired_source_choices:
+        checks.insert(0, ('playlist_items', {column.split()[0] for column in ITEM_COLUMNS}))
+    for table, expected in checks:
         installed = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
-        if {column.split()[0] for column in columns} - installed:
+        if expected - installed:
             raise MigrationError(f'Playlist mirror storage is missing: {table}')

@@ -1,5 +1,5 @@
 """DAO suite for OverlapRepo (split out of the Store god class)."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

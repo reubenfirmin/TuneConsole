@@ -4,7 +4,7 @@ import pytest
 from tests.enrichment_support import complete_entries
 from tests.rec.test_live_group_worker import _row
 from tests.test_music_api import song
-from yt_playlist.rec import group_graph, live_group_worker
+from yt_playlist.rec import group_graph, group_grooming, live_group_worker
 from yt_playlist.repos import catalog_keys, live_group_queries
 
 
@@ -22,14 +22,14 @@ def test_completed_group_work_cannot_write_a_merged_recording(store, monkeypatch
             catalog_keys.redirect(store.conn, recordings[0][0], recordings[1][0], 'test', '{}')
 
     if operation == 'groom':
-        original = live_group_worker._revisions
+        original = group_grooming.plan_batch
 
         def revisions(*args, **kwargs):
             result = original(*args, **kwargs)
             merge()
             return result
 
-        monkeypatch.setattr(live_group_worker, '_revisions', revisions)
+        monkeypatch.setattr(group_grooming, 'plan_batch', revisions)
         run = live_group_worker._groom_batch
     elif operation == 'seed':
         original = live_group_worker.live_group_seed.plan
@@ -71,7 +71,7 @@ def test_completed_grooming_cannot_overwrite_a_changed_membership(store, monkeyp
     assert live_group_worker._groom_batch(store, 700.)
     previous = group_graph._cursor(store)
     assert live_group_queries.member_states(store.conn)[recording][0] is not None
-    original = live_group_worker._revisions
+    original = group_grooming.plan_batch
 
     def revisions(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -79,7 +79,7 @@ def test_completed_grooming_cannot_overwrite_a_changed_membership(store, monkeyp
             store.conn.execute('UPDATE group_members SET group_id=NULL WHERE recording_id=?', (recording,))
         return result
 
-    monkeypatch.setattr(live_group_worker, '_revisions', revisions)
+    monkeypatch.setattr(group_grooming, 'plan_batch', revisions)
     with pytest.raises(ValueError, match='membership changed'):
         live_group_worker._groom_batch(store, 701.)
     assert live_group_queries.member_states(store.conn)[recording][0] is None

@@ -4,7 +4,7 @@ from tests.web_consumer_support import install_routes, route_schema, route_store
 from yt_playlist.library import playlist_creation
 from yt_playlist.library import generated_acquisition as playlist_generated
 
-from yt_playlist.library.playlist_writes import add_items, add_items_resilient, PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import add_items, add_items_resilient, PlaylistAddUncertain
 
 
 class Client:
@@ -88,7 +88,7 @@ def test_uncertain_later_batch_retains_earlier_confirmed_accounting():
 
 def test_uncertain_cross_account_move_keeps_full_local_membership_and_undo(store, monkeypatch):
     from tests.conftest import FakeClient, _track
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     source_identity = store.accounts.upsert_account("Source", None, True)
     target_identity = store.accounts.upsert_account("Target", None, False)
@@ -113,7 +113,7 @@ def test_uncertain_cross_account_move_keeps_full_local_membership_and_undo(store
 
     monkeypatch.setattr(destination, "add_playlist_items", partial_commit)
     with pytest.raises(PlaylistAddUncertain) as failure:
-        executor.copy_or_move_playlist(store, source, target_identity, source_client,
+        playlist_commands.copy_or_move_playlist(store, source, target_identity, source_client,
                                       destination, 10, delete_source=True)
     assert calls == [["v1", "v2"]]
     assert failure.value.confirmed == ("v1",)
@@ -153,7 +153,7 @@ def test_uncertain_batch_distinguishes_later_unattempted_items():
 def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, operation):
     import json
     from tests.conftest import FakeClient, _track
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     identity = store.accounts.upsert_account("Main", None, True)
     tracks = [_track("v1", "One", "Artist"), _track("v2", "Two", "Artist")]
@@ -179,12 +179,12 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
             for t in tracks], destination, 10, account_id=identity)
         assert calls == [["v1", "v2"]]
         assert store.playlists.get_playlist_track_ids(result['pid']) == tids
-        state = store.playlists.repository.mirror_state(result['pid'])
+        state = store.youtube.mirror_state(result['pid'])
         assert state['mirror_attempt'] is not None
         assert store.playlists.is_quarantined_playlist(state['playlist_scope_id'])
         return
     with pytest.raises(PlaylistAddUncertain) as failure:
-        executor.add_tracks_to_playlist(store, target, [
+        playlist_commands.add_tracks_to_playlist(store, target, [
             {"videoId": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
             for t in tracks], destination, 10)
     assert calls == [["v1", "v2"]]
@@ -300,9 +300,9 @@ def test_http_reconcile_returns_saved_receipt_without_replaying_an_uncertain_mir
         assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved.id)['entries']] == [
             'v1', 'v2']
         with pytest.raises(TimeoutError, match='response lost'):
-            app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+            app.state.ctx.work.start_worker(store.youtube.reconcile_mirror,
                 args=(saved.id, {identity: destination})).result(10)
-        state = store.playlists.repository.mirror_state(saved.id)
+        state = store.youtube.mirror_state(saved.id)
         assert state['mirror_attempt'] is not None
         assert len(destination.created) == 1
         remote_id = destination.created[0][0]
@@ -332,4 +332,4 @@ def test_http_reconcile_returns_saved_receipt_without_replaying_an_uncertain_mir
         assert calls == [['v1', 'v2']]
         assert len(destination.created) == 1
         assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
-        assert store.playlists.repository.mirror_state(saved.id)['mirror_attempt'] == state['mirror_attempt']
+        assert store.youtube.mirror_state(saved.id)['mirror_attempt'] == state['mirror_attempt']

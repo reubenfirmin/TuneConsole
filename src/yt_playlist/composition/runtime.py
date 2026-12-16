@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 from yt_playlist.core.config import account_configs, load_accounts
-from yt_playlist.integrations.identities import build_client
+from yt_playlist.controllers.youtube.accounts import build_client
 
 logger = logging.getLogger(__name__)
 

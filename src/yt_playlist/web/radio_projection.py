@@ -121,7 +121,8 @@ def status_view(s: Session | None, *, active: bool, connected: bool, now: float)
         "error": s.error if s else None,
         "selection_error": s.selection_error if s else None,
         "connected": connected or bool(s),
-        "directions": directions, "menu_id": s.directions.menu_id if s and s.directions else None,
+        "directions": directions, "active_slot": selected,
+        "menu_id": s.directions.menu_id if s and s.directions else None,
         "revision": s.directions.revision if s and s.directions else 0,
         "tuning": dict(s.candidates.tuning) if s else dict(radio_tuning.DEFAULTS),
         "metadata_revision": s.metadata_revision if s else 0,
@@ -159,4 +160,4 @@ def saved_view(saved: dict, *, active: bool) -> dict:
         "position": saved.get("position", -1), "menu_id": plan.get("menu_id"),
         "tuning": saved.get("tuning", radio_tuning.DEFAULTS), "metadata_revision": 0,
         "history": history, "history_count": len(history),
-        "directions": directions}
+        "directions": directions, "active_slot": selected}

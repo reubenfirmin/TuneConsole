@@ -4,7 +4,6 @@ from pydantic import BaseModel, Field
 from typing import Literal
 from uuid import UUID, uuid4
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.composition.search_composition import library_search
 from yt_playlist.rec import search_choices
 from yt_playlist.web.routes.music_api import play_music
 
@@ -15,6 +14,7 @@ class SongSave(BaseModel):
     check: bool = False
     saved: bool = True
     action_id: UUID | None = None
+    record_choice: bool = True
 
 
 class SongPlay(BaseModel):
@@ -36,7 +36,7 @@ def build(ctx) -> APIRouter:
 
     @router.get("/search/omni")
     def omni(request: Request, q: str = '', song_source: Literal['all', 'local', 'youtube'] = 'all'):
-        result = library_search(ctx, q)
+        result = store.search.omni_search(q)
         return templates.TemplateResponse(request, "_partials/omni_results.html", result)
 
     @router.get('/search/catalog')
@@ -54,7 +54,8 @@ def build(ctx) -> APIRouter:
                                 onboarding=selection.onboarding, check=selection.check, saved=selection.saved,
                                 choice_id=str(selection.action_id or uuid4()))
             choice_id = result.pop('choice_id', None)
-            if result.get('library_saved') is True and result.get('state') == 'saved' and choice_id:
+            if (selection.record_choice and result.get('library_saved') is True
+                    and result.get('state') == 'saved' and choice_id):
                 recording = store.tracks.recording_for_source(selection.video_id)
                 if recording is not None:
                     search_choices.choose(store, recording, choice_id, ctx.now_fn())

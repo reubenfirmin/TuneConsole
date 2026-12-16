@@ -1,7 +1,7 @@
 """Verified playback replacements belong to their recording."""
-import json
-
 import pytest
+
+from yt_playlist.repos import association_work
 
 
 @pytest.mark.parametrize('difference', ['none', 'version', 'duration', 'artist', 'unknown_duration'])
@@ -26,13 +26,13 @@ def test_only_verified_same_recording_videos_are_preferred(store, difference):
     assert (result['video_id'] if result else None) == ('playable' if difference == 'none' else None)
     if difference == 'none':
         assert store.tracks.identity_key_for_video('playable') == keys[0]
-        audit = store.conn.execute("SELECT h.value->>4 AS evidence FROM track_sources s,json_each(s.association_history) h "
-                                  "WHERE s.video_id='playable' AND h.value->>3='youtube_playback_substitution'").fetchone()
-        assert json.loads(audit['evidence']) == {**evidence, 'requested_video_id': 'original'}
+        audit = next(event['evidence'] for event in association_work.history(store.conn, 'playable')
+                     if event['source'] == 'youtube_playback_substitution')
+        assert audit == {**evidence, 'requested_video_id': 'original'}
         assert store.tracks.track_detail('original')['playback_source']['video_id'] == 'playable'
         assert store.tracks.preferred_playback_sources(['playable']) == {}
         store.tracks.upsert_track('original', requested['title'], requested['artist'], '', 326, available=False)
-        assert store.radio_catalog.launch_seed('original')['video_id'] == 'playable'
+        assert store.tracks.preferred_playback_sources(['original'])['original']['video_id'] == 'playable'
         store.tracks.upsert_track('playable', accepted['title'], accepted['artist'], '', 326, available=False)
         assert store.tracks.preferred_playback_sources(['original']) == {}
     else:

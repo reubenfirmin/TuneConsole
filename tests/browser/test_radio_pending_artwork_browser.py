@@ -6,6 +6,21 @@ from tests.browser.radio_ui_support import radio_ui  # noqa: F401
 from tests.template_support import web_templates
 
 
+def test_pending_cards_keep_the_chosen_starting_slot(page, radio_ui):
+    api = radio_ui
+    api.playlist = web_templates().get_template('_partials/radio_playlist.html').render(
+        session=api.ready, tracks=api.tracks)
+    api.state = {**api.ready, 'active_slot': 2, 'directions': []}
+    page.reload()
+    active = page.locator('.radio-direction.is-active')
+    expect(active).to_have_attribute('data-slot', '2')
+    api.state = {**api.ready, 'directions': [
+        {**branch, 'active': branch['slot'] == 2} for branch in api.ready['directions']]}
+    expect(active.locator('.radio-direction-heading')).to_be_enabled()
+    expect(active).to_have_attribute('data-slot', '2')
+    expect(active.locator('.radio-queue-status')).to_have_text('Up next')
+
+
 @pytest.mark.parametrize('width,height', [(1440, 1000)])
 def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, height):
     api = radio_ui

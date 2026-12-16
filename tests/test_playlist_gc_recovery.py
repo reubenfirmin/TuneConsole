@@ -13,7 +13,8 @@ from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
 from yt_playlist.core.activity import Activity
 from yt_playlist.composition.store import Store
-from yt_playlist.library import generated_acquisition, playlist_backups, playlist_deletion, playlist_gc_retry
+from yt_playlist.library import generated_acquisition, playlist_backups, playlist_gc_retry
+from yt_playlist.controllers.youtube import playlist_deletion
 from yt_playlist.library.generated_acquisition import gc_generated_playlists
 from yt_playlist.util.action_kinds import DELETE_PLAYLIST, GC_GENERATED
 
@@ -525,13 +526,13 @@ def test_cleanup_state_on_shared_playlist_keeps_accounts_independent(case):
 
 
 def test_explicit_manual_retry_keeps_existing_semantics_despite_automatic_backoff(case):
-    from yt_playlist.library import executor
+    from yt_playlist.library import playlist_commands
 
     failed_attempt(case, kind=DELETE_PLAYLIST)
     collect(case)
     assert playlist_gc_retry.states(case.store)
 
-    executor.delete_playlist(case.store, case.pid, case.client, NOW + 1)
+    playlist_commands.delete_playlist(case.store, case.pid, case.client, NOW + 1)
 
     assert case.client.writes == ["SOURCE"]
     assert case.store.playlists.get_playlist(case.pid) is None

@@ -1,0 +1,124 @@
+{% import "_partials/_viz_tip.html" as vt %}
+
+{# The enclosing learningCard supplies its active row, normalized fraction and labels. #}
+{% macro learning_dial() -%}
+<div class="learning-dial" x-show="current &amp;&amp; dialAvailable(current)" x-cloak>
+  <svg viewBox="0 0 100 100" aria-hidden="true">
+    {% for tick in range(49) %}
+    <line class="learning-dial-tick{% if tick % 4 == 0 %} learning-dial-tick--major{% endif %}"
+          x1="50" y1="17" x2="50" y2="20" transform="rotate({{ -135 + tick * 270 / 48 }} 50 50)"/>
+    {% endfor %}
+    <circle class="learning-dial-track" cx="50" cy="50" r="38"
+            transform="rotate(135 50 50)" stroke-dasharray="179.07 238.76"/>
+    <circle class="learning-dial-fill" cx="50" cy="50" r="38"
+            transform="rotate(135 50 50)"
+            :style="'stroke-dasharray: ' + (current ? dialFraction(current) * 179.07 : 0) + ' 238.76'"/>
+  </svg>
+  <div class="learning-dial-value"><strong x-text="current ? dialValue(current) : ''"></strong><span x-text="current ? dialLabel(current) : ''"></span></div>
+</div>
+{%- endmacro %}
+
+{% macro fingerprint_radar(evidence) -%}
+<div class="taste-eclecticism-fingerprint" x-data="tasteEclecticism()">
+  <script type="application/json" data-eclecticism>{{ evidence|tojson }}</script>
+  <div class="taste-eclecticism-chart-heading">
+    <h3>Musical fingerprint</h3>
+    <div class="taste-eclecticism-layers" role="group" aria-label="Musical fingerprint evidence">
+      <button type="button" @click="layer = 'combined'" :aria-pressed="layer === 'combined'">Combined</button>
+      <button type="button" @click="layer = 'likes'" :aria-pressed="layer === 'likes'">Likes</button>
+      <button type="button" @click="layer = 'listening'" :aria-pressed="layer === 'listening'">Listening</button>
+    </div>
+  </div>
+  <svg class="taste-eclecticism-radar" viewBox="0 0 640 470" role="img" :aria-label="description">
+    <g>
+      {% for ring in (25, 50, 75, 100) %}
+      <polygon class="taste-eclecticism-ring" :points="ringPoints({{ ring }})"></polygon>
+      {% endfor %}
+      {% for axis in evidence.layers.combined.axes %}
+      <line class="taste-eclecticism-spoke" x1="320" y1="235" :x2="point({{ loop.index0 }}, 100).x" :y2="point({{ loop.index0 }}, 100).y"></line>
+      {% endfor %}
+      <text class="taste-eclecticism-ring-label" x="326" y="196">25</text>
+      <text class="taste-eclecticism-ring-label" x="326" y="159">50</text>
+      <text class="taste-eclecticism-ring-label" x="326" y="104">100</text>
+      <path class="taste-eclecticism-combined" x-show="layer !== 'combined'" :d="path('combined')"></path>
+      <path class="taste-eclecticism-shape" :d="path(layer)" :class="{'is-complete': complete}"></path>
+      {% for axis in evidence.layers.combined.axes %}
+      {% set index = loop.index0 %}
+      <g>
+        <circle class="taste-eclecticism-point" x-show="axes[{{ index }}].value !== null"
+                :cx="point({{ index }}, axes[{{ index }}].value).x" :cy="point({{ index }}, axes[{{ index }}].value).y" r="4"></circle>
+        <text class="taste-eclecticism-axis" :x="label({{ index }}).x" :y="label({{ index }}).y" text-anchor="middle"
+              tabindex="0" :aria-label="axisDescription({{ index }})" :data-tip="axisTip({{ index }})">
+          <tspan :x="label({{ index }}).x">{{ axis.label }}</tspan>
+          <tspan class="taste-eclecticism-axis-value" :x="label({{ index }}).x" dy="23"
+                 x-text="axes[{{ index }}].value === null ? 'Unknown' : Math.round(axes[{{ index }}].value)"></tspan>
+          <tspan class="taste-eclecticism-axis-coverage" :x="label({{ index }}).x" dy="19"
+                 x-text="axes[{{ index }}].known + ' / ' + current.recordings + ' songs'"></tspan>
+        </text>
+      </g>
+      {% endfor %}
+    </g>
+  </svg>
+  <p class="taste-eclecticism-layer-note" aria-live="polite" x-text="layerNote"></p>
+  <dl class="sr-only" aria-label="Musical fingerprint values">
+    <template x-for="axis in axes" :key="axis.key">
+      <div><dt x-text="axis.label"></dt><dd x-text="axis.value === null ? 'Unknown' : Math.round(axis.value) + ' out of 100; details for ' + axis.known + ' songs'"></dd></div>
+    </template>
+  </dl>
+</div>
+{%- endmacro %}
+
+{# The ring, caption and ranked buttons use one selection. Hover temporarily overrides it. #}
+{% macro influence_state(segments) -%}
+x-data='{ selected: null, hover: null, shares: {{ segments|map(attribute="percent_label")|list|tojson }}, get active() { return this.hover ?? this.selected; } }'
+@keydown.escape="selected = null; hover = null"
+{%- endmacro %}
+
+{% macro influence_color(segment, index) -%}
+{{ 'var(--faint)' if segment.is_other else 'var(--rose-' ~ index ~ ')' }}
+{%- endmacro %}
+
+{% macro influence_button(index) -%}
+:class="{ 'is-active': active === {{ index }} }"
+:aria-pressed="selected === {{ index }}" @click="selected = selected === {{ index }} ? null : {{ index }}"
+@mouseenter="hover = {{ index }}" @mouseleave="hover = null" @focus="hover = {{ index }}" @blur="hover = null"
+{%- endmacro %}
+
+{% macro influence_donut(segments, label) -%}
+<div class="playlist-blend-chart">
+  <svg viewBox="-112 -112 224 224" role="img" aria-label="{{ label }}" class="playlist-blend-ring">
+    <circle r="105" class="playlist-blend-guide"/>
+    <circle r="82" class="playlist-blend-track"/>
+    {% for c in segments %}
+    <circle r="82" pathLength="100" class="playlist-blend-segment" style="--playlist-c:{{ influence_color(c, loop.index0) }}"
+            stroke-dasharray="{{ '%.6f'|format(c.percent) }} {{ '%.6f'|format(100 - c.percent) }}" stroke-dashoffset="{{ '%.6f'|format(-c.offset) }}"
+            :class="{ 'is-muted': active !== null &amp;&amp; active !== {{ loop.index0 }} }"
+            @mouseenter="hover = {{ loop.index0 }}" @mouseleave="hover = null">
+      <title>{{ c.title }}: {{ c.percent_label }}</title>
+    </circle>
+    {% endfor %}
+    <circle r="61" class="playlist-blend-inner"/>
+  </svg>
+  <div class="playlist-blend-center" aria-hidden="true">
+    <strong x-text="active === null ? '100%' : shares[active]">100%</strong>
+    <span x-text="active === null ? 'total influence' : 'of influence'">total influence</span>
+  </div>
+</div>
+{%- endmacro %}
+
+{% macro percentage_ring(percent, label) -%}
+<div class="taste-choice-dial" style="--share:{{ percent }}%" role="img" aria-label="{{ percent }} {{ label }}"><strong>{{ percent }}%</strong></div>
+{%- endmacro %}
+
+{% macro support_donut(parts, label) -%}
+<div class="enrich-support-ring" role="img" aria-label="{{ label }}" style="background:conic-gradient({% for part in parts %}{{ part.color }} {{ part.start }}% {{ part.end }}%{{ ', ' if not loop.last else '' }}{% endfor %})"></div>
+{%- endmacro %}
+
+{% macro rose(rows, pkey, layer, palette, signed=true) -%}
+<svg viewBox="-112 -112 224 224" class="rose-svg" role="img">
+  {% if signed and rows and rows[0][pkey] %}<circle r="{{ '%.1f'|format(rows[0][pkey].neutral_r) }}" class="rose-neutral"/>{% endif %}
+  {% for r in rows %}{% set p = r[pkey] %}{% set pc = palette[loop.index0 % palette|length] %}
+  {% if p.path %}<path d="{{ p.path }}" class="petal{% if signed and p.sign < 0 %} away{% endif %}" style="--petal-c:{{ pc }}" {{ vt.chain_tip(r, layer, pc) }}></path>{% endif %}
+  {% endfor %}
+</svg>
+{%- endmacro %}

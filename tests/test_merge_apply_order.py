@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient, _track
 from tests.web_support import complete_merge_update
 from yt_playlist.library import executor
-from yt_playlist.library.playlist_deletion import (
+from yt_playlist.controllers.youtube.playlist_deletion import (
     queued_playlist_deletions, reconcile_deletion, run_playlist_delete,
 )
 from yt_playlist.library.playlist_undo import undo_action
@@ -108,7 +108,7 @@ def test_merge_undo_preserves_a_later_local_keeper_edit(merge, store):
     with pytest.raises(ValueError, match="local edits were preserved"):
         undo_action(store, action.id, {iid: client}, 3)
     assert [item['video_id'] for item in
-            store.playlists.repository.mirror_state(keep)['entries']] == ["a", "b", "c"]
+            store.youtube.mirror_state(keep)['entries']] == ["a", "b", "c"]
     assert len(client.created) == 1
     # Retrying Undo does not create a second duplicate of SOURCE.
     with pytest.raises(ValueError, match="local edits were preserved"):
@@ -197,3 +197,56 @@ def test_apply_succeeds_locally_even_when_provider_is_disconnected(merge, store,
     action, = [a for a in store.actions.get_actions() if a.kind == 'apply_merge']
     assert action.status == 'delete_pending'
     assert queued_playlist_deletions(store) == [action.id]
+
+
+def test_merge_apply_matches_different_sources_by_recording_and_prefers_playable(store, monkeypatch, tmp_path):
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    iid = store.accounts.upsert_account('Main', None, True)
+    # Keeper has unplayable video v1; source has playable video v2 for the same recording,
+    # and keeper already has playable v_keep which source holds via alternate v_alt.
+    v1_id = store.tracks.upsert_track('v1', 'Song One', 'Artist', None, 200, available=0)
+    v2_id = store.tracks.upsert_track('v2', 'Song One', 'Artist', None, 200, available=1)
+    keep_id = store.tracks.upsert_track('v_keep', 'Song Two', 'Artist', None, 210, available=1)
+    alt_id = store.tracks.upsert_track('v_alt', 'Song Two', 'Artist', None, 210, available=1)
+    rec1 = store.tracks.catalog_subject(v1_id)['recording_id']
+    rec2 = store.tracks.catalog_subject(keep_id)['recording_id']
+    store.tracks.associate_youtube_item('v2', rec1, source='test', evidence={'basis': 'test'}, now=1.0, same_recording=True)
+    store.tracks.associate_youtube_item('v_alt', rec2, source='test', evidence={'basis': 'test'}, now=1.0, same_recording=True)
+
+    keep = store.playlists.publish_playlist_snapshot(
+        iid, 'KEEP', 'Keeper', [keep_id], 1, expected_revision=0,
+        remote_items=[{'video_id': 'v_keep', 'handle': 'h-keep'}],
+    )
+    other = store.playlists.publish_playlist_snapshot(
+        iid, 'SOURCE', 'Source', [v1_id, alt_id], 1, expected_revision=0,
+        remote_items=[{'video_id': 'v1', 'handle': 'h-v1'}, {'video_id': 'v_alt', 'handle': 'h-alt'}],
+    )
+    extra = store.playlists.publish_playlist_snapshot(
+        iid, 'EXTRA', 'Extra', [v2_id], 1, expected_revision=0,
+        remote_items=[{'video_id': 'v2', 'handle': 'h-v2'}],
+    )
+    from yt_playlist.controllers.merge_drafts import member_tracks
+    _, rows = member_tracks(
+        [store.playlists.get_playlist(p) for p in (keep, other, extra)],
+        {iid: 'Main'},
+        [store.playlists.get_playlist_tracks_with_meta(p) for p in (keep, other, extra)],
+    )
+    # 2 canonical songs total; Song One collapsed across v1 and v2 and picked playable v2;
+    # Song Two collapsed across v_keep and v_alt.
+    assert len(rows) == 2
+    song_one = next(r for r in rows if r['title'] == 'Song One')
+    song_two = next(r for r in rows if r['title'] == 'Song Two')
+    assert song_one['video_id'] == 'v2' and song_one['present'] == [False, True, True]
+    assert song_two['present'] == [True, True, False]
+
+    app = create_app(store, lambda: {iid: MergeClient()}, now_fn=lambda: 2, background_work=False)
+    with TestClient(app, base_url='http://127.0.0.1') as web:
+        ids = f'{keep},{other},{extra}'
+        assert web.get(f'/merge?ids={ids}').status_code == 200
+        res = web.post(f'/merge/apply?ids={ids}')
+        assert res.status_code == 200 and res.headers.get('HX-Redirect')
+    entries = store.playlists.device_playlist(keep)['entries']
+    assert [e['primary_video_id'] for e in entries] == ['v2', 'v_keep']
+    assert entries[0]['recording_id'] == rec1 and entries[1]['recording_id'] == rec2
+    assert store.playlists.get_playlist(other) is None
+    assert store.playlists.get_playlist(extra) is None

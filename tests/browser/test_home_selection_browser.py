@@ -6,7 +6,7 @@ from playwright.sync_api import expect
 
 from tests.home_fixture_support import browser_store as store, returning_listener
 from tests.onboarding_support import publish_personal_album
-from yt_playlist.web.spotify_import import load_job, save_job
+from tests.spotify_import_support import load_job, save_job
 
 
 def _settled_capture(page, path):

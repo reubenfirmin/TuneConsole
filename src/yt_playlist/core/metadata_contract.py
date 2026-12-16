@@ -10,6 +10,7 @@ ACTIVE = 'metadata_runtime_active'
 EXPIRY = 'metadata_expiry_checkpoint'
 CAUGHT_UP = 'enrich_caught_up_at'
 ALTERNATIVE_SECONDS = 7 * 86400
+SUSTAINED_OUTAGE_FAILURES = 3
 PROVIDER_FIELDS = (*RECORDING_FIELDS, *ITEM_FIELDS, 'year', 'art', 'isrc', 'mb_release_ids', 'cover_url', 'artist_credits')
 
 

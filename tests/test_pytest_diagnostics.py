@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import subprocess
 import sys
 import time
@@ -281,8 +281,11 @@ def pytest_configure(config):
 def pytest_sessionstart(session):
     if not hasattr(session.config, 'workerinput'):
         monitor = session.config.pluginmanager.getplugin('test-session-time-limit')
-        Path('coordinator.json').write_text(json.dumps({
+        # The parent treats the filename as the signal that it can parse the whole report.
+        pending = Path('coordinator.pending')
+        pending.write_text(json.dumps({
             'pid': os.getpid(), 'monitor': type(monitor).__name__ if monitor else None}))
+        pending.replace('coordinator.json')
     if os.environ['PROBE_STORAGE'] != '1':
         return
     original = Path.write_text

@@ -136,6 +136,7 @@ def test_repeated_exits_use_bulk_historical_lookup_and_index(store):
     lookups = [statement for statement in sql
                if 'FROM rec_served_impressions' in statement]
     assert len(lookups) <= 3  # report, ownership and distinct-video history, regardless of exit count
-    [video_lookup] = [statement for statement in lookups if ' video_id FROM rec_served_impressions ' in statement]
+    [video_lookup] = [statement for statement in lookups if 'WHERE video_id IN (' in statement]
+    assert 'json_extract' not in video_lookup
     plan = store.conn.execute('EXPLAIN QUERY PLAN ' + video_lookup).fetchall()
     assert any('SEARCH' in row[3] and 'ix_rec_served_video_at' in row[3] for row in plan)

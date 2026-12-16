@@ -1,9 +1,7 @@
 """Choose and phrase grounded cluster explanations from detached library facts."""
-from yt_playlist.repos.cluster_evidence import ConnectionEvidence
+from yt_playlist.core.cluster_models import ConnectionEvidence, MAX_EVIDENCE_PLAYLIST
 from yt_playlist.util import genre_map
 from yt_playlist.util.years import decade
-
-MAX_EVIDENCE_PLAYLIST = 120
 
 
 def _join_names(names, total):

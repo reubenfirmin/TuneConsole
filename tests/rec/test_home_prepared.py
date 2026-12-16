@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import logging
-import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -15,10 +14,10 @@ from tests.test_music_search import wait_for_projection
 from tests.store_fixture_support import (_file_consumer_store, bounded_consumer_schema,
                                          initialize_consumer, reuse_reporting_reader)
 from yt_playlist.repos import schema_inspection
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import pool_composition
 from yt_playlist.core.activity import Activity
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import home_cards, home_prepared, home_themes, mode_inputs, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.rec import home_prepared, home_themes, recording_ranking, taste_analysis
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 
@@ -140,28 +139,35 @@ def test_reporting_failure_does_not_prevent_live_mixes(store, cached_home_http):
     assert all(f'"key": "{track["key"]}"' in response.text for track in tracks)
 
 def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_to_finish(metadata_import, monkeypatch):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
 
     store = metadata_import
     entries = sorted(store.tracks.track_ids_for_videos([f'import-{i}' for i in range(4)]).values())
     assert len(entries) == 4
-    assert mode_composition.prepare_bundles(store, 1000)
-    before = {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')}
-    calculate = mode_inputs._calculate_bundles
+    pool_composition.scheduled(store, 1000)
+    calculate = recording_ranking._placements
 
-    def choose_during_calculation(reader, now):
-        result = calculate(reader, now)
+    def choose_during_calculation(reader, subjects, cached, now, cuts):
+        result = calculate(reader, subjects, cached, now, cuts)
         with store.conn:
             catalog.choose_field(store.conn, entries[0], 'genre', 'House', 'user', now=now)
         return result
 
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', choose_during_calculation)
-    assert mode_composition.prepare_bundles(store, 1001) is not None
-    assert {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')} != before
+    applied = []
+    orig_apply = store.recommendations.apply_ranking_batch
+    def record_apply(placements, progress, now, cuts=None):
+        applied.append(now)
+        return orig_apply(placements, progress, now, cuts)
+
+    monkeypatch.setattr(recording_ranking, '_placements', choose_during_calculation)
+    monkeypatch.setattr(store.recommendations, 'apply_ranking_batch', record_apply)
+    pool_composition.scheduled(store, 1001)
+    assert applied == [1001]
+    assert store.conn.execute("SELECT count(*) FROM recommendation_candidates").fetchone()[0]
     assert store.tracks.track_detail('import-0')['genre'] == 'House'
 
 @pytest.mark.parametrize('method,path', [
-    ('get', '/'), ('get', '/home/cards'), ('get', '/home/feed'),
+    ('get', '/'), ('get', '/home/cards'), ('get', '/?panel=directions&fragment=1'),
     ('get', '/home/discovery'), ('get', '/home/genres'),
     ('post', '/home/refresh-cards'), ('post', '/home/refresh-card/wheelhouse'),
 ], ids=['page', 'cards', 'feed', 'discovery', 'genres', 'refresh', 'refresh-wheelhouse'])
@@ -213,9 +219,10 @@ def test_ordinary_home_assembles_from_ranks_without_loading_a_finished_board(
             assert rendered[-1][2]['home_panel_deferred']
             response = client.get('/?panel=directions&fragment=1')
             assert response.status_code == 200
-        if path in ("/", "/home/cards", "/home/feed"):
+        if path in ("/", "/home/cards", "/?panel=directions&fragment=1"):
             rendered_path, _, context = rendered[-1]
-            assert rendered_path == path
+            expected_path = '/' if path == '/?panel=directions&fragment=1' else path
+            assert rendered_path == expected_path
             assert not context['preparing']
             assert {proto['lane'] for proto in context['protos']} == {
                 'wheelhouse', 'explore', 'comfort', 'fresh'}
@@ -247,7 +254,7 @@ def test_visible_live_home_without_modes_records_exposures(store, cached_home_ht
     # A displayed mix exposes its theme, not each song it might later play.
     assert offered == {key: 0 for key in offered}
     held = store.rec_proposals.get_proposals('home_choice')
-    for path in ('/home/cards', '/home/feed', '/'):
+    for path in ('/home/cards', '/'):
         repeated = client.get(path)
         assert repeated.status_code == 200
         if path == '/':
@@ -266,7 +273,7 @@ def test_live_empty_slot_stays_clickable_and_polls_for_a_replacement(store, cach
     returning_listener(store, 'mixes', now=1000)
     client = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1001),
                         base_url='http://127.0.0.1')
-    response = client.get('/home/feed')
+    response = client.get('/?panel=directions&fragment=1')
     assert response.status_code == 200
     assert 'id="gen-wheelhouse"' in response.text
     assert 'hx-post="/home/library-pool"' in response.text
@@ -311,19 +318,21 @@ def test_ui_remains_available_during_library_summary_sql_and_shutdown_interrupts
                                        now_fn=lambda: 1000))
     def interact():
         with store.read_view() as reader:
-            return reader.recommendations.head('home')
+            return reader.recommendations.pool('home', 'all', 'wheelhouse')
     try:
         worker.projections.request('library_taste')
         assert started.wait(5)
         with ThreadPoolExecutor(1) as pool:
             assert pool.submit(interact).result(2) is None
         worker.shutdown()
-        worker.join(3)
+        assert worker.work.wait(3)
+        worker.finish_shutdown()
     finally:
         worker.shutdown()
         work.close_admission()
         try:
-            worker.join(5)
+            assert worker.work.wait(5)
+            worker.finish_shutdown()
         finally:
             work.coordinator.shutdown()
             assert work.coordinator.join(5)
@@ -350,7 +359,11 @@ def test_startup_cards_keep_polling_until_ranks_arrive(store, cached_home_http,
     response = client.get(f'/home/cards?prepare_attempt={attempt}')
     assert response.status_code == 200
     assert f'hx-get="/home/cards?prepare_attempt={next_attempt}"' in response.text
-    assert f'hx-trigger="every {interval}s"' in response.text
+    assert (
+        f'hx-trigger="every {interval}s '
+        "[document.visibilityState === 'visible' && document.getElementById('home-mode-cards')?.offsetParent !== null]\""
+        in response.text
+    )
     publish_live_mix_inputs(store)
     recovered = client.get(f'/home/cards?prepare_attempt={next_attempt}')
     assert recovered.status_code == 200

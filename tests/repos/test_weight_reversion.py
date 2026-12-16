@@ -71,6 +71,7 @@ def test_manual_unmute_allows_automatic_learning_again(store):
 
 
 def test_startup_removes_historical_dislikes_even_through_subsequent_likes(store):
+    from yt_playlist.core.migrations.retained_weights import correct_weights
     axis = 'genre:jazz'
     model = store.rec_model
 
@@ -88,6 +89,8 @@ def test_startup_removes_historical_dislikes_even_through_subsequent_likes(store
     model.set_weight('genre:mute', 0., lo=0., now=20 * DAY)
     model.set_weight('lane:deep_cut', 1.8, now=20 * DAY)
     retained = model.weight_records()
+    with store.conn:
+        correct_weights(store.conn)
 
     weights = model.baseline_weights(20 * DAY)
     clean_expected = (1. + .05 * .5 ** (1. / 60. + 18. / 30.)) * 1.05
@@ -95,7 +98,7 @@ def test_startup_removes_historical_dislikes_even_through_subsequent_likes(store
     assert weights['genre:mute'] == 0.
     assert weights['lane:deep_cut'] == 1.8
     assert retained[axis]['weight'] < weights[axis]
-    assert model.weight_records() == retained
+    assert model.weight_records() == {**retained, axis: {**retained[axis], 'weight': weights[axis]}}
     assert store.rec_signals.graduation_log_counts()['dislike'] == 2
 
     model.set_weight(axis, .8, now=21 * DAY)

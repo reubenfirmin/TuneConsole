@@ -76,7 +76,7 @@ def board(store, writer, *, jobs, worker, logger, defer=None):
         fingerprint=lambda payload, now: home_prepared.fingerprint(store, payload, now),
         modes=lambda: group_viz.available(store),
         current_vibe=lambda now: home_vibe.current(store, now),
-        discovery=lambda payload, now: home_prepared.discovery(store, payload, now),
+        discovery=lambda payload, now, **kw: home_prepared.discovery(store, payload, now, **kw),
         artist_images=images, busy=lambda: bool(worker and worker.discovery_busy),
         pool=service.pool,
         refresh=lambda payload, now, card: home_prepared.refresh_card_proto(writer, payload, now, service, card, calculate),

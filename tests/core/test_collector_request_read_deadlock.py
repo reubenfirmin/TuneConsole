@@ -1,18 +1,18 @@
 """Regression tests for #2268: file collectors must never self-deadlock on RequestRead."""
-import os
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from yt_playlist.core import db_context, file_collection
+from yt_playlist.core import db_context, fao, file_collection, file_paths
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.worker_coordinator import BACKGROUND, WorkerCoordinator
 
 
 def _plant_old_file(path, payload, *, mtime):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    os.utime(path, (mtime, mtime))
+    fao.write(path, payload)
+    metadata = replace(fao.read(path).info, mtime_ns=int(mtime * 10**9), ctime_ns=int(mtime * 10**9))
+    fao.write(path, fao.Content(payload, metadata=metadata))
 
 
 def test_retained_reader_fails_fast_when_same_thread_holds_collector(tmp_path):
@@ -55,13 +55,13 @@ def test_background_collectors_do_not_deadlock_or_starve_under_coordinator_reque
     emb_orphan = store.embeddings.files.root / 'recording' / 'aa' / ('a' * 64 + '.bin')
     _plant_old_file(emb_orphan, b'orphan-embedding', mtime=old_mtime)
 
-    prof_orphan = store.musical_profiles.files.root / 'recording' / 'bb' / ('b' * 64 + '.json')
+    prof_orphan = store.musical_profiles.files.root / file_paths.profile_record_path('recording', 1)
     _plant_old_file(prof_orphan, b'{}', mtime=old_mtime)
 
     prov_orphan = store.vibe_predictions.provenance.root / 'by-id' / '01' / '1.json'
     _plant_old_file(prov_orphan, b'{"format":1,"calculations":{}}', mtime=old_mtime)
 
-    model_orphan = store.vibe_models.files.root / 'cc' / ('c' * 64 + '.json')
+    model_orphan = store.vibe_models.files.root / 'by-id' / '01' / '1.json'
     _plant_old_file(model_orphan, b'{}', mtime=old_mtime)
 
     coordinator = WorkerCoordinator(writer=store)

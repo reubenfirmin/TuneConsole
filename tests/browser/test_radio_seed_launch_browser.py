@@ -65,7 +65,7 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
         monkeypatch.setattr(owner, method, timed)
 
     for owner, method in ((MusicAPIRepo, 'member_sources'),
-                          (h.store.playlists, 'occurrence_playback_context'),
+                          (h.store.youtube, 'occurrence_playback_context'),
                           (provider, 'create_playlist'), (provider, 'get_playlist')):
         observe(owner, method)
     release, entered = Event(), Event()

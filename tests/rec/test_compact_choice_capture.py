@@ -7,7 +7,8 @@ import pytest
 from tests.rec.test_album_menu import records
 from yt_playlist.core import album_choice_capture
 from yt_playlist.core.activity import Activity
-from yt_playlist.library import choice_capture_upgrade, observation_projection
+from yt_playlist.core.migrations import choice_capture_upgrade
+from yt_playlist.library import observation_projection
 from yt_playlist.rec import album_choices, choice_evidence
 
 
@@ -76,9 +77,9 @@ def test_upgrade_preserves_prepared_albums_and_pending_choice_after_interruption
     with monkeypatch.context() as patch:
         patch.setattr(store.choice_capture.file, '_publish', lambda row: (_ for _ in ()).throw(OSError('interrupted')))
         with pytest.raises(OSError, match='interrupted'):
-            choice_capture_upgrade.capture(store, 102)
-    choice_capture_upgrade.capture(store, 103)
-    choice_capture_upgrade.capture(store, 104)
+            choice_capture_upgrade.capture(store, choice_evidence.freeze_context)
+    choice_capture_upgrade.capture(store, choice_evidence.freeze_context)
+    choice_capture_upgrade.capture(store, choice_evidence.freeze_context)
     assert [(row['capture_id'], row['sequence'], row['observed_at']) for row in store.choice_capture.file.rows()] == before
     assert album_choices.load(store, 105)['items'] == [{**item, 'id': item['browse_id']} for item in items]
     assert 'items' not in store.rec_proposals.get_proposals('album_prepared')

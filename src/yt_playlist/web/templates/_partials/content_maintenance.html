@@ -1,5 +1,5 @@
 <div id="content-maintenance" hx-get="/taste/content-maintenance"
-     hx-trigger="every 30s[document.getElementById('taste-health-panel')?.offsetParent != null]"
+     hx-trigger="every 30s[document.visibilityState === 'visible' && document.getElementById('taste-health-panel')?.offsetParent != null]"
      hx-swap="outerHTML">
   {% if content_maintenance.blocked %}
   <div class="notice err" role="alert">

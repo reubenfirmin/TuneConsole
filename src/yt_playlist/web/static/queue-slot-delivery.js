@@ -28,6 +28,7 @@
             headers: {'Content-Type': 'application/json',
               ...(clientAsset ? {'X-Playback-Client': clientAsset} : {})},
             body: JSON.stringify(payload),
+            keepalive: true,
             signal: AbortSignal.any([intent.controller.signal, AbortSignal.timeout(3500)]),
           });
           if (response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)) return;

@@ -43,18 +43,16 @@ def _members(kind, *, occurrence=False, playlist_count=1):
             WHERE a.id=? AND t.status='complete'), members AS (
             SELECT o.recording_id,MIN(s.entry_id) source_id,o.id occurrence_id,o.position,
                 0 generated,NULL recording_reference,NULL playlist_id,
-                NULL playback_source_policy,NULL source_pin_id,NULL playlist_title,0 on_air
+                NULL playlist_title,0 on_air
             FROM published o LEFT JOIN album_occurrence_sources s ON s.occurrence_id=o.id
             WHERE o.order_status='known' AND o.expected_count=o.actual_count
             GROUP BY o.id)'''
-    return (f'''radio_scopes AS (SELECT playlist_scope_id FROM radio_sessions
-            WHERE playlist_scope_id IS NOT NULL GROUP BY playlist_scope_id), members AS (
+    return (f'''members AS (
         SELECT {resolved_recording_id_sql()} recording_id,i.track_source_id source_id,
             i.id occurrence_id,i.position,p.device_generated generated,i.recording_reference,p.id playlist_id,
-            i.playback_source_policy,i.source_pin_id,p.title playlist_title,
-            radio.playlist_scope_id IS NOT NULL on_air
+            p.title playlist_title,
+            EXISTS(SELECT 1 FROM radio_sessions radio WHERE radio.playlist_scope_id=p.playlist_scope_id) on_air
         FROM playlists p JOIN playlist_items i ON i.playlist_id=p.id
-        LEFT JOIN radio_scopes radio ON radio.playlist_scope_id=p.playlist_scope_id
         JOIN track_sources s ON s.id=i.track_source_id
         JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
         JOIN recordings current ON current.id=s.recording_id
@@ -203,11 +201,11 @@ class MusicAPIRepo(Repo):
                 WHERE COALESCE(i.recording_id,s.recording_id)=? AND p.is_current=1
                 ORDER BY p.id,i.position''', (recording,)),
             'groups': (f'''SELECT g.id AS group_id,g.external_key,
-                json_extract(g.current_definition,'$.name') AS name
+                g.name AS name
                 FROM ({LIBRARY_RECORDINGS_SQL}) l
                 JOIN group_members m ON m.recording_id=l.recording_id
                 JOIN taste_groups g ON g.id=m.group_id
-                WHERE m.recording_id=?''', (recording,)),
+                WHERE m.recording_id=? AND g.name IS NOT NULL''', (recording,)),
             'identifiers': ('SELECT scheme,entity_type,value,source,status FROM recording_identifiers WHERE recording_id=?', (recording,)),
             'artist_credits': ('''SELECT DISTINCT e.position,e.artist_id,e.credit,e.source FROM entry_artists e
                 JOIN track_sources s ON s.id=e.entry_id WHERE s.recording_id=? ORDER BY e.position,e.artist_id''', (recording,)),
@@ -226,17 +224,13 @@ class MusicAPIRepo(Repo):
             'fits': ('''SELECT f.* FROM served_vibe_fits f WHERE recording_id=?
                 ORDER BY CASE source WHEN 'audio_measurement' THEN 0 WHEN 'acousticbrainz_estimate' THEN 1 ELSE 2 END''',
                      (recording,)),
-            'personalized_predictions': ('''WITH selected_pools AS (
-                SELECT DISTINCT link.pool_id,link.surface
-                FROM recommendation_surface_pools link
-                JOIN recommendation_generation_surfaces h
-                    ON h.generation_id=link.generation_id AND h.surface=link.surface
-                WHERE h.selected=1)
-                SELECT c.rank,c.score,p.pool_key,p.purpose,link.surface
+            'personalized_predictions': ('''SELECT (SELECT count(*) FROM recommendation_candidates earlier WHERE earlier.pool_id=c.pool_id
+                    AND (earlier.order_key<c.order_key OR (earlier.order_key=c.order_key
+                        AND (earlier.recording_id IS NULL OR earlier.recording_id<c.recording_id)))) AS rank,
+                    c.score,p.pool_key,p.purpose,p.surface
                 FROM recommendation_candidates c JOIN recommendation_pools p ON p.id=c.pool_id
-                JOIN selected_pools link ON link.pool_id=p.id
                 WHERE c.recording_id=? AND p.purpose<>'ppr'
-                ORDER BY link.surface,p.pool_key,c.rank''', (recording,)),
+                ORDER BY p.surface,p.pool_key,rank''', (recording,)),
         }
         for key, (query, parameters) in queries.items():
             result[key] = [dict(r) for r in self.conn.execute(query, parameters)]
@@ -273,17 +267,37 @@ class MusicAPIRepo(Repo):
         # Resolve sources for the requested recordings first, then preserve
         # even occurrences with no remaining source in the final outer join.
         for row in self.conn.execute('WITH ' + _members(kind, occurrence=occurrence is not None) + ''',
-            requested AS MATERIALIZED (SELECT DISTINCT recording_id FROM members),
+            member_rows AS MATERIALIZED (SELECT * FROM members),
+            requested AS MATERIALIZED (SELECT DISTINCT recording_id FROM member_rows),
             choices AS MATERIALIZED (
-                SELECT t.*,s.source_ref,s.source_type,s.local_id,s.playback_preferred,
-                    CASE WHEN s.source_type='local' THEN s.available ELSE t.available END source_available
-                FROM requested q CROSS JOIN catalog_tracks t ON t.recording_id=q.recording_id
-                CROSS JOIN track_sources s ON s.id=t.id)
+                SELECT e.id,e.recording_id,e.video_id,r.identity_key,r.effective_title AS title,
+                    r.effective_artist AS artist,e.effective_orig_title AS orig_title,
+                    e.effective_orig_artist AS orig_artist,e.effective_album AS album,
+                    e.effective_duration_s AS duration_s,e.effective_available AS available,
+                    e.effective_video_type AS video_type,e.effective_artist_browse_id AS artist_browse_id,
+                    e.effective_album_browse_id AS album_browse_id,e.effective_thumbnail AS thumbnail,
+                    e.effective_mb_year AS mb_year,e.effective_loudness AS loudness,
+                    e.effective_dynamic_complexity AS dynamic_complexity,e.effective_popularity AS popularity,
+                    e.effective_gain AS gain,e.effective_label AS label,
+                    COALESCE(g.name,r.effective_unresolved_genre) AS genre,
+                    r.effective_bpm AS bpm,r.effective_danceability AS danceability,
+                    r.effective_mb_recording_id AS mb_recording_id,r.effective_music_key AS music_key,
+                    r.effective_music_scale AS music_scale,r.effective_mood_happy AS mood_happy,
+                    r.effective_mood_sad AS mood_sad,r.effective_mood_relaxed AS mood_relaxed,
+                    r.effective_mood_acoustic AS mood_acoustic,r.effective_instrumental AS instrumental,
+                    r.created_at,r.first_enriched_at,r.last_enriched_at,
+                    e.source_ref,e.source_type,e.local_id,e.playback_preferred,
+                    CASE WHEN e.source_type='local' THEN e.available ELSE e.effective_available END source_available
+                FROM requested q
+                CROSS JOIN track_sources e ON e.recording_id=q.recording_id
+                JOIN recordings r ON r.id=e.recording_id
+                LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key
+                LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,r.effective_genre_key))
             SELECT m.recording_id member_recording_id,m.source_id member_source_id,
-                m.occurrence_id,m.generated,m.playback_source_policy,m.source_pin_id,m.playlist_title,m.on_air,t.*,
+                m.occurrence_id,m.generated,m.playlist_title,m.on_air,t.*,
                 r.title member_title,r.artist member_artist,r.effective_album member_album,
                 t.thumbnail member_thumbnail
-            FROM members m LEFT JOIN recordings r ON r.id=m.recording_id
+            FROM member_rows m LEFT JOIN recordings r ON r.id=m.recording_id
             LEFT JOIN choices t ON t.recording_id=m.recording_id
             ORDER BY m.position,m.occurrence_id,
                 COALESCE(source_available,1) DESC,t.playback_preferred DESC,t.id''',
@@ -291,8 +305,6 @@ class MusicAPIRepo(Repo):
             row = dict(row)
             member = members.setdefault(row['occurrence_id'], {'recording_id': row['member_recording_id'],
                 'source_id': row['member_source_id'], 'occurrence_id': row['occurrence_id'],
-                'playback_source_policy': row['playback_source_policy'],
-                'source_pin_id': row['source_pin_id'],
                 'playlist_title': row['playlist_title'],
                 'on_air': bool(row['on_air']),
                 'generated': bool(row['generated']), 'sources': [],

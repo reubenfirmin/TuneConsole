@@ -13,8 +13,9 @@ from tests.home_fixture_support import returning_listener, seed_menu_cards
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
 from yt_playlist.composition.store import Store
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.controllers.pool_preparation import FreshAcquisition
-from yt_playlist.rec import choice_evidence, measurement, mode_inputs, road_trip_candidates, taste_analysis
+from yt_playlist.rec import choice_evidence, measurement, recording_ranking, road_trip_candidates, taste_analysis
 from yt_playlist.web.app import create_app
 
 
@@ -94,11 +95,12 @@ def quiet_case(store, selected, monkeypatch):
         # separate owners. Keep actual policy capture and SQL/file publication.
         pools = {lane: list(tracks) for lane, tracks in selected.items()}
         pools['fresh'] = []
-        return {'all': pools, '_meta': {'full_pools': True, 'comfort_pool': 0}}, []
+        finalize(lambda: publish_bundles(store, {'all': pools}, now=now, fresh=[]))
+        return False
 
     monkeypatch.setattr(FreshAcquisition, 'populate', observe_populate)
     monkeypatch.setattr(store.discovery, 'discovered_track_keys', read_keys)
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', calculate_bundles)
+    monkeypatch.setattr(recording_ranking, 'run_batch', calculate_bundles)
     # Genre research is the external acquisition boundary. No discoveries is a
     # real successful empty search; preparation/publication still run on recovery.
     monkeypatch.setattr(road_trip_candidates, 'genre_artists', lambda *args, **kwargs: [])

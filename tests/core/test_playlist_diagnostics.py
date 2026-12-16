@@ -14,7 +14,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.integrations.youtube_music_playlists import _page_envelope
-from yt_playlist.library.playlist_snapshot import is_complete_playlist, playlist_if_present
+from yt_playlist.controllers.youtube.playlist_snapshot import is_complete_playlist, playlist_if_present
 from yt_playlist.web.radio_session import PlaylistRadio
 
 

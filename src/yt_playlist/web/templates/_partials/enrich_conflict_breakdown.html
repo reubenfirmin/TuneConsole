@@ -1,6 +1,7 @@
+{% from "charts/radial.html" import support_donut %}
 {% if total %}
 <div class="enrich-support-body">
-  <div class="enrich-support-ring" role="img" aria-label="{{ '{:,}'.format(total) }} song details awaiting review, grouped by how many sources agree with the detail currently used" style="background:conic-gradient({% for part in parts %}{{ part.color }} {{ part.start }}% {{ part.end }}%{{ ', ' if not loop.last else '' }}{% endfor %})"></div>
+  {{ support_donut(parts, '{:,}'.format(total) ~ ' song details awaiting review, grouped by how many sources agree with the detail currently used') }}
   <div class="enrich-support-legend">
     {% for part in parts %}
     <div class="enrich-support-item">

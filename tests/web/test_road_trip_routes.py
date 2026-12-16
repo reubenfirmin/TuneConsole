@@ -149,18 +149,23 @@ def test_road_trip_page_renders(store):
     assert r.status_code == 200
     assert "Road Trip" in r.text
     assert 'Allow multiple versions' not in r.text
+    assert '"blend_available": true' in r.text
+    fresh = c.post("/road_trip/new")
+    assert fresh.status_code == 200
+    assert '"blend_available": true' in fresh.text
 
 
 
 
 
 def test_draft_serving_and_generated_save_are_measured_without_counting_progress_polls(store, monkeypatch):
+    from yt_playlist.composition.playback_feedback import drain
     c, _ = _app(store, monkeypatch=monkeypatch)
     _stub_pools(monkeypatch, store)
     rid = _recipe(store)
     assert c.post(f"/road_trip/recipes/{rid}/build").status_code == 200
-    from tests.test_music_search import wait_for_projection
-    wait_for_projection(store.playback_feedback.pending, 0)
+    store._road_trip_test_contexts[-1].work.command(drain, store)
+    assert store.playback_feedback.pending() == 0
     draft = store.road_trip.get_road_trip_draft(rid)
     impressions, _ = store.rec_ledger.scorecard_inputs(999, 1001)
     rows = sorted((row for row in impressions if row['surface'] == 'road_trip'), key=lambda row: row['rank'])
@@ -178,7 +183,8 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     assert scorecard.recommendation_scorecard(store, 999, 1001)["impressions"] == before
     response = c.post(f"/road_trip/draft/{rid}/save")
     assert response.status_code == 200 and "Couldn't save" not in response.text
-    wait_for_projection(store.playback_feedback.pending, 0)
+    store._road_trip_test_contexts[-1].work.command(drain, store)
+    assert store.playback_feedback.pending() == 0
     pid = int(store.road_trip.get_road_trip_recipe(rid)['last_playlist_id'].split(':')[1])
     assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [t['video_id'] for t in tracks]
     score = scorecard.recommendation_scorecard(store, 999, 1001)
@@ -215,7 +221,7 @@ def test_reopening_and_saving_repairs_passenger_genre_membership(store, monkeypa
     assert {'Weezer', 'Staind'} in labels
     assert "Like We Were Promised Jetpacks</small>" in html
     assert "Like Weezer, We Were Promised Jetpacks" not in html
-    assert "Passenger genre balance" in html
+    assert '<span class="rt-picked-col-title">Genres</span>' in html
     assert "Old singer song" not in html
     assert c.post(f"/road_trip/draft/{rid}/save").status_code == 200
     saved = store.road_trip.get_road_trip_draft(rid)
@@ -244,7 +250,7 @@ def test_new_route_is_a_library_action_and_hides_the_active_draft(store):
 
     assert "Build a route" not in html       # the mixer is the creation surface, not a CRUD heading
     assert "Old draft" not in html
-    assert 'placeholder="Beach Run"' in html
+    assert 'placeholder="Route name (optional)"' in html
 
 
 def test_save_list_and_delete_recipe(store):
@@ -290,7 +296,8 @@ def test_a_thin_blend_pool_explains_the_missing_song_share(native_sql_calls, sto
     response = c.post(f"/road_trip/recipes/{rid}/build")
 
     assert response.status_code == 200
-    assert "Blend has 2 of the 4 songs needed for its requested share" in " ".join(response.text.split())
+    assert 'rt-queue-notes' not in response.text
+    assert 'short of the requested' not in response.text
     state = store.road_trip.get_road_trip_draft(rid)
     assert state["stats"]["blend_count"] == 2
     assert len(state["picked"]) == 12
@@ -535,16 +542,19 @@ def test_explicit_recipe_without_draft_never_shows_another_draft(native_sql_call
         second = _recipe(store, name='Second route')
         if selection == 'discarded':
             client.post(f'/road_trip/recipes/{second}/build')
-            client.delete(f'/road_trip/draft/{second}')
+            deleted = client.delete(f'/road_trip/draft/{second}')
+            assert deleted.status_code == 200
+            assert _editor_recipe_id(deleted.text) == second
+            assert 'rt-draft-' not in deleted.text
         response = client.post(f'/road_trip/recipes/{second}/edit')
     assert response.status_code == 200
     assert _editor_recipe_id(response.text) == second
     assert 'rt-draft-' not in response.text
-    assert 'class="rt-row' not in response.text
+    assert 'class="rt-row ' not in response.text
     assert f'/road_trip/draft/{first}/' not in response.text
     assert store.road_trip.get_road_trip_draft(first) is not None
     assert store.road_trip.get_road_trip_draft(second) is None
-    # Only an unqualified initial page may restore the latest existing draft.
+    # Initial page renders the latest existing draft directly.
     initial = client.get('/road_trip')
     assert f'id="rt-draft-{first}"' in initial.text
     assert _editor_recipe_id(initial.text) == first
@@ -604,7 +614,7 @@ def test_library_genre_slider_counts_yours_and_blend_together(store, monkeypatch
     rid = _recipe(store, artists=['Passenger Artist'], target_minutes=48)
     assert client.post(f'/road_trip/recipes/{rid}/build').status_code == 200
 
-    for share, expected_notice in [('50', False), ('25', True)]:
+    for share in ('50', '25'):
         response = client.post(f'/road_trip/draft/{rid}/tilt', data={
             'party': 'mine', 'axis': 'genre:Rock', 'share': share})
         assert response.status_code == 200
@@ -612,7 +622,7 @@ def test_library_genre_slider_counts_yours_and_blend_together(store, monkeypatch
         assert Counter(row['mix_source'] for row in draft['picked']) == {'yours': 4, 'blend': 4, 'theirs': 4}
         assert Counter(row['genre'] for row in draft['picked'] if row['source'] == 'mine') == {'Rock': 4, 'Jazz': 4}
         assert draft['stats']['minutes'] == 48 and draft['stats']['short'] == {}
-        assert ('The playlist fell short of this genre balance.' in response.text) == expected_notice
+        assert 'fell short' not in response.text
 
 
 def test_a_slider_past_the_pool_kicks_off_a_search(native_sql_calls, store, monkeypatch):
@@ -635,10 +645,10 @@ def test_a_slider_past_the_pool_kicks_off_a_search(native_sql_calls, store, monk
     assert state["pending"] and all(p["want"] == axis for p in state["pending"])
     assert held, "the search should have been handed to the background worker"
     assert "Adding their tracks" in r.text
-    assert "Passenger genre balance" in r.text
+    assert '<span class="rt-picked-col-title">Genres</span>' in r.text
     assert 'x-data=\'roadTripBalance(' in r.text
     assert 'aria-busy="true"' in r.text
-    assert "Updating the mix…" in r.text
+    assert "Updating the mix…" not in r.text
 
 
 def test_crossing_out_a_slot_refills_it(store, monkeypatch):
@@ -753,7 +763,9 @@ def test_draft_survives_a_reload_and_is_discardable(native_sql_calls, store, mon
     rid = _recipe(store)
     c.post(f"/road_trip/recipes/{rid}/build")
 
-    assert "Save playlist" in c.get("/road_trip").text
+    initial = c.get("/road_trip").text
+    assert "Save playlist" in initial
+    assert "Discard this playlist?" not in initial
 
     c.request("DELETE", f"/road_trip/draft/{rid}")
 
@@ -910,11 +922,183 @@ def test_road_trip_page_shows_saved_recipe_and_last_playlist_link(store):
     assert "Beach Run" in html
     assert "Tame Impala" in html
     assert "Synth-Pop" in html
-    assert "60" in html                 # own_pct shown somewhere
+    assert "60% yours · 40% theirs · 4h" in html
     assert "PL_ABC" in html             # last-saved playlist link present
+
+
+def test_save_and_build_in_one_step_and_cleaned_draft_layout(store, monkeypatch):
+    _stub_pools(monkeypatch, store)
+    c, _ = _app(store, monkeypatch=monkeypatch)
+
+    r = c.post("/road_trip/recipes", data={
+        "name": "One Step Trip", "own_pct": "60", "familiarity_pct": "50",
+        "target_minutes": "30", "artists": json.dumps(["Tame Impala"]),
+        "genres": json.dumps(["synthpop"]), "blacklist_genres": "[]", "build": "1",
+    })
+
+    assert r.status_code == 200
+    recipes = store.road_trip.list_road_trip_recipes()
+    assert len(recipes) == 1
+    rid = recipes[0]["id"]
+    assert store.road_trip.get_road_trip_draft(rid) is not None
+    assert f'hx-post="/road_trip/recipes/{rid}/build"' in r.text
+    assert "Rebuild" in r.text
+    assert "Percentages set the share of songs." not in r.text
+    assert "Swap anything you don't want" not in r.text
+    passenger_section = r.text.split("<strong>Passenger music</strong>")[1].split("<strong>Your music</strong>")[0]
+    assert "Passenger years" in passenger_section
+    assert "Passenger years" not in r.text.split("<strong>Your music</strong>")[1]
+
+
+def test_autocomplete_artists_includes_thumbnails_for_unique_and_duplicate_names(store):
+    client = FakeClient(search_results=[
+        {"artist": "Sasha", "browseId": "UCSasha",
+         "thumbnails": [{"url": "https://img.example/sasha.jpg", "width": 120, "height": 120}]},
+    ])
+    c, _ = _app(store, client)
+    r = c.get("/road_trip/autocomplete/artists?q=Sasha")
+    assert r.status_code == 200
+    assert r.json()["results"] == [{
+        "key": "@youtube-artist:UCSasha:Sasha",
+        "name": "Sasha",
+        "thumbnail": "https://img.example/sasha.jpg",
+    }]
+
+
+def test_artist_genre_falls_back_to_lastfm_for_unowned_youtube_or_untagged_artist(store, monkeypatch):
+    candidates._ARTIST_GENRE_CACHE.clear()
+    try:
+        untagged_id = store.artists.ensure_artist("Sasha", provider="youtube", provider_id="UCTaggedNone")
+        tagged_id = store.artists.ensure_artist("Tagged Artist", provider="youtube", provider_id="UCTaggedLocal")
+        entry = store.tracks.upsert_track("v-tagged", "Local Song", "Tagged Artist", "Album", 200, 1,
+                                          artist_browse_id="UCTaggedLocal")
+        store.tracks.set_track_genre(entry, "Ambient")
+        calls = []
+        monkeypatch.setattr(candidates.lastfm, "api_key", lambda s: "lastfm-key")
+        monkeypatch.setattr(candidates.lastfm, "artist_genre",
+                            lambda artist, key, matcher=None: calls.append(artist) or (
+                                "Electronic" if artist == "Sasha" else None))
+
+        assert candidates.artist_genre(store, "@youtube-artist:UCNewSasha:Sasha") == "Electronic"
+        assert candidates.artist_genre(store, f"@artist:{untagged_id}") == "Electronic"
+        assert candidates.artist_genre(store, f"@artist:{tagged_id}") == "Ambient"
+        assert calls == ["Sasha"]
+    finally:
+        candidates._ARTIST_GENRE_CACHE.clear()
+
+
+def test_passenger_artist_balance_tilt_unpin_and_load_normalization(store, monkeypatch):
+    _stub_pools(monkeypatch, store)
+    c, _ = _app(store, monkeypatch=monkeypatch)
+    sasha_id = store.artists.ensure_artist("Sasha", provider="youtube", provider_id="UCSasha")
+    digweed_id = store.artists.ensure_artist("John Digweed", provider="youtube", provider_id="UCDigweed")
+    sasha_key, digweed_key = f"@artist:{sasha_id}", f"@artist:{digweed_id}"
+    rid = store.road_trip.save_road_trip_recipe(
+        None, "Balanced Duo", 0, [sasha_key, digweed_key], ["Electronic", "Dance"], 20, 1000)
+    recipe = store.road_trip.get_road_trip_recipe(rid)
+    state = road_trip_rec.start_draft(store, recipe, 1000, seed=5)
+    pool = []
+    for i in range(6):
+        s_row = candidates._candidate(f"s-{i}", f"Sasha {i}", "Sasha", "", None, 300, "theirs", "Electronic", 1998)
+        s_row.update(artist_browse_id="UCSasha", artist_ids=[sasha_id], input=sasha_key, score=1.0)
+        d_row = candidates._candidate(f"d-{i}", f"Digweed {i}", "John Digweed", "", None, 300, "theirs", "Dance", 2001)
+        d_row.update(artist_browse_id="UCDigweed", artist_ids=[digweed_id], input=digweed_key, score=1.0)
+        pool.extend((s_row, d_row))
+    state["pool"] = pool
+    state["done_inputs"] = [sasha_key, digweed_key]
+    state["own_facts_left"] = 0
+    road_trip_rec.finish_draft(state, store, 1000)
+    # Simulate an older saved draft missing artist axes: GET /road_trip normalizes it on load.
+    state["axes"]["theirs"] = [a for a in state["axes"]["theirs"] if a["kind"] != "artist"]
+    state["revision"] = uuid4().hex
+    store.road_trip.save_road_trip_draft(rid, state, 1000)
+
+    html = c.get("/road_trip").text
+    assert 'aria-label="Sasha"' in html and 'aria-label="John Digweed"' in html
+    normalized = store.road_trip.get_road_trip_draft(rid)
+    artist_axes = {a["name"]: a["balance_pct"] for a in normalized["axes"]["theirs"] if a["kind"] == "artist"}
+    assert artist_axes == {"Sasha": 50, "John Digweed": 50}
+
+    tilted = c.post(f"/road_trip/draft/{rid}/tilt",
+                    data={"party": "theirs", "axis": f"artist:{sasha_key}", "share": "100"})
+    assert tilted.status_code == 200
+    after_tilt = store.road_trip.get_road_trip_draft(rid)
+    assert not after_tilt["pending"]
+    assert after_tilt["targets"]["theirs"][f"artist:{sasha_key}"] == 1.0
+    assert f"artist:{digweed_key}" not in after_tilt["targets"]["theirs"]
+    tilted_axes = {a["name"]: a["balance_pct"] for a in after_tilt["axes"]["theirs"] if a["kind"] == "artist"}
+    assert tilted_axes == {"Sasha": 100, "John Digweed": 50}
+    sasha_count = sum(1 for r in after_tilt["picked"] if r["artist"] == "Sasha")
+    digweed_count = sum(1 for r in after_tilt["picked"] if r["artist"] == "John Digweed")
+    assert sasha_count > digweed_count > 0
+
+    zeroed = c.post(f"/road_trip/draft/{rid}/tilt",
+                    data={"party": "theirs", "axis": f"artist:{digweed_key}", "share": "0"})
+    assert zeroed.status_code == 200
+    after_zero = store.road_trip.get_road_trip_draft(rid)
+    assert all(r["artist"] == "Sasha" for r in after_zero["picked"])
+    assert after_zero["targets"]["theirs"][f"artist:{sasha_key}"] == 1.0
+    assert after_zero["targets"]["theirs"][f"artist:{digweed_key}"] == 0.0
+
+    # Keep a genre pin alongside the artist pin to ensure unpinning artists leaves genre pins untouched.
+    c.post(f"/road_trip/draft/{rid}/tilt", data={"party": "theirs", "axis": "genre:Electronic", "share": "50"})
+    unpinned = c.post(f"/road_trip/draft/{rid}/unpin", data={"party": "theirs", "axis": f"artist:{sasha_key}"})
+    assert unpinned.status_code == 200
+    after_unpin = store.road_trip.get_road_trip_draft(rid)
+    assert f"artist:{sasha_key}" not in after_unpin["targets"]["theirs"]
+    assert f"artist:{digweed_key}" not in after_unpin["targets"]["theirs"]
+    assert after_unpin["targets"]["theirs"]["genre:Electronic"] == 0.5
 
 
 def test_road_trip_nav_link_present(store):
     c, _ = _app(store)
     html = c.get("/road_trip").text
     assert 'href="/road_trip"' in html
+
+
+def test_save_recipe_preserves_include_and_broad_same_genre_and_dedupes_within_role(store):
+    c, _ = _app(store)
+    digweed_id = store.artists.ensure_artist("John Digweed", provider="youtube", provider_id="UCDigweed")
+
+    # Separate include ("Electronic like John Digweed") and broad ("Electronic") selections stay valid.
+    res = c.post("/road_trip/recipes", data={
+        "name": "Digweed Route",
+        "artists": json.dumps([f"@artist:{digweed_id}"]),
+        "genres": json.dumps(["Electronic"]),
+        "broad_genres": json.dumps(["Electronic"]),
+        "blacklist_genres": json.dumps(["Metal", "metal"]),
+        "target_minutes": "45",
+    })
+    assert res.status_code == 200
+    recipes = store.road_trip.list_road_trip_recipes()
+    assert len(recipes) == 1
+    assert recipes[0]["genres"] == ["Electronic"]
+    assert recipes[0]["broad_genres"] == ["Electronic"]
+    assert recipes[0]["blacklist_genres"] == ["Metal"]
+
+    # Duplicate/alias genres submitted within the same role are deduplicated instead of raising HTTP 500.
+    deduped = c.post("/road_trip/recipes", data={
+        "id": str(recipes[0]["id"]),
+        "name": "Digweed Route",
+        "artists": json.dumps([f"@artist:{digweed_id}"]),
+        "genres": json.dumps(["Synth-Pop", "synthpop", "Rock", "rock"]),
+        "broad_genres": json.dumps(["Electronic", "electronic"]),
+        "blacklist_genres": "[]",
+        "target_minutes": "45",
+    })
+    assert deduped.status_code == 200
+    updated = store.road_trip.get_road_trip_recipe(recipes[0]["id"])
+    assert updated["genres"] == ["Synth-Pop", "Rock"]
+    assert updated["broad_genres"] == ["Electronic"]
+
+    # Remaining contract errors (such as selecting the same artist twice) render cleanly without HTTP 500.
+    bad = c.post("/road_trip/recipes", data={
+        "name": "Bad Artist Route",
+        "artists": json.dumps([f"@artist:{digweed_id}", f"@artist:{digweed_id}"]),
+        "genres": "[]",
+        "broad_genres": "[]",
+        "blacklist_genres": "[]",
+        "target_minutes": "45",
+    })
+    assert bad.status_code == 200
+    assert "rt-error" in bad.text and "same artist twice" in bad.text

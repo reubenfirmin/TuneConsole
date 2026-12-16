@@ -1,4 +1,5 @@
 """StaticFiles admission/conditional requests with managed original-byte delivery."""
+import gzip
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,17 +13,22 @@ from .fao_response import response
 
 APP_SHELL_SCRIPTS = (
     'detail-links', 'vendor/htmx.min', 'theme', 'read-recovery',
-    'playback-status', 'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
+    'playback-status', 'playback-sources', 'playback-storage', 'playback-radio',
+    'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
     'music-client-player', 'setup-status',
     'playback-controls', 'album-player', 'album-library', 'app',
     'music-search', 'app-navigation', 'rating-actions', 'player-card', 'album-listening',
-    'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips',
+    'onboarding-playback', 'song-actions', 'command-run', 'visualization-tooltips',
     'app-update',
 )
+_LISTENING_ANCHOR = APP_SHELL_SCRIPTS.index('app-navigation') + 1
+_UPDATE_ANCHOR = APP_SHELL_SCRIPTS.index('app-update')
 HOME_SHELL_SCRIPTS = (
-    *APP_SHELL_SCRIPTS[:17], 'listening-choices', *APP_SHELL_SCRIPTS[17:24],
+    *APP_SHELL_SCRIPTS[:_LISTENING_ANCHOR],
+    'listening-choices',
+    *APP_SHELL_SCRIPTS[_LISTENING_ANCHOR:_UPDATE_ANCHOR],
     'table-controls', 'track-detail', 'track-tables', 'playlist-generation', 'home',
-    APP_SHELL_SCRIPTS[24],
+    *APP_SHELL_SCRIPTS[_UPDATE_ANCHOR:],
 )
 STATIC_BUNDLES = {
     'app-shell.js': (APP_SHELL_SCRIPTS, '.js', b'\n;\n', 'text/javascript'),
@@ -37,6 +43,26 @@ def _cache_control(scope):
     return 'no-cache'
 
 
+def _accepts_gzip(scope):
+    return scope.get('method') == 'GET' and 'gzip' in Headers(scope=scope).get('accept-encoding', '').lower()
+
+
+def _encoded_response(content, gz_content, etag, media_type, scope):
+    gzip_body = _accepts_gzip(scope)
+    headers = {
+        'etag': f'{etag[:-1]}-gzip"' if gzip_body else etag,
+        'cache-control': _cache_control(scope),
+        'vary': 'Accept-Encoding',
+        'content-length': str(len(gz_content if gzip_body else content)),
+    }
+    if gzip_body:
+        headers['content-encoding'] = 'gzip'
+        body = gz_content
+    else:
+        body = content if scope['method'] == 'GET' else b''
+    return Response(body, media_type=media_type, headers=headers)
+
+
 class ManagedStaticFiles(StaticFiles):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -44,9 +70,8 @@ class ManagedStaticFiles(StaticFiles):
         self._stylesheet = None
 
     def bundle_response(self, path, scope):
-        content, etag = self.bundle(path)
-        result = Response(content if scope['method'] == 'GET' else b'', media_type=STATIC_BUNDLES[path][3], headers={
-            'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
+        content, gz_content, etag = self.bundle(path)
+        result = _encoded_response(content, gz_content, etag, STATIC_BUNDLES[path][3], scope)
         return NotModifiedResponse(result.headers) if self.is_not_modified(result.headers, Headers(scope=scope)) else result
 
     def bundle(self, path):
@@ -56,8 +81,9 @@ class ManagedStaticFiles(StaticFiles):
                            for stat in (path.stat() for path in paths))
         cached = self._bundles.get(path)
         if cached is None or cached[0] != identities:
-            content = separator.join(fao.read(path).bytes for path in paths)
-            cached = self._bundles[path] = identities, content, f'"{sha256(content).hexdigest()}"'
+            content = separator.join(fao.read_asset(path).bytes for path in paths)
+            gz_content = gzip.compress(content, compresslevel=6)
+            cached = self._bundles[path] = identities, content, gz_content, f'"{sha256(content).hexdigest()}"'
         return cached[1:]
 
     async def get_response(self, path, scope):
@@ -70,13 +96,13 @@ class ManagedStaticFiles(StaticFiles):
             identity = (stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns)
             cached = self._stylesheet
             if cached is None or cached[0] != identity:
-                content = fao.read(full_path).bytes
-                cached = self._stylesheet = identity, content, f'"{sha256(content).hexdigest()}"'
-            _, content, etag = cached
-            result = Response(content if scope['method'] != 'HEAD' else b'', media_type='text/css', headers={
-                'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
+                content = fao.read_asset(full_path).bytes
+                gz_content = gzip.compress(content, compresslevel=6)
+                cached = self._stylesheet = identity, content, gz_content, f'"{sha256(content).hexdigest()}"'
+            _, content, gz_content, etag = cached
+            result = _encoded_response(content, gz_content, etag, 'text/css', scope)
         else:
-            result = response(fao.read(full_path))
+            result = response(fao.read_asset(full_path), headers={'cache-control': _cache_control(scope)})
         result.status_code = status_code
         if self.is_not_modified(result.headers, Headers(scope=scope)):
             return NotModifiedResponse(result.headers)

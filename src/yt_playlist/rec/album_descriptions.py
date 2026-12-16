@@ -5,8 +5,6 @@ and completion (_admit, below). The DeepSeek IAO owns only one bounded, paced,
 re-admitted attempt (providers.deepseek.attempt) -- see its docstring for why
 the recheck-immediately-before-dispatch timing lives there and not here.
 """
-import hashlib
-import json
 import threading
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
@@ -15,17 +13,10 @@ from yt_playlist.integrations.deepseek import (DescriptionUnavailable,
 from yt_playlist.providers import deepseek
 from yt_playlist.core import paid_description_policy
 from yt_playlist.util import net
-from yt_playlist.util.matching import recording_title
 
 
 class _AdmissionChanged(Exception):
     """A recheck immediately before dispatch found consent/credential/reservation state had moved."""
-
-
-def identity(album):
-    # Preserve live/remix/mix qualifiers; equivalent catalogue IDs share the result.
-    fields = [recording_title(album.get(key)) for key in ('artist', 'title')]
-    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
 def settings(store, now):
@@ -43,15 +34,10 @@ def _cached(store, album):
     owner = store.album_descriptions
     album_id = owner.album_id(album)
     saved = owner.successful_result(album_id) if album_id is not None else None
-    # This is an unresolved historical lookup, never an identity association or
-    # permission to make a new paid request using an artist/title fingerprint.
-    legacy = owner.legacy_result(identity(album))
     if saved and saved.get('description'):
         return album_id, saved
-    if legacy and legacy.get('description'):
-        return album_id, legacy
     current = owner.cached(album_id, deepseek.description_configuration()) if album_id is not None else None
-    return album_id, current or legacy
+    return album_id, current
 
 
 def read(store, album):

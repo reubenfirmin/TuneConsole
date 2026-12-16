@@ -1,6 +1,7 @@
 """Provider projection recovery never becomes an On Air launch handshake."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
+import time
 
 from tests.radio_session_support import poc, wait_for_preparation
 
@@ -17,7 +18,7 @@ def test_lost_provider_create_receipt_does_not_hold_or_repeat_the_app_launch(poc
     assert len(saved['entries']) == 3
     assert len(radio.status()['directions']) == 4
     assert remote.creations == 1
-    assert frames and radio.ctx.bridge.now_playing is None
+    assert radio.ctx.bridge.now_playing is None
 
     # App receipt reconciliation reads the committed application result. It
     # neither repeats Start nor waits for the independent provider recovery.
@@ -25,6 +26,11 @@ def test_lost_provider_create_receipt_does_not_hold_or_repeat_the_app_launch(poc
     assert recovered['ok'] and recovered['episode_id'] == session.episode_id
     assert [entry['occurrenceId'] for entry in recovered['entries']] == [
         entry['id'] for entry in saved['entries']]
+    # Only the outgoing command depends on recovery of the lost receipt.
+    deadline = time.monotonic() + 10
+    while not frames and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert frames and radio.ctx.bridge.now_playing is None
     assert remote.creations == 1
 
 
@@ -46,7 +52,7 @@ def test_provider_recovery_lookup_runs_off_writer_and_cannot_hold_status_or_stop
     monkeypatch.setattr(remote, 'get_playlist', held)
     with ThreadPoolExecutor(1) as callers:
         recovery = callers.submit(lambda: radio.work.start_worker(
-            lambda: radio.ctx.store.playlists.reconcile_mirror(session.local_id,
+            lambda: radio.ctx.store.youtube.reconcile_mirror(session.local_id,
                 radio.ctx.client_provider()), worker='radio_session').result(10))
         try:
             assert entered.wait(5)

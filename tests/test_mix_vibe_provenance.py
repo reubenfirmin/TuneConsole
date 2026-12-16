@@ -81,7 +81,7 @@ def test_created_mix_provenance_survives_restart_adoption_and_rename(
             assert response.status_code == 200
             url = response.context['destination_url']
             playlist = store.playlists.get_playlist(int(url.rsplit('/', 1)[1]))
-            assert store.playlists.reconcile_mirror(playlist.id, {account: provider}) in (
+            assert store.youtube.reconcile_mirror(playlist.id, {account: provider}) in (
                 'confirmed', 'pending_update')
             assert provider.created[-1][1] == title
             recipe = json.loads(data['recipe']) if 'recipe' in data else None

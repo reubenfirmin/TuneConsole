@@ -40,8 +40,14 @@ def build(ctx):
 
     @router.get('/commands')
     def page(request: Request):
-        return ctx.templates.TemplateResponse(request, 'commands.html',
-                                              {'triggers': TRIGGERS, 'trigger_help': TRIGGER_HELP})
+        pending = commands.pending.unfinished_tasks > 0
+        initial_state = {
+            'definitions': commands.list(),
+            'history': {**commands.history.page(0), 'pending': pending},
+        }
+        return ctx.templates.TemplateResponse(request, 'commands.html', {
+            'triggers': TRIGGERS, 'trigger_help': TRIGGER_HELP, 'initial_state': initial_state,
+        })
 
     @router.get('/commands/definitions')
     def definitions():
@@ -118,6 +124,8 @@ def build(ctx):
             commands.emit(kind, recording_id=recording, local_id=request.local_id,
                 playback_source={'source': 'local', 'local_id': request.local_id}, capture=str(request.capture),
                 playback={'position': request.position, 'duration': request.duration})
+        if (radio := getattr(ctx, 'radio', None)) is not None and hasattr(radio, 'note_local_playback'):
+            radio.note_local_playback(request.local_id, kind)
         return {'accepted': True}
 
     return router

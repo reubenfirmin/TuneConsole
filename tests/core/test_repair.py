@@ -407,7 +407,7 @@ def test_existing_backup_is_never_overwritten_and_no_deletion_is_committed(store
 
 
 def test_failed_delete_rolls_back_prior_deletions_and_leaves_complete_backup(store, tmp_path):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     _coverage(store)
     _hist(store, 1, 15, ['a', 'b'])
     store.conn.execute("CREATE TRIGGER fail_repair BEFORE DELETE ON listening_observations "

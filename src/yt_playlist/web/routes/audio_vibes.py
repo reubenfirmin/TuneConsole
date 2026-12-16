@@ -14,7 +14,7 @@ from yt_playlist.core.features import audio_vibes_enabled
 from yt_playlist.core.activity import WorkBudgetExceeded, activity_for, work_budget
 from yt_playlist.core.db_reads import READ_SECONDS
 from yt_playlist.core import audio_embedding
-from yt_playlist.rec import audio_vibe_feedback, audio_vibe_prediction, audio_vibe_session, home_vibe
+from yt_playlist.rec import audio_vibe_prediction, home_vibe
 from .bridge import DEV_EXTENSION_ID, EXTENSION_ID
 
 logger = logging.getLogger(__name__)

@@ -5,6 +5,8 @@ from yt_playlist.controllers.taste import COMPARISON_SETTING, baseline_rows, com
 from yt_playlist.rec import rec_params
 from yt_playlist.util import genre_catalog
 
+FEEDBACK_BANS_PER_PAGE = 50
+
 
 def _family_label(family, labels):
     # Keep the saved family key for actions; only the visible name is translated.
@@ -16,17 +18,33 @@ class TasteQueries:
                         'feedback', 'settings'})
 
     def __init__(self, model, tracks, discovery, proposals, evidence, history, settings,
-                 *, coverage, readings, parameter, breadth, ranked, tuning):
+                 *, coverage, readings, parameter, breadth, ranked, tuning, parameters=None):
         self.model, self.tracks, self.discovery, self.proposals = model, tracks, discovery, proposals
         self.evidence, self.history, self.settings = evidence, history, settings
         self.readings, self.parameter, self.breadth = readings, parameter, breadth
+        self.parameters = parameters
         self.ranked, self.tuning = ranked, tuning
         self.coverage = coverage
 
-    def controls(self, now, groups):
-        return {'values': {spec.name: self.parameter(spec.name) for spec in rec_params.PARAMS
-                           if spec.group in groups or spec.name in rec_params.SEMANTIC_PARAMS},
-                'adaptive': bool(self.readings.groups_published()), 'tuning': self.tuning(now)}
+    def controls(self, now, groups, *, adaptive=None, tuning=None):
+        names = tuple(spec.name for spec in rec_params.PARAMS
+                      if spec.group in groups or spec.name in rec_params.SEMANTIC_PARAMS)
+        values = (self.parameters(names) if self.parameters is not None
+                  else {name: self.parameter(name) for name in names})
+        return {
+            'values': values,
+            'adaptive': bool(self.readings.groups_published()) if adaptive is None else adaptive,
+            'tuning': self.tuning(now) if tuning is None else tuning,
+        }
+
+    def _store(self):
+        return (
+            getattr(self.settings, '_store', None)
+            or getattr(getattr(self.settings, 'repository', None), '_store', None)
+            or getattr(self.tracks, '_store', None)
+            or getattr(getattr(self.tracks, 'repository', None), '_store', None)
+            or getattr(self.readings, 'store', None)
+        )
 
     def model_status(self):
         summary = self.coverage.scope_coverage(with_unmodeled_keys=True)
@@ -44,22 +62,43 @@ class TasteQueries:
                 'model_built_at_label': built.strftime('%b %d, %Y at %H:%M UTC') if built else None,
                 'baskets': basket_count}
 
-    def feedback(self):
-        bans = self.model.list_dislikes()
+    def feedback(self, *, page=1, limit=FEEDBACK_BANS_PER_PAGE):
+        try:
+            total = int(self.model.dislike_count())
+        except Exception:
+            total = None
+        if total is not None:
+            pages = max(1, (total + limit - 1) // limit)
+            current = max(1, min(int(page), pages))
+            offset = (current - 1) * limit
+            bans = self.model.list_dislikes(limit=limit, offset=offset)
+        else:
+            all_bans = self.model.list_dislikes()
+            total = len(all_bans)
+            pages = max(1, (total + limit - 1) // limit)
+            current = max(1, min(int(page), pages))
+            offset = (current - 1) * limit
+            bans = all_bans[offset:offset + limit]
         keys = [row['item_key'] for row in bans]
-        metadata = self.tracks.tracks_by_keys(keys)
-        metadata.update(self.discovery.discovered_tracks_by_keys([key for key in keys if key not in metadata]))
+        metadata = self.tracks.tracks_by_keys(keys) if keys else {}
+        missing = [key for key in keys if key not in metadata]
+        if missing:
+            metadata.update(self.discovery.discovered_tracks_by_keys(missing))
         tracks = []
         for row in bans:
             title, _, artist = row['item_key'].partition('|')
             tracks.append({'title': title or 'Unknown track', 'artist': artist or 'Unknown artist',
                 'album': '', 'thumbnail': None, 'video_id': None, **metadata.get(row['item_key'], {}),
                 'key': row['item_key'], 'until': row['until']})
+        first = offset + 1 if tracks else 0
+        last = offset + len(tracks)
         return {'feedback': {kind: count for kind, count in self.model.feedback_summary().items()
-                             if not kind.endswith('_grad')}, 'bans': tracks,
+                             if not kind.endswith('_grad')},
+                'bans': tracks, 'bans_total': total, 'bans_page': current, 'bans_pages': pages,
+                'bans_first': first, 'bans_last': last,
                 'album_feedback': self.readings.album_feedback()}
 
-    def recommendations(self, now):
+    def recommendations(self, now, *, adaptive=None, tuning=None):
         baseline = self.model.baseline_weights(now, self.parameter('weight_revert_halflife_d'))
         session = self.model.get_session_weights(now)
         shares = self.breadth()['families']
@@ -69,7 +108,7 @@ class TasteQueries:
         return {'genres': [{**genre_preference(family, baseline, session),
                             'label': _family_label(family, labels), 'share': shares.get(family)}
                            for family in sorted(families, key=lambda family: -shares.get(family, 0.))],
-                'controls': self.controls(now, ('discovery',))}
+                'controls': self.controls(now, ('discovery',), adaptive=adaptive, tuning=tuning)}
 
     def genre_preference(self, family, now):
         baseline = self.model.baseline_weights(now, self.parameter('weight_revert_halflife_d'))
@@ -77,7 +116,11 @@ class TasteQueries:
                 'label': _family_label(family, genre_catalog.family_labels())}
 
     def grouping(self):
-        result = {'grouping': self.readings.group_view(), 'group_progress': self.readings.group_progress()}
+        if hasattr(self.readings, 'group_summary'):
+            view_payload, progress_payload = self.readings.group_summary()
+        else:
+            view_payload, progress_payload = self.readings.group_view(), self.readings.group_progress()
+        result = {'grouping': view_payload, 'group_progress': progress_payload}
         if result['grouping'] is not None:
             result['grouping'] = {**result['grouping'], 'groups': [
                 group for group in result['grouping']['groups'] if group['size'] > 0]}
@@ -110,17 +153,24 @@ class TasteQueries:
                 'lane_labels': {name: label for name, label, _ in rec_params.LANES}}
 
     def recall(self, now, *, failed=False):
-        return {**self.readings.health(now, failed=failed),
+        data = {**self.readings.health(now, failed=failed),
                 'grad_counts': self.readings.graduation_counts(),
                 'served': self.readings.scorecard(now - 30 * 86400, now)}
+        grad = data.get('grad_counts') or {}
+        data['recall_version'] = (
+            f"{int(bool(data.get('health_pending')))}:{int(bool(data.get('health_failed')))}:"
+            f"{int(bool(data.get('health_ready')))}:{data.get('temporal', {}).get('trials')}:"
+            f"{data.get('temporal', {}).get('recall')}:{grad.get('graduated')}:{grad.get('pending')}"
+        )
+        return data
 
-    def selection(self, now, *, limit=6):
-        return {'selection': self.readings.selection(now, limit=limit)}
+    def selection(self, now, *, limit=6, offset=0):
+        return {'selection': self.readings.selection(now, limit=limit, offset=offset)}
 
     def vibe_fit(self):
         return self.readings.vibe_training()
 
-    def panel(self, panel, now):
+    def panel(self, panel, now, *, page=1):
         if panel == 'overview':
             library = self.coverage.scope_coverage()['library']
             total = library['total']
@@ -142,8 +192,12 @@ class TasteQueries:
             return {'listening_choices': self.proposals.get_proposals('listening_choices'),
                     'generation': self.readings.generated_playlists(now)}
         if panel == 'settings':
-            return {**self.recommendations(now), 'viz': self.readings.source_weights(now),
-                    'learning_controls': self.controls(now, ('transient', 'graduation')),
+            adaptive = bool(self.readings.groups_published())
+            tuning = self.tuning(now)
+            return {**self.recommendations(now, adaptive=adaptive, tuning=tuning),
+                    'viz': self.readings.source_weights(now),
+                    'learning_controls': self.controls(now, ('transient', 'graduation'),
+                                                       adaptive=adaptive, tuning=tuning),
                     'lane_min': rec_params.LANE_MIN, 'lane_max': rec_params.LANE_MAX,
                     'lane_default': rec_params.LANE_DEFAULT, 'lane_step': .05}
         if panel == 'learning':
@@ -153,7 +207,7 @@ class TasteQueries:
         if panel == 'health':
             return {**self.model_status(), **self.selection(now), 'spotify_history': self.history.spotify_history_stats()}
         if panel == 'feedback':
-            return self.feedback()
+            return self.feedback(page=page)
         raise KeyError(panel)
 
     def comparison(self, now):

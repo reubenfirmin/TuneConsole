@@ -51,6 +51,12 @@ assert.equal(card.nowPlaying.paused,true);
 card.applyQueue({entry:{source:'local',recordingId:3,title:'Local song',mediaUrl:'/local-audio/file'},paused:false});
 card.apply(snapshot);
 assert.equal(card.nowPlaying.title,'Local song');
+assert.equal(card.sourceLinkVisible(),false);
+card.applyQueue({entry:{...card.mixedEntry,radio:{episode_id:'episode'}},paused:true});
+assert.equal(card.nowPlaying.source.url,'/?panel=radio#radio');
+assert.equal(card.sourceLinkVisible(),true);
+card.currentLocation = new URL(card.nowPlaying.source.url, card.currentLocation).href;
+assert.equal(card.sourceLinkVisible(),false);
 """
     subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1], check=True)
 
@@ -127,7 +133,7 @@ const actual = () => ({connected:true,now_playing:{video_id:'actual',recording_i
   await card.rate('dislike');
   assert.equal(writes[0].url,'/track/recording/2/rating');
   assert.equal(writes[0].body.get('advance'),'false');
-  assert.deepEqual(commands,[['next','actual']]);
+  assert.deepEqual(commands,[['next','actual',true]]);
   // A stale entry with a substituted video must never rate its old recording.
   queued = {...queued,recordingId:1};
   card.apply(actual());
@@ -155,7 +161,7 @@ def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_o
         assert started['ok'], started
         wait_for_preparation(radio)
         saved = store.playlists.device_playlist(started['local_id'])
-        assert settle_mirror(store.playlists, started['local_id'], {account: remote}) == 'confirmed'
+        assert settle_mirror(store.youtube, started['local_id'], {account: remote}) == 'confirmed'
         episode = started['episode_id']
 
         def rotate(index):
@@ -166,7 +172,7 @@ def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_o
             return result
 
         assert rotate(0)['changed']
-        provider = store.playlists.mirror_state(started['local_id'])['provider_playlist_id']
+        provider = store.youtube.mirror_state(started['local_id'])['provider_playlist_id']
         token = 'a' * 32
 
         def frame(index, *, kind='now-heartbeat', queue_index=None):
@@ -178,47 +184,52 @@ def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_o
                                   'index': index if queue_index is None else queue_index}}
 
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-            # The report may identify a different occurrence while the app's
-            # generic queue is still on its previous slot. This drives only
-            # the card/highlight presentation, including repeated sources.
+            # Confirmed audible reports present the exact occurrence (including repeated sources)
+            # and advance On Air to that slot via server-side monitoring without fabricating history.
             first = frame(1, queue_index=1 if repeated else 0)
             if not repeated:
                 first.pop('title')
             ws.send_json(first)
-            _wait(lambda: (bridge.now_playing or {}).get('queue_item', {}).get('index') == first['queueItem']['index'])
+            _wait(lambda: (bridge.now_playing or {}).get('queue_item', {}).get('index') == first['queueItem']['index']
+                  and radio.session.position == 1)
+            wait_for_preparation(radio)
             current = client.get('/bridge/status').json()['now_playing']
             assert current['queue_entry']['occurrenceId'] == saved['entries'][1]['id']
             if not repeated:
                 assert bridge.now_playing['title'] is None
-            assert radio.session.position == 0 and len(radio.session.heard) == 1
-            assert radio.session.transition == 0
-
-            assert rotate(1)['changed']
             assert radio.session.position == 1
             assert len(radio.session.heard) == 2
             assert radio.session.transition == 1
-            # Repeated presentation and repeated app slot publication do not
-            # manufacture another session timeline event.
+            # A subsequent explicit app rotation and repeated presentation are idempotent.
             for _ in range(3):
                 ws.send_json(frame(1))
             assert not rotate(1)['changed']
             assert len(radio.session.heard) == 2
-            # Miss a whole intermediate report. The later report still cannot
-            # adopt that song or invent the intervening occurrence as heard.
+
+            # A paused/non-audible snapshot cannot advance On Air to slot 2.
+            ws.send_json({**frame(2), 'paused': True})
+            _wait(lambda: (bridge.now_playing or {}).get('video_id') == videos[2])
+            assert radio.session.position == 1
+            assert len(radio.session.heard) == 2
+
+            # Miss a whole intermediate report. Confirmed audible live playback
+            # advances to slot 3 without inventing skipped slot 2 as heard,
+            # and explicit rotation for slot 3 is then an idempotent no-op.
             ws.send_json(frame(3, kind='play'))
-            _wait(lambda: (bridge.now_playing or {}).get('video_id') == videos[3])
+            _wait(lambda: (bridge.now_playing or {}).get('video_id') == videos[3] and radio.session.position == 3)
+            wait_for_preparation(radio)
             current = client.get('/bridge/status').json()['now_playing']
             assert current['title'] == 'Actual song 3'
             assert current['queue_entry']['occurrenceId'] == saved['entries'][3]['id']
-            assert radio.session.position == 1 and len(radio.session.heard) == 2
-            assert rotate(3)['changed']
+            assert radio.session.position == 3 and len(radio.session.heard) == 3
+            assert not rotate(3)['changed']
             assert radio.session.position == 3
             assert len(radio.session.heard) == 3
             assert radio.session.transition == 2
             assert radio.session.heard[-1]['key'] == saved['entries'][3]['identity_key']
             assert saved['entries'][2]['identity_key'] not in [row['key'] for row in radio.session.heard]
-            # A delayed provider sample can update presentation again, but has
-            # no path back into queue progress or saved history.
+            # A delayed provider sample can update presentation again, without
+            # rewinding queue progress or fabricating another heard entry.
             ws.send_json(frame(1))
             _wait(lambda: (bridge.now_playing or {}).get('title') == 'Actual song 1')
             assert radio.session.position == 3 and len(radio.session.heard) == 3

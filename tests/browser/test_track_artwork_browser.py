@@ -17,14 +17,14 @@ def test_track_artwork_loading(live_app, store, page, request, width, outcome):
                              thumbnail=fallback)
     requests, errors = [], []
     image = (Path(__file__).resolve().parents[2] /
-             'src/yt_playlist/web/static/nag/identities.png').read_bytes()
+             'src/yt_playlist/web/static/nag/identities.webp').read_bytes()
 
     def artwork(route):
         requests.append(route.request.url)
         success = (outcome == 'primary' and route.request.url == primary or
                    outcome == 'fallback' and route.request.url == fallback)
         if success:
-            route.fulfill(content_type='image/png', body=image)
+            route.fulfill(content_type='image/webp', body=image)
         else:
             route.abort()
 
@@ -86,6 +86,7 @@ def test_track_artwork_loading(live_app, store, page, request, width, outcome):
     expect(page.get_by_role('heading', name='Listening history', exact=True)).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     report = Path(request.config.getoption('output'))
+    report.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=report / f'track-artwork-{outcome}-{width}.png', full_page=True)
     (report / f'track-artwork-{outcome}-{width}.json').write_text(json.dumps({
         'hero_results': hero_results, 'requests': requests, 'thumbnail_results': thumbnail_results,

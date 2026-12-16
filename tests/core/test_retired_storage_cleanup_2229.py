@@ -5,8 +5,9 @@ import time
 import pytest
 
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import file_collection
-from yt_playlist.repos.managed_file_candidates import prune_retired_tree
+from yt_playlist.core import fao, file_collection
+from yt_playlist.repos import metadata_runtime_files
+from yt_playlist.repos.managed_file_candidates import Orphans, prune_retired_tree
 
 
 @pytest.fixture(scope='module')
@@ -106,3 +107,59 @@ def test_2229_prune_retired_tree_is_bounded_and_completes_across_chunks(tmp_path
     assert removed1 == 10 and not complete1 and root.exists()
     removed2, complete2 = prune_retired_tree(root, budget=100)
     assert removed2 == 20 and complete2 and not root.exists()
+
+
+def test_retention_reclaims_only_vacant_metadata_directories(store):
+    root = metadata_runtime_files.directory(store.conn)
+    vacant = root / 'alternatives' / '01' / '1' / '2'
+    busy = root / 'native' / '02' / '2'
+    interrupted = root / 'choices' / '03' / '3'
+    current = root / 'by-id' / '04'
+    idle = root / 'by-id' / '05'
+    for folder in (vacant, busy, interrupted, current, idle):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / '.fao.lock').touch()
+    (interrupted / '1.json').write_bytes(b'unconverted')
+    (current / '4.json').write_bytes(b'current')
+    (root / 'conflicts').symlink_to(idle, target_is_directory=True)
+    (root / 'choices' / '06').symlink_to(idle, target_is_directory=True)
+    (root / 'history').mkdir()
+    (root / 'history' / '.fao.lock').write_bytes(b'unknown')
+
+    with (busy / '.fao.lock').open('r+b') as stream:
+        unlock = fao._try_file_lock(stream, exclusive=True)
+        assert unlock
+        try:
+            store.retention.maintain_managed_files(time.time())
+            assert not (root / 'alternatives').exists()
+            assert (busy / '.fao.lock').exists()
+        finally:
+            unlock()
+    store.retention.maintain_managed_files(time.time())
+    assert not (root / 'native').exists()
+    assert (root / 'conflicts').is_symlink()
+    assert (root / 'choices' / '06').is_symlink()
+    assert (idle / '.fao.lock').exists()
+    assert (root / 'history' / '.fao.lock').read_bytes() == b'unknown'
+    assert (interrupted / '1.json').read_bytes() == b'unconverted'
+    assert (interrupted / '.fao.lock').exists()
+    assert (current / '4.json').read_bytes() == b'current'
+    assert (current / '.fao.lock').exists()
+
+
+def test_retired_metadata_work_resumes_within_the_existing_scan_budget(tmp_path):
+    root = tmp_path / 'state.db.metadata-runtime'
+    shard = root / 'native' / '01'
+    for index in range(10):
+        folder = shard / str(index)
+        folder.mkdir(parents=True)
+        (folder / '.fao.lock').touch()
+    work = Orphans([(root, 'metadata-runtime')])
+    try:
+        for remaining in (7, 4, 1):
+            assert not list(work.candidates(time.time(), limit=3))
+            assert len(list(shard.iterdir())) == remaining
+        assert not list(work.candidates(time.time(), limit=3))
+        assert not (root / 'native').exists()
+    finally:
+        work.close()

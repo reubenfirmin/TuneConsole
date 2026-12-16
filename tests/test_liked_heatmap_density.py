@@ -13,7 +13,7 @@ def test_heat_distinguishes_dense_supported_blocks_from_isolated_pairs():
     script = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/taste-liked-heatmap.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/chart-matrix.js', 'utf8'), context);
 vm.runInContext(`
 const count = 44, weights = new Float64Array(count * count);
 const pair = (a, b, value) => { weights[a * count + b] = weights[b * count + a] = value; };

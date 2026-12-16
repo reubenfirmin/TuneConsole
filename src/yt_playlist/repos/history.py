@@ -1,14 +1,12 @@
 """Listening days, exact plays, and retained source evidence."""
-import json
 from contextlib import contextmanager
 
-from yt_playlist.repos.content_preparation_state import EVIDENCE_REVISION
 from yt_playlist.repos import listening_writes as listening
 from yt_playlist.repos import rating_actions
 from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
 from yt_playlist.repos import listening_views, recommendation_invalidation
+from yt_playlist.repos import recording_library, track_sources
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.sql import in_placeholders
 
 
@@ -18,22 +16,36 @@ _PLAY_QUEUE = (
     "AND (p.account_id IS NULL OR p.account_id=e.account_id) AND p.origin='tuneconsole' AND p.adopted=0 "
 )
 _GENERATED_PLAY = '(e.is_generated IS 1 OR p.id IS NOT NULL) AS generated'
+_SPOTIFY_RECONCILE_DEPENDENCIES = frozenset({
+    ('recordings', 'group:catalog'),
+    ('track_sources', ''),
+    ('entry_artists', ''),
+    ('artists', 'group:identity'),
+    ('artist_aliases', ''),
+    ('spotify_history_listens', ''),
+    ('collection_file_writes', ''),
+})
 
 
 class HistoryRepo(Repo):
+    @synchronized
+    def spotify_reconcile_inputs(self):
+        captured = self._store.capture_revisions(_SPOTIFY_RECONCILE_DEPENDENCIES)
+        if captured is None:
+            return None
+        rev_id, generation, revisions, external = captured
+        return rev_id, generation, tuple(sorted(revisions.items())), external
     @snapshot_read
     def spotify_source_documents(self):
         from yt_playlist.repos import spotify_records
-        return [json.loads(raw) for _, raw in spotify_records.matching(self.conn, spotify_records.HISTORY)]
+        return [value for _, value in spotify_records.matching(self.conn, spotify_records.HISTORY)]
 
-    @finalizer
     @synchronized
     def reserve_spotify_source(self, account, integrity):
         from yt_playlist.repos import collection_file_writes
         with self.conn.atomic():
             return collection_file_writes.reserve(self.conn, 'spotify-import', account, integrity)
 
-    @finalizer
     @synchronized
     def save_spotify_source(self, account, identity, reference):
         from yt_playlist.repos import collection_file_writes, spotify_records
@@ -54,6 +66,13 @@ class HistoryRepo(Repo):
             yield
 
     @synchronized
+    def refresh_library(self, keys):
+        keys = tuple(keys)
+        recording_library.refresh(self.conn, keys=keys, saved=False, collection=False)
+        if keys:
+            recommendation_invalidation.queue_refresh(self.conn)
+
+    @synchronized
     def record_local_listen(self, media_id, capture, reference, audible, generated, completed, played_at, timezone,
                             *, playlist_id=None):
         from yt_playlist.core.listening_calendar import day_at
@@ -72,22 +91,26 @@ class HistoryRepo(Repo):
                         WHERE local_capture_id=? AND local_completed_at IS NULL
                     ''', (played_at, audible, capture))
                     if updated.rowcount:
-                        worker_settings.increment(self.conn, EVIDENCE_REVISION)
                         recommendation_invalidation.queue_refresh(self.conn)
                 return True
             if playlist_id is not None and self.conn.execute(
                     'SELECT id FROM playlists WHERE id=?', (playlist_id,)).fetchone() is None:
                 return False
             result = self.conn.execute('''
-                INSERT INTO play_events(raw_identity_key,recording_id,played_at,is_generated,day,sources,
+                INSERT INTO play_events(raw_identity_key,recording_id,played_at,is_generated,day,
                     local_entry_id,local_capture_id,local_recording_reference,local_timezone,audible_s,local_completed_at,
                     membership_ref_id)
-                SELECT r.identity_key,r.id,?,?,?,'["local"]',s.id,?,?,?,?,?,?
+                SELECT r.identity_key,r.id,?,?,?,s.id,?,?,?,?,?,?
                 FROM track_sources s JOIN recordings r ON r.id=s.recording_id
                 WHERE s.local_id=? AND s.source_type='local' AND s.library_origin='local_music'
                 ON CONFLICT(local_capture_id) WHERE local_capture_id IS NOT NULL DO NOTHING
             ''', (played_at, int(generated), day_at(played_at, timezone), capture, reference,
                   timezone, audible, played_at if completed else None, playlist_id, media_id))
+            if result.rowcount:
+                listening.add_source(self.conn, result.lastrowid, 'local')
+                recording_library.refresh(self.conn, (row[0] for row in self.conn.execute(
+                    'SELECT recording_id FROM track_sources WHERE local_id=?', (media_id,))), saved=False, collection=False)
+                recommendation_invalidation.queue_refresh(self.conn)
             return result.rowcount == 1
 
     @synchronized
@@ -127,15 +150,20 @@ class HistoryRepo(Repo):
             if not result.rowcount:
                 raise ValueError('Listening calendar requires a recorded account')
             if event_days is not None:
+                subjects = recording_library.listening_subjects(self.conn, account=account_id)
                 self.conn.executemany('UPDATE play_events SET day=? WHERE id=? AND day IS NOT ?',
                     ((day, event, day) for event, day in event_days))
                 self.conn.execute('UPDATE listening_observations SET day=CASE WHEN timezone=? THEN source_day END '
                     "WHERE account_id=? AND precision='calendar_day'", (name, account_id))
+                recording_library.refresh_listening(self.conn, subjects)
+                if subjects:
+                    recommendation_invalidation.queue_refresh(self.conn)
 
     @synchronized
     def record_days(self, account_id, taken_at, observations, timezone):
         """Persist prepared subjects and calendar-day projections."""
         with self.conn.atomic():
+            observations = list(observations)
             self.conn.executemany(
                 'INSERT INTO main.listening_observations(account_id,raw_identity_key,unresolved_subject_key,recording_id,'
                 'source_day,day,source,timezone,precision,first_observed_at,last_observed_at) '
@@ -146,6 +174,9 @@ class HistoryRepo(Repo):
                 [(account_id, key, None if recording else subject, recording,
                   source_day, day, source, timezone, taken_at, taken_at)
                  for key, subject, recording, source_day, day, source in observations])
+            recording_library.refresh_listening(self.conn, ((row[2], row[1]) for row in observations))
+            if observations:
+                recommendation_invalidation.queue_refresh(self.conn)
 
     @synchronized
     def reset_play_history(self, account_id=None) -> None:
@@ -155,10 +186,14 @@ class HistoryRepo(Repo):
         listening days; a history-window reset does not delete timestamped evidence.
         """
         with self.conn:
+            subjects = recording_library.listening_subjects(self.conn, account=account_id)
             if account_id is None:
                 self.conn.execute('DELETE FROM listening_observations')
             else:
                 self.conn.execute('DELETE FROM listening_observations WHERE account_id=?',(account_id,))
+            recording_library.refresh_listening(self.conn, subjects)
+            if subjects:
+                recommendation_invalidation.queue_refresh(self.conn)
 
     @synchronized
     def history_keys_before(self, ts) -> set[str]:
@@ -296,23 +331,29 @@ class HistoryRepo(Repo):
         """A trusted end of this queue occurrence separates two live starts."""
         return self.conn.execute(
             "SELECT 1 FROM player_events WHERE account_id=? AND video_id=? AND kind='ended' "
-            "AND playlist_ytm_id IS ? AND at>=? AND at<=? AND CASE WHEN json_valid(payload) "
-            "THEN json_extract(payload, '$.outputEnded')=1 ELSE 0 END LIMIT 1",
+            'AND playlist_ytm_id IS ? AND at>=? AND at<=? AND output_ended=1 LIMIT 1',
             (account, video, playlist, after, before)).fetchone() is not None
 
     @synchronized
     def append_event(self, account, key, timestamp, *, subject, recording, day, source, video_id=None,
                      playlist_ytm_id=None, like_status=None, is_generated=None):
-        return self.conn.execute('INSERT INTO play_events(account_id,raw_identity_key,'
-            'recording_id,unresolved_subject_key,video_id,played_at,playlist_ytm_id,like_status,is_generated,'
-            'membership_ref_id,day,sources) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-            (account, key, recording, None if recording else subject, video_id, timestamp,
-             playlist_ytm_id, like_status, is_generated, listening.membership_reference(self.conn, account, playlist_ytm_id),
-             day, json.dumps([] if source is None else [source]))).lastrowid
+        with self.conn.atomic(join=True):
+            membership_ref = listening.membership_reference(self.conn, account, playlist_ytm_id)
+            listening.require_event_membership(self.conn, account, playlist_ytm_id, membership_ref)
+            identity = self.conn.execute('INSERT INTO play_events(account_id,raw_identity_key,'
+                'recording_id,unresolved_subject_key,video_id,played_at,playlist_ytm_id,like_status,is_generated,'
+                'membership_ref_id,day) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (account, key, recording, None if recording else subject, video_id, timestamp,
+                 playlist_ytm_id, like_status, is_generated, membership_ref,
+                 day)).lastrowid
+            listening.add_source(self.conn, identity, source)
+            return identity
 
     @synchronized
     def update_event(self, event, account, video, playlist, rating, generated, *, context_choice=False):
-        membership_args = (playlist, listening.membership_reference(self.conn, account, playlist))
+        membership_ref = listening.membership_reference(self.conn, account, playlist)
+        listening.require_event_membership(self.conn, account, playlist, membership_ref)
+        membership_args = (playlist, membership_ref)
         self.conn.execute('UPDATE main.play_events SET like_status=COALESCE(?,like_status),'
             "video_id=COALESCE(NULLIF(trim(video_id),''),?),"
             'membership_ref_id=CASE WHEN playlist_ytm_id IS NULL AND ? IS NOT NULL '
@@ -348,8 +389,9 @@ class HistoryRepo(Repo):
                 'audible_s=CASE WHEN ? AND ?>COALESCE(browser_audible_s,0) '
                 'THEN COALESCE(audible_s,0)+?-COALESCE(browser_audible_s,0) ELSE audible_s END,'
                 'browser_audible_s=MAX(COALESCE(browser_audible_s,0),?) '
-                'WHERE account_id=? AND video_id=? AND browser_listen_id=?',
-                (audible, seconds, seconds, seconds, account, video, listen_id)).rowcount > 0
+                'WHERE account_id=? AND video_id=? AND browser_listen_id=? '
+                'AND (?>COALESCE(browser_audible_s,0) OR (browser_audible_s IS NULL AND ?=0))',
+                (audible, seconds, seconds, seconds, account, video, listen_id, seconds, seconds)).rowcount > 0
 
     @synchronized
     def project_event(self, event, day, source):
@@ -500,15 +542,22 @@ class HistoryRepo(Repo):
         total = self.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0]
         later, next_at = self.conn.execute(
             'SELECT COUNT(*),MIN(played_at) FROM play_events WHERE played_at>?', (through,)).fetchone()
+        completion = self.conn.execute(
+            'SELECT MIN(local_completed_at) FROM play_events WHERE local_capture_id IS NOT NULL '
+            'AND played_at<=? AND local_completed_at>?', (through, through)).fetchone()[0]
+        if completion is not None and (next_at is None or completion < next_at):
+            next_at = completion
         return total, total - later, next_at
 
     @snapshot_read
     def taste_play_signature(self, through):
-        """Detect historical play inserts, date edits, or deletions within the replay cutoff."""
+        """Include corrected recording assignments and completions on existing plays."""
         row = self.conn.execute(
             'SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id),0),'
-            'COALESCE(SUM(CAST(played_at AS INTEGER)),0) FROM play_events WHERE played_at<=?',
-            (through,)).fetchone()
+            'COALESCE(SUM(CAST(played_at AS INTEGER)),0),COALESCE(SUM(recording_id),0),'
+            'COUNT(CASE WHEN local_completed_at<=? THEN 1 END),COALESCE(SUM(is_generated),0) '
+            'FROM play_events WHERE played_at<=?',
+            (through, through)).fetchone()
         return tuple(row)
 
     @snapshot_read
@@ -573,7 +622,13 @@ class HistoryRepo(Repo):
     def spotify_unmatched_artists(self, account_id):
         return {r['name']: r['plays'] for r in self.conn.execute(
             'SELECT a.name,COUNT(*) plays FROM spotify_history_listens s JOIN artists a ON a.id=s.artist_id '
-            'WHERE s.account_id=? AND s.event_id IS NULL GROUP BY a.id', (account_id,))}
+            'LEFT JOIN play_events pe ON pe.id=s.event_id '
+            'WHERE s.account_id=? AND ('
+            '  s.event_id IS NULL '
+            '  OR (pe.recording_id IS NOT NULL AND NOT EXISTS ('
+            '    SELECT 1 FROM track_sources ts WHERE ts.recording_id=pe.recording_id '
+            "      AND ts.source_type IN ('youtube','local')))"
+            ') GROUP BY a.id', (account_id,))}
 
     @snapshot_read
     def spotify_history_stats(self):
@@ -615,7 +670,8 @@ class HistoryRepo(Repo):
 
     @synchronized
     def verified_imports_repaired(self):
-        return worker_settings.read(self.conn, 'verified_imports_repaired')
+        from yt_playlist.repos.sync_state import history_progress
+        return history_progress(self.conn, 'verified_imports_repaired')
 
     @synchronized
     def save_verified_imports_repaired(self, fingerprint):
@@ -635,3 +691,15 @@ class HistoryRepo(Repo):
     def delete_observations(self, ids):
         with self.conn.atomic():
             listening_repair.delete_observations(self.conn, ids)
+
+    @snapshot_read
+    def unresolved_spotify_subjects(self, limit=200, *, after_id=0):
+        return track_sources.unresolved_spotify_subjects(self.conn, limit, after_id=after_id)
+
+    @synchronized
+    def merge_unresolved_recording(self, previous_recording_id, target_recording_id, *, source, evidence_json):
+        with self.conn.atomic(join=True):
+            return track_sources.merge_unresolved_recording(
+                self.conn, previous_recording_id, target_recording_id,
+                source=source, evidence_json=evidence_json,
+            )

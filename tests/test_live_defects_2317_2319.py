@@ -137,7 +137,7 @@ def test_2318_radio_seen_with_advancing_clock_never_precedes_opportunity(store, 
     )
     session = SimpleNamespace(
         episode_id='ep-2318', directions=directions, transition=None,
-        seen_menus=set(), candidates=candidates, heard=[],
+        seen_menus=set(), candidates=candidates, heard=[], journal=[],
         candidate_view=lambda: [], history_view=lambda: SimpleNamespace(tracks=[], heard=[], furthest=0),
     )
 
@@ -152,6 +152,7 @@ def test_2318_radio_seen_with_advancing_clock_never_precedes_opportunity(store, 
     # Both the offer and the 'visible' response were captured cleanly without rejection.
     assert store.choice_capture.pending() >= 2
     assert offer['at'] == 1000.001
+    assert session.journal[0]['at'] == offer['at']
 
 
 def test_2319_audio_vibes_diagnostic_asgi_client_disconnect_returns_499_without_error(store, caplog):
@@ -186,6 +187,7 @@ def test_2319_audio_vibes_diagnostic_asgi_client_disconnect_returns_499_without_
         'server': ('127.0.0.1', 80),
     }
 
+    caplog.clear()
     with caplog.at_level(logging.ERROR):
         asyncio.run(app(scope, receive, send))
 

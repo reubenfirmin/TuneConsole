@@ -1,5 +1,4 @@
 from contextlib import nullcontext
-import json
 from unittest.mock import Mock, create_autospec
 
 import pytest
@@ -30,8 +29,7 @@ def genres(monkeypatch):
         label: {normalized: None} for label, normalized in labels}
     repository.genre_name.return_value = None
     repository.get_genre_whitelist.return_value = ['Jazz', 'Custom']
-    repository.configuration_settings.return_value = {'genres_seeded': '1', 'genre_catalog_revision': 'old',
-                                                     'genre_defaults': json.dumps(['Rock', 'Jazz'])}
+    repository.catalog_state.return_value = {'initialized': True, 'revision': 'old', 'defaults': ['Rock', 'Jazz']}
     return Genres(repository)
 
 
@@ -81,16 +79,16 @@ def test_reset_restores_defaults_and_drops_custom_membership(genres):
 
 
 def test_catalog_setup_is_only_due_for_initialization_or_upgrade(genres):
-    settings = genres.repository.configuration_settings.return_value
+    settings = genres.repository.catalog_state.return_value
     assert genres.catalog_needs_setup()
-    settings['genre_catalog_revision'] = genre_catalog.REVISION
+    settings['revision'] = genre_catalog.REVISION
     assert not genres.catalog_needs_setup()
-    del settings['genres_seeded']
+    settings['initialized'] = False
     assert genres.catalog_needs_setup()
 
 
 def test_current_catalog_does_not_resurrect_removed_defaults(genres):
-    genres.repository.configuration_settings.return_value['genre_catalog_revision'] = genre_catalog.REVISION
+    genres.repository.catalog_state.return_value['revision'] = genre_catalog.REVISION
     genres.configure_catalog()
     enabled, _default_keys = genres.repository.configure_preferences.call_args.args
     assert set(enabled) == {('jazz', 'default'), ('custom', 'custom')}
@@ -125,7 +123,7 @@ def test_ambiguous_catalog_label_cannot_publish_preferences(genres):
     with pytest.raises(ValueError, match='Ambiguous genre label'):
         genres.configure_catalog()
     genres.repository.configure_preferences.assert_not_called()
-    genres.repository.save_configuration.assert_not_called()
+    genres.repository.save_catalog_state.assert_not_called()
 
 
 def test_matcher_excludes_disabled_and_ambiguous_labels_and_follows_redirects(genres):

@@ -2,38 +2,15 @@
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 
-from yt_playlist.core import artist_policy, bundle_plan, clicked_pool_policy, recommendation_plan
-from yt_playlist.core.activity import check_cancellable_work
-
-
-def prepare_bundle(repository, bundle, fresh, *, previous=None, reuse_existing=False, **options):
-    """Resolve SQL identities, build the plan, then compare bounded reuse inputs."""
-    keys = bundle_plan.requirements(bundle, fresh)
-    plan = bundle_plan.prepare(bundle, fresh, recording_ids=repository.recording_ids(keys),
-        reuse_existing=reuse_existing, **options)
-    if not reuse_existing:
-        return plan
-    previous = repository if previous is None else previous
-    recent = previous.recent_pools(generations=bundle_plan.REUSE_GENERATIONS,
-                                  limit=bundle_plan.REUSE_GENERATIONS * recommendation_plan.MAX_SLOTS)
-    reused = {}
-    for digest, candidates in bundle_plan.reuse_options(plan, recent):
-        for identity, candidate in candidates:
-            check_cancellable_work()
-            if previous.pool_matches(identity, candidate):
-                reused[digest] = candidate
-                break
-    if not reused:
-        return plan
-    return bundle_plan.reuse(plan, reused, allow_unobserved=options.get('allow_unobserved', False))
+from yt_playlist.core import artist_policy, clicked_pool_policy
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class RecommendationPublications:
-    def __init__(self, repository, query, discovery, files):
+    def __init__(self, repository, query, discovery):
         self.repository = repository
         self.query = query
         self.discovery = discovery
-        self.files = files
         self._facts_cache = None
 
     @contextmanager
@@ -46,25 +23,30 @@ class RecommendationPublications:
         finally:
             self._facts_cache = previous
 
-    def prepare_clicked_pool(self, surface, value, at, **options):
-        inputs = clicked_pool_policy.publication_inputs(surface, value, at, **options)
-        if inputs is None:
-            return None
-        bundle, options = inputs
-        return prepare_bundle(self.repository, bundle, None, **options)
-
-    def prepare_bundle(self, bundle, fresh, **options):
-        return prepare_bundle(self.repository, bundle, fresh, **options)
-
-    def put_clicked_pool(self, surface, raw, at, *, input_revision=None):
+    def put_clicked_pool(self, surface, raw, at):
         value = clicked_pool_policy.decode(surface, raw)
-        plan = self.prepare_clicked_pool(surface, value, at, input_revision=input_revision)
-        if plan is None:
-            return self.repository.clear_surface(surface)
-        with self.build(plan) as build:
-            self.remember_clicked_pool_parameters(build.generation_id, value['parameters'], at)
-            self.stage(plan, build)
-            return self.publish(plan, build, plan.created_at)
+        return self.save_clicked_pool(surface, value, at)
+
+    @finalizer
+    def save_clicked_pool(self, surface, value, at):
+        clicked_pool_policy.validate(surface, value)
+        return self.repository.save_clicked_pool(value['parameters'], value['tracks'], at)
+
+    @finalizer
+    def clear_surface(self, surface):
+        return self.repository.clear_surface(surface)
+
+    @finalizer
+    def save_vibe_index(self, encoded):
+        return self.repository.save_vibe_index(encoded)
+
+    @finalizer
+    def apply_ranking_batch(self, placements, progress, now, cuts=None):
+        return self.repository.apply_ranking_batch(placements, progress, now, cuts)
+
+    @finalizer
+    def update_group_ranking(self, group, keys, now):
+        return self.repository.update_group_ranking(group, keys, now)
 
     def clicked_pool_present(self, surface):
         return self.repository.clicked_pool_header(surface) is not None
@@ -73,145 +55,43 @@ class RecommendationPublications:
         header = self.repository.clicked_pool_header(surface)
         if header is None:
             return None
-        parameters = header['parameters']
+        parameters = header
         tracks, cursor = [], -1
         while True:
             page = self.candidate_page(surface, 'all', parameters['lane'],
-                                       generation=header['generation'], after=cursor, limit=512)
+                                       after=cursor, limit=512)
             tracks.extend(page['tracks'])
             if page['exhausted']:
                 return {'parameters': parameters, 'tracks': tracks}
             cursor = page['after']
 
-    def remember_clicked_pool_parameters(self, generation, parameters, at):
-        return self.repository.remember_clicked_pool_parameters(generation, parameters, at)
+    def available(self, surface):
+        return self.repository.available(surface)
 
-    def prepare_bundles(self, bundle, fresh, *, previous, **options):
-        if not self.repository.is_private_reader() or not previous.repository.is_private_reader():
-            raise ValueError('Bundle preparation requires private readers')
-        return prepare_bundle(self.repository, bundle, fresh, previous=previous.repository,
-                              reuse_existing=True, **options)
-
-    @contextmanager
-    def build(self, plan):
-        """Start a private recommendation build and unregister it on exit or failure."""
-        active = self.repository.start_build(plan, recommendation_plan.validate(plan))
-        try:
-            yield active
-        finally:
-            self.repository.release_build(active)
-
-    def stage(self, plan, build, *, still_current=None, checkpoint=None):
-        if recommendation_plan.validate(plan) != build.plan_digest:
-            raise ValueError('Recommendation staged plan changed')
-        staged_pools = {}
-        for start in range(0, len(plan.slots), recommendation_plan.SLOT_BATCH_ROWS):
-            if still_current is not None and not still_current():
-                return False
-            slots = plan.slots[start:start + recommendation_plan.SLOT_BATCH_ROWS]
-            for slot in slots:
-                check_cancellable_work()
-                if checkpoint is not None:
-                    checkpoint()
-                identity = staged_pools.get(slot.pool.content_digest)
-                if identity is None:
-                    identity = self._stage_pool(build, slot.pool, still_current=still_current, checkpoint=checkpoint)
-                if identity is None:
-                    return False
-                attached = self.repository.attach_pool(build, slot, identity, slot.pool.content_digest)
-                staged_pools[slot.pool.content_digest] = attached
-        for start in range(0, len(plan.outputs), recommendation_plan.OUTPUT_BATCH_ROWS):
-            if still_current is not None and not still_current():
-                return False
-            outputs = plan.outputs[start:start + recommendation_plan.OUTPUT_BATCH_ROWS]
-            # Files become durable before their bounded SQL manifest. The file
-            # lifetime spans that gap, without holding a database transaction.
-            with self.files.retained():
-                files, pending_ids = [], []
-                try:
-                    for output in outputs:
-                        check_cancellable_work()
-                        integrity = self.files.describe(output.encoded)
-                        identity = self.repository.reserve_file(build, output.surface, output.chunk_key, integrity)
-                        pending_ids.append(identity)
-                        reference = self.files.publish_reserved(identity, output.encoded, expected=integrity)
-                        files.append((output, reference, identity))
-                    self.repository.record_outputs(plan, build, files)
-                except BaseException:
-                    if hasattr(self.files, 'delete_file'):
-                        for _, reference, _ in files:
-                            self.files.delete_file(reference[0])
-                    if pending_ids and hasattr(self.repository, 'discard_pending_files'):
-                        try:
-                            self.repository.discard_pending_files(pending_ids)
-                        except Exception:
-                            pass
-                    raise
-            if checkpoint is not None:
-                checkpoint()
-        if still_current is not None and not still_current():
-            return False
-        return True
-
-    def _stage_pool(self, build, prepared, *, still_current=None, checkpoint=None):
-        identity, sealed, count = self.repository.begin_pool(build, prepared)
-        if not sealed:
-            if checkpoint is not None:
-                checkpoint()
-            for start in range(count, len(prepared.candidates), recommendation_plan.BATCH_ROWS):
-                if still_current is not None and not still_current():
-                    return None
-                self.repository.append_pool(build, identity,
-                    prepared.candidates[start:start + recommendation_plan.BATCH_ROWS], start)
-                # Player evidence can write after the candidate prefix commits.
-                if checkpoint is not None:
-                    checkpoint()
-        self.repository.verify_pool(identity, prepared)
-        return identity
-
-    def publish(self, plan, build, at, *, retire_surfaces=()):
-        return self.repository.publish(plan, build, at, retire_surfaces=retire_surfaces)
-
-    def cleanup(self):
-        return self.repository.cleanup()
-
-    def cleanup_generations(self, **options):
-        return self.repository.cleanup_generations(**options)
-
-    def cleanup_pools(self, **options):
-        return self.repository.cleanup_pools(**options)
-
-    def retirement_pending(self):
-        return self.repository.retirement_pending()
-
-    def checkpoint_retirement(self):
-        return self.repository.checkpoint_retirement()
-
-    def head(self, surface):
-        return self.repository.head(surface)
-
-    def mix_head_ids(self):
-        return self.repository.mix_head_ids()
-
-    def heads(self):
-        return self.repository.heads()
-
-    def radio_group_pools_ready(self, surfaces):
-        return self.repository.radio_group_pools_ready(surfaces)
+    def radio_group_pools_ready(self):
+        return self.repository.radio_group_pools_ready()
 
     def pool(self, surface, mode_key, purpose, **options):
         return self.repository.pool(surface, mode_key, purpose, **options)
+
+    @finalizer
+    def revise_rankings(self, surface, mode_key, purpose, changes, *, evaluated_at):
+        """Commit one completed batch without preparing a new bundle."""
+        return self.repository.revise_rankings(surface, mode_key, purpose, changes, evaluated_at=evaluated_at)
 
     def page(self, surface, mode_key, purpose, **options):
         return self.repository.page(surface, mode_key, purpose, **options)
 
     def complete_ranks(self, slots, *, group_key=None, after=-1,
-                       include_metadata=False, fresh_start=None, vibe=None, scored_only=False):
+                       include_metadata=False, fresh_start=None, vibe=None, scored_only=False,
+                       per_pool_limit=None):
         options = dict(after=after, include_metadata=include_metadata)
         if group_key is not None:
             options['group_key'] = group_key
         if fresh_start is not None:
             options['fresh_start'] = fresh_start
+        if per_pool_limit is not None:
+            options['per_pool_limit'] = per_pool_limit
         if vibe:
             options['vibe'] = (vibe,)
             options['scored_only'] = scored_only
@@ -225,12 +105,12 @@ class RecommendationPublications:
         sources = defaultdict(list)
         for row in rows:
             surface = slots[row['slot']][0]
-            sources[surface, row['generation_id'], row['mode_key'], row['purpose']].append(row)
+            sources[surface, row['mode_key'], row['purpose']].append(row)
         facts = self._candidate_facts(list(dict.fromkeys(row['key'] for row in rows))) if rows else {}
         tracks = {}
         for source, ranked in sources.items():
-            _, generation, _, purpose = source
-            tracks[source] = [self._ranked_track(facts[row['key']], row, generation, row['pool_id'], purpose, {})
+            _, _, purpose = source
+            tracks[source] = [self._ranked_track(facts[row['key']], row, row['pool_id'], purpose, {})
                               for row in ranked if facts[row['key']] is not None]
         return tracks, rows[-1]['rank'] if rows else after
 
@@ -266,61 +146,22 @@ class RecommendationPublications:
     def mix_playback_details(self, recordings):
         return self.repository.mix_playback_details(recordings)
 
-    def vibe_fresh_candidates(self, surface, generation, *, include, avoid, limit):
-        rows = self.repository.vibe_fresh_candidates(surface, generation, include=include, avoid=avoid, limit=limit)
-        identities = self.query.artist_memberships([row['key'] for row in rows]) if rows else {}
-        tracks = []
-        for row in rows:
-            pool_id, rank, score = (row.pop(field) for field in ('pool_id', 'rank', 'score'))
-            key = row['key']
-            row.update(artist_ids=sorted(identities.get(key, ())), year=self._candidate_year(row['year']),
-                       _radio_fresh=True, plays=0, _mix_selection=surface)
-            tracks.append(_track_at_rank(row, key, row['recording_id'], rank, score,
-                                         generation, pool_id, 'fresh', {}))
-        return tracks
-
     def explain_candidates(self, source, tracks):
-        surface, generation, mode, purpose = source
-        display = self.display(surface, mode, purpose, [track['pool_rank'] for track in tracks],
-                               generation=generation) if tracks else {}
-        for track in tracks:
-            explanation = display.get(track['pool_rank'], {})
-            track['reason'] = explanation.get('reason', '')
-            track['lane'] = explanation.get('lane', purpose)
+        self._explain(tracks, source[2])
 
     def explain_mix(self, tracks):
-        """Read explanations for the selected Mix Tape tracks together."""
-        selected = defaultdict(list)
-        for track in tracks:
-            if isinstance(track, dict) and (surface := track.get('_mix_selection')):
-                context = track['serving_context']
-                selected[surface, context['recommendation_generation_id'],
-                         context['recommendation_pool_id']].append(track)
-        ranks = {source: {track['pool_rank'] for track in items}
-                 for source, items in selected.items()}
-        chunks = defaultdict(list)
-        for row in self.repository.mix_display_references(ranks):
-            chunks[row['surface'], row['generation_id'], row['pool_id']].append(row)
-        for source, files in chunks.items():
-            explanations = self.files.display(files, ranks[source], source[0])
-            for track in selected[source]:
-                if explanation := explanations.get(track['pool_rank']):
-                    track['reason'] = explanation.get('reason', '')
-                    track['lane'] = explanation.get('lane', track['lane'])
+        self._explain([track for track in tracks if isinstance(track, dict) and track.get('_mix_selection')])
 
-    def output(self, surface, chunk_key, *, generation=None):
-        reference = self.repository.output_reference(surface, chunk_key, generation=generation)
-        return self.files.read(reference, surface=surface, chunk_key=chunk_key) if reference is not None else None
+    def _explain(self, tracks, purpose=None):
+        pairs = [(track['serving_context']['recommendation_pool_id'], track['recording_id']) for track in tracks]
+        explanations = self.repository.explanations(set(pairs))
+        for pair, track in zip(pairs, tracks):
+            reason, lane = explanations.get(pair, (None, None))
+            track['reason'] = reason or ''
+            track['lane'] = lane or purpose or track['lane']
 
-    def display(self, surface, mode_key, purpose, ranks, *, generation=None):
-        references = self.display_references(surface, mode_key, purpose, ranks, generation=generation)
-        return self.files.display(references, ranks, surface)
-
-    def display_references(self, surface, mode_key, purpose, ranks, **options):
-        return self.repository.display_references(surface, mode_key, purpose, ranks, **options)
-
-    def framing(self, surface, **options):
-        return self.repository.framing(surface, **options)
+    def display(self, surface, mode_key, purpose, ranks):
+        return self.repository.display(surface, mode_key, purpose, ranks)
 
     def selections(self, surface, purpose, **options):
         return self.repository.selections(surface, purpose, **options)
@@ -340,8 +181,8 @@ class RecommendationPublications:
     def home_genre_candidates(self):
         return self.repository.home_genre_candidates()
 
-    def recording_metadata_page(self, surface, *, generation=None, after=0, limit=128, mode_key=None):
-        generation, rows = self.repository.recording_metadata_rows(surface, generation=generation,
+    def recording_metadata_page(self, surface, after=0, limit=128, mode_key=None):
+        rows = self.repository.recording_metadata_rows(surface,
             after=after, limit=limit, mode_key=mode_key)
         keys = [row['identity_key'] for row in rows]
         owned = self.query.group_candidates(keys) if keys else {}
@@ -353,38 +194,37 @@ class RecommendationPublications:
             current = owned.get(key) or discovered.get(key)
             if current and (current.get('video_id') or current.get('local_id')):
                 tracks.append({**current, 'key': key, 'recording_id': row['id'],
-                    'artist_ids': current.get('artist_ids') or sorted(identities.get(key, ())),
-                    'serving_context': {'recommendation_generation_id': generation}})
-        return {'generation': generation, 'after': rows[-1]['id'] if rows else after,
-                'exhausted': generation is None or len(rows) < limit, 'tracks': tracks}
+                    'artist_ids': current.get('artist_ids') or sorted(identities.get(key, ()))})
+        return {'after': rows[-1]['id'] if rows else after,
+                'exhausted': len(rows) < limit, 'tracks': tracks}
 
-    def candidate_page(self, surface, mode_key, purpose, *, generation=None, after=-1, limit=None,
+    def candidate_page(self, surface, mode_key, purpose, after=-1, limit=None,
                        band=None, genres=None, group_key=None, include_display=True):
-        return self.candidate_pages(surface, [(mode_key, purpose, after)], generation=generation,
+        return self.candidate_pages(surface, [(mode_key, purpose, after)],
             limit=limit, band=band, genres=genres, group_key=group_key,
             include_display=include_display)[0]
 
-    def candidate_pages(self, surface, selections, *, generation=None, limit=None,
+    def candidate_pages(self, surface, selections, limit=None,
                         band=None, genres=None, group_key=None, include_display=True):
         if len(selections) > 16:
             raise ValueError('Candidate batch exceeds 16 pages')
-        generation, captured = self.repository.candidate_rows(surface, selections, generation=generation,
+        captured = self.repository.candidate_rows(surface, selections,
             limit=limit, band=band, genres=genres, group_key=group_key)
         pages = []
         for (mode, purpose, pool, rows), (_, _, after) in zip(captured, selections):
             cursor = rows[-1]['rank'] if rows else after
-            result = {'generation': generation, 'after': cursor,
+            result = {'after': cursor,
                 'exhausted': not pool or limit is None or len(rows) < limit or cursor >= pool['eligible_count'] - 1, 'tracks': []}
             pages.append((mode, purpose, pool, rows, result))
-        self._hydrate_pages(surface, generation, pages, include_display)
+        self._hydrate_pages(surface, pages, include_display)
         return [page[-1] for page in pages]
 
-    def selected_candidates(self, surface, selections, *, generation=None):
+    def selected_candidates(self, surface, selections):
         if len(selections) > 16 or any(len(keys) > 512 for _, _, keys in selections):
             raise ValueError('Candidate selection exceeds its read budget')
-        generation, captured = self.repository.selected_rows(surface, selections, generation=generation)
+        captured = self.repository.selected_rows(surface, selections)
         pages = [(*page, {'tracks': []}) for page in captured]
-        self._hydrate_pages(surface, generation, pages, True)
+        self._hydrate_pages(surface, pages, True)
         return [page[-1]['tracks'] for page in pages]
 
     def track_play_counts(self, keys):
@@ -427,7 +267,7 @@ class RecommendationPublications:
                     cache.popitem(last=False)
         return facts
 
-    def hydrate_radio_ranks(self, rows, generation):
+    def hydrate_radio_ranks(self, rows):
         """Complete a shortlist whose current playable sources are already known."""
         if not rows:
             return []
@@ -445,42 +285,34 @@ class RecommendationPublications:
             if row['purpose'] == 'catalog':
                 result.append(dict(current, key=key, recording_id=row['recording_id']))
             else:
-                result.append(self._ranked_track(current, row, generation, row['pool_id'], row['purpose'], {}))
+                result.append(self._ranked_track(current, row, row['pool_id'], row['purpose'], {}))
         return result
 
-    def _hydrate_pages(self, surface, generation, pages, include_display):
+    def _hydrate_pages(self, surface, pages, include_display):
         keys = list(dict.fromkeys(row['key'] for _, _, _, rows, _ in pages for row in rows))
         if not keys:
             return
         facts = self._candidate_facts(keys)
         for mode, purpose, pool, rows, result in pages:
-            display = (self.display(surface, mode, purpose, [row['rank'] for row in rows], generation=generation)
-                       if include_display else {})
             for row in rows:
                 current = facts.get(row['key'])
                 if current is None:
                     continue
-                result['tracks'].append(self._ranked_track(current, row, generation, pool['id'], purpose,
-                                                          display.get(row['rank'], {})))
+                result['tracks'].append(self._ranked_track(current, row, pool['id'], purpose, {}))
+            if include_display:
+                self._explain(result['tracks'], purpose)
 
     @staticmethod
-    def _ranked_track(current, row, generation, pool_id, purpose, explanation):
+    def _ranked_track(current, row, pool_id, purpose, explanation):
         return _track_at_rank(current, row['key'], row['recording_id'], row['rank'], row['score'],
-                              generation, pool_id, purpose, explanation)
-
-    def retain(self, kind, external_key, generation_id):
-        return self.repository.retain(kind, external_key, generation_id)
-
-    def release(self, kind, external_key):
-        return self.repository.release(kind, external_key)
+                              pool_id, purpose, explanation)
 
 
-def _track_at_rank(current, key, recording_id, rank, score, generation, pool_id, purpose, explanation):
+def _track_at_rank(current, key, recording_id, rank, score, pool_id, purpose, explanation):
     return {**current, 'key': key, 'recording_id': recording_id,
             'pool_rank': rank, 'score': score,
             'reason': explanation.get('reason', ''), 'lane': explanation.get('lane', purpose),
-            'serving_context': {'recommendation_generation_id': generation,
-                                'recommendation_pool_id': pool_id, 'recommendation_pool_rank': rank}}
+            'serving_context': {'recommendation_pool_id': pool_id, 'recommendation_pool_rank': rank}}
 
 
 class MixCandidates:
@@ -492,20 +324,24 @@ class MixCandidates:
         self.facts = facts
         self.details = {}
 
+    def rebind(self, repository):
+        """Return a view of the immutable ranked snapshot bound to the active request's repository."""
+        return MixCandidates(repository, self.rows_by_slot, self.facts)
+
     def candidates(self, slots, *, facts_only=False, recording_ids=None):
         tracks = defaultdict(list)
         for slot in slots:
-            surface, _, _, purpose = slot
-            for generation, mode, pool_id, rank, score, recording_id in self.rows_by_slot.get(slot, ()):
+            surface, _, purpose = slot
+            for mode, pool_id, rank, score, recording_id in self.rows_by_slot.get(slot, ()):
                 if recording_ids is not None and recording_id not in recording_ids:
                     continue
                 facts = self.facts[recording_id]
                 track = facts
                 if not facts_only:
                     track = _track_at_rank(
-                        facts, facts['key'], recording_id, rank, score, generation, pool_id, purpose, {})
+                        facts, facts['key'], recording_id, rank, score, pool_id, purpose, {})
                     track['_mix_selection'] = surface
-                tracks[surface, generation, mode, purpose].append(track)
+                tracks[surface, mode, purpose].append(track)
         return tracks
 
     def selected_tracks(self, slot, tracks):

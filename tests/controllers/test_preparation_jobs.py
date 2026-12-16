@@ -7,7 +7,6 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.album_menu import AlbumNotesPreparation
-from yt_playlist.controllers.mode_preparation import ModePreparation
 from yt_playlist.controllers.pool_preparation import PoolBuilds
 from yt_playlist.controllers.sync_execution import SyncExecution
 from yt_playlist.core.activity import WorkClosing
@@ -29,59 +28,20 @@ def test_note_preparation_uses_the_current_menu_and_returns_pending_work():
     prepare.assert_called_once_with(selected, 100)
 
 
-@pytest.mark.parametrize('accepted', [False, True])
-def test_mode_preparation_returns_the_payload_only_after_publication(accepted):
-    snapshot = SimpleNamespace(store=object())
-    publish = Mock(return_value=object() if accepted else None)
-    payload = {'all': {'fresh': []}}
-    settings = {'captured-inputs': 'revision'}
-    capture = Mock(return_value=(payload, [], settings))
-    preparation = ModePreparation(maintain=Mock(), resume=lambda: (False, None),
-        snapshot=lambda: nullcontext(snapshot), capture=capture, publish=publish)
-    result = preparation.prepare(100)
-    capture.assert_called_once_with(snapshot.store, 100)
-    publish.assert_called_once_with(snapshot, payload, [], settings, 100)
-    assert result is (payload if accepted else None)
-
-
-def test_cancelled_mode_capture_cannot_stage_or_publish():
-    publish, snapshot = Mock(), SimpleNamespace(store=object())
-    preparation = ModePreparation(maintain=Mock(), resume=lambda: (False, None),
-        snapshot=lambda: nullcontext(snapshot), capture=Mock(side_effect=WorkClosing('stopped')),
-        publish=publish)
-    with pytest.raises(WorkClosing):
-        preparation.prepare(100)
-    publish.assert_not_called()
-
-
-def test_deferred_mode_publication_reuses_captured_plan_without_recapturing():
-    snapshot, capture = Mock(), Mock()
-    payload = {'captured-generation': 'old-complete-inputs'}
-    preparation = ModePreparation(maintain=Mock(), resume=lambda: (True, payload),
-        snapshot=snapshot, capture=capture, publish=Mock())
-    assert preparation.prepare(100) is payload
-    snapshot.assert_not_called()
-    capture.assert_not_called()
-
-
-@pytest.mark.parametrize('waiting', [False, True])
-def test_fresh_command_preserves_head_receipt_and_wakes_only_required_workers(waiting):
+@pytest.mark.parametrize('more_work', [False, True])
+def test_fresh_command_finishes_after_one_turn(more_work):
     operations = Mock()
     operations.client.return_value = 'client'
-    operations.head.return_value = {'id': 7}
-    operations.prepare.return_value = None if waiting else {'id': 8}
+    operations.prepare.return_value = more_work
     command = PoolBuilds(client=operations.client, populate=operations.populate,
-        prepare_fresh=operations.prepare, head=operations.head, prepare_library=operations.library,
+        prepare_fresh=operations.prepare, prepare_library=operations.library,
         now=lambda: 100, logger=Mock())
     progress = Mock()
     result = command.fresh({'include': ['jazz']}, progress)
-    assert result.result == {'generation': 7, 'requested_at': 100}
-    assert result.outcome == ('waiting' if waiting else None)
-    assert operations.mock_calls[:4] == [call.client(),
-        call.populate('client', 100, include=['jazz'], on_progress=progress), call.head('fresh'), call.prepare(100)]
+    assert result.result is None and result.outcome is None
+    assert operations.mock_calls == [call.client(),
+        call.populate('client', 100, include=['jazz'], on_progress=progress), call.prepare(100)]
     expected_progress = [call('Preparing your fresh mix…')]
-    if waiting:
-        expected_progress.append(call('Your fresh mix is queued for the next music update.'))
     assert progress.call_args_list == expected_progress
 
 

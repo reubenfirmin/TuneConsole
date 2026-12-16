@@ -11,7 +11,7 @@ import time
 from collections import deque
 from uuid import uuid4
 
-from yt_playlist.core.command_contract import CommandDefinition, CommandTrigger, PREFIX
+from yt_playlist.core.command_contract import CommandDefinition, PREFIX
 from yt_playlist.core import command_input
 
 log = logging.getLogger(__name__)
@@ -19,9 +19,9 @@ OUTPUT_BYTES = 16 * 1024
 
 
 class CustomCommands:
-    def __init__(self, settings, history, metadata, resolve, *, already_liked=None,
+    def __init__(self, repository, history, metadata, resolve, *, already_liked=None,
                  playlist=None, work, now=time.time, lock=None):
-        self.settings, self.history, self.metadata, self.resolve = settings, history, metadata, resolve
+        self.repository, self.history, self.metadata, self.resolve = repository, history, metadata, resolve
         self.now = now
         self.already_liked = already_liked or (lambda _recording_id: False)
         self.playlist = playlist or (lambda _playlist_id: None)
@@ -37,18 +37,10 @@ class CustomCommands:
         self.definitions = {}
         self.playbacks = {}
         self.local_events = deque(maxlen=2048)
-        for key, raw in settings.get_settings_with_prefix(PREFIX).items():
+        for saved in repository.definitions():
+            key = saved['id']
             try:
-                saved = json.loads(raw)
-                # Upgrade the former single-event setting in place. Runtime and
-                # subsequent writes use only the multiple-event definition.
-                upgrade = isinstance(saved, dict) and 'trigger' in saved and 'triggers' not in saved
-                if upgrade:
-                    trigger = CommandTrigger.model_validate(saved.pop('trigger'))
-                    saved['triggers'] = [] if trigger.kind == 'manual' else [trigger.model_dump()]
-                definition = CommandDefinition.model_validate(saved)
-                if upgrade:
-                    settings.set_setting(key, definition.model_dump_json())
+                definition = CommandDefinition.model_validate({name: value for name, value in saved.items() if name != 'id'})
                 self.definitions[key] = definition
             except ValueError:
                 log.exception('Invalid command definition %s', key)
@@ -77,7 +69,8 @@ class CustomCommands:
                     current = upstreams[current]
                     if current not in proposed:
                         raise ValueError('Choose an existing upstream command')
-            self.settings.set_setting(key, definition.model_dump_json())
+            self.repository.save_definitions([{'id': identity, **value.model_dump()}
+                                               for identity, value in proposed.items()])
             with self.lock:
                 self.definitions = proposed
         return key
@@ -87,9 +80,11 @@ class CustomCommands:
             with self.lock:
                 if any(trigger.command_id == key for value in self.definitions.values() for trigger in value.triggers):
                     raise ValueError('Change commands that depend on this command first')
-            self.settings.delete_setting(key)
+                proposed = {identity: value for identity, value in self.definitions.items() if identity != key}
+            self.repository.save_definitions([{'id': identity, **value.model_dump()}
+                                               for identity, value in proposed.items()])
             with self.lock:
-                self.definitions.pop(key, None)
+                self.definitions = proposed
 
     def interested(self, *kinds):
         with self.lock:

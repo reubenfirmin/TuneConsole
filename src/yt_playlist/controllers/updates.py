@@ -33,7 +33,12 @@ class UpdateChecks:
             self.state.record_release_check(now, latest)
 
     def tick(self, now):
-        self.schedule_first(now)
+        checked, deadline, _ = self.state.release_check()
+        if (checked, deadline, _) == (None, None, None):
+            self.state.schedule_release_check(now + CHECK_INTERVAL_S)
+            return
+        if not check_due(checked, deadline, now, CHECK_INTERVAL_S):
+            return
         return self.check(now)
 
     def offer(self):

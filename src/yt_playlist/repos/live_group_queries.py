@@ -1,16 +1,140 @@
 """Current likeness-group facts and bounded membership writes."""
+from collections import OrderedDict
 import hashlib
-import json
 import math
+import os
+import threading
 import uuid
+import weakref
 
+from yt_playlist.core.file_paths import document_record_path as record_path
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos.state_document_files import PREPARATION
 from yt_playlist.core.sql import chunked, in_placeholders
+
+GROUP_DESCRIPTIONS = 'group_descriptions'
+EXTRA_FIELDS = ('base', 'subtitle', 'naming_policy', 'traits', 'medians', 'genres', 'families', 'rep_keys')
+_MEMORY_EXTRAS: dict[int, dict[str, dict]] = {}
+_EXTRAS_CACHE_LOCK = threading.Lock()
+_EXTRAS_CACHE: OrderedDict[tuple, dict[str, dict]] = OrderedDict()
+_EXTRAS_CACHE_MAX = 8
+
+
+def _extra_fields(description):
+    return {key: description[key] for key in EXTRA_FIELDS if key in description}
+
+
+def _read_extras(conn):
+    if PREPARATION.available(conn):
+        ref = PREPARATION.reference(conn, GROUP_DESCRIPTIONS)
+        if ref is None:
+            return {}
+        directory = PREPARATION.directory(conn)
+        path = record_path(directory, ref[0])
+        cache_key = None
+        try:
+            st = os.stat(path)
+            cache_key = (str(directory), tuple(ref), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            with _EXTRAS_CACHE_LOCK:
+                cached = _EXTRAS_CACHE.get(cache_key)
+                if cached is not None:
+                    _EXTRAS_CACHE.move_to_end(cache_key)
+                    return {str(key): dict(val) for key, val in cached.items()}
+        except OSError:
+            cache_key = None
+        loaded = dict(PREPARATION.read_reference(conn, GROUP_DESCRIPTIONS, ref) or {})
+        if cache_key is not None:
+            stored = {str(key): dict(val) for key, val in loaded.items()}
+            with _EXTRAS_CACHE_LOCK:
+                _EXTRAS_CACHE[cache_key] = stored
+                _EXTRAS_CACHE.move_to_end(cache_key)
+                while len(_EXTRAS_CACHE) > _EXTRAS_CACHE_MAX:
+                    _EXTRAS_CACHE.popitem(last=False)
+        return loaded
+    return dict(_MEMORY_EXTRAS.get(id(conn), {}))
+
+
+def _write_extras(conn, extras):
+    cleaned = {str(key): dict(val) for key, val in extras.items() if val}
+    if PREPARATION.available(conn):
+        if cleaned:
+            PREPARATION.write(conn, GROUP_DESCRIPTIONS, cleaned)
+        else:
+            PREPARATION.clear(conn, GROUP_DESCRIPTIONS)
+        return
+    key = id(conn)
+    if key not in _MEMORY_EXTRAS:
+        try:
+            weakref.finalize(conn, _MEMORY_EXTRAS.pop, key, None)
+        except TypeError:
+            pass
+    _MEMORY_EXTRAS[key] = cleaned
+
+
+def _group_columns(description):
+    name = description.get('name')
+    if not isinstance(name, str) or not name:
+        raise ValueError('Current group requires a nonempty name')
+    display = 1 if description.get('display', True) else 0
+    return name, display
+
+
+def prepare_descriptions(conn, current_definitions, refreshed_by_id, new_fissions):
+    """Read and encode updated group-descriptions document without opening a write transaction."""
+    if not PREPARATION.available(conn):
+        return None
+    extras = _read_extras(conn)
+    id_to_ext = {group['id']: group['group_id'] for group in current_definitions}
+    for group_id, description in refreshed_by_id.items():
+        ext_key = id_to_ext.get(group_id)
+        if ext_key is None:
+            row = conn.execute('SELECT external_key FROM taste_groups WHERE id=?', (group_id,)).fetchone()
+            if row is not None:
+                ext_key = row[0]
+        if ext_key is not None:
+            detail = _extra_fields(description)
+            if detail:
+                extras[ext_key] = detail
+            else:
+                extras.pop(ext_key, None)
+    for ext_key, description in new_fissions:
+        detail = _extra_fields(description)
+        if detail:
+            extras[ext_key] = detail
+    encoded, digest, size = PREPARATION.encode(GROUP_DESCRIPTIONS, extras)
+    previous = PREPARATION.reference(conn, GROUP_DESCRIPTIONS)
+    if previous is not None and previous[1] == digest and previous[2] == size:
+        return ('unchanged', None, digest, size)
+    return ('encoded', encoded, digest, size)
+
+
+def reserve_descriptions(conn, digest, size):
+    """Reserve the next group-descriptions receipt on the writer connection."""
+    with conn.atomic():
+        return PREPARATION.reserve(conn, GROUP_DESCRIPTIONS, digest, size)
+
+
+def write_reserved_descriptions(path, encoded, digest):
+    """Write the immutable group-descriptions file off the SQLite writer thread."""
+    PREPARATION.write_reserved(path, encoded, digest)
+
+
+def commit_staged_descriptions(conn, staged):
+    if staged is None or staged[0] == 'unchanged':
+        return
+    _, identity, digest, size = staged
+    PREPARATION.commit_reserved(conn, GROUP_DESCRIPTIONS, identity, digest, size)
+
+
+def discard_reserved_descriptions(conn, identity):
+    """Remove an un-committed group-descriptions reservation on the writer connection."""
+    with conn.atomic():
+        PREPARATION.discard_reserved(conn, identity)
 
 
 def available(conn):
     """Check for a current group without loading its definition or members."""
-    return conn.execute('SELECT 1 FROM taste_groups WHERE current_definition IS NOT NULL LIMIT 1').fetchone() is not None
+    return conn.execute('SELECT 1 FROM taste_groups WHERE name IS NOT NULL LIMIT 1').fetchone() is not None
 
 
 def publish_initial(conn, prepared, library, now):
@@ -19,12 +143,16 @@ def publish_initial(conn, prepared, library, now):
 
     if available(conn):
         return False
+    extras = _read_extras(conn)
     for description, keys in prepared:
         check_stopping()
         identity = uuid.uuid4().hex
-        row = conn.execute('''INSERT INTO taste_groups(external_key,created_at,current_definition)
-            VALUES(?,?,?)''', (identity, now, json.dumps(description, separators=(',', ':'),
-                                                        ensure_ascii=False)))
+        name, display = _group_columns(description)
+        row = conn.execute('''INSERT INTO taste_groups(external_key,created_at,name,display)
+            VALUES(?,?,?,?)''', (identity, now, name, display))
+        detail = _extra_fields(description)
+        if detail:
+            extras[identity] = detail
         for key in keys:
             if key not in library:
                 raise ValueError('Initial group contains a recording outside Library')
@@ -33,19 +161,26 @@ def publish_initial(conn, prepared, library, now):
                                    (row.lastrowid, library[key][0]))
             if changed.rowcount != 1:
                 raise ValueError('Initial group membership changed during publication')
+    if prepared:
+        _write_extras(conn, extras)
     return bool(prepared)
 
 
 def definitions(conn):
     """Descriptions belong to stable identities; sizes reflect live Library rows."""
-    rows = conn.execute(f'''SELECT g.id,g.external_key,g.current_definition,count(l.recording_id)
+    rows = conn.execute(f'''SELECT g.id,g.external_key,g.name,g.display,count(l.recording_id)
         FROM taste_groups g
         LEFT JOIN group_members m ON m.group_id=g.id
         LEFT JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
-        WHERE g.current_definition IS NOT NULL
+        WHERE g.name IS NOT NULL
         GROUP BY g.id HAVING count(l.recording_id)>0 ORDER BY g.id''').fetchall()
-    return [{**json.loads(raw), 'id': identity, 'group_id': key, 'size': size}
-            for identity, key, raw, size in rows]
+    if not rows:
+        return []
+    extras = _read_extras(conn)
+    return [{**dict(extras.get(key) or {}), 'name': name,
+             'display': True if display is None else bool(display),
+             'id': identity, 'group_id': key, 'size': size}
+            for identity, key, name, display, size in rows]
 
 
 def group_sizes(conn):
@@ -61,6 +196,13 @@ def ungrouped_count(conn):
         WHERE m.group_id IS NULL''').fetchone()[0]
 
 
+def ranking_members(conn, group):
+    return [row[0] for row in conn.execute(f'''SELECT l.identity_key FROM taste_groups g
+        JOIN group_members m ON m.group_id=g.id
+        JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
+        WHERE g.external_key=? AND g.name IS NOT NULL ORDER BY m.recording_id''', (group,))]
+
+
 def member_keys(conn, keys=None):
     """Map current scoped recording keys to stable external group identities."""
     if keys is None:
@@ -68,14 +210,14 @@ def member_keys(conn, keys=None):
             FROM ({LIBRARY_RECORDINGS_SQL}) l
             JOIN group_members m ON m.recording_id=l.recording_id
             JOIN taste_groups g ON g.id=m.group_id
-            WHERE g.current_definition IS NOT NULL'''))
+            WHERE g.name IS NOT NULL'''))
     result = {}
     for batch in chunked(tuple(dict.fromkeys(keys))):
         result.update(conn.execute(f'''SELECT l.identity_key,g.external_key
             FROM ({LIBRARY_RECORDINGS_SQL}) l
             JOIN group_members m ON m.recording_id=l.recording_id
             JOIN taste_groups g ON g.id=m.group_id
-            WHERE g.current_definition IS NOT NULL
+            WHERE g.name IS NOT NULL
               AND l.identity_key IN ({in_placeholders(batch)})''', batch))
     return result
 
@@ -87,7 +229,7 @@ def recording_groups(conn):
         FROM ({LIBRARY_RECORDINGS_SQL}) l
         JOIN group_members m ON m.recording_id=l.recording_id
         JOIN taste_groups g ON g.id=m.group_id
-        WHERE g.current_definition IS NOT NULL''')}
+        WHERE g.name IS NOT NULL''')}
 
 
 def membership_ids(conn):
@@ -250,25 +392,47 @@ def advance(conn, recording_id, expected_group, *, destination, digest, cursor):
     return changed.rowcount == 1
 
 
-def create_group(conn, description, now):
+def create_group(conn, description, now, *, external_key=None, write_file=True):
     """Create a stable identity for a supported current cohort."""
-    row = conn.execute('''INSERT INTO taste_groups(external_key,created_at,current_definition)
-        VALUES(?,?,?)''', (uuid.uuid4().hex, now,
-                         json.dumps(description, separators=(',', ':'), ensure_ascii=False)))
+    identity = external_key or uuid.uuid4().hex
+    name, display = _group_columns(description)
+    row = conn.execute('''INSERT INTO taste_groups(external_key,created_at,name,display)
+        VALUES(?,?,?,?)''', (identity, now, name, display))
+    if write_file:
+        detail = _extra_fields(description)
+        if detail:
+            extras = _read_extras(conn)
+            extras[identity] = detail
+            _write_extras(conn, extras)
     return row.lastrowid
 
 
-def refresh_definitions(conn, descriptions):
+def refresh_definitions(conn, descriptions, *, write_file=True):
     """Replace only changed descriptions while retaining stable group IDs."""
+    if not descriptions:
+        return
+    extras = _read_extras(conn) if write_file else None
+    extras_changed = False
     for group_id, description in descriptions.items():
-        current = conn.execute('SELECT current_definition FROM taste_groups WHERE id=?',
+        current = conn.execute('SELECT external_key,name,display FROM taste_groups WHERE id=?',
                                (group_id,)).fetchone()
-        if current is None or current[0] is None:
+        if current is None or current[1] is None:
             raise ValueError('Current group identity changed during naming')
-        encoded = json.dumps(description, separators=(',', ':'), ensure_ascii=False)
-        if encoded != current[0]:
-            conn.execute('UPDATE taste_groups SET current_definition=? WHERE id=?',
-                         (encoded, group_id))
+        ext_key, old_name, old_display = current
+        name, display = _group_columns(description)
+        if (name, display) != (old_name, old_display):
+            conn.execute('UPDATE taste_groups SET name=?,display=? WHERE id=?',
+                         (name, display, group_id))
+        if write_file:
+            detail = _extra_fields(description)
+            if detail != extras.get(ext_key):
+                if detail:
+                    extras[ext_key] = detail
+                else:
+                    extras.pop(ext_key, None)
+                extras_changed = True
+    if write_file and extras_changed:
+        _write_extras(conn, extras)
 
 
 def move_cohort(conn, recording_ids, source_group, destination_group, *, reset_progress=True):

@@ -28,10 +28,10 @@ def load(store, keys):
         return {}
     check_cancellable_work()
     profiles = {}
-    for start in range(0, len(keys), 512):
+    for page in store.musical_profiles.profile_pages(keys):
         check_cancellable_work()
-        profiles.update(store.musical_profiles.by_keys(keys[start:start + 512]))
-    return {key: compact(profile) for key, profile in profiles.items()}
+        profiles.update((key, compact(profile)) for key, profile in page.items())
+    return profiles
 
 
 def dimension(item, name):
@@ -102,3 +102,8 @@ def provenance(item):
             'musical_digest': profile.get('digest'), 'intensity': value, 'intensity_support': support,
             'intensity_source': source, 'intensity_vibe': name,
             'intensity_ensemble': chosen[1] if chosen is not None else None}
+
+
+def arc_energies(keys, profiles):
+    """Intensity-axis journeys use the same prepared dimension as Chill to Full on."""
+    return {key: intensity({'musical': profiles.get(key)}) for key in keys}

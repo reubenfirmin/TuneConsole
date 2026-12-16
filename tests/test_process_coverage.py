@@ -4,7 +4,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import signal
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import subprocess
 from types import SimpleNamespace
 

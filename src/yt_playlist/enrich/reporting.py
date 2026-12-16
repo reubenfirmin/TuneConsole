@@ -106,7 +106,7 @@ def run_timelines(histories):
         # A recording can finish more than once in a run (for example after
         # a requested retry). Count it once, at its latest completion.
         completed = {}
-        for run_id, at, refresh in json.loads(history):
+        for run_id, at, refresh in history:
             if refresh:
                 completed[run_id] = max(completed.get(run_id, at), at)
         for run_id, at in completed.items():

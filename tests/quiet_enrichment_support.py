@@ -40,10 +40,10 @@ def quiet_enrichment(store, monkeypatch, canonical_genre_matcher):
                 return base.EnrichmentResult('musicbrainz', deferred_reason=case.diagnostic)
         return probe(track, owner)
 
-    def controlled_art(sink, track, results, now_fn):
+    def controlled_art(sink, track, results, now_fn, *, allow_absent=True):
         if case.fault == 'artwork' and track['video_id'] == 'quiet-0':
             raise RuntimeError(case.diagnostic)
-        return resolve_art(sink, track, results, now_fn)
+        return resolve_art(sink, track, results, now_fn, allow_absent=allow_absent)
 
     def controlled_run(owner, pending, config, on_progress, **kwargs):
         case.finished.clear()

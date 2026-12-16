@@ -18,7 +18,7 @@ const landmarks = new Map([
   ['play_events', [850, 1950]],
   ['vibe_definitions', [-650, 2200]],
   ['taste_groups', [-3550, 2000]],
-  ['recommendation_generations', [-4400, 200]],
+  ['recommendation_pools', [-4400, 200]],
   ['rec_model_selection_runs', [-3900, -1700]],
   ['metadata_conflicts', [850, -1250]],
   ['measurements', [-1600, 1950]],
@@ -27,7 +27,6 @@ const landmarks = new Map([
   ['artist_credits', [-1250, -1650]],
   ['album_track_occurrences', [-1300, 1100]],
   ['radio_sessions', [4350, 2250]],
-  ['choice_learning_publications', [1250, 3300]],
   ['taste_axes', [-1550, -2450]],
 ]);
 function nameAffinity(left, right) {

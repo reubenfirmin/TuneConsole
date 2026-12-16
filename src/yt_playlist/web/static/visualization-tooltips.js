@@ -112,8 +112,16 @@ function initVizTooltip() {
     const el = e.target.closest && e.target.closest('[data-tip]');
     if (el && el === current && !el.contains(e.relatedTarget)) scheduleHide();
   });
-  // Scrolling can move a hovered mark away, but keyboard focus still owns its readout.
-  document.addEventListener('scroll', dismiss, true);
+  // Async scroll events can fire right after hover; keep hovered tooltips up when scrolling
+  // in an unrelated container or while the pointer remains over the hovered mark.
+  function onScroll(e) {
+    if (!current) return;
+    if (e?.target && e.target !== document && e.target !== window
+        && e.target.nodeType === 1 && !e.target.contains(current)) return;
+    if (current.isConnected && current.matches?.(':hover')) return;
+    dismiss();
+  }
+  document.addEventListener('scroll', onScroll, true);
   document.body.addEventListener('htmx:afterSwap', () => {
     if (current && !current.isConnected) hide();
   });

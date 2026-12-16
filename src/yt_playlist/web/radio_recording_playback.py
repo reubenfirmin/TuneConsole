@@ -5,14 +5,12 @@ New sessions save recordings. MusicAPI resolves an available copy of each
 recording when the shared player dispatches it.
 """
 from datetime import date
-from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from random import randrange
 from uuid import uuid4
 import logging
-import json
 
 from yt_playlist.core.music_api_contract import PlayMusic, TrackSelection
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.recording_playlists import save_generated
 from yt_playlist.library.playback_sources import playlist_sources
 from yt_playlist.library.playback_context import actual_entry, matching_occurrence, normalize_playlist_id, observation
@@ -28,19 +26,8 @@ logger = logging.getLogger(__name__)
 
 
 class RecordingRadioPlayback:
-    def __init__(self, store, music, policy, now_fn, schedule_directions, dispatch_update=None, *,
-                 operation=None, lock=None):
-        self.store, self.music, self.policy, self.now_fn = store, music, policy, now_fn
-        self.schedule_directions = schedule_directions
-        self.dispatch_update = dispatch_update
-        self.operation = operation
-        self.lock = lock
-
-    @contextmanager
-    def _session_lock(self):
-        with (self.operation if self.operation is not None else nullcontext()), (
-                self.lock if self.lock is not None else nullcontext()):
-            yield
+    def __init__(self, store, music, now_fn):
+        self.store, self.music, self.now_fn = store, music, now_fn
 
     def resolve_seed(self, seed_key=None, *, video_id=None, menu_id=None):
         seed = (self.store.radio_catalog.recording_details([seed_key]).get(seed_key) if seed_key else
@@ -81,8 +68,7 @@ class RecordingRadioPlayback:
         api = self.music()
         # Use the same recording/source policy as the eventual ordinary On Air
         # occurrence. No catalog-wide version policy or playlist is needed.
-        sources = playlist_sources({'sources': api.repository.sources(seed['recording_id']),
-            'source_pin_id': None, 'playback_source_policy': None, 'on_air': True})
+        sources = playlist_sources({'sources': api.repository.sources(seed['recording_id']), 'on_air': True})
         entry = api.select(TrackSelection(track_id=seed['recording_id']), sources=sources)[2]
         return {**entry, 'recordingKey': seed['key'], 'generated': True}
 
@@ -144,6 +130,11 @@ class RecordingRadioPlayback:
             if playlist_id is not None:
                 self.reconcile(s)
             s.directions = RadioDirections(candidates, seeds[0])
+            # Draw once per new session, without waking the lazy candidate model.
+            s.directions.active = randrange(len(s.directions.slots))
+            s.journal.append(dict(kind='seed', at=s.started_at, menu=menu_id,
+                                  recording=seeds[0]['recording_id'], slot=s.directions.active,
+                                  tuning=dict(candidates.tuning)))
             s.choices[seeds[0]['key']] = {'id': uuid4().hex,
                 'option_id': seeds[0].get('video_id') or seeds[0]['key'], 'menu_id': menu_id or 'direct'}
             # A dispatch request is not a listen. Common listening capture owns
@@ -235,70 +226,6 @@ class RecordingRadioPlayback:
                 s.transition += 1
         return index
 
-    def fill_forward(self, s, position):
-        """Keep current plus two, using the ordinary picker one song at a time.
-
-        This is a recording window, independent of audio storage. YouTube gets
-        its exact projection; local-only songs keep their place in the app queue.
-        Committing a successor never marks it heard or expires the active stream.
-        """
-        if len(s.tracks) >= position + 3:
-            return
-        from yt_playlist.rec.radio_restored import RestoredCandidates
-
-        model = s.candidates.planning_model() if isinstance(s.candidates, RestoredCandidates) else s.candidates
-        prepared = getattr(model, 'prepared', None)
-        # Successive picks share catalog facts, not rankings. Each pick sees the
-        # preceding saved recording, and every append retains its revision check.
-        appended = False
-        try:
-            with prepared.planning_read() if prepared is not None else nullcontext():
-                query = getattr(model, 'version_policy', None)
-                versions = query() if callable(query) else self.store.tracks.version_policy()
-                while len(s.tracks) < position + 3:
-                    with self._session_lock():
-                        previous = self._selection_state(s)
-                        view = s.candidate_view()
-                    # Selection can be slow. Never hold Radio's foreground lock or
-                    # the writer while computing it. Publish only this prepared
-                    # recording, rechecking the actual session before appending.
-                    track = self.policy.next_track(view)
-                    if track is None:
-                        break
-                    if not self._append_prepared(s, track, previous, versions, dispatch=False):
-                        break
-                    appended = True
-        finally:
-            if appended and self.dispatch_update is not None and not s.stop.is_set():
-                self.dispatch_update(s)
-
-    @staticmethod
-    def _selection_state(s):
-        active = s.directions.active if s.directions else None
-        branch = s.directions.slots[active] if active is not None else None
-        # Advancing the sounding occurrence or replacing another stream does
-        # not invalidate a useful choice for this same saved tail. An explicit
-        # stream/source change still changes this concrete selection identity.
-        return (tuple(track['key'] for track in s.tracks), s.candidates,
-                active, branch['id'] if branch else None)
-
-    @finalizer
-    def _append_prepared(self, s, track, previous, versions, *, dispatch=True):
-        with self._session_lock():
-            if s.stop.is_set() or self._selection_state(s) != previous:
-                return False
-            replay = bool(track.get('_radio_replay'))
-            result = self.music().add_recording(s.local_id, TrackSelection(track_id=track['recording_id']),
-                                                allow_version_conflict=replay, allow_duplicate=replay,
-                                                version_policy=versions)
-            if not result['added']:
-                self.reconcile(s)
-                return False
-            s.tracks.append(track)
-            if dispatch and self.dispatch_update is not None:
-                self.dispatch_update(s)
-            return True
-
     @staticmethod
     def reusable_queued_position(s, slot, branch, track):
         """Reuse an already-queued occurrence only on the active stream without retaining skipped tracks."""
@@ -315,7 +242,7 @@ class RecordingRadioPlayback:
             return None
         return queued
 
-    def select(self, s, proposal_id, menu_id, recording_key=None, *,
+    def select(self, s, proposal_id, menu_id, recording_key=None, *, on_queue_change,
                version_policy=None, record_choice=True, resolve_entries=True):
         slot, branch = s.directions.find(proposal_id)
         if menu_id != s.directions.menu_id or branch is None:
@@ -335,9 +262,9 @@ class RecordingRadioPlayback:
         track = tracks[0] if stream else next(t for t in tracks if t['key'] == recording_key)
         queued = None if stream else self.reusable_queued_position(s, slot, branch, track)
         if stream or queued is None:
-            self._discard_future(s, dispatch=False)
+            self._discard_future(s)
         choice_payload = (s.directions.exposure_id, branch['id'], {
-            'episode_id': s.episode_id, 'slot': slot,
+            'episode_id': s.episode_id, 'slot': slot, 'recording_id': track['recording_id'],
             **({'recording_key': recording_key} if recording_key else {}),
         })
         if record_choice:
@@ -408,13 +335,7 @@ class RecordingRadioPlayback:
             playlist = self.store.playlists.device_playlist(s.local_id)
             if playlist and target_pos < len(playlist['entries']):
                 s.selected_occurrence_id = playlist['entries'][target_pos]['id']
-        if self.dispatch_update is not None:
-            self.dispatch_update(s)
-        # The selected head is already saved. Replenishment belongs to the
-        # reader worker, after the foreground selection releases its lock.
-        # Calling fill_forward here would reacquire that lock and perform
-        # recommendation work on the foreground writer.
-        self.schedule_directions(s)
+        on_queue_change(s)
         if stream:
             # Choosing a heading promises its visible head next. Commit that
             # recording before ordinary exploration can choose another song.
@@ -455,7 +376,7 @@ class RecordingRadioPlayback:
         directions.candidates = candidates
         if candidates.tuning['energy'] != previous.tuning['energy'] or directions.energy_start is None:
             directions.energy_start = len(s.heard)
-        self._discard_future(s, preserve_selection=True, dispatch=False)
+        self._discard_future(s, preserve_selection=True)
         # prepare_tuning() already hydrated s.tracks off the writer thread;
         # only merge any newly appended references in memory on the writer.
         by_key = getattr(candidates, 'by_key', None)
@@ -470,7 +391,7 @@ class RecordingRadioPlayback:
         # An independently loaded replacement owns a different publication.
         return previous if not shared_publication else None
 
-    def _discard_future(self, s, *, preserve_selection=False, dispatch=True):
+    def _discard_future(self, s, *, preserve_selection=False):
         """Explicit changes keep heard songs and the current occurrence intact."""
         end = max(0, s.position)
         playlist = self.store.playlists.device_playlist(s.local_id)
@@ -488,35 +409,31 @@ class RecordingRadioPlayback:
             s.selected_occurrence_id = None
         if end + 1 >= len(s.tracks) or end >= len(playlist['entries']):
             return
-        mirror = self.store.playlists.mirror_state(s.local_id)
-        if mirror and mirror['mirror_baseline']:
-            confirmed = json.loads(mirror['mirror_baseline']).get('items', [])
-            native_indices = {item['local_id']: (index, item['video_id']) for index, item in enumerate(confirmed)}
+        confirmed = self.store.youtube.confirmed_queue(s.local_id)
+        if confirmed:
             entries = self.entries(s, position=end + 1, playlist=playlist)
             removed = []
             for offset, index in enumerate(range(end + 1, len(playlist['entries']))):
                 item, entry = playlist['entries'][index], entries[offset]
-                native = native_indices.get(item['id'])
+                native = confirmed['positions'].get(item['id'])
                 if native and entry.get('source') == 'youtube' and entry.get('videoId') == native[1]:
                     removed.append({'after': playlist['entries'][index - 1]['id'], 'index': native[0],
                         'item': [item[key] for key in ('id', 'track_source_id', 'recording_id',
-                            'recording_reference', 'playback_source_policy', 'source_pin_id')],
+                            'recording_reference')],
                         'entry': entry})
             if removed:
                 # Keep the confirmed native tail in the existing recovery
                 # document until Music proves it has adopted the replacement.
                 # A late native start must still have its own occurrence.
                 s.edits.recent_states.append(deepcopy({'at': self.now_fn(),
-                    'ids': [item['video_id'] for item in confirmed],
-                    'playlist': mirror['provider_playlist_id'], 'account': mirror['account_id'],
+                    'ids': confirmed['ids'],
+                    'playlist': confirmed['playlist'], 'account': confirmed['account'],
                     'occurrences': removed}))
                 if len(s.edits.recent_states) > 8:
                     del s.edits.recent_states[:-8]
         self.store.playlists.edit_device_playlist(s.local_id, playlist['content_hash'], 'truncate_after',
                                                   occurrence=playlist['entries'][end]['id'])
         s.tracks = s.tracks[:end + 1]
-        if dispatch and self.dispatch_update is not None:
-            self.dispatch_update(s)
 
     def retired_occurrence(self, s, playing, account):
         """Identify actual output in a confirmed tail superseded by a choice.
@@ -548,7 +465,7 @@ class RecordingRadioPlayback:
         return None
 
     def owns_output(self, s, playing, account):
-        mirror = self.store.playlists.mirror_state(s.local_id)
+        mirror = self.store.youtube.mirror_state(s.local_id)
         if not mirror or account != mirror['account_id']:
             return False
         # The retained document context is a candidate, not evidence that an

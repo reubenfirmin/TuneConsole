@@ -1,5 +1,7 @@
 """Read retained enrichment evidence and compose review and progress displays."""
-import json
+from collections import OrderedDict
+import copy
+import threading
 import time
 
 from yt_playlist.core.enrichment_conflict_policy import current_candidates
@@ -14,11 +16,14 @@ _FIELDS = {field: spec[0] for field, spec in FIELD_COLUMN.items()}
 
 
 class EnrichmentReports:
-    def __init__(self, repository, read_document, *, now_fn=time.time):
+    def __init__(self, repository, read_document, *, now_fn=time.time, monotonic_fn=time.monotonic):
         self.repository = repository
         self.read_document = read_document
         self._provider_answers = {}
+        self._conflict_support_cache = OrderedDict()
+        self._lock = threading.Lock()
         self.now_fn = now_fn
+        self.monotonic_fn = monotonic_fn
 
     def _candidates(self, evidence):
         if evidence is None:
@@ -79,6 +84,9 @@ class EnrichmentReports:
     def unresolved_conflicts_for_playlist(self, playlist_id):
         return self._conflicts(self.repository.unresolved_conflicts_for_playlist(playlist_id))
 
+    def conflict_count_for_entries(self, entries):
+        return self.repository.conflict_count_for_entries(entries)
+
     def unresolved_conflicts_for_entries(self, entries):
         return self._conflicts(self.repository.unresolved_conflicts_for_entries(entries))
 
@@ -89,6 +97,9 @@ class EnrichmentReports:
     def run_timelines(self):
         return self.repository.memoized_history('runs',
             lambda repository: reporting.run_timelines(repository.run_histories()))
+
+    def run_ids(self):
+        return self.repository.run_ids()
 
     def recent_enrichment_count(self, now):
         return self.repository.recent_enrichment_count(now - 60, now)
@@ -102,20 +113,36 @@ class EnrichmentReports:
     def conflict_support_breakdown(self):
         """Describe retained candidate support, not a calibrated confidence score."""
         counts = {'corroborated': 0, 'single': 0, 'no_value': 0, 'no_support': 0}
-        for row in self.repository.conflict_support_rows(_FIELDS):
+        rows = self.repository.conflict_support_rows(_FIELDS)
+        with self._lock:
+            cache = self._conflict_support_cache
+        for row in rows:
             current = row.get(_FIELDS.get(row['field']))
             if current in (None, ''):
                 counts['no_value'] += 1
                 continue
-            evidence = ({'reference': (row['conflict_id'], row['revision']),
-                         'updated_at': row['updated_at'], 'file': row['reference']}
-                        if row['revision'] is not None else
-                        {'candidates': json.loads(row['candidates'])})
-            spec = FIELD_SPECS.get(row['field'])
-            supporting = {candidate['provider'] for candidate in self._candidates(evidence)
-                          if spec is not None and spec.agree(current, candidate['value'])}
-            counts['corroborated' if len(supporting) > 1 else
-                   'single' if supporting else 'no_support'] += 1
+            ref = row.get('reference')
+            if row['revision'] is None or ref is None:
+                counts['no_support'] += 1
+                continue
+            cache_key = (ref[0], ref[1], row['field'], current)
+            with self._lock:
+                category = cache.get(cache_key)
+                if category is not None:
+                    cache.move_to_end(cache_key)
+            if category is None:
+                evidence = {'reference': (row['conflict_id'], row['revision']),
+                            'updated_at': row['updated_at'], 'file': ref}
+                spec = FIELD_SPECS.get(row['field'])
+                supporting = {candidate['provider'] for candidate in self._candidates(evidence)
+                              if spec is not None and spec.agree(current, candidate['value'])}
+                category = ('corroborated' if len(supporting) > 1 else
+                            'single' if supporting else 'no_support')
+                with self._lock:
+                    cache[cache_key] = category
+                    if len(cache) > 4096:
+                        cache.popitem(last=False)
+            counts[category] += 1
         return counts
 
     def provider_outcomes(self, *, persist=True, on_missing=None):
@@ -128,6 +155,9 @@ class EnrichmentReports:
         Expiring answer files must not erase completed result summaries.
         A genre suggestion needs a returned genre, not just a metadata match.
         """
+        return self._compute_provider_outcomes(persist=persist, on_missing=on_missing)
+
+    def _compute_provider_outcomes(self, *, persist=True, on_missing=None):
         facts = self.repository.provider_outcome_facts()
         by_recording = {}
         for track in facts['tracks'].values():
@@ -143,7 +173,7 @@ class EnrichmentReports:
         run_accounting = dict.fromkeys(accounting, 0)
         has_prior = False
         for recording, entries in by_recording.items():
-            history = json.loads(entries[0].get('enrichment_run_history', '[]'))
+            history = entries[0].get('enrichment_runs', ())
             has_prior |= any(event[0] != facts.get('run_id') for event in history)
             current = ([index for index, event in enumerate(history)
                         if event[0] == facts.get('run_id') and event[2] == 1]
@@ -160,7 +190,7 @@ class EnrichmentReports:
                 source = facts['overrides'][latest['id'], 'genre']
             # Explicit recording corrections take precedence over installed
             # YouTube source choices, just as they do when materializing track metadata.
-            corrections = json.loads(entries[0].get('metadata_corrections', '[]'))
+            corrections = entries[0].get('metadata_corrections', ())
             correction = next((event for event in reversed(corrections) if event[2] == 'genre'), None)
             if correction is not None:
                 source = (facts['sources'].get((recording, None, 'genre'))
@@ -186,14 +216,16 @@ class EnrichmentReports:
                 # It is prerequisite work, not a completed external check.
                 counts['deferred'] = len(waiting_for_recording)
                 continue
-            outcomes = json.loads(state.get('outcomes', '[]'))
+            outcomes = list(state.get('outcomes') or ())
             if not outcomes and state['status'] in ('found', 'no_match'):
                 answer = self._outcome_answer(facts, state, retained_answers)
                 # The durable status still records a successful match when its
                 # detailed answer has expired. Do not invent a genre from it.
                 matched = has_suggestions(answer['fields']) if answer is not None else state['status'] == 'found'
-                outcomes = [[state.get('at', 0), matched, answer['fields'].get('genre') if answer else None]]
-                prepared.append((json.dumps(outcomes), state['recording_id'], state['provider'], state.get('at', 0)))
+                completed_at = state.get('at', 0)
+                offered_genre = answer['fields'].get('genre') if answer else None
+                outcomes = [(completed_at, bool(matched), offered_genre)]
+                prepared.append((state['recording_id'], state['provider'], completed_at, bool(matched), offered_genre))
             if not outcomes:
                 continue
             _, _, genre = outcomes[-1]
@@ -261,6 +293,9 @@ class EnrichmentReports:
 
     def scope_coverage(self, *, with_unmodeled_keys=False):
         return self.repository.scope_coverage(with_unmodeled_keys=with_unmodeled_keys)
+
+    def stats_snapshot(self, since, now, active_run_id=None):
+        return self.repository.stats_snapshot(since, now, active_run_id=active_run_id)
 
     def queue_remaining(self):
         return self.repository.queue_remaining()

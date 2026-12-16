@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from tests.quiet_validation_support import DIAGNOSTIC, prepare_quiet_actions
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.library.playlist_positions import pending_insertions
+from yt_playlist.controllers.youtube.playlist_positions import pending_insertions
 from yt_playlist.util.action_kinds import ADD_TRACKS
 
 

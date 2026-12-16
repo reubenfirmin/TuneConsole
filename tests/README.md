@@ -8,6 +8,17 @@ uv run pytest -m browser tests/browser/test_taste_controls_browser.py
 ./experiments/run.py check
 ```
 
+Run `uv run python -m tests.chart_gallery` to rebuild `build/chart-reference/live.html`
+from the app's chart templates, styles and tooltip code. Open it locally to check
+the sample data at different widths, inspect the ticker and roses, select an
+influence source or switch the radar to Likes to see a missing axis. In Discovery,
+focus a line and use the left and right keys to compare a measured zero on
+October 2, a gap on October 3 and an isolated observation on October 4.
+Use Tab to inspect the recorded listening dates and Enrichment runs.
+Listening stories shows single and multiple subjects side by side with
+embedded sample artwork. Check playback and impressions on Charts Home.
+A local screenshot baseline, when present, is linked separately.
+
 Focused checks stay serial and do not take the global-suite lock. Full local
 runs use up to four workers, keeping files together:
 
@@ -230,17 +241,28 @@ The baseline keeps current Vibe models and expires superseded model provenance
 in the copied database so unused historical model files can be skipped.
 
 Run focused pytest files or node ids through the manager. Collection shares the
-frozen baseline read-only; each selected test gets its own writable snapshot and
-container. The explicit plugin supplies a `managed_library` fixture. Existing
+frozen baseline read-only. Each selected test gets its own writable snapshot and
+container. The 4 GiB volume has room for two simultaneous upgrades. Further
+writable runs wait before creating a snapshot. Read-only runs do not wait.
+Run `./scripts/test-library.py run -- pytest tests/schema/check_library_footprint_actual.py`
+to check the 4 GB library limit before and after upgrading a private copy.
+The report includes file contents and allocated blocks by directory. A fresh
+capture of the default library also records the whole installed directory,
+including logs, backups and unreferenced files, and flags anything over 4 GB.
+The explicit plugin supplies a `managed_library` fixture. Existing
 actual-library helpers and benchmark adapters reuse that path in managed runs:
 
 ```sh
 ./scripts/test-library.py run -- pytest tests/schema/check_radio_launch_actual.py --schema-source-db=/library/state.db -s
+./scripts/test-library.py run --baseline ID --report build/test-reports/matrix -- pytest tests/schema/check_taste_matrix_actual.py -m browser -s
 ./scripts/test-library.py run --readonly -- -c 'import sqlite3; print(sqlite3.connect("file:/library/state.db?mode=ro", uri=True).execute("select count(*) from recordings").fetchone())'
 ```
 
 Python checks can import `tests.library_image.fixtures.managed_database()`.
 Use `run --baseline ID` or `run --schema VERSION` to select a prepared generation.
+For the Taste matrix, use the same generation with more than four liked groups
+and separate report directories for each run. Compare the graph hash, full and
+zoomed screenshots and keyboard event times to the next animation frame.
 For checks that must open actual local audio files, add
 `--media-root /home/rfirmin/music` before `--`. The folder is mounted read-only
 at the same path inside the test container; the database remains a private snapshot.

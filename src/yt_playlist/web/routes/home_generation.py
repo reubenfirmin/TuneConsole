@@ -16,7 +16,7 @@ from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.web.context import is_htmx, request_form
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.composition.music_api_composition import music_api
-from yt_playlist.web.first_song_playlist import create_provisional_playlist
+from yt_playlist.controllers.youtube.first_song_playlist import create_provisional_playlist
 
 
 def build(ctx):
@@ -68,7 +68,7 @@ def build(ctx):
                 # bounded create holding the first song, then no further wait.
                 # The later save adopts it; a slow create plays the bare song.
                 created = create_provisional_playlist(
-                    activity_for(ctx), ctx.store.playlists,
+                    activity_for(ctx), ctx.store.youtube,
                     lambda: ctx.client_provider() or {}, title, entry['videoId'])
                 if created:
                     with provisional_lock:
@@ -121,7 +121,7 @@ def build(ctx):
                 if receipt is not None:
                     receipt.done = True
 
-        future = activity_for(ctx).start_worker(run, worker='create generated playlist', priority=INTERACTIVE)
+        future = activity_for(ctx).start_worker(run, name='create generated playlist', priority=INTERACTIVE)
         if receipt is not None:
             receipt.future = future
         return await asyncio.shield(asyncio.wrap_future(future))
@@ -154,8 +154,7 @@ def build(ctx):
         else:
             try:
                 began = time.perf_counter()
-                res = activity_for(ctx).wrap('create generated playlist', commands.home,
-                    name, tracks, recipe)()
+                res = commands.home(name, tracks, recipe)
                 ctx.logger.info('Mix save timing: local save=%.2fs', time.perf_counter() - began)
                 result.update(ytm=res.get("new_ytm"), pid=res["pid"], added=res["added"])
                 adopted = None
@@ -174,7 +173,7 @@ def build(ctx):
                     # Adopt it as this save's mirror; the ordinary pass appends
                     # the rest. A mismatch leaves the normal create path.
                     try:
-                        activity_for(ctx).run_worker('playlist_mirror', ctx.store.playlists.adopt_provisional_mirror,
+                        activity_for(ctx).run_worker('playlist_mirror', ctx.store.youtube.adopt_provisional_mirror,
                                                      res['pid'], adopted)
                     except Exception:
                         ctx.logger.info('Provisional Mix playlist not adopted', exc_info=True)

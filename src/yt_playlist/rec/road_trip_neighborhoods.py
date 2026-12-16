@@ -40,6 +40,7 @@ class ArtistNeighborhoods:
     genres: list[str]
     contexts: dict[str, dict]
     refs: dict[str, dict] = field(default_factory=dict)
+    broad_genres: list[str] = field(default_factory=list)
 
     def remember(self, name, songs, related):
         songs = [c for c in songs if selected_artist(c, [name], self.refs)]
@@ -102,16 +103,28 @@ class ArtistNeighborhoods:
         if not contexts or any(n not in contexts or not contexts[n]["genre"] for n in self.artists):
             return ClusterRepair(pool, set(), False)
         explicit = {axes.canonical_genre(g) for g in self.genres}
+        broad_explicit = {axes.canonical_genre(g) for g in self.broad_genres}
         kept, removed, changed = [], set(), False
         for candidate in pool:
+            if candidate.get("broad_genre"):
+                broad = axes.canonical_genre(candidate["broad_genre"])
+                if broad in broad_explicit:
+                    kept.append(candidate)
+                else:
+                    removed.add("broad:" + broad)
+                    changed = True
+                continue
             origin = candidate.get("genre_input") or candidate.get("input")
             if candidate["source"] == "mine" or not origin:
                 kept.append(candidate)
                 continue
             direct = selected_artist(candidate, contexts, self.refs)
-            anchors = [direct] if direct else self.anchors(candidate, contexts)
-            anchors = [n for n in anchors if not contexts[n]["genre"] or not candidate["genre"]
-                       or contexts[n].get('family',genre_map.family(contexts[n]["genre"])) == candidate["family"]]
+            if direct:
+                anchors = [direct]
+            else:
+                anchors = [n for n in self.anchors(candidate, contexts)
+                           if not contexts[n]["genre"] or not candidate["genre"]
+                           or contexts[n].get('family', genre_map.family(contexts[n]["genre"])) == candidate["family"]]
             if anchors:
                 matching = [n for n in anchors if n in self.for_genre(candidate.get("cluster_genre"))]
                 if not matching:

@@ -239,6 +239,7 @@ def test_save_rejects_empty(store):
     c, _ = _save_client(store)
     r = c.post("/clusters/save", data={"name": "x", "keep_keys": "[]", "central_keys": "[]"})
     assert r.status_code == 200 and "Couldn't save" in r.text
+    assert 'genComplete' not in r.text
 
 
 def test_save_persists_canvas_for_reopen(store, caplog):

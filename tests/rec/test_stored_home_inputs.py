@@ -7,13 +7,13 @@ import pytest
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.enrichment_support import seed_discovered_enrichment
 from tests.recommendation_support import mark_video_unavailable
-from tests.repos.test_typed_recommendation_publication import publish, plan
+from tests.publication_support import publish, ranked_plan as plan
 from tests.rec.test_stored_fresh import fresh
 from tests.store_fixture_support import native_sql_calls
-from yt_playlist.core import recommendation_pools as pools
+from tests import publication_support as pools
 from yt_playlist.repos import recommendation_outputs
 from yt_playlist.rec import album_choices, home_prepared, home_themes, rec_params
-from yt_playlist.repos import recommendation_publication as publication
+from tests import publication_support as publication
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
 from yt_playlist.repos.genres import GenreRepo
@@ -31,7 +31,7 @@ def home(fresh):
     prepared = replace(original, slots=(publication.Slot('home', 'all', 'wheelhouse', ranked),
         publication.Slot('home', 'mode-one', 'wheelhouse', ranked),
         publication.Slot('home', 'mode-two', 'explore', ranked)))
-    generation = publish(store, prepared).generation_id
+    generation = publish(store, prepared)
     return store, generation, prepared
 
 
@@ -52,8 +52,8 @@ def test_distinct_metadata_pages_advance_once_per_recording_across_shared_slots(
     forbid_bundle_and_files(monkeypatch)
     tracks, cursors, after = [], [], 0
     while True:
-        page = store.recommendations.recording_metadata_page('home', generation=generation, after=after, limit=37)
-        assert page['generation'] == generation and len(page['tracks']) <= 37
+        page = store.recommendations.recording_metadata_page('home', after=after, limit=37)
+        assert len(page['tracks']) <= 37
         tracks.extend(page['tracks'])
         cursors.append(page['after'])
         after = page['after']
@@ -69,9 +69,9 @@ def test_unavailable_whole_page_still_advances_to_later_metadata(home):
     store, generation, _ = home
     for index in range(128):
         mark_video_unavailable(store, f'fresh-video-{index}', now=10)
-    first = store.recommendations.recording_metadata_page('home', generation=generation)
+    first = store.recommendations.recording_metadata_page('home')
     assert first['tracks'] == [] and first['after'] == 130 and not first['exhausted']
-    second = store.recommendations.recording_metadata_page('home', generation=generation, after=first['after'])
+    second = store.recommendations.recording_metadata_page('home', after=first['after'])
     assert second['tracks'][0]['key'] == 'fresh-128'
 
 
@@ -114,21 +114,9 @@ def test_genre_options_resolve_each_distinct_label_once(home, monkeypatch):
     assert len(labels) == len(set(labels)) == 2
 
 
-def test_menu_generation_changes_only_when_private_output_becomes_a_head(home, monkeypatch):
-    store, _, prepared = home
-    forbid_bundle_and_files(monkeypatch)
-    before = store.recommendations.head('home')['id']
-    next_plan = replace(prepared, external_key='private-home-inputs')
-    with store.recommendations.build(next_plan) as build:
-        store.recommendations.stage(next_plan, build)
-        assert store.recommendations.head('home')['id'] == before
-        store.recommendations.publish(next_plan, build, 12)
-    assert store.recommendations.head('home')['id'] != before
-
-
 def test_unprepared_home_generation_and_genres_need_no_bundle(recommendations, monkeypatch):
     forbid_bundle_and_files(monkeypatch)
-    assert recommendations.recommendations.head('home') is None
+    assert not recommendations.recommendations.available('home')
     assert isinstance(home_themes.genre_options(recommendations, genre_plays={}), list)
 
 
@@ -144,7 +132,7 @@ def test_taste_examples_advance_past_an_unavailable_page_without_decoding_candid
         mark_video_unavailable(store, f'fresh-video-{index}', now=10)
     examples = taste_reading_composition.read(store, '_stored_examples', 10)
     assert examples['wheelhouse']['key'] == 'fresh-128'
-    assert examples['wheelhouse']['serving_context']['recommendation_generation_id'] == generation
+    assert examples['wheelhouse']['serving_context']['recommendation_pool_id'] == store.recommendations.pool('home', 'all', 'wheelhouse')['id']
     assert all(examples[lane] is None for lane in ('explore', 'fresh', 'comfort'))
 
 
@@ -165,11 +153,11 @@ def test_album_companions_find_best_tail_matches_with_artist_caps_and_bounded_pa
     reads, original = [], RecommendationPublications.recording_metadata_page
     def page(self, *args, **kwargs):
         value = original(self, *args, **kwargs)
-        reads.append((kwargs['limit'], value['generation'], kwargs.get('mode_key')))
+        reads.append((kwargs['limit'], kwargs.get('mode_key')))
         return value
     monkeypatch.setattr(RecommendationPublications, 'recording_metadata_page', page)
     actual = album_choices._companions(store, albums, features, vectors, keys)
-    assert len(reads) == 3 and set(reads) == {(128, generation, 'all')}
+    assert len(reads) == 3 and set(reads) == {(128, 'all')}
     for position, tracks in enumerate(actual):
         # Independent complete sort, followed by the existing single-artist cap.
         scores = features[position] @ (vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)).T
@@ -185,7 +173,7 @@ def test_album_companions_find_best_tail_matches_with_artist_caps_and_bounded_pa
             if len(expected) == 12:
                 break
         assert [track['key'] for track in tracks] == expected
-        assert {track['serving_context']['recommendation_generation_id'] for track in tracks} == {generation}
+        assert all('recording_id' in track for track in tracks)
     assert actual[0][0]['key'] == 'fresh-258'
 
 

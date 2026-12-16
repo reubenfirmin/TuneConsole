@@ -35,7 +35,8 @@ def local_case(store, tmp_path, monkeypatch):
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
     app = create_app(store, dict, now_fn=lambda: NOW, background_work=False)
     api = MusicAPI(MusicAPIRepo(store), profiles=store.musical_profiles,
-                   tracks=store.tracks, playlists=store.playlists.repository, music=app.state.local_music)
+                   tracks=store.tracks, playlists=store.playlists.repository, music=app.state.local_music,
+                   predictions=store.vibe_predictions)
     source = store.conn.execute("SELECT recording_id FROM track_sources WHERE local_id='local-file-0'").fetchone()
     try:
         yield SimpleNamespace(app=app, api=api, recording=source['recording_id'])
@@ -129,7 +130,9 @@ const fetch = async (path, options) => {
 };
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, crypto,
   AbortSignal, AbortController, performance: {now: () => now}, setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const controller = new window.playbackController.constructor({
   youtube: {async pauseIfPlaying() {}, async stop() {}},
   report: state => {if (state?.error) errors.push(String(state.error));}});
@@ -165,7 +168,7 @@ def test_local_listen_protects_only_its_playlist_through_the_shared_routes(store
         pid = recording_playlists.save_generated(store, local_case.api, 'Played mix',
             [{'recording_id': local_case.recording, 'video_id': 'exact-upload'}], account_id=account, now=1)
         provider = MirrorClient()
-        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     else:
         pid = save_generated(store, local_case, 'Played mix', account)
     unplayed = save_generated(store, local_case, 'Same songs, never played', account)
@@ -217,7 +220,7 @@ def test_youtube_playlist_listen_survives_cleanup_after_playback_stops(store, lo
     unplayed = save_generated(store, local_case, 'Same song, never played', owner)
     provider = MirrorClient() if ownership == 'mirrored' else None
     if provider:
-        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     else:
         assert store.playlists.get_playlist(pid).provider_playlist_id is None
     scope = store.playlists.get_playlist(pid).playlist_scope_id
@@ -296,9 +299,10 @@ def test_local_cleanup_rechecks_changes_and_requires_a_complete_backup(store, lo
 
     monkeypatch.setattr(generated_acquisition, 'backup_playlist', capture)
     if change == 'pending-mirror':
-        with store.conn:
-            store.conn.execute('UPDATE playlists SET mirror_attempt=? WHERE id=?',
-                               (json.dumps({'kind': 'create', 'marker': 'pending'}), pid))
+        state = store.youtube.mirror_state(pid)
+        assert store.youtube.repository.set_mirror_attempt(
+            pid, state['local_revision'], {'kind': 'create', 'marker': 'pending'}
+        )
     assert generated_acquisition.gc_generated_playlists(store, {}, NOW, protected_playlists=lambda: protected) == []
     assert store.playlists.get_playlist(pid) is not None
 
@@ -306,7 +310,7 @@ def test_local_cleanup_rechecks_changes_and_requires_a_complete_backup(store, lo
 @pytest.mark.parametrize('empty', [False, True])
 def test_local_cleanup_backup_restores_order_repeats_sources_recipe_and_provenance(store, local_case, empty):
     sources = list(store.conn.execute("SELECT id,recording_id FROM track_sources WHERE source_type='local' ORDER BY id"))
-    items = [(row['id'], row['recording_id'], str(uuid4()), 'local', row['id']) for row in sources]
+    items = [(row['id'], row['recording_id'], str(uuid4())) for row in sources]
     items.append(items[0])
     pid = store.playlists.create_device_playlist('Repeated songs', items, generated=True, now=1)
     if empty:
@@ -327,7 +331,7 @@ def test_local_cleanup_backup_restores_order_repeats_sources_recipe_and_provenan
     restored = store.playlists.get_quarantined_playlists()
     assert len(restored) == 1
     saved = store.playlists.device_playlist(restored[0].id)
-    fields = ('track_source_id', 'recording_id', 'recording_reference', 'playback_source_policy', 'source_pin_id')
+    fields = ('track_source_id', 'recording_id', 'recording_reference')
     assert [tuple(item[field] for field in fields) for item in saved['entries']] == items
     assert store.playlist_recipes.get_recipe(restored[0].playlist_scope_id)['model'] == 'test'
     assert store.playlists.get_playlist_groups()[restored[0].playlist_scope_id] == 'A saved group'
@@ -349,7 +353,7 @@ def test_local_playlist_listen_survives_a_later_account_and_mirror(store, local_
         assert playback_feedback.drain(store)
     account = store.accounts.upsert_account('Main', None, True)
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     assert store.charts.get_playlist_playback_stats() == {pid: (NOW, 1)}
     assert generated_acquisition.gc_generated_playlists(store, {account: provider}, NOW + 1) == []
     assert store.playlists.get_playlist(pid) is not None and provider.playlists
@@ -371,12 +375,12 @@ def test_local_cleanup_keeps_playlist_when_its_recovery_record_cannot_be_saved(s
 
 
 def test_live_player_protects_paused_playlist_until_stop_or_disconnect(store, local_case):
-    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.controllers.recommendation_jobs import CollectionCommands
 
     pid = save_generated(store, local_case)
     worker = SimpleNamespace(ctx=local_case.app.state.ctx,
         work=SimpleNamespace(worker=lambda *args, **kwargs: None))
-    protection = collection_commands(worker).protected_playlists
+    protection = CollectionCommands.for_context(local_case.app.state.ctx, worker.work).protected_playlists
     player = local_case.app.state.ctx.music_player
 
     async def received(expected):

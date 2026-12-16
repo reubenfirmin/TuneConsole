@@ -14,7 +14,7 @@ from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.controllers.discovery_preparation import DiscoveryArtists, DiscoveryPreparation
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts, RoadTripTransitions
 from yt_playlist.controllers.suggestions import Suggestions, SuggestionFeedback
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
 from yt_playlist.rec.discover import _rank_candidates
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -191,15 +191,35 @@ def test_feedback_applies_interpretation_and_lane_change_but_own_it_does_not_tea
 
 
 def test_discovery_page_reads_each_pool_and_impressions_use_the_existing_owner():
-    store = repository_store(discovery={'discovery_track_view': [{'title': 'Song'}],
-        'discovery_album_view': [], 'discovery_artist_view': []},
-        collection={'saved_album_owners': {}})
+    store = repository_store(discovery={
+        'discovery_counts': {'tracks': 1, 'albums': 1, 'artists': 0},
+        'discovery_track_view': [{'title': 'Song'}],
+        'discovery_album_view': [{'title': 'Record', 'browse_id': 'OLAK-1'}],
+        'discovery_artist_view': [],
+    }, collection={'saved_album_owners': {'OLAK-1': []}})
     capture = Mock(spec_set=['record'])
     command = DiscoveryActions(store.discovery, store.collection, retention_days=lambda: 30, capture=capture)
-    assert command.page(1000) == {'gc_days': 30, 'now': 1000, 'tracks': [{'title': 'Song'}],
-                                 'albums': [], 'artists': [], 'saved_owners': {}}
-    for name in ('discovery_track_view', 'discovery_album_view', 'discovery_artist_view'):
-        getattr(store.discovery, name).assert_called_once_with(1000, 30)
+    assert command.page(1000) == {
+        'gc_days': 30, 'now': 1000, 'tab': 'tracks',
+        'counts': {'tracks': 1, 'albums': 1, 'artists': 0},
+        'all_tracks': [{'title': 'Song', 'first_shown_iso': '', 'first_shown_date': ''}],
+        'tracks': [{'title': 'Song', 'first_shown_iso': '', 'first_shown_date': ''}],
+        'albums': [], 'artists': [], 'saved_owners': {},
+        'page': 1, 'pages': 1, 'total': 1, 'per_page': 100,
+    }
+    store.discovery.discovery_counts.assert_called_once_with()
+    store.discovery.discovery_track_view.assert_called_once_with(1000, 30)
+    store.discovery.discovery_album_view.assert_not_called()
+    store.discovery.discovery_artist_view.assert_not_called()
+
+    album_page = command.page(1000, tab='albums')
+    assert album_page['albums'] == [{
+        'title': 'Record', 'browse_id': 'OLAK-1', 'first_shown_iso': '', 'first_shown_date': '',
+    }]
+    assert album_page['saved_owners'] == {'OLAK-1': []}
+    store.discovery.discovery_album_view.assert_called_once_with(1000, 30)
+    store.collection.saved_album_owners.assert_called_once_with(browse_ids=['OLAK-1'])
+
     assert command.impressions('track', ['song'], 'visit', 1010) is capture.record.return_value
     capture.record.assert_called_once_with(
         'discovery', {'kind': 'track', 'ids': ['song'], 'view_id': 'visit',

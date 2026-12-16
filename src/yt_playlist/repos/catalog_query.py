@@ -79,7 +79,7 @@ def enrichment_tracks_sql(recordings_sql='SELECT id,identity_key FROM recordings
         FROM scope s JOIN recordings d ON d.id=s.recording_id
         JOIN catalog_tracks t ON t.id=CASE WHEN s.in_library
             THEN (SELECT e.id FROM track_sources e WHERE e.recording_id=s.recording_id
-                  ORDER BY (e.library_origin IS NOT NULL) DESC,e.id LIMIT 1)
+                  ORDER BY (e.library_origin IS NOT NULL) DESC, (e.source_type='unresolved') ASC, e.id LIMIT 1)
             ELSE d.discovery_entry_id END
     '''
 

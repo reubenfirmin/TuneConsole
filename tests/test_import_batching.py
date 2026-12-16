@@ -1,4 +1,4 @@
-from yt_playlist.library.playlist_writes import add_items_resilient
+from yt_playlist.controllers.youtube.playlist_writes import add_items_resilient
 
 
 class Client:

@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from copy import deepcopy
 from yt_playlist.util.version_policy import VersionPolicy, VersionSelection, freshness_key
 
+from yt_playlist.core.road_trip_contract import parse_youtube_artist_choice
 from yt_playlist.rec import road_trip_axes, road_trip_candidates as candidates, road_trip_mix
 from yt_playlist.rec.road_trip_candidates import other_cap, own_candidates
 from yt_playlist.rec.road_trip_axes import canonical_genre
@@ -39,8 +40,7 @@ from yt_playlist.rec.road_trip_artists import artist_item, recipe_inputs, select
 from yt_playlist.rec.road_trip_mix import _axis_genre, _bucket, _mix_source, _quota_weights
 from yt_playlist.rec.road_trip_neighborhoods import ArtistNeighborhoods
 from yt_playlist.rec.road_trip_ranking import TrackRanking, sample_order, source_id
-from yt_playlist.rec.road_trip_state import (DraftState, MAX_OTHER_POOL, ROW_FIELDS, draft_tracks,
-                                          normalize_shape, restat)
+from yt_playlist.rec.road_trip_state import DraftState, MAX_OTHER_POOL, ROW_FIELDS, draft_tracks, restat
 
 AVG_TRACK_S = road_trip_mix.AVG_TRACK_S
 POOL_SLACK = 3.0           # candidates per slot, so sliders/rerolls have somewhere to go
@@ -62,17 +62,67 @@ class DraftInputs:
 def _neighborhoods(state: DraftState) -> ArtistNeighborhoods:
     inputs = state.get("inputs", {})
     return ArtistNeighborhoods(inputs.get("artists", []), inputs.get("genres", []),
-                               state.setdefault("artist_contexts", {}), inputs.get("artist_refs", {}))
+                               state.setdefault("artist_contexts", {}), inputs.get("artist_refs", {}),
+                               inputs.get("broad_genres", []))
 
 
 def _pending_inputs(inputs):
     refs = inputs.get('artist_refs', {})
     return ([item for key in inputs['artists'] if key and (item := artist_item(key, refs))]
-            + [{'kind': 'genre', 'name': genre} for genre in inputs['genres'] if genre])
+            + [{'kind': 'genre', 'name': genre} for genre in inputs['genres'] if genre]
+            + [{'kind': 'genre', 'name': genre, 'broad': True, 'input_key': 'broad:' + canonical_genre(genre)}
+               for genre in inputs.get('broad_genres', []) if canonical_genre(genre)])
 
 
 def input_key(item):
-    return item.get('artist_key') or item['name']
+    return item.get('input_key') or item.get('artist_key') or item['name']
+
+
+def item_stage(item):
+    if item.get('widen_key'):
+        return 'widen'
+    if item.get('related'):
+        return 'related'
+    return 'seeds'
+
+
+def sync_build_progress(state, *, reset=False):
+    """Keep build_progress aligned with the active stage without mixing stage denominators."""
+    pending = state.get('pending') or []
+    if pending:
+        stage = item_stage(pending[0])
+        remaining = sum(1 for item in pending if item_stage(item) == stage)
+        bp = state.get('build_progress')
+        if reset or not bp or bp.get('stage') != stage:
+            state['build_progress'] = {'stage': stage, 'done': 0, 'total': remaining}
+        else:
+            done = int(bp.get('done', 0))
+            state['build_progress'] = {'stage': stage, 'done': done, 'total': done + remaining}
+    elif state.get('own_facts_left') and state.get('phase') == 'mine':
+        state['build_progress'] = {
+            'stage': 'mine',
+            'done': 0,
+            'total': min(int(state['own_facts_left']), OWN_FACT_LOOKUPS),
+        }
+    else:
+        state['build_progress'] = None
+
+
+def advance_build_progress(state, completed_item):
+    """Advance progress for a completed pending item and switch cleanly on stage boundary."""
+    stage = item_stage(completed_item)
+    bp = state.get('build_progress')
+    done = (int(bp.get('done', 0)) + 1) if (bp and bp.get('stage') == stage) else 1
+    pending = state.get('pending') or []
+    if pending:
+        next_stage = item_stage(pending[0])
+        remaining = sum(1 for item in pending if item_stage(item) == next_stage)
+        if next_stage == stage:
+            state['build_progress'] = {'stage': stage, 'done': done, 'total': done + remaining}
+        else:
+            state['build_progress'] = {'stage': next_stage, 'done': 0, 'total': remaining}
+    else:
+        state['build_progress'] = {'stage': stage, 'done': done, 'total': done}
 
 
 def _refresh_genre_families(state, axes, candidates=()) -> bool:
@@ -80,12 +130,15 @@ def _refresh_genre_families(state, axes, candidates=()) -> bool:
     rows = [*(state.get('pool') or []), *(state.get('picked') or []), *candidates]
     contexts = list((state.get('artist_contexts') or {}).values())
     genres = [*state.get('inputs', {}).get('genres', []),
+              *state.get('inputs', {}).get('broad_genres', []),
               *(row.get('genre') for row in [*rows, *contexts])]
     previous = state.get('genre_families') or {}
-    state['genre_families'] = {genre:axis[0] for genre,axis in axes.items()}
+    updated = {genre: axis[0] for genre, axis in axes.items()}
+    changed = any(previous.get(genre) != family for genre, family in updated.items())
+    state['genre_families'] = {**previous, **updated} if not candidates else updated
     for row in [*rows, *contexts]:
         row['family'] = axes.get(row.get('genre'), ('', ''))[0]
-    return any(previous.get(genre)!=family for genre,family in state['genre_families'].items())
+    return changed
 
 
 def _repair_artist_clusters(state):
@@ -96,16 +149,18 @@ def _repair_artist_clusters(state):
     if not any(n in contexts for n in artists) or any(n not in contexts or not contexts[n]["genre"] for n in artists):
         return False
     explicit = {canonical_genre(g) for g in neighborhoods.genres}
+    broad_explicit = {canonical_genre(g) for g in neighborhoods.broad_genres}
     repair = neighborhoods.repair(state["pool"])
     state["pool"] = repair.pool
     changed = repair.changed
     live = {"genre:" + _axis_genre(c) for c in repair.pool if c["source"] == "theirs"}
     axes = state.get("axes", {}).get("theirs", [])
     genres = {a["key"]: a["name"] for a in axes if a["kind"] == "genre"}
-    genres.update({k: k.split(":", 1)[1] for k in state.get("targets", {}).get("theirs", {})
+    genres.update({k: k.split(":", 1)[1].removeprefix("broad:") for k in state.get("targets", {}).get("theirs", {})
                    if k.startswith("genre:")})
     obsolete = {key for key, genre in genres.items() if key not in live
-                and not neighborhoods.for_genre(genre) and canonical_genre(genre) not in explicit}
+                and (canonical_genre(genre) not in broad_explicit if key.startswith("genre:broad:")
+                     else (not neighborhoods.for_genre(genre) and canonical_genre(genre) not in explicit))}
     if obsolete:
         state["axes"]["theirs"] = [a for a in axes if a["key"] not in obsolete]
         for key in obsolete:
@@ -114,8 +169,10 @@ def _repair_artist_clusters(state):
         changed = True
     if changed:
         state["done_widening"] = []  # the previous search may have fetched the wrong neighborhood
+        kept_broad = {"broad:" + g for g in broad_explicit}
         state["done_inputs"] = [n for n in state.get("done_inputs", [])
-                                if n not in repair.removed_inputs or n in artists or canonical_genre(n) in explicit]
+                                if n not in repair.removed_inputs or n in artists
+                                or canonical_genre(n) in explicit or n in kept_broad]
     return changed
 
 
@@ -133,7 +190,7 @@ def _pool_targets(recipe):
 
 def _picked_row(candidate):
     row = {key: candidate[key] for key in ROW_FIELDS}
-    for key in ('passenger_similarity', 'artist_ids', 'artist_browse_id', 'input', 'local_id', 'key'):
+    for key in ('passenger_similarity', 'artist_ids', 'artist_browse_id', 'input', 'local_id', 'key', 'broad_genre'):
         if key in candidate:
             row[key] = candidate[key]
     return row
@@ -158,6 +215,7 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
         candidates=pool, own_pct=state["own_pct"], familiarity_pct=state["familiarity_pct"],
         target_minutes=state["target_minutes"], seed=state["seed"],
         artists=state.get("inputs", {}).get("artists", []), genres=state.get("inputs", {}).get("genres", []),
+        broad_genres=state.get("inputs", {}).get("broad_genres", []),
         targets=state.get("targets") or {}, banned=[*state["banned"], *sorted(inputs.excluded)],
         previous=state.get("prev") or [],
         building=bool(state.get("building")), genre_families=state['genre_families'],
@@ -173,18 +231,20 @@ def repick_values(state: DraftState, inputs: DraftInputs) -> DraftState:
     state["picked"] = [_picked_row(c) for c in ordered]
     state["picks"] = [source_id(c) for c in ordered]
     state["stats"] = {"short": short, "version_short": result.version_short}
-    state["mix_version"] = 2
     restat(state)
+    seeds_inputs = state.get("inputs") or {}
     state["axes"] = {"mine": road_trip_axes.merge(state.get("axes", {}).get("mine"), mine,
                                          groups["yours"] + groups["blend"]),
                      "theirs": road_trip_axes.merge(state.get("axes", {}).get("theirs"), theirs,
-                                           groups["theirs"])}
+                                           groups["theirs"],
+                                           artists=seeds_inputs.get("artists", []),
+                                           artist_refs=seeds_inputs.get("artist_refs", {}))}
     for party, axes in state["axes"].items():        # carry each slider's pinned request, if any
         targets = (state.get("targets") or {}).get(party, {})
         for a in axes:
             a["target"] = targets.get(a["key"])
             if party == "theirs" and a["kind"] == "genre":
-                a["artists"] = list(_neighborhoods(state).for_genre(a["name"]))
+                a["artists"] = [] if a.get("broad") else list(_neighborhoods(state).for_genre(a["name"]))
     # Untagged tracks can't sit on any slider; the panel says so rather than showing an empty column.
     state["untagged"] = {"mine": sum(1 for c in mine if not _axis_genre(c)),
                          "theirs": sum(1 for c in theirs if not _axis_genre(c))}
@@ -220,11 +280,16 @@ def reroll_values(state: DraftState, index, inputs: DraftInputs) -> DraftState:
         state['blend_available'] = any(source_id(c) not in banned and _mix_source(c,state)=='blend'
                                        for c in eligible)
     # ...and, where a slider is pinned, from the same genre/decade, so one swap can't breach a quota.
-    quotas = _quota_weights(state, side)
+    theirs_inputs = state.get("inputs", {})
+    theirs_artists = theirs_inputs.get("artists", []) if side == "theirs" else ()
+    theirs_refs = theirs_inputs.get("artist_refs", {}) if side == "theirs" else {}
+    quotas = _quota_weights(state, side, available=[c for c in state["pool"] if c["source"] != "mine"]
+                            if side == "theirs" else None)
     eligible = (inputs.ranking.annotate(c) for c in pool
                 if source_id(c) not in used and source_id(c) not in banned)
     cands = [c for c in eligible if _mix_source(c, state) == _mix_source(gone, state)
-             and all(_bucket(c, kind, q) == _bucket(gone, kind, q) for kind, q in quotas.items())]
+             and all(_bucket(c, kind, q, theirs_artists, theirs_refs) == _bucket(gone, kind, q, theirs_artists, theirs_refs)
+                     for kind, q in quotas.items())]
     rng = random.Random(state["seed"] + len(state["banned"]))
     fam = state["familiarity_pct"] / 100.0
     penalized = set(state.get("prev") or [])
@@ -253,7 +318,45 @@ def reroll_values(state: DraftState, index, inputs: DraftInputs) -> DraftState:
 
 # --------------------------------------------------------------------------- build / view
 
-def start_values(recipe, seed, inputs: DraftInputs, previous=None) -> DraftState:
+def _resolved_initial_targets(seeds, initial_targets):
+    if not initial_targets:
+        return {}, {}
+    artists = seeds.get("artists") or ()
+    refs = seeds.get("artist_refs") or {}
+    genres = {canonical_genre(g) for g in seeds.get("genres") or () if g}
+    broad = {canonical_genre(g) for g in seeds.get("broad_genres") or () if g}
+    theirs, mine = {}, {}
+    for axis, raw in initial_targets.items():
+        try:
+            val = max(0.0, min(1.0, float(raw)))
+        except (TypeError, ValueError):
+            continue
+        if axis.startswith("artist:"):
+            raw_artist = axis.split(":", 1)[1]
+            resolved = raw_artist if raw_artist in artists else None
+            if resolved is None and (parsed := parse_youtube_artist_choice(raw_artist)):
+                ybrowse, yname = parsed
+                for a in artists:
+                    ref = refs.get(a) or {}
+                    if (ref.get("browse_id") and ref.get("browse_id") == ybrowse) or (
+                            (ref.get("name") or a).strip().casefold() == yname.strip().casefold()):
+                        resolved = a
+                        break
+            if resolved is not None:
+                theirs["artist:" + resolved] = val
+        elif axis.startswith("genre:broad:"):
+            if (name := canonical_genre(axis.removeprefix("genre:broad:"))) in broad:
+                theirs["genre:broad:" + name] = val
+        elif axis.startswith("genre:"):
+            if (name := canonical_genre(axis.removeprefix("genre:"))) in genres:
+                theirs["genre:" + name] = val
+        elif axis.startswith("mine:genre:"):
+            if name := canonical_genre(axis.removeprefix("mine:genre:")):
+                mine["genre:" + name] = val
+    return theirs, mine
+
+
+def start_values(recipe, seed, inputs: DraftInputs, previous=None, *, initial_targets=None) -> DraftState:
     """Open a draft with YOUR half already picked. Reads only the library, so it returns in
     milliseconds and the playlist is on screen the instant the button is pressed; their half is
     filled in afterwards, chunk by chunk, by add_other_input. `previous` is the video_id list of the
@@ -276,13 +379,21 @@ def start_values(recipe, seed, inputs: DraftInputs, previous=None) -> DraftState
              # enough to keep the panel polling.
              "building": bool(pending) or bare > 0,
              "phase": "theirs" if pending else "mine",
-             "pending": pending, "done_inputs": [], "own_facts_left": bare,
+             "pending": pending, "done_inputs": [], "own_facts_left": bare, "own_facts_done": 0,
+             "build_error": None,
              "other_limit": other_size, "other_cap": other_cap(recipe["artists"], recipe["genres"],
                                                                other_size),
              # What the recipe looked like when this draft was drawn, so a later edit can tell what
              # actually changed (apply_recipe) instead of rebuilding from scratch.
              "inputs": seeds}
-    return repick_values(state, inputs)
+    theirs_targets, mine_targets = _resolved_initial_targets(seeds, initial_targets)
+    if theirs_targets:
+        state["targets"]["theirs"].update(theirs_targets)
+    if mine_targets:
+        state["targets"]["mine"].update(mine_targets)
+    result = repick_values(state, inputs)
+    sync_build_progress(result, reset=True)
+    return result
 
 
 def apply_recipe_values(state: DraftState, recipe, capture) -> DraftState:
@@ -294,13 +405,19 @@ def apply_recipe_values(state: DraftState, recipe, capture) -> DraftState:
       · length / mix / familiarity      -> a re-pick, no network
 
     Returns the state; `state["pending"]` says whether the caller needs to run the worker again."""
+    was_building = bool(state.get("building"))
     seeds = recipe_inputs(recipe)
-    dropped = ({"artist:" + a for a in seeds["artists"]} | {"genre:" + g for g in seeds["genres"]})
-    was = {"artist:" + a for a in state.get("inputs", {}).get("artists", [])} | \
-          {"genre:" + g for g in state.get("inputs", {}).get("genres", [])}
+    dropped = ({"artist:" + a for a in seeds["artists"]}
+               | {"genre:" + g for g in seeds["genres"]}
+               | {"broad_genre:broad:" + canonical_genre(g) for g in seeds.get("broad_genres", []) if canonical_genre(g)})
+    was = ({"artist:" + a for a in state.get("inputs", {}).get("artists", [])}
+           | {"genre:" + g for g in state.get("inputs", {}).get("genres", [])}
+           | {"broad_genre:broad:" + canonical_genre(g) for g in state.get("inputs", {}).get("broad_genres", []) if canonical_genre(g)})
     gone = {i.split(":", 1)[1] for i in was - dropped}
     removed_genres = ({canonical_genre(g) for g in state.get("inputs", {}).get("genres", [])}
                       - {canonical_genre(g) for g in recipe["genres"]})
+    removed_broad = ({canonical_genre(g) for g in state.get("inputs", {}).get("broad_genres", [])}
+                     - {canonical_genre(g) for g in recipe.get("broad_genres") or ()})
     if set(seeds["artists"]) != set(state.get("inputs", {}).get("artists", [])):
         artists = set(seeds["artists"])
         genres = set(recipe["genres"]) | set(state.get("inputs", {}).get("genres", []))
@@ -328,14 +445,18 @@ def apply_recipe_values(state: DraftState, recipe, capture) -> DraftState:
         state["done_inputs"] = [n for n in state["done_inputs"] if n not in gone]
         state["pending"] = [p for p in state["pending"] if input_key(p) not in gone]
     queued = set(state["done_inputs"]) | {input_key(p) for p in state["pending"]}
-    state["pending"] += [item for item in _pending_inputs(seeds) if input_key(item) not in queued]
+    new_explicit = [item for item in _pending_inputs(seeds) if input_key(item) not in queued]
+    if new_explicit:
+        explicit_pending = [p for p in state["pending"] if not p.get("related") and not p.get("widen_key")]
+        other_pending = [p for p in state["pending"] if p.get("related") or p.get("widen_key")]
+        state["pending"] = explicit_pending + new_explicit + other_pending
     state["name"] = recipe["name"]
     state["target_minutes"] = recipe["target_minutes"]
     state["own_pct"] = recipe["own_pct"]
     state["blacklist_genres"] = list(recipe.get("blacklist_genres") or [])
     state["familiarity_pct"] = recipe.get("familiarity_pct", state["familiarity_pct"])
     _, other_size = _pool_targets(recipe)
-    state["other_cap"] = other_cap(recipe["artists"], recipe["genres"], other_size)
+    state["other_cap"] = other_cap(recipe["artists"], [*recipe["genres"], *(recipe.get("broad_genres") or ())], other_size)
     # A full existing pool must still leave room for the newly selected inputs.
     state["other_limit"] = max(other_size, sum(c["source"] == "theirs" for c in state["pool"])
                                + len(state["pending"]) * state["other_cap"])
@@ -345,14 +466,26 @@ def apply_recipe_values(state: DraftState, recipe, capture) -> DraftState:
         if not _neighborhoods(state).for_genre(genre) and not road_trip_axes.available_seconds(state["pool"], axis):
             state["targets"]["theirs"].pop(axis, None)
             state["axes"]["theirs"] = [a for a in state["axes"]["theirs"] if a["key"] != axis]
+    for genre in removed_broad:
+        axis = "genre:broad:" + genre
+        state["targets"]["theirs"].pop(axis, None)
+        state["axes"]["theirs"] = [a for a in state["axes"]["theirs"] if a["key"] != axis]
     _repair_artist_clusters(state)
+    road_trip_axes.sync_artists(
+        state["axes"]["theirs"], state["targets"]["theirs"],
+        [c for c in state.get("picked", []) if c["source"] != "mine"],
+        seeds.get("artists", []), seeds.get("artist_refs", {}))
     for party in ("mine", "theirs"):
         state["axes"][party] = road_trip_axes.normalize(state["axes"][party], state["targets"][party])
-    road_trip_axes.add_genres(state["axes"]["theirs"], state["targets"]["theirs"], recipe["genres"])
+    road_trip_axes.add_genres(state["axes"]["theirs"], state["targets"]["theirs"],
+                              recipe["genres"], broad_genres=recipe.get("broad_genres") or ())
     if state["pending"]:
         state["building"] = True
         state["phase"] = "theirs"
-    return repick_values(state, capture(state))
+    result = repick_values(state, capture(state))
+    if result["pending"]:
+        sync_build_progress(result, reset=not was_building)
+    return result
 
 
 def finish_values(state: DraftState, inputs: DraftInputs) -> DraftState:
@@ -361,16 +494,12 @@ def finish_values(state: DraftState, inputs: DraftInputs) -> DraftState:
     state["building"] = False
     state["phase"] = None
     state["pending"] = []
+    state["build_progress"] = None
     return repick_values(state, inputs)
 
 
 def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> DraftState:
-    """Bring a stored draft up to the current shape. A draft is persisted JSON, so one written by an
-    earlier build can outlive the code that wrote it (the page reopens the last draft); every field
-    added since then has to arrive with a default rather than as a missing key the template blows up
-    on. Mutates and returns `state`. With a store, refresh current families without redrawing;
-    stale artist clusters and older mix versions can require a re-pick from the corrected pool."""
-    normalize_shape(state)
+    """Refresh current genre families, artist neighborhoods, eligibility and balances."""
     if inputs is not None and _refresh_genre_families(state, inputs.genre_axes):
         # A family edit changes availability too. Refresh the local eligibility
         # pool only when meanings change, while retaining every selected slot.
@@ -381,10 +510,7 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
                                        and _mix_source(inputs.ranking.annotate(c), state) == 'blend'
                                        for c in own)
     repaired = _repair_artist_clusters(state)
-    # Existing unsaved drafts otherwise retain the old duration-based, underfilled Blend draw
-    # indefinitely. Reopening repairs it locally; a playlist already saved to YouTube stays put.
-    old_mix = state.get("picked") and state.get("mix_version") != 2 and not state["saved_playlist_id"]
-    if inputs is not None and (repaired or old_mix):
+    if inputs is not None and repaired and not state["saved_playlist_id"]:
         return repick_values(state, inputs)
     if repaired:
         # Without a library handle, keep the existing order and repair its passenger rows too.
@@ -403,10 +529,12 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
         state['picks'] = [source_id(row) for row in state['picked']]
     for axis in state["axes"]["theirs"]:
         if axis["kind"] == "genre":
-            axis["artists"] = list(_neighborhoods(state).for_genre(axis["name"]))
-    for key in ("minutes", "own_count", "their_count", "own_minutes", "their_minutes"):
-        state.setdefault("stats", {}).setdefault(key, 0)
-    state["stats"].setdefault("short", {})
+            axis["artists"] = [] if axis.get("broad") else list(_neighborhoods(state).for_genre(axis["name"]))
+    theirs_inputs = state.get("inputs") or {}
+    road_trip_axes.sync_artists(
+        state["axes"]["theirs"], state["targets"]["theirs"],
+        [c for c in state.get("picked", []) if c["source"] != "mine"],
+        theirs_inputs.get("artists", []), theirs_inputs.get("artist_refs", {}))
     restat(state)
     for party in ("mine", "theirs"):
         state["axes"][party] = road_trip_axes.normalize(state["axes"][party], state["targets"][party])
@@ -416,11 +544,9 @@ def normalized_values(state: DraftState, inputs: DraftInputs | None = None) -> D
 def normalization_requires_pool(state, axes):
     """Whether repairing this snapshot needs current library eligibility."""
     state = deepcopy(state)
-    normalize_shape(state)
     changed = _refresh_genre_families(state, axes)
     repaired = _repair_artist_clusters(state)
-    old_mix = state.get('picked') and state.get('mix_version') != 2 and not state['saved_playlist_id']
-    return bool(changed or repaired or old_mix)
+    return changed or repaired
 
 
 def set_share_values(state: DraftState, party, axis, share, inputs: DraftInputs) -> DraftState:
@@ -430,18 +556,34 @@ def set_share_values(state: DraftState, party, axis, share, inputs: DraftInputs)
     play. Theirs is finite and bought over the network, so a request bigger than their pool queues a
     YouTube search, run in the background by the caller (state["pending"]), classified on arrival and
     filtered to the axis so a loose search can't pollute the mix."""
-    if party not in ("mine", "theirs") or not axis.startswith(("genre:", "era:")):
+    if party not in ("mine", "theirs") or not axis.startswith(("genre:", "era:", "artist:")):
         return state
+    if axis.startswith("artist:") and party != "theirs":
+        return state
+    was_building = bool(state.get("building"))
     share = max(0.0, min(1.0, float(share)))
     road_trip_axes.rebalance(state["axes"].setdefault(party, []),
                              state["targets"].setdefault(party, {}), axis, share)
-    if party == "theirs":
+    if party == "theirs" and axis.startswith("artist:") and share > 0:
+        akey = axis.split(":", 1)[1]
+        refs = (state.get("inputs") or {}).get("artist_refs") or {}
+        if not any(c.get("source") != "mine" and selected_artist(c, [akey], refs) for c in state["pool"]):
+            widen_key = f"artist:{akey}"
+            queued = set(state.get("done_widening", [])) | {p.get("widen_key") for p in state["pending"]}
+            if widen_key not in queued and (item := artist_item(akey, refs)):
+                item["widen_key"] = widen_key
+                state["other_limit"] += state["other_cap"]
+                state["pending"].append(item)
+                state["building"] = True
+                state["phase"] = "theirs"
+    if party == "theirs" and not axis.startswith("artist:"):
         budget = state["target_minutes"] * 60 * (100 - state["own_pct"]) / 100.0
         prefix = axis.split(":", 1)[0] + ":"
         for key, target in state["targets"][party].items():
             if not key.startswith(prefix) or target <= 0:
                 continue
-            needs_context = (key.startswith("genre:") and state["inputs"].get("artists")
+            needs_context = (key.startswith("genre:") and not key.startswith("genre:broad:")
+                             and state["inputs"].get("artists")
                              and any(not c.get("cluster_genre") for c in state["pool"]
                                      if road_trip_axes.matches(c, key)))
             if not needs_context and road_trip_axes.available_seconds(state["pool"], key) >= target * budget:
@@ -452,15 +594,21 @@ def set_share_values(state: DraftState, party, axis, share, inputs: DraftInputs)
                                                   family_genres=inputs.family_genres):
                 widen_key = f"{key}:{target}:{budget}:{term}"
                 if widen_key not in queued:
-                    fresh.append({"kind": "genre", "name": term, "want": key,
-                                  "related": True, "widen_key": widen_key})
+                    item = {"kind": "genre", "name": term, "want": key,
+                            "related": True, "widen_key": widen_key}
+                    if key.startswith("genre:broad:"):
+                        item["broad"] = True
+                    fresh.append(item)
             # Room for what the search brings back, or it arrives and is trimmed straight off.
             state["other_limit"] += len(fresh) * state["other_cap"]
             state["pending"] += fresh
             if state["pending"]:
                 state["building"] = True
                 state["phase"] = "theirs"
-    return repick_values(state, inputs)
+    result = repick_values(state, inputs)
+    if result.get("building") and result.get("pending"):
+        sync_build_progress(result, reset=not was_building)
+    return result
 
 
 def clear_share_values(state: DraftState, party, axis, inputs: DraftInputs) -> DraftState:

@@ -90,6 +90,11 @@ def independent(value):
     return all(independent(item) for item in value.get('evidence', ()))
 
 
+def _round(value):
+    rounded = round(float(value), 6)
+    return int(rounded) if rounded.is_integer() and type(value) is int else rounded
+
+
 @functools.lru_cache(maxsize=2048)
 def genre_profile(name):
     """Canonical IDs, child overrides, at most two explicit parent edges."""
@@ -109,10 +114,9 @@ def genre_profile(name):
         for dimension, value in priors.get(node, {}).items():
             nearest = anchors.setdefault(dimension, [])
             if not nearest or nearest[0]['depth'] == depth:
-                nearest.append({'value': value, 'support': .2 * .65 ** depth,
+                nearest.append({'value': _round(value), 'support': _round(.2 * .65 ** depth),
                     'kind': 'curated' if depth == 0 else 'inherited', 'genre_id': key,
-                    'anchor_id': node, 'depth': depth, 'variation': .3,
-                    'provenance': 'engineering-priors-1; listening calibration pending'})
+                    'anchor_id': node, 'depth': depth})
         queue.extend((parent, depth + 1) for parent in sorted(genre_catalog._parents().get(node, ())))
     return {name: combine(values) for name, values in anchors.items()}
 
@@ -133,8 +137,9 @@ def source_profile(source):
     observations = {field: value for field, value in source['observations'].items() if field != 'energy'}
     candidates = {name: [] for name in DIMENSIONS}
     def add(name, value, support, field, kind, extra=None):
-        candidates[name].append({'value': value, 'support': support, 'kind': kind,
-            'source': [provider, scope, entity_id, field], **(extra or {})})
+        candidates[name].append({'value': float(value) if name == 'tempo' else _round(value),
+                                 'support': _round(support), 'kind': kind,
+                                 'source': [provider, scope, entity_id, field], **(extra or {})})
     tags = observations.get('tags')
     if tags:
         provenance = tags['provenance']
@@ -149,7 +154,7 @@ def source_profile(source):
         for name in styles:
             for dimension, prior in genre_profile(name).items():
                 add(dimension, prior['value'], min(scope_cap, prior['support']) * match_weight,
-                    'tags', 'inherited', {'genre': prior})
+                    'tags', 'inherited')
         if scope == 'recording':
             for tag in names:
                 for dimension, value in _TRAITS.get(genre_catalog.normalize(tag), {}).items():
@@ -164,28 +169,34 @@ def source_profile(source):
         if bpm and (value := number(bpm['value'], low=30, high=300)) is not None:
             add('tempo', (value - 30) / 270, .65 * _match(bpm['provenance']), 'bpm',
                 bpm['provenance'].get('kind', 'prediction'),
-                {'native': True, 'bpm': value, 'alternatives_bpm': [value / 2, value, value * 2]})
+                {'native': True, 'bpm': _round(value),
+                 'alternatives_bpm': [_round(value / 2), _round(value), _round(value * 2)]})
     dimensions = {}
     for name, values in candidates.items():
         if not values:
             continue
         # Raw recording classifiers take precedence over descriptive tag priors.
         direct = [value for value in values if value.get('native')]
-        dimensions[name] = combine(direct or values)
+        selected = [{key: item for key, item in value.items() if key != 'native'} for value in (direct or values)]
+        dimensions[name] = combine(selected, round_value=name != 'tempo')
     return {'schema': 1, 'version': VERSION, 'provider': provider, 'scope': scope,
             'entity_id': entity_id, 'dimensions': dimensions, 'observations': observations,
             'reliability': {'status': 'uncalibrated', 'policy': 'bounded-engineering-weights-1'}}
 
 
-def combine(values):
+def combine(values, *, round_value=True):
     values = [value for value in values if value['support'] > 0]
     if not values:
-        return {'value': None, 'support': 0, 'evidence': []}
+        return {'value': None, 'support': 0}
     weight = sum(value['support'] for value in values)
     spread = max(value['value'] for value in values) - min(value['value'] for value in values)
-    return {'value': sum(value['value'] * value['support'] for value in values) / weight,
-            'support': max(value['support'] for value in values) * (1 - .5 * spread),
-            'conflict': spread > .35, 'evidence': values}
+    mean = sum(value['value'] * value['support'] for value in values) / weight
+    result = {'value': _round(mean) if round_value else mean,
+              'support': _round(max(value['support'] for value in values) * (1 - .5 * spread)),
+              'evidence': values}
+    if spread > .35:
+        result['conflict'] = True
+    return result
 
 
 def resolve(sources, *, overrides=None, genre=None):
@@ -216,7 +227,8 @@ def resolve(sources, *, overrides=None, genre=None):
         artists = [value for value in options if value['scope'] == 'artist']
         prior = genre_profile(genre).get(name) if genre else None
         chosen = direct or releases or artists or ([prior] if prior else [])
-        dimensions[name] = combine(chosen)
+        if chosen:
+            dimensions[name] = combine(chosen, round_value=name != 'tempo')
     # Resolve correlated classifier components once, after explicit corrections.
     # Missing components contribute neutral evidence, never a fabricated zero.
     evidence, support, components = 0, 0, []
@@ -226,12 +238,12 @@ def resolve(sources, *, overrides=None, genre=None):
         if field in overrides:
             value = number(overrides[field])
             if value is not None:
-                values = [{'value': value, 'support': 1, 'kind': 'explicit', 'field': field}]
+                values = [{'value': _round(value), 'support': 1, 'kind': 'explicit', 'field': field}]
         else:
             for source in sources:
                 observation = source['observations'].get(field) if source['scope'] == 'recording' else None
                 if observation and (value := number(observation['value'])) is not None:
-                    values.append({'value': value, 'support': .75 * _match(observation['provenance']),
+                    values.append({'value': _round(value), 'support': _round(.75 * _match(observation['provenance'])),
                                    'source': [source['provider'], field],
                                    'kind': observation['provenance'].get('kind', 'prediction')})
         component = combine(values)
@@ -240,18 +252,19 @@ def resolve(sources, *, overrides=None, genre=None):
             support += weight * component['support']
             components.append({'field': field, **component})
     if support:
-        dimensions['intensity'] = {'value': .5 + evidence, 'support': support,
+        dimensions['intensity'] = {'value': _round(.5 + evidence), 'support': _round(support),
                                     'evidence': components, 'kind': 'derived'}
     for field, name in {'intensity': 'intensity', 'bpm': 'tempo', **_RAW}.items():
         if field in overrides:
             value = number(overrides[field], low=30 if field == 'bpm' else 0,
                            high=300 if field == 'bpm' else 1)
-            dimensions[name] = {'value': (value - 30) / 270 if field == 'bpm' and value is not None else value,
+            dimensions[name] = {'value': ((value - 30) / 270) if field == 'bpm' and value is not None else (
+                                    _round(value) if value is not None else None),
                                 'support': 1 if value is not None else 0,
                                 'evidence': [{'kind': 'explicit', 'field': field}], 'override': True}
-    intensity = dimensions['intensity']
-    if intensity['value'] is not None and not intensity.get('override'):
-        intensity['value'] = .5 + (intensity['value'] - .5) * min(1, intensity['support'] / .6)
+    intensity = dimensions.get('intensity')
+    if intensity and intensity.get('value') is not None and not intensity.get('override'):
+        intensity['value'] = _round(.5 + (intensity['value'] - .5) * min(1, intensity['support'] / .6))
     return {'schema': 1, 'version': VERSION, 'dimensions': dimensions,
             'source_versions': source_versions,
             'reliability': {'status': 'uncalibrated', 'policy': 'bounded-engineering-weights-1'}}

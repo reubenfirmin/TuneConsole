@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from yt_playlist.rec import group_roots, mix_tuning
+from yt_playlist.rec import mix_tuning
 
 
 @contextmanager
@@ -49,16 +49,6 @@ def test_unexpired_tuning_does_not_wait_for_the_maintenance_writer(file_backed_s
         assert time.monotonic() - started < 1, 'Unexpired tuning read waited for the writer'
     assert store.conn.total_changes == changes
     assert store.settings.get_setting('home_mix_vibe') == ('relax' if active else None)
-
-
-def test_empty_capture_needs_no_writer_or_retained_lifetime(file_backed_store):
-    store = file_backed_store
-    changes = store.conn.total_changes
-    with busy_writer(store):
-        started = time.monotonic()
-        assert group_roots.pending(store, {}, 1000) is None
-        assert time.monotonic() - started < 1, 'An empty capture waited for the writer'
-    assert store.conn.total_changes == changes
 
 
 def test_expiry_rechecks_a_new_adjustment_after_its_read_view(file_backed_store):

@@ -1,6 +1,6 @@
 """Retry schedules, provider coverage, and configuration refresh decisions."""
 import json
-from sqlite3 import IntegrityError
+from yt_playlist.core.sqlite import IntegrityError
 from .metadata_values import ITEM_FIELDS
 
 
@@ -41,10 +41,16 @@ def attempt_state(previous, cycle, fields, *, now, retry, retry_after, error, pr
 
 
 def attempt_document(subject, provider, result, run_id, error, genre_tags=()):
-    return {'entry_id': subject['entry_id'], 'recording_id': subject['recording_id'],
-            'input_video_id': subject['video_id'], 'provider': provider,
-            'fields': result['fields'], 'genre_tags': list(genre_tags), 'run_id': run_id, 'at': result['at'],
-            'error': error}
+    document = {'entry_id': subject['entry_id'], 'recording_id': subject['recording_id'],
+                'input_video_id': subject['video_id'], 'provider': provider,
+                'fields': result['fields'], 'at': result['at']}
+    if genre_tags or result['fields'].get('genre'):
+        document['genre_tags'] = list(genre_tags)
+    if run_id is not None:
+        document['run_id'] = run_id
+    if error:
+        document['error'] = error
+    return document
 
 
 def answer_history(previous, current):
@@ -52,6 +58,8 @@ def answer_history(previous, current):
     history = [list(item) for item in previous.get('history', ())]
     prior_at = previous.get('at')
     for field, value in previous.get('fields', {}).items():
+        if current.get(field) == value:
+            continue
         source = (previous.get('inputs', {}).get(field,
                   [previous.get('entry_id'), previous.get('input_video_id')])
                   if ('mb_year' if field == 'year' else field) in ITEM_FIELDS else None)
@@ -75,16 +83,26 @@ def observation_page_bounds(after_id, limit):
         raise ValueError('Invalid observation cursor')
 
 
+def _default_provenance(scope, entity):
+    return {
+        'schema': 1, 'scope': scope, 'entity_id': entity,
+        'unit': None, 'source_path': None, 'provider_version': None,
+        'model_version': None, 'derivation_version': None,
+        'dependencies': [], 'match_evidence': {},
+    }
+
+
 def runtime_observations(row, data, after_id):
     # The current file folds replaced values into a compact history. Expose
     # those values through the same paged reader, before the current heads.
     # A wide per-source cursor leaves room for continuing enrichment without
     # overlapping the next source's IDs.
-    provider, scope, entity = json.loads(row['source_key'])
+    provider, scope, entity = row['provider'], row['scope'], row['entity_id']
     history = []
     for item in data.get('history', ()):
         field, value, kind, unit, first_run, first_at, last_run, last_at, count = item[:9]
         history.append((field, value, first_run, first_at, {
+            **_default_provenance(scope, entity),
             **(item[9] if len(item) > 9 else {}),
             'schema': 1, 'scope': scope, 'entity_id': entity, 'kind': kind,
             'unit': unit, 'delivery_id': first_run, 'last_delivery_id': last_run,
@@ -92,7 +110,9 @@ def runtime_observations(row, data, after_id):
     current = []
     for field, value in sorted(data['observations'].items()):
         origin = data.get('field_sources', {}).get(field)
-        provenance = {**value['provenance'], **data.get('attributions', {}).get(field, {})}
+        provenance = {**_default_provenance(scope, entity),
+                      **value.get('provenance', {}), **data.get('attributions', {}).get(field, {})}
+        # XXX: legacy native document raw field reader (#2628)
         for raw in data.get('raw', ()):
             if raw.get('field') == field and raw.get('value') == value['value']:
                 provenance.update({key: item for key, item in raw.items() if key not in ('field', 'value')})

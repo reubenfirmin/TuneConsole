@@ -8,7 +8,6 @@ from tests.audio_vibe_fixture_support import assert_only_playback_annotations, s
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
 from yt_playlist.core import features
-from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release
 from yt_playlist.rec import audio_vibe_focus as focus
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared

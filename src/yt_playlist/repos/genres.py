@@ -1,9 +1,29 @@
 """Canonical genre identities, sourced labels, and the user's enabled vocabulary."""
 from contextlib import contextmanager
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.repos import genre_identity, recording_library
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.core.sql import chunked, in_placeholders
+
+_DEFAULT_AXIS_MATCH_ROWS = genre_identity.axis_match_rows
+
+
+def require_valid_redirect(conn, key, redirect_key, *, previous_key=None):
+    old_key = key if previous_key is None else previous_key
+    existing = conn.execute('SELECT redirect_key FROM genre_catalog WHERE key=?', (old_key,)).fetchone()
+    if existing is not None and existing[0] is not None and (redirect_key is None or old_key != key):
+        raise sqlite3.IntegrityError('Genre redirects must point directly to a current identity')
+    if redirect_key is not None and conn.execute(
+        'SELECT 1 FROM genre_catalog WHERE (key=? AND redirect_key IS NOT NULL) OR redirect_key=?',
+        (redirect_key, old_key),
+    ).fetchone():
+        raise sqlite3.IntegrityError('Genre redirects must point directly to a current identity')
+
+
+def require_no_retained_redirect(conn, key):
+    if conn.execute('SELECT 1 FROM genre_catalog WHERE key=? AND redirect_key IS NOT NULL', (key,)).fetchone():
+        raise sqlite3.IntegrityError('Genre merge lineage is retained')
 
 
 class GenreRepo(Repo):
@@ -13,7 +33,7 @@ class GenreRepo(Repo):
             with self.conn.atomic(join=True):
                 yield
 
-    @synchronized
+    @snapshot_read
     def taxonomy_facts(self):
         families = dict(self.conn.execute('SELECT key,name FROM genre_family'))
         redirects = self._redirects()
@@ -24,7 +44,24 @@ class GenreRepo(Repo):
 
     @lookup_read
     def axis_matches(self, labels):
-        return genre_identity.axis_match_rows(self.conn, labels)
+        if not labels:
+            return {}
+        source = getattr(self._store, '_evidence_source', self._store)
+        db_epoch = getattr(source, 'db_epoch', None)
+        if (genre_identity.axis_match_rows is not _DEFAULT_AXIS_MATCH_ROWS
+                or not getattr(self.conn, '_is_reader', False)
+                or db_epoch is None
+                or db_epoch(self.conn) is None):
+            return genre_identity.axis_match_rows(self.conn, labels)
+        index = self._epoch_cached(
+            '_genre_axis_index_cache',
+            ('genre_catalog', 'genre_alias'),
+            lambda: genre_identity.build_axis_index(
+                self.conn.execute('SELECT key,name,family_key,redirect_key FROM genre_catalog').fetchall(),
+                self.conn.execute('SELECT label_key,label,genre_key FROM genre_alias').fetchall(),
+            ),
+        )
+        return genre_identity.lookup_axis_matches(index, labels)
 
     @lookup_read
     def family_members(self, families):
@@ -40,7 +77,7 @@ class GenreRepo(Repo):
                 result[family].append(key)
         return result
 
-    @synchronized
+    @lookup_read
     def genre_name(self, key):
         row = self.conn.execute('SELECT name FROM genre_catalog WHERE key=?', (key,)).fetchone()
         return row[0] if row else None
@@ -55,19 +92,32 @@ class GenreRepo(Repo):
         self.conn.execute("INSERT INTO genre_alias(label_key,label,genre_key,source) VALUES (?,?,?,'custom')",
                           (key, name, key))
 
-    @synchronized
+    @snapshot_read
     def matcher_facts(self):
-        redirects = self._redirects()
-        enabled = dict(self.conn.execute(
-            'SELECT key,name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL'))
-        return {'redirects': redirects, 'enabled': enabled, 'labels': [tuple(row) for row in self.conn.execute(
-            'SELECT name,key FROM genre_catalog UNION ALL SELECT key,key FROM genre_catalog '
-            'UNION ALL SELECT label,genre_key FROM genre_alias')]}
+        redirects, enabled, labels = self._epoch_cached(
+            '_genre_matcher_facts_cache',
+            ('genre_catalog', 'genre_alias'),
+            self._load_matcher_facts,
+        )
+        return {'redirects': dict(redirects), 'enabled': dict(enabled), 'labels': list(labels)}
 
-    @synchronized
-    def configuration_settings(self):
-        return dict(self.conn.execute("SELECT key,value FROM settings WHERE key IN "
-            "('genres_seeded','genre_catalog_revision','genre_defaults')"))
+    def _load_matcher_facts(self):
+        redirects = tuple(self._redirects().items())
+        enabled = tuple(self.conn.execute(
+            'SELECT key,name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL'))
+        labels = tuple(tuple(row) for row in self.conn.execute(
+            'SELECT name,key FROM genre_catalog UNION ALL SELECT key,key FROM genre_catalog '
+            'UNION ALL SELECT label,genre_key FROM genre_alias'))
+        return redirects, enabled, labels
+
+    @lookup_read
+    def catalog_state(self):
+        state = dict(self.conn.execute('SELECT initialized,catalog_revision,has_default_baseline '
+                                       'FROM genre_catalog_state WHERE id=1').fetchone())
+        return {'initialized': bool(state['initialized']), 'revision': state['catalog_revision'],
+                'defaults': [row[0] for row in self.conn.execute(
+                    'SELECT genre_name FROM genre_default_baseline WHERE catalog_id=1 ORDER BY genre_name')]
+                if state['has_default_baseline'] else None}
 
     @synchronized
     def seed_catalog(self, records, labels, families):
@@ -110,15 +160,28 @@ class GenreRepo(Repo):
                               'WHERE key=? AND redirect_key IS NULL', [(origin, key) for key, origin in enabled])
 
     @synchronized
-    def save_configuration(self, values):
-        self.conn.executemany('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', values.items())
+    def save_catalog_state(self, *, initialized, revision, defaults):
+        self.conn.execute('UPDATE genre_catalog_state SET initialized=?,catalog_revision=?,has_default_baseline=? '
+                          'WHERE id=1', (int(initialized), revision, int(defaults is not None)))
+        self.conn.execute('DELETE FROM genre_default_baseline WHERE catalog_id=1')
+        if defaults is not None:
+            self.conn.executemany('INSERT INTO genre_default_baseline(catalog_id,genre_name) VALUES (1,?)',
+                                  [(name,) for name in sorted(set(defaults))])
 
-    @synchronized
+    @lookup_read
     def get_genre_whitelist(self) -> list:
-        rows = self.conn.execute('SELECT name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL').fetchall()
-        return sorted((r["name"] for r in rows), key=str.lower)
+        names = self._epoch_cached(
+            '_genre_whitelist_cache',
+            ('genre_catalog',),
+            lambda: tuple(sorted(
+                (r["name"] for r in self.conn.execute(
+                    'SELECT name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL')),
+                key=str.lower,
+            )),
+        )
+        return list(names)
 
-    @synchronized
+    @lookup_read
     def saved_preferences(self):
         return dict(self.conn.execute(
             'SELECT key,enabled FROM genre_catalog WHERE preference_origin IS NOT NULL'))
@@ -138,6 +201,14 @@ class GenreRepo(Repo):
     @snapshot_read
     def all_genres(self) -> list:
         """Every distinct non-blank genre we've collected, case-insensitively alpha-sorted."""
+        names = self._epoch_cached(
+            '_all_genres_cache',
+            ('recordings', 'genre_catalog'),
+            self._load_all_genres,
+        )
+        return list(names)
+
+    def _load_all_genres(self) -> tuple[str, ...]:
         rows = self.conn.execute(f"""
             WITH raw_genres AS (
                 SELECT DISTINCT r.effective_genre_key, r.effective_unresolved_genre
@@ -153,4 +224,4 @@ class GenreRepo(Repo):
             WHERE COALESCE(g.name, raw.effective_unresolved_genre) IS NOT NULL
               AND COALESCE(g.name, raw.effective_unresolved_genre) <> ''
         """).fetchall()
-        return sorted((r["genre"] for r in rows), key=str.lower)
+        return tuple(sorted((r["genre"] for r in rows), key=str.lower))

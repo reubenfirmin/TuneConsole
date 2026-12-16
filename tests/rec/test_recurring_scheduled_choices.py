@@ -79,6 +79,7 @@ def test_scheduled_pass_consumes_retained_choice_without_event_trigger(report, m
         for key in list(work.coordinator._turns):
             if key != 'rec: recommendation grooming':
                 work.coordinator.cancel(key)
+        tick[0] = 3
         run_due()
         assert admissions == [False]
         assert recurring_choices.publication(store) == completed
@@ -94,7 +95,7 @@ def test_scheduled_pass_consumes_retained_choice_without_event_trigger(report, m
         assert admissions == [False]
         assert recurring_choices.publication(store) == completed
 
-        tick[0] = GROOM_INTERVAL_S
+        tick[0] += GROOM_INTERVAL_S
         run_due()
         following = recurring_choices.publication(store)
         assert admissions == [False, True]

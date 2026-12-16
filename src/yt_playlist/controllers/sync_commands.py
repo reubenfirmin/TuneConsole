@@ -1,7 +1,7 @@
 """Serialized manual and recurring synchronization, independent of HTTP and hosts."""
 import inspect
 import threading
-from yt_playlist.core.activity import WorkClosing, check_stopping
+from yt_playlist.core.activity import step_turn, WorkClosing, check_stopping
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.core.worker_coordinator import Again, BACKGROUND
 
@@ -25,9 +25,9 @@ def recent_result(result):
 
 
 class SyncCommands:
-    def __init__(self, jobs, work, execution, *, due, state, enabled):
+    def __init__(self, jobs, work, execution, *, due, state, enabled, on_change=None):
         self.jobs, self.work, self.execution = jobs, work, execution
-        self.due, self.state, self.enabled = due, state, enabled
+        self.due, self.state, self.enabled, self.on_change = due, state, enabled, on_change
         self.last_connection = None
         self._lock = threading.RLock()
         self._active = None
@@ -43,14 +43,33 @@ class SyncCommands:
     def _supports_steps(execution):
         return inspect.isgeneratorfunction(getattr(type(execution), 'steps', None))
 
+    def _notify_change(self):
+        if callable(self.on_change):
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
+    def _finish_job(self, job, *, outcome=None, result=None, error=None):
+        if outcome is not None:
+            job.outcome = outcome
+        if result is not None:
+            job.result = result
+        if error is not None:
+            job.error = error
+        job.done = True
+        self._notify_change()
+
     @staticmethod
-    def _close_cancelled(job, release, steps=None):
+    def _close_cancelled(job, release, steps=None, on_done=None):
         try:
             if steps is not None:
                 steps.close()
         finally:
             job.outcome = 'cancelled'
             job.done = True
+            if callable(on_done):
+                on_done()
             release()
 
     def _clear_active(self, active):
@@ -63,7 +82,7 @@ class SyncCommands:
             queued = list(self._queued_manual)
             self._queued_manual.clear()
         for entry in queued:
-            self._close_cancelled(entry['job'], entry['release'])
+            self._close_cancelled(entry['job'], entry['release'], on_done=self._notify_change)
 
     def _cancel_pending(self):
         with self._lock:
@@ -74,9 +93,9 @@ class SyncCommands:
             queued = list(self._queued_manual)
             self._queued_manual.clear()
         if active is not None:
-            self._close_cancelled(active['job'], active['release'], active['steps'])
+            self._close_cancelled(active['job'], active['release'], active['steps'], on_done=self._notify_change)
         for entry in queued:
-            self._close_cancelled(entry['job'], entry['release'])
+            self._close_cancelled(entry['job'], entry['release'], on_done=self._notify_change)
 
     def _schedule_continuation(self):
         # Continuation turns belong to already-admitted SyncJobs, so they submit
@@ -97,12 +116,10 @@ class SyncCommands:
         job, steps, release = active['job'], active['steps'], active['release']
         try:
             check_stopping()
-            next(steps)
-            return Again(0)
-        except StopIteration as finished:
-            outcome = finished.value
-            job.result, job.outcome, job.error = outcome.result, outcome.outcome, outcome.error
-            job.done = True
+            more, result = step_turn(steps)
+            if more:
+                return result
+            self._finish_job(job, outcome=result.outcome, result=result.result, error=result.error)
             self._clear_active(active)
             release()
             return job
@@ -110,8 +127,7 @@ class SyncCommands:
             try:
                 steps.close()
             finally:
-                job.outcome = 'cancelled'
-                job.done = True
+                self._finish_job(job, outcome='cancelled')
                 self._clear_active(active)
                 release()
             return job
@@ -119,7 +135,7 @@ class SyncCommands:
             try:
                 steps.close()
             finally:
-                job.done = True
+                self._finish_job(job)
                 self._clear_active(active)
                 release()
             raise
@@ -134,14 +150,13 @@ class SyncCommands:
         try:
             check_stopping()
         except WorkClosing:
-            job.outcome = 'cancelled'
-            job.done = True
+            self._finish_job(job, outcome='cancelled')
             release()
             return job
         try:
             execution = self.execution()
         except BaseException:
-            job.done = True
+            self._finish_job(job)
             release()
             raise
         if self._stepping() and self._supports_steps(execution):
@@ -208,10 +223,11 @@ class SyncCommands:
             # Only this job ends; shutdown cancellation is not a worker failure.
             job.outcome = 'cancelled'
         finally:
-            job.done = True
+            self._finish_job(job)
 
     def start(self):
         job = self.jobs.create(kind='library')
+        self._notify_change()
         release = None
         entry = None
         try:
@@ -230,7 +246,7 @@ class SyncCommands:
                     if entry in self._queued_manual:
                         self._queued_manual.remove(entry)
             if not job.done:
-                job.outcome, job.done = 'failed', True
+                self._finish_job(job, outcome='failed')
                 if release is not None:
                     release()
             raise
@@ -260,6 +276,7 @@ class SyncCommands:
                 if self._active is not None or self._queued_manual:
                     return
             job = self.jobs.create(kind='library')
+            self._notify_change()
             with self.work.entered(release):
                 self.last_connection = connection
                 execution = self.execution()

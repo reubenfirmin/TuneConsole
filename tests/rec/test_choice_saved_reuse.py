@@ -1,13 +1,16 @@
 """Saved menus remain authoritative while old duplicate captures are replayed."""
 from contextlib import contextmanager
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
 from yt_playlist.core.activity import Activity
+from yt_playlist.composition.home_query_composition import navigation
 from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence as choices
+from yt_playlist.rec import recurring_choice_fit, recurring_choices
 
 
 @contextmanager
@@ -104,6 +107,40 @@ def test_response_waits_for_a_genuinely_unpublished_menu(file_backed_store):
         assert choices.respond(store, identity, 'choice', 101, option_id='a')
         assert run() == 1
         assert len(store.rec_ledger.evidence().records('response')) == 1
+
+
+@pytest.mark.parametrize('during', ['lookup', 'visibility'])
+def test_radio_starters_survive_publication_between_reads(file_backed_store, monkeypatch, during):
+    store = file_backed_store
+    ids = ['a', 'b', 'c', 'd']
+    recurring = recurring_choices.snapshot('radio_seed', recurring_choices.context(100, 'UTC'),
+        {key: {'cues': {key: 1.}} for key in ids})
+    identity = choices.issue(store, 'radio',
+        [{'id': key, 'position': i} for i, key in enumerate(ids, 1)], 100, context={}, recurring=recurring)
+    menu = navigation(SimpleNamespace(store=store))
+    pending = store.choice_capture.get
+    with journal(store) as run:
+        def publish_before_pending_read(key):
+            monkeypatch.setattr(store.choice_capture, 'get', pending)
+            assert run() == 1
+            return pending(key)
+
+        monkeypatch.setattr(store.choice_capture, 'get', publish_before_pending_read)
+        if during == 'lookup':
+            offer = choices.opportunity(store, identity)
+            assert [row['id'] for row in offer['options']] == ids
+            return
+
+        for key in ids:
+            assert menu.response(identity, key, 'visible', 101)
+        assert menu.response(identity, 'c', 'choice', 102)
+        run()
+        ledger = store.rec_ledger.evidence()
+        observed = recurring_choice_fit.observations(ledger.records('opportunity'),
+            ledger.records('response'), 103, attribution=3600, since=100)
+        choice, = observed['radio_seed']
+        assert [position for position, _ in choice.options] == [1, 2, 3, 4]
+        assert choice.selected == 2
 
 
 def test_menu_saved_during_duplicate_lookup_is_not_queued_again(file_backed_store, monkeypatch):

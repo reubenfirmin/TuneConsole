@@ -5,10 +5,10 @@ from collections import defaultdict
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.rec import home_themes, home_vibe, pool_selection, rec_params
 
-SLOTS = (('fresh', None, 'all', 'fresh'), ('home', None, None, 'fresh'))
+SLOTS = (('fresh', 'all', 'fresh'), ('home', None, 'fresh'))
 
 
-def pick(store, now, include_genres=(), avoid_genres=(), size=12, *, minimum=4, bundles=None, mix_candidates=None):
+def pick(store, now, include_genres=(), avoid_genres=(), size=12, *, minimum=4, mix_candidates=None):
     """A balanced Fresh preview from already ranked candidates.
 
     Do not roll another single-genre theme over the user's selection. Each requested family must
@@ -21,26 +21,7 @@ def pick(store, now, include_genres=(), avoid_genres=(), size=12, *, minimum=4, 
         tracks = vibe_pools.pick(store, now, preset, 'fresh', size=size,
                                  include_genres=include_genres, avoid_genres=avoid_genres)
         return tracks if len(tracks) >= minimum else []
-    if bundles is None:
-        return _stored_pick(store, now, include_genres, avoid_genres, size, minimum, mix_candidates)
-    candidates = list(bundles.get("all", {}).get("fresh", []))
-    for mid, bucket in bundles.items():
-        if mid != "all" and not mid.startswith("_"):
-            candidates.extend(bucket.get("fresh", []))
-    if not candidates:
-        return []
-    dao = store.rec_query
-    keys = [t['key'] for t in candidates if t.get('key')]
-    blocked = set(dao.tracks_by_keys(keys)) | store.rec_eligibility.suppressed_candidate_keys(keys, now)
-    muted = store.rec_model.muted_artists()
-    weights = store.rec_model.get_weights(now=now, revert_halflife_d=rec_params.get_param(store, "weight_revert_halflife_d"))
-    unique = pool_selection.unique_fresh(candidates, blocked, muted)
-    pool = (home_themes.matching_genres(store, unique, include=include_genres, avoid=avoid_genres)
-            if include_genres or avoid_genres else home_themes.resolved_genres(store, unique))
-    axes = store.genres.feature_axes(t.get('genre') for t in pool)
-    pool = list(store.artists.credited_rows(pool))
-    artist_cap = int(rec_params.get_param(store, "modes_artist_cap"))
-    return pool_selection.fresh_values(pool, axes, weights, include_genres, size, minimum, artist_cap)
+    return _stored_pick(store, now, include_genres, avoid_genres, size, minimum, mix_candidates)
 
 
 def _stored_pick(store, now, include_genres, avoid_genres, size, minimum, mix_candidates):

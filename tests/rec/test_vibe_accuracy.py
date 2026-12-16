@@ -1,11 +1,12 @@
 """The accuracy check follows each song's own forecast history."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from tests.store_fixture_support import file_consumer_store
 from yt_playlist.core.vibe_accuracy_files import VibeAccuracyFiles
 from yt_playlist.rec import vibe_accuracy
+from yt_playlist.repos.vibe_model_queries import accuracy_changed
 
 
 @pytest.mark.parametrize('shared_generation', [None, 1])
@@ -95,11 +96,13 @@ def test_checks_last_two_pre_audio_predictions_against_same_first_sample_and_ret
     # Partial retention must not degrade a completed pair to one prediction.
     with store.conn:
         store.conn.execute('DELETE FROM predictions WHERE recording_id=? AND predicted_at<30', (songs['paired'],))
+        accuracy_changed(store.conn)
     vibe_accuracy.prepare(store, state)
     assert store.vibe_models.accuracy.read('relax') == report
 
     with store.conn:
         store.conn.execute('DELETE FROM predictions WHERE recording_id=?', (songs['paired'],))
+        accuracy_changed(store.conn)
     vibe_accuracy.prepare(store, state)
     assert store.vibe_models.accuracy.read('relax')['prediction_checks'] == report['prediction_checks']
     assert store.vibe_models.accuracy.read('relax')['prediction_eligible'] == report['prediction_eligible']

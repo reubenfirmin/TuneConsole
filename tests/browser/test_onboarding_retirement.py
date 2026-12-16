@@ -29,7 +29,6 @@ def growth_reads(page):
     page.on('request', lambda request: requests.append(request.url)
             if '/home/growth' in request.url or '/home/vibes-access' in request.url else None)
     page.route('https://**', lambda route: route.abort())
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
     return requests
 
 

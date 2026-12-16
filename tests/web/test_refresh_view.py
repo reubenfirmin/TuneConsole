@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.web.app import create_app
-from yt_playlist.library.playlist_deletion import run_playlist_delete
+from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
 from tests.conftest import FakeClient, _track
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema

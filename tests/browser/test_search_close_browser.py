@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 
 pytestmark = pytest.mark.browser
@@ -17,8 +18,8 @@ def test_browser_back_cancels_the_open_search(live_app, page):
         route.fulfill(status=503, headers={'X-Read-Pending': 'true', 'Retry-After': '1'})
 
     page.route('**/search/**', pending)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
-        'connected': True, 'now_playing': {'video_id': 'playing', 'title': 'Current song', 'paused': False}}))
+    mock_playback(page, {
+        'connected': True, 'now_playing': {'video_id': 'playing', 'title': 'Current song', 'paused': False}})
     page.goto(live_app + '/artists')
     page.locator('.topbar nav a[href="/albums"]').click()
     expect(page.get_by_role('heading', name='Albums', exact=True)).to_be_visible()
@@ -73,12 +74,13 @@ def observe_close(page):
 def test_player_focus_survives_search_close(live_app, page, focus_before_close_event):
     status = {'connected': True, 'now_playing': {
         'video_id': 'keyboard', 'title': 'Song', 'artist': 'Artist', 'paused': True}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     commands = []
 
     def toggle(route):
         commands.append(route.request.url)
         status['now_playing']['paused'] = False
+        push()
         route.fulfill(json={'ok': True})
 
     page.route('**/now-playing/toggle*', toggle)

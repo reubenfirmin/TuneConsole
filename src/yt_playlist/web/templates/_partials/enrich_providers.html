@@ -1,3 +1,4 @@
+{% from "charts/bars.html" import provider_rate %}
 {% from '_partials/provider_icon.html' import provider_icon %}
 <div class="enrich-provider-legend" aria-label="Time ranges">
   <span style="--provider-color:{{ all_color }}"><i aria-hidden="true"></i>All</span>
@@ -16,9 +17,7 @@
       {% for metric in metrics %}
       <div class="enrich-provider-metric" style="--provider-color:{{ current_color if metric.current else all_color }}" role="group" aria-label="{{ metric.label }} · {{ 'Current run' if metric.current else 'All' }}"
            tabindex="0" aria-description="{{ metric.explanation }}" data-tip='{{ {"text": metric.explanation}|tojson }}'>
-        <span class="enrich-provider-bar" aria-hidden="true"><i style="width:{{ metric.pct or 0 }}%"></i></span>
-        <span class="enrich-provider-pct">{% if metric.count and metric.pct == 0 %}&lt;0.1%{% elif metric.pct is not none %}{{ '%g'|format(metric.pct) }}%{% else %}—{% endif %}</span>
-        <span class="enrich-provider-count">{{ '{:,}'.format(metric.count) }} / {{ '{:,}'.format(metric.total) }}</span>
+        {{ provider_rate(metric.pct, metric.count, metric.total) }}
       </div>
       {% endfor %}
     </div>

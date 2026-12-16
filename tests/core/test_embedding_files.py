@@ -2,7 +2,7 @@
 from tests.file_custody_support import export_owner, restore_owner
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, file_consumer_store
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import struct
 
 import pytest
@@ -49,23 +49,19 @@ def test_basis_validation_work_grows_linearly_and_rejects_mixed_bases(store):
             conn.execute("DELETE FROM recording_embedding_files WHERE space='content_library'")
             conn.set_progress_handler(tick, 1000)
             try:
-                conn.executemany('INSERT INTO recording_embedding_files('
-                    'recording_id,space,model_version,dimensions,publication,position,insertion_order,built_at) '
-                    'VALUES (?,?,?,?,?,?,?,?)',
-                    [(rid, 'content_library', 'basis', 2, b'x' * 32, 0, i + 1, 0)
-                     for i, rid in enumerate(subjects[:count])])
+                embedding_file_references.publish_prepared(conn, 'recording', 'content_library', 'basis',
+                    [(rid, 2, b'x' * 32, 0, i + 1, 0) for i, rid in enumerate(subjects[:count])])
             finally:
                 conn.set_progress_handler(None, 0)
         counts.append(steps[0])
     assert counts[1] < 2.5 * counts[0], counts
     for version, dimensions in (('other', 2), ('basis', 3)):
         with pytest.raises(sqlite3.IntegrityError, match='Mixed bases'), atomic_write(store):
-            conn.execute('INSERT INTO recording_embedding_files('
-                'recording_id,space,model_version,dimensions,publication,position,insertion_order,built_at) '
-                'VALUES (?,?,?,?,?,?,?,?)',
-                (subjects[0], 'content_library', version, dimensions, b'y' * 32, 0, 1, 0))
+            embedding_file_references.publish_prepared(conn, 'recording', 'content_library', version,
+                [(subjects[0], dimensions, b'y' * 32, 0, 1, 0)])
     with pytest.raises(sqlite3.IntegrityError, match='Mixed bases'), atomic_write(store):
-        conn.execute("UPDATE recording_embedding_files SET dimensions=3 WHERE space='content_library'")
+        embedding_file_references.publish_prepared(conn, 'recording', 'content_library', 'basis',
+            [(subjects[0], 2, b'y' * 32, 0, 1, 0), (subjects[1], 3, b'y' * 32, 0, 2, 0)])
     assert conn.execute("SELECT COUNT(*) FROM recording_embedding_files WHERE space='content_library'").fetchone()[0] == 1024
 
 

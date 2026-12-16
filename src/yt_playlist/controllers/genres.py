@@ -1,6 +1,4 @@
 """Genre matching and enabled vocabulary over one taxonomy repository."""
-import json
-
 from yt_playlist.repos.genre_identity import axes_from_matches
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library import genre_policy
@@ -38,8 +36,8 @@ class Genres:
         return key
 
     def catalog_needs_setup(self):
-        settings = self.repository.configuration_settings()
-        return not settings.get('genres_seeded') or settings.get('genre_catalog_revision') != genre_catalog.REVISION
+        state = self.repository.catalog_state()
+        return not state['initialized'] or state['revision'] != genre_catalog.REVISION
 
     def configure_catalog(self, *, reset=False):
         records, labels = genre_catalog.catalog()
@@ -51,7 +49,7 @@ class Genres:
         with self.repository.transaction():
             current = self.repository.get_genre_whitelist()
             target, _, defaults, upgrading = genre_policy.configuration(
-                current, self.repository.configuration_settings(), reset=reset)
+                current, self.repository.catalog_state(), reset=reset)
             if upgrading:
                 self.repository.seed_catalog(records, labels, families)
             matches = self.repository.axis_matches(
@@ -66,10 +64,7 @@ class Genres:
                     keys.add(self._admit(name))
             self.repository.configure_preferences(
                 [(key, 'default' if key in records else 'custom') for key in keys], list(records))
-            self.repository.save_configuration({
-                'genres_seeded': '1', 'genre_catalog_revision': genre_catalog.REVISION,
-                'genre_defaults': json.dumps(defaults),
-            })
+            self.repository.save_catalog_state(initialized=True, revision=genre_catalog.REVISION, defaults=defaults)
 
     def set_genres(self, names):
         names = list(names)

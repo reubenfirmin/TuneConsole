@@ -65,3 +65,48 @@ def parse_sharded_id(path, *, prefix=('by-id',), suffix='.json', hex_length=None
     except ValueError:
         return None
     return identity if tuple(tail) == expected.parts else None
+
+
+def document_record_path(root, identity):
+    return sharded_id_path(identity, root=root, error='Invalid document ID')
+
+
+def document_record_id(path):
+    return parse_sharded_id(path)
+
+
+def action_backup_record_path(root, identity):
+    return sharded_id_path(identity, root=root, prefix=('backups',), hex_length=32,
+                           error='Invalid action backup file ID')
+
+
+def action_backup_record_id(path):
+    return parse_sharded_id(path, prefix=('backups',), hex_length=32)
+
+
+def playlist_backup_record_path(root, identity):
+    if not is_hex_id(identity, 32):
+        raise ValueError('Playlist backup identity must be a SQL capture ID')
+    return Path(root) / (identity + '.json')
+
+
+def playlist_backup_record_id(filename):
+    path = Path(filename)
+    return path.stem if path.suffix == '.json' and is_hex_id(path.stem, 32) else None
+
+
+_PROFILE_KINDS = ('recording', 'source')
+
+
+def profile_record_path(kind, identity):
+    if kind not in _PROFILE_KINDS:
+        raise ValueError('Invalid profile file identity')
+    return sharded_id_path(identity, prefix=(kind, 'by-id'), suffix='.json',
+                           error='Invalid profile file identity')
+
+
+def profile_record_id(path):
+    parts = Path(path).parts
+    if len(parts) < 4 or parts[-4] not in _PROFILE_KINDS:
+        return None
+    return parse_sharded_id(path, prefix=(parts[-4], 'by-id'), suffix='.json')

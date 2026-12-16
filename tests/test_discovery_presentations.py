@@ -213,14 +213,54 @@ def test_same_offer_survives_page_changes_but_a_new_offer_can_count_again(store)
     assert store.discovery.discovery_track_view(200, 30)[0]['gc_at'] == 100 + 30 * 86400
 
 
-def test_count_upgrade_preserves_exposure_and_removes_only_known_playback_counts(store):
-    from yt_playlist.core.migrations import discovery_shown_counts
+def test_count_upgrade_preserves_exposure_and_removes_only_known_playback_counts(tmp_path, monkeypatch):
+    from contextlib import closing
+    from tests.genre_catalog_support import bound_catalog
+    from yt_playlist.composition.store import Store
+    from yt_playlist.core.migrations import (
+        discovery_exposure_cutover,
+        discovery_shown_counts,
+        migrate,
+        regular,
+        schema_bootstrap,
+    )
 
-    _, recording = discovery_track(store)
-    views = json.dumps({'browser-view': 100, 'play:123': 200, 'play:124': 300})
-    store.conn.execute('UPDATE recordings SET discovery_views=?,discovery_offered_count=3,'
-                       'discovery_first_shown=100,discovery_last_shown=300 WHERE id=?', (views, recording))
-    discovery_shown_counts.install(store.conn, None)
-    assert presentation(store, recording) == {
-        'discovery_first_shown': 100, 'discovery_last_shown': 300, 'discovery_offered_count': 1}
-    assert store.conn.execute('SELECT discovery_views FROM recordings WHERE id=?', (recording,)).fetchone()[0] == views
+    bound_catalog(monkeypatch)
+    boundary = next(
+        i for i, change in enumerate(regular.CHANGES)
+        if change.name == discovery_exposure_cutover.NAME
+    )
+    path = tmp_path / 'state.db'
+    store = Store(path)
+    with closing(store.conn) as conn:
+        with conn.atomic():
+            schema_bootstrap.install_release(conn, 1.0)
+        with monkeypatch.context() as prior:
+            prior.setattr(regular, 'CHANGES', regular.CHANGES[:boundary])
+            migrate(conn, clock=lambda: 1.0)
+        entry = conn.execute(
+            "INSERT INTO recordings(identity_key,title,artist,provisional) VALUES ('new song|artist','New song','Artist',0)"
+        ).lastrowid
+        source_id = conn.execute(
+            "INSERT INTO track_sources(recording_id,video_id,title,artist,source_type) "
+            "VALUES (?,'discovery-song','New song','Artist','youtube')",
+            (entry,),
+        ).lastrowid
+        views = json.dumps({'browser-view': 100, 'play:123': 200, 'play:124': 300})
+        conn.execute(
+            'UPDATE recordings SET discovery_entry_id=?,discovery_found_at=10,discovery_views=?,discovery_offered_count=3,'
+            'discovery_first_shown=100,discovery_last_shown=300 WHERE id=?',
+            (source_id, views, entry),
+        )
+        discovery_shown_counts.install(conn, None)
+        assert presentation(store, entry) == {
+            'discovery_first_shown': 100, 'discovery_last_shown': 300, 'discovery_offered_count': 1}
+        assert conn.execute('SELECT discovery_views FROM recordings WHERE id=?', (entry,)).fetchone()[0] == views
+        conn.commit()
+        store.init_schema()
+        assert presentation(store, entry) == {
+            'discovery_first_shown': 100, 'discovery_last_shown': 300, 'discovery_offered_count': 1}
+        assert dict(conn.execute(
+            "SELECT view_id,shown_at FROM discovery_impressions WHERE kind='track' AND subject_id=?",
+            (entry,),
+        )) == {'browser-view': 100.0, 'play:123': 200.0, 'play:124': 300.0}

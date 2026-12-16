@@ -3,6 +3,7 @@ import json
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.browser.test_tv_browser import store, tv_ui
 from tests.browser.tv_support import MODEL, publish_pool
@@ -145,22 +146,23 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
     store.playlists.set_playlist_tracks(pid, [track])
     # Native playback requires the current local order to have a confirmed
     # YouTube copy. A bare source snapshot now uses the ordinary queue API.
-    store.playlists.accept_confirmed_remote_edit(pid, {
+    store.youtube.accept_confirmed_remote_edit(pid, {
         'title': 'More of what you love', 'trackCount': 1,
         'tracks': [{'videoId': 'mix-song', 'title': 'Mix song',
                     'artists': [{'name': 'Mix artist'}], 'setVideoId': 'mix-occurrence'}],
     })
-    assert store.playlists.playback_plan(pid)['provider_id'] == 'PLMIX'
+    assert store.youtube.playback_plan(pid)['provider_id'] == 'PLMIX'
     audio = {'video_id': 'other-song', 'title': 'Other song', 'artist': 'Other artist',
              'paused': other_tab != 'playing', 'snapshot_age': 0, 'position': 12, 'duration': 180,
              'source': None}
     status = {'connected': True, 'now_playing': None if other_tab == 'absent' else audio}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
 
     def takeover(route):
         audio['paused'] = True
         if status['now_playing']:
             status['now_playing']['paused'] = True
+        push()
         route.fulfill(json={'ok': True})
 
     page.route('**/home/tv/takeover', takeover)
@@ -188,7 +190,7 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
     expect(page.get_by_role('heading', name='More of what you love', exact=True)).to_be_visible()
     # A later native Play in a different Music tab supersedes retained TV.
     status['now_playing'] = {**audio, 'paused': False}
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Other song')
     expect(card.locator('.hs-source')).to_have_count(0)
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_visible()
@@ -214,15 +216,28 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
 
     def play_mix(route):
         plays.append(route.request.post_data_json)
-        assert page.evaluate('window.tvPlayer.state') == 2
         status['now_playing'] = {**audio, 'video_id': 'mix-song', 'title': 'Mix song',
                                  'artist': 'Mix artist', 'paused': False, 'playlist_ytm_id': 'PLMIX',
                                  'source': {'kind': 'playlist', 'url': f'/playlist/{pid}',
                                             'title': 'More of what you love', 'external': False}}
+        push()
         route.fulfill(json={'ok': True})
 
-    page.route('**/play', play_mix)
-    page.locator('.pl-actions').get_by_role('button', name='Play', exact=True).click()
+    page.evaluate('''() => {
+        const originalFetch = window.fetch.bind(window);
+        window.tvStateAtPlayRequest = null;
+        window.fetch = (input, init) => {
+            const url = typeof input === 'string' ? input : input?.url || '';
+            if (url === '/play' || url.endsWith('/play')) window.tvStateAtPlayRequest = window.tvPlayer?.state ?? null;
+            return originalFetch(input, init);
+        };
+    }''')
+    page.route(f'{live_app}/play', play_mix)
+    with page.expect_response(lambda response: response.url == f'{live_app}/play'
+                              and response.request.method == 'POST') as play_response:
+        page.locator('.pl-actions').get_by_role('button', name='Play', exact=True).click()
+    assert play_response.value.ok
+    assert page.evaluate('window.tvStateAtPlayRequest') == 2
     expect(card.locator('.hs-now-title')).to_have_text('Mix song')
     expect(card.locator('.hs-now-artist')).to_have_text('Mix artist')
     expect(card.locator('.hs-source')).to_have_count(0)

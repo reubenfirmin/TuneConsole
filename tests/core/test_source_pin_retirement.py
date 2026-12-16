@@ -3,6 +3,7 @@ import json
 from contextlib import closing
 
 from tests.genre_catalog_support import bound_catalog
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
@@ -17,7 +18,7 @@ def test_installed_pins_are_removed_without_changing_occurrences(tmp_path, monke
         with monkeypatch.context() as previous:
             previous.setattr(regular, 'CHANGES', regular.CHANGES[:253])
             database.init_schema()
-        source = database.tracks.upsert_track('video', 'Song', 'Artist', None, 180)
+        source = seed_entry(conn, 'video', 'Song', 'Artist', duration_s=180)
         recording = database.tracks.track_detail('video')['recording_id']
         with conn.atomic():
             conn.execute("INSERT INTO playlist_scopes(id,kind) VALUES ('@playlist:old','app')")

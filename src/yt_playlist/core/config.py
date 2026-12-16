@@ -1,5 +1,11 @@
 import tomllib
 from dataclasses import dataclass
+from pathlib import Path
+
+
+class ConfigFiles:
+    def read(self, path):
+        return Path(path).read_bytes()
 
 
 @dataclass
@@ -47,7 +53,6 @@ def validate_accounts(identities) -> None:
 
 
 def load_accounts(path) -> list[AccountConfig]:
-    from yt_playlist.core.config_files import ConfigFiles
     return parse_accounts(ConfigFiles().read(path).decode('utf-8'))
 
 

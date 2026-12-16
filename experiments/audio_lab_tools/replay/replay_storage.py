@@ -44,13 +44,11 @@ def freeze(database, campaign):
                 if len(raw) > COPY_BYTES:
                     raise ValueError('Referenced payload exceeds copy bound: ' + str(source))
                 checksum = hashlib.sha256(raw).hexdigest()
-                # Native filenames identify either numeric receipts or decoded content.
-                # Archive copies under the decoded content digest alongside raw SHA256.
+                identity = recommendation_content.record_id(source)
                 _, decoded_checksum = fao.read(source, max_bytes=COPY_BYTES).digest
-                if (decoded_checksum != row['digest']
-                        or (recommendation_content.record_id(source) is None and decoded_checksum != source.stem)):
+                if identity is None or decoded_checksum != row['digest']:
                     raise ValueError('Referenced payload filename/content differ: ' + str(source))
-                target = root / 'recommendations' / checksum[:2] / checksum / f'{decoded_checksum}.json'
+                target = recommendation_content.record_path(root / 'recommendations', identity)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     if digest(target) != checksum:
@@ -80,7 +78,7 @@ def freeze(database, campaign):
         'wall_s': time.monotonic() - started,
         'policy': 'Copy only SQL-referenced immutable prepared-output payloads, verify full-file SHA256 and native record identity, then relocate filenames in this private database only.',
         'limitations': ['Native evidence-ledger history is not imported or replayed by this prepared-state consumer experiment.',
-            'Older absolute references must still exist and match their content addresses; missing sources are not substituted.']}
+            'Source files must exist and match their recorded digests.']}
     save(campaign / 'payload-manifest.json', report)
     verify(campaign, digest(campaign / 'payload-manifest.json'))
     return report

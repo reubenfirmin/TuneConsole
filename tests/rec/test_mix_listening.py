@@ -5,7 +5,7 @@ import pytest
 
 from yt_playlist.library import mix_listening
 from yt_playlist.composition import listening_composition
-from yt_playlist.rec import candidate_refresh, embedding_vectors, rec_params
+from yt_playlist.rec import embedding_vectors, rec_params
 from yt_playlist.composition import taste_reading_composition
 from yt_playlist.rec import scoring, surfaces, transient
 from tests.conftest import seed_catalog_track
@@ -259,12 +259,8 @@ def test_prepared_listening_identity_tracks_applied_directions(store):
             return mix_listening.ranking_policy(mix_listening.read(snapshot.store, now), now)
 
     neutral = capture()
-    freshness = candidate_refresh.preferences(store, now)
-    held_menu = candidate_refresh.preferences(store, now, include_exposure=False)
     assert mix_listening.prepare(store, now)
     active = capture()
-    assert candidate_refresh.preferences(store, now) != freshness
-    assert candidate_refresh.preferences(store, now, include_exposure=False) == held_menu
     assert active != neutral
     assert neutral['directions'] == {}
     assert active['horizons'] == ['NOW', 'TODAY']
@@ -274,11 +270,7 @@ def test_prepared_listening_identity_tracks_applied_directions(store):
     store.rec_model.replace_rec_vectors([(key, np.frombuffer(blob, dtype=np.float32)[::-1].tobytes())
                                          for key, blob in rows])
     assert mix_listening.rank_input(store, now) == ()
-    waiting = candidate_refresh.preferences(store, now)
-    held_menu = candidate_refresh.preferences(store, now, include_exposure=False)
     assert mix_listening.prepare(store, now)
-    assert candidate_refresh.preferences(store, now) != waiting
-    assert candidate_refresh.preferences(store, now, include_exposure=False) == held_menu
     replacement = capture()
     assert replacement['directions'] != active['directions']
     assert not mix_listening.prepare(store, now)

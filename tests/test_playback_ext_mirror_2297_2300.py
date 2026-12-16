@@ -105,9 +105,6 @@ const context = vm.createContext({
       if (!connected) return {ok: false, status: 409, json: async () => ({ok: false, error: 'disconnected'})};
       return {ok: true, json: async () => ({ok: true, paused: true})};
     }
-    if (path.startsWith('/bridge/track-end')) {
-      return {ok: true, json: async () => ({connected, playing: connected ? window.playbackStatus.snapshot.now_playing : null})};
-    }
     if (path.startsWith('/radio/continue')) {
       return {ok: true, json: async () => ({ok: true, entries: [{
         source: 'local', recordingId: 2, playlistId: 10, occurrenceId: 2,
@@ -117,6 +114,9 @@ const context = vm.createContext({
     return {ok: true, json: async () => ({ok: true})};
   },
 });
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 vm.runInContext(source, context);
 
 (async () => {
@@ -125,15 +125,14 @@ vm.runInContext(source, context);
     source: 'youtube', videoId: 'yt1', recordingId: 1, playlistId: 10, occurrenceId: 1,
     duration: 200, radio: {episode_id: 'ep1'},
   }]);
-  // 1) One-way YouTube seek returns {ok: true} without position: must still update position and refresh status.
+  // One-way seek updates the position locally until the next observation.
   await yt.observeYouTube({connected: true, now_playing: window.playbackStatus.snapshot.now_playing}, 2000);
   const beforeRefresh = statusRefreshes;
   await yt.seek(42);
   assert.equal(seekCalls, 1);
   assert.equal(yt.state().position, 42);
-  assert(statusRefreshes > beforeRefresh, 'one-way YouTube seek must trigger playbackStatus.refresh()');
-  // 2) Boundary watch must have been armed by queue_entry.localAfter === true heartbeat.
-  assert(calls.some(c => c.startsWith('/bridge/track-end')), 'localAfter heartbeat must arm /bridge/track-end boundary watch');
+  assert.equal(statusRefreshes, beforeRefresh);
+  assert(!calls.some(c => c.startsWith('/bridge/track-end')));
   // 3) Manual Next before localAfter must NOT call /now-playing/next; it must advance via /radio/transition.
   await yt.command('next', 'yt1');
   assert.equal(nextCalls, 0, 'manual Next before local track must not route to /now-playing/next');
@@ -143,6 +142,7 @@ vm.runInContext(source, context);
   connected = true;
   await yt.play([{source: 'youtube', videoId: 'yt2', recordingId: 3, duration: 180}]);
   connected = false;
+  window.playbackStatus.audioSnapshot = {connected};
   await yt.stop();
   assert.equal(yt.state(), null, 'stop() must release current YouTube entry when extension is disconnected');
   process.exit(0);
@@ -215,7 +215,7 @@ def test_publish_membership_partial_append_does_not_conflict_on_user_playlist(st
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'User Mix', [_video(store, 'u0'), _video(store, 'u1')], account_id=account, generated=False)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     # Add two new tracks locally; publish_membership records kind='published'.
     state = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, state['content_hash'], 'append',
@@ -223,12 +223,12 @@ def test_publish_membership_partial_append_does_not_conflict_on_user_playlist(st
     # Simulate extension having landed only u2 so far (partial one-way append).
     orig_ensure = remote.ensure_playlist_items
     remote.ensure_playlist_items = lambda identity, items, *, exact=False: remote.add_playlist_items(identity, ['u2'])
-    assert store.playlists.publish_membership(pid, {account: remote})
+    assert store.youtube.publish_membership(pid, {account: remote})
     remote.ensure_playlist_items = orig_ensure
     # Reconciling mid-append must NOT mark a false concurrent_edits conflict!
-    outcome = store.playlists.reconcile_mirror(pid, {account: remote})
+    outcome = store.youtube.reconcile_mirror(pid, {account: remote})
     assert outcome != 'conflict'
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     assert [t['videoId'] for t in remote.playlists['PL_MIRROR_1']['tracks']] == ['u0', 'u1', 'u2', 'u3']
 
 
@@ -237,12 +237,12 @@ def test_reconcile_mirror_skips_redundant_writes_and_ensure_when_baseline_unchan
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'Gen Mix', [_video(store, 'g0'), _video(store, 'g1')], account_id=account, generated=True)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     before_reqs = len(remote.requirements)
     confirm_calls = []
-    orig_confirm = store.playlists.repository.confirm_mirror
-    store.playlists.repository.confirm_mirror = lambda *a, **kw: (confirm_calls.append(a), orig_confirm(*a, **kw))[1]
-    assert store.playlists.reconcile_mirror(pid, {account: remote}) == 'confirmed'
+    orig_confirm = store.youtube.repository.confirm_mirror
+    store.youtube.repository.confirm_mirror = lambda *a, **kw: (confirm_calls.append(a), orig_confirm(*a, **kw))[1]
+    assert store.youtube.reconcile_mirror(pid, {account: remote}) == 'confirmed'
     assert len(remote.requirements) == before_reqs
     assert confirm_calls == []
 
@@ -252,10 +252,10 @@ def test_background_mirror_throttles_clean_playlist_sweep(store):
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'Clean Only', [_video(store, 'c0')], account_id=account, generated=False)
-    assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
     calls = []
-    orig = store.playlists.reconcile_mirror
-    store.playlists.reconcile_mirror = lambda p, c, **kw: (calls.append(p), orig(p, c, **kw))[1]
+    orig = store.youtube.reconcile_mirror
+    store.youtube.reconcile_mirror = lambda p, c, **kw: (calls.append(p), orig(p, c, **kw))[1]
     work = Activity()
     try:
         ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
@@ -298,9 +298,9 @@ def test_on_air_play_does_not_schedule_duplicate_background_queue_job(store):
 def test_playlist_repo_reads_use_reader_and_indexed_provider_lookup(store):
     account = store.accounts.upsert_account('main', None, True)
     pid = store.playlists.create_device_playlist('Indexed', [_video(store, 'idx0')], account_id=account)
-    store.playlists.repository.set_mirror_attempt(pid, store.playlists.mirror_state(pid)['local_revision'],
+    store.youtube.repository.set_mirror_attempt(pid, store.youtube.mirror_state(pid)['local_revision'],
                                                   {'kind': 'create', 'marker': 'm1'})
-    assert store.playlists.repository.link_mirror(pid, account, 'PL_IDX', 'm1')
+    assert store.youtube.repository.link_mirror(pid, account, 'PL_IDX', 'm1')
     found = store.playlists.get_playlist_by_provider_id('PL_IDX')
     assert found is not None and found.id == pid
     # Pure reads must be decorated with snapshot_read/lookup_read (not @synchronized).

@@ -25,6 +25,8 @@ def test_actual_library_radio_launches(request, tmp_path, monkeypatch, tuning_an
     for name in ('web/routes/radio_session.py', 'web/routes/home_access.py', 'rec/account_growth.py',
                  'web/radio_session.py', 'web/radio_recording_playback.py', 'web/static/radio.js',
                  'rec/radio_startup.py', 'rec/radio_candidate_inputs.py', 'rec/radio_candidates.py',
+                 'rec/radio_ranking.py', 'rec/radio_selection.py', 'rec/radio_streams.py',
+                 'rec/radio_tuned.py', 'web/radio_queue.py',
                  'rec/radio_directions.py', 'repos/radio_catalog.py', 'web/radio_preparation.py'):
         source = Path(__file__).resolve().parents[2] / 'src/yt_playlist' / name
         report['source_hashes'][name] = hashlib.sha256(source.read_bytes()).hexdigest()

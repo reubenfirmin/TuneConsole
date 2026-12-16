@@ -1,6 +1,9 @@
 """Bind existing recommendation and evidence owners to suggestion commands."""
+from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.suggestions import Suggestions, SuggestionFeedback
-from yt_playlist.core.accounts import catalog_client
+
+_DEFAULT_GET_ARTIST = Artists.get_artist
+from yt_playlist.controllers.youtube.accounts import catalog_client
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.library import artist_neighbors, listening_window
@@ -14,11 +17,25 @@ def suggestions(store, clients=None):
             members = store.playlists.get_playlist_track_keys(pid)
             refs = store.artists.track_keys(keys=members)
             seeds = sorted({artist for artists in refs.values() for artist in artists})
-            references = ((seed, store.artists.get_artist(seed)) for seed in seeds)
-            available = [(seed, ref) for seed, ref in references if ref and ref['provider_ids'].get('youtube')]
+            available = []
+            if type(store.artists).get_artist is _DEFAULT_GET_ARTIST and hasattr(store.artists, 'get_artists'):
+                artist_map = store.artists.get_artists(seeds)
+                for seed in seeds:
+                    ref = artist_map.get(seed)
+                    if ref and ref['provider_ids'].get('youtube'):
+                        available.append((seed, ref))
+                        if len(available) == 4:
+                            break
+            else:
+                for seed in seeds:
+                    ref = store.artists.get_artist(seed)
+                    if ref and ref['provider_ids'].get('youtube'):
+                        available.append((seed, ref))
+                        if len(available) == 4:
+                            break
             try:
                 with work_budget(3):
-                    for seed, ref in available[:4]:
+                    for seed, ref in available:
                         youtube[seed] = artist_neighbors.youtube(client, ref)
             except WorkBudgetExceeded:
                 pass  # Use the supplemental pages that arrived within the read budget.
@@ -35,7 +52,9 @@ def suggestions(store, clients=None):
     return Suggestions(store.playlists, store.rec_query, store.discovery, store.rec_model,
         complete=complete,
         neighbors=lambda key, *, topn: embed.track_neighbors(store, key, topn=topn),
-        record=lambda *args, **kwargs: measurement.record_recommendations(store, *args, **kwargs))
+        record=lambda *args, **kwargs: measurement.record_recommendations(store, *args, **kwargs),
+        membership=store.tracks.song_library_membership,
+        memberships=store.tracks.song_library_memberships)
 
 
 def feedback(store):

@@ -1,10 +1,19 @@
 """Track query controller: local facts with a live-fallback acquisition for unknown videos."""
-import json
+from collections import OrderedDict
+import threading
+import time
 
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import catalog_client
 from yt_playlist.core.local_source_policy import confirmed_source, verified_identification
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.thumbnails import best_thumb
+
+
+_SONG_PREVIEW_CACHE_MAX = 256
+_SONG_PREVIEW_CACHE_TTL_S = 900.0
+_SONG_PREVIEW_EMPTY_TTL_S = 60.0
+_SONG_PREVIEW_CACHE = OrderedDict()
+_SONG_PREVIEW_LOCK = threading.Lock()
 
 
 VARIATION_KINDS = {'live_of': 'Live', 'remix_of': 'Remix', 'edit_of': 'Edit',
@@ -31,16 +40,16 @@ def variants(store, track, relationships):
                'plays': None, 'liked': bool(source['liked']),
                'can_like': not source['identity_key'].startswith('@local-recording:')}
         if source['source_type'] == 'local':
-            details = json.loads(source['local_details'] or '{}')
+            details = source['local_file']['details']
             identification = verified_identification(details)
             # The decision separates storage sources; the file's own audio
             # identification remains intact.
-            association = confirmed_source({**details, 'revision': json.loads(source['local_revision'])})
+            association = confirmed_source({**details, 'revision': source['local_file']['revision']})
             prior = details.get('identity_review', {}).get('source_association')
             if association or prior:
                 row['source_link'] = {
                     'action': 'unlink' if association else 'undo', 'kind': 'local',
-                    'token': details.get('review_token', str(json.loads(source['local_revision'])[-1])),
+                    'token': details.get('review_token', str(source['local_file']['revision'][-1])),
                     'video': (association or prior)['video_id'],
                 }
             row.update(variant_source='Local',
@@ -102,6 +111,31 @@ def change_source_link(store, music, source, action, *, now):
     return True
 
 
+def _cached_song_preview(store, client, video_id):
+    if client is None:
+        return {}
+    get_song = getattr(client, 'get_song', None)
+    fn_identity = getattr(get_song, '__func__', get_song)
+    cache_key = (id(store), video_id)
+    now = time.monotonic()
+    with _SONG_PREVIEW_LOCK:
+        entry = _SONG_PREVIEW_CACHE.get(cache_key)
+        if entry is not None:
+            cached_store, cached_fn, cached_details, expires_at = entry
+            if cached_store is store and cached_fn == fn_identity and now < expires_at:
+                _SONG_PREVIEW_CACHE.move_to_end(cache_key)
+                return cached_details
+            _SONG_PREVIEW_CACHE.pop(cache_key, None)
+    details = (client.get_song(video_id) or {}).get('videoDetails') or {}
+    ttl = _SONG_PREVIEW_CACHE_TTL_S if details.get('title') else _SONG_PREVIEW_EMPTY_TTL_S
+    with _SONG_PREVIEW_LOCK:
+        _SONG_PREVIEW_CACHE[cache_key] = (store, fn_identity, details, time.monotonic() + ttl)
+        _SONG_PREVIEW_CACHE.move_to_end(cache_key)
+        while len(_SONG_PREVIEW_CACHE) > _SONG_PREVIEW_CACHE_MAX:
+            _SONG_PREVIEW_CACHE.popitem(last=False)
+    return details
+
+
 def detail(store, client_provider, video_id, hints, logger=None):
     """Return (track, known). `hints` are query-string defaults for an unknown track."""
     track = store.tracks.track_detail(video_id)
@@ -114,7 +148,7 @@ def detail(store, client_provider, video_id, hints, logger=None):
         if not track['title']:
             try:
                 client = catalog_client(client_provider())
-                details = (client.get_song(video_id) if client else {}).get('videoDetails') or {}
+                details = _cached_song_preview(store, client, video_id)
                 track.update(title=details.get('title') or '', artist=details.get('author') or '',
                              artist_browse=details.get('channelId') or '',
                              duration=details.get('lengthSeconds'),

@@ -59,20 +59,18 @@ def _wait_prepared(radio):
         radio.work.wait(.05)
         session = radio.session
         if (not session.directions_worker_active
-                and id(session) not in radio._recording_fills
-                and id(session) not in radio._recording_fill_pending
+                and not radio.queue.filling(session)
                 and not getattr(session, 'membership_publishing', False)
                 and radio.work.wait(.02)):
             break
         time.sleep(.01)
     assert not radio.session.directions_worker_active
-    assert id(radio.session) not in radio._recording_fills
-    assert id(radio.session) not in radio._recording_fill_pending
+    assert not radio.queue.filling(radio.session)
     assert not getattr(radio.session, 'membership_publishing', False)
     return True
 
 
-@pytest.mark.parametrize('opener', ['dual-source', 'local-only', 'unavailable-youtube', 'explicit-local'])
+@pytest.mark.parametrize('opener', ['dual-source', 'local-only', 'unavailable-youtube'])
 def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_opener(
         store, tmp_path, monkeypatch, opener):
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist
@@ -102,13 +100,7 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
         successors = [by_video[f'preferred-{name}'] for name in ('two', 'three', 'four')]
         monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda view: next(
             (row for row in successors if row['key'] not in {track['key'] for track in view.selected}), None))
-        if opener == 'explicit-local':
-            original = api.create_playlist(CreateMusicPlaylist(name='Chosen file', tracks=[{
-                'track_id': local['recording_id'], 'source_pin_id': local['id'],
-            }]))['playlist_id']
-            started = ctx.radio.start(playlist_id=original)
-        else:
-            started = ctx.radio.start(recording_key=seed['key'])
+        started = ctx.radio.start(recording_key=seed['key'])
         assert started['ok'] and _wait_prepared(ctx.radio)
         first = started['entries'][0]
         expected_source = 'youtube' if opener == 'dual-source' else 'local'
@@ -123,9 +115,6 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
         saved = store.playlists.device_playlist(started['local_id'])
         assert [item['recording_id'] for item in saved['entries']] == [
             local['recording_id'], by_video['preferred-two']['recording_id'], by_video['preferred-three']['recording_id']]
-        if opener != 'explicit-local':
-            assert saved['entries'][0]['source_pin_id'] is None
-            assert saved['entries'][0]['playback_source_policy'] is None
         if opener == 'dual-source':
             # The old auto-saved local source and preferred flag are both
             # present; neither may override On Air's playback policy.
@@ -154,7 +143,7 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
             _wait_prepared(ctx.radio)
             # This fixture disables the recurring worker. Run the maintenance
             # wake that publishes appended songs independently of dispatch.
-            ctx.radio._sync_recording_queue(ctx.radio.session)
+            ctx.radio.playback.sync(ctx.radio._delivery(ctx.radio.session))
             assert [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == (
                 ['preferred-one'] if expected_source == 'youtube' else []) + [
                     'preferred-two', 'preferred-three', 'preferred-four']
@@ -165,7 +154,7 @@ def test_saved_playlist_native_occurrence_is_shared_by_status_and_end_observatio
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'saved-repeat', 'saved-repeat', 'saved-last')
     remote = MirrorClient()
-    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: remote}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     app = create_app(store, lambda: {account: remote}, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
@@ -173,10 +162,9 @@ def test_saved_playlist_native_occurrence_is_shared_by_status_and_end_observatio
         playing = dict(video_id='saved-repeat', playback_id='a' * 32,
             output_ready=True, paused=False, brand_known=True, brand_id='',
             playlist_ytm_id='PL_MIRROR_1', queue_item={'index': 1})
-        for path, field in [('/bridge/status', 'now_playing'), ('/bridge/track-end', 'playing')]:
-            bridge.now_playing = playing
-            bridge.now_playing_seen_at = time.monotonic()
-            entry = client.get(path).json()[field]['queue_entry']
+        bridge.observe_player(playing)
+        with client.websocket_connect('ws://localhost/live/ws') as ws:
+            entry = ws.receive_json()['state']['now_playing']['queue_entry']
             assert entry == {'playlistId': playlist, 'occurrenceId': saved['entries'][1]['id'],
                              'source': 'youtube', 'videoId': 'saved-repeat',
                              'actualRecordingId': store.tracks.recording_for_source('saved-repeat')}
@@ -184,8 +172,8 @@ def test_saved_playlist_native_occurrence_is_shared_by_status_and_end_observatio
                             {'playlist_ytm_id': 'other-playlist'}, {'queue_item': {'index': 2}},
                             {'queue_item': {}}, {'paused': True}, {'ended': True},
                             {'output_ready': False}, {'muted': True}, {'tab_muted': True}):
-                bridge.now_playing = {**playing, **invalid}
-                assert client.get(path).json()[field].get('queue_entry') is None, invalid
+                bridge.observe_player({**playing, **invalid})
+                assert ws.receive_json()['state']['now_playing'].get('queue_entry') is None, invalid
         assert store.playlists.device_playlist(playlist) == saved
 
 
@@ -194,10 +182,12 @@ def test_saved_playlist_adopts_the_observed_counterpart_without_changing_saved_s
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'original-first', 'original-second')
     remote = MirrorClient()
-    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, {account: remote}) == 'confirmed'
     if not confirmed:
-        with store.conn:
-            store.conn.execute('UPDATE playlists SET mirror_baseline=NULL WHERE id=?', (playlist,))
+        from yt_playlist.repos.playlist_mirrors import write_mirror_baseline
+        with store.conn.atomic():
+            write_mirror_baseline(store.conn, playlist, None)
+            store.conn.execute('UPDATE playlists SET mirror_baseline_revision=NULL WHERE id=?', (playlist,))
     saved = store.playlists.device_playlist(playlist)
     app = create_app(store, lambda: {account: remote}, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
@@ -237,8 +227,8 @@ def test_native_repeat_is_identified_by_its_confirmed_occurrence_through_status(
         first, repeated, after = saved['entries']
         assert first['id'] != repeated['id']
         assert first['recording_id'] == repeated['recording_id'] != after['recording_id']
-        assert settle_mirror(store.playlists, started['local_id'], {account: remote}) == 'confirmed'
-        context = store.playlists.occurrence_playback_context(
+        assert settle_mirror(store.youtube, started['local_id'], {account: remote}) == 'confirmed'
+        context = store.youtube.occurrence_playback_context(
             started['local_id'], first['id'], 'repeated-native')
         assert radio.rotate_recording(started['episode_id'], first['id'])['ok']
         bridge = app.state.ctx.bridge
@@ -439,7 +429,7 @@ def _settle(client, store, playlist, clients):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         result = client.app.state.ctx.work.start_worker(settle_mirror,
-            args=(store.playlists, playlist, clients)).result(10)
+            args=(store.youtube, playlist, clients)).result(10)
         if result == 'confirmed':
             return
         time.sleep(.02)
@@ -468,7 +458,7 @@ def test_confirmed_on_air_seed_dispatch_does_not_wait_for_a_pending_append(store
         def unexpected_reconciliation(*args, **kwargs):
             pytest.fail('a confirmed seed must not wait for tail publication')
 
-        monkeypatch.setattr(store.playlists, 'reconcile_mirror', unexpected_reconciliation)
+        monkeypatch.setattr(store.youtube, 'reconcile_mirror', unexpected_reconciliation)
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             _, query = _dispatch(client, extension, started['entries'][0])
         assert query == {'v': ['fast-0'], 'list': ['PL_MIRROR_1'], 'index': ['0']}
@@ -490,7 +480,7 @@ def test_saved_radio_playback_and_rotation_precede_busy_preparation(store, monke
         first, second, third, _ = started['entries']
         assert radio.rotate_recording(episode, first['occurrenceId'])['ok']
         assert _wait_prepared(radio)
-        assert settle_mirror(store.playlists, started['local_id'], {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, started['local_id'], {account: provider}) == 'confirmed'
         saved = store.playlists.device_playlist(started['local_id'])
         entered, release = Event(), Event()
         writer_threads = []
@@ -583,10 +573,10 @@ def test_on_air_prepares_two_forthcoming_songs_without_native_completion(store, 
             assert len(store.playlists.device_playlist(started['local_id'])['entries']) == 3
             next_entry, = radio.recording_transition(
                 started['episode_id'], first['occurrenceId'], advance=True)['entries']
-            radio._sync_recording_queue(radio.session)
-            assert store.playlists.occurrence_playback_context(started['local_id'],
+            radio.playback.sync(radio._delivery(radio.session))
+            assert store.youtube.occurrence_playback_context(started['local_id'],
                 next_entry['occurrenceId'], next_entry['videoId'], allow_pending_append=True), (
-                    store.playlists.mirror_state(started['local_id']), remote.playlists)
+                    store.youtube.mirror_state(started['local_id']), remote.playlists)
             _, second = _dispatch(client, extension, next_entry, continuation=True,
                                   context_fields=context_fields)
             assert second == {'v': ['forward-1'], 'list': ['PL_MIRROR_1'], 'index': ['1']}
@@ -751,7 +741,7 @@ def test_on_air_plays_before_delayed_readback_then_keeps_one_growing_queue(store
             # without waiting on delayed YouTube readback.
             _, initial = _dispatch(client, extension, first)
             assert initial == {'v': ['delayed-0'], 'list': ['PL_MIRROR_1'], 'index': ['0']}
-            assert store.playlists.mirror_state(started['local_id'])['mirror_attempt']
+            assert store.youtube.mirror_state(started['local_id'])['mirror_attempt']
             _wait_prepared(radio)
             remote.stale_reads = 0
             _settle(client, store, started['local_id'], {account: remote})
@@ -767,7 +757,7 @@ def test_on_air_plays_before_delayed_readback_then_keeps_one_growing_queue(store
             # Confirm the earlier appended successor before selecting it.
             # Publication of the newly appended tail may still be pending.
             remote.stale_reads = 0
-            radio._sync_recording_queue(radio.session)
+            radio.playback.sync(radio._delivery(radio.session))
             _, continued = _dispatch(client, extension, second, continuation=True)
             assert continued == {'v': ['delayed-1'], 'list': ['PL_MIRROR_1'], 'index': ['1']}
             assert radio.rotate_recording(started['episode_id'], second['occurrenceId'])['ok']
@@ -782,8 +772,8 @@ def test_on_air_plays_before_delayed_readback_then_keeps_one_growing_queue(store
             saved = store.playlists.device_playlist(started['local_id'])
             store.playlists.edit_device_playlist(started['local_id'], saved['content_hash'], 'append',
                                                  added=[_video(store, 'delayed-4')])
-            assert store.playlists.reconcile_mirror(started['local_id'], {account: remote}) == 'pending_update'
-            assert store.playlists.mirror_state(started['local_id'])['mirror_attempt']
+            assert store.youtube.reconcile_mirror(started['local_id'], {account: remote}) == 'pending_update'
+            assert store.youtube.mirror_state(started['local_id'])['mirror_attempt']
             _, retried = _dispatch(client, extension, second, continuation=True)
             assert retried == continued
             assert remote.creations == 1 and remote.writes == writes + 2
@@ -1007,20 +997,20 @@ def test_create_first_mirror_respects_reconcile_mirror_ownership(store):
     results = {}
 
     def run_reconcile():
-        results['reconcile'] = store.playlists.reconcile_mirror(playlist, {account: remote})
+        results['reconcile'] = store.youtube.reconcile_mirror(playlist, {account: remote})
 
     worker = threading.Thread(target=run_reconcile)
     worker.start()
     try:
         assert entered.wait(5)
-        assert store.playlists.create_first_mirror(playlist, {account: remote}) is None
-        assert playlist in store.playlists._mirroring
+        assert store.youtube.create_first_mirror(playlist, {account: remote}) is None
+        assert playlist in store.youtube._mirroring
     finally:
         release.set()
         worker.join(timeout=5)
     assert not worker.is_alive()
     assert results['reconcile'] in ('pending_update', 'confirmed')
-    assert playlist not in store.playlists._mirroring
+    assert playlist not in store.youtube._mirroring
     assert remote.creations == 1
 
 
@@ -1043,7 +1033,7 @@ def test_concurrent_create_first_mirror_waits_and_returns_linked_playlist(store)
     first_result = {}
 
     def run_first():
-        first_result['value'] = store.playlists.create_first_mirror(
+        first_result['value'] = store.youtube.create_first_mirror(
             playlist, {account: remote}, first=(occurrence, 'one'))
 
     worker = threading.Thread(target=run_first)
@@ -1053,7 +1043,7 @@ def test_concurrent_create_first_mirror_waits_and_returns_linked_playlist(store)
         waiter_result = {}
 
         def run_second():
-            waiter_result['value'] = store.playlists.create_first_mirror(
+            waiter_result['value'] = store.youtube.create_first_mirror(
                 playlist, {account: remote}, first=(occurrence, 'one'))
 
         waiter = threading.Thread(target=run_second)
@@ -1067,7 +1057,7 @@ def test_concurrent_create_first_mirror_waits_and_returns_linked_playlist(store)
     assert first_result['value'] == {'provider_id': 'PL_MIRROR_1', 'index': 0}
     assert waiter_result['value'] == {'provider_id': 'PL_MIRROR_1', 'index': 0}
     assert remote.creations == 1
-    assert playlist not in store.playlists._mirroring
+    assert playlist not in store.youtube._mirroring
 
 
 def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(store, monkeypatch):
@@ -1131,7 +1121,9 @@ def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(s
         # Advance tracks 0..5 purely from server-side bridge observations without any /radio/rotate request.
         for pos in range(6):
             bridge.observe_player({**base, 'video_id': f'bg-rotate-{pos:02d}'}, seen_at=time.monotonic())
-            assert radio._observe_recording_progress(s) is True
+            deadline = time.monotonic() + 3.0
+            while s.position < pos and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert _wait_prepared(radio)
             assert s.position == pos
             assert len(store.playlists.device_playlist(s.local_id)['entries']) >= pos + 3
@@ -1200,8 +1192,8 @@ def test_membership_publish_single_flight_and_partial_fill_releases_replacements
         # Partial fill: yield only 1 successor then None (so queue length is 2 < 3).
         monkeypatch.setattr(radio.policy, 'next_track', _next_from([rows['sf-01']]))
         released = []
-        orig_release = radio.direction_jobs.release_replacements
-        monkeypatch.setattr(radio.direction_jobs, 'release_replacements',
+        orig_release = radio.queue.directions.release_replacements
+        monkeypatch.setattr(radio.queue.directions, 'release_replacements',
                             lambda session: (released.append(session), orig_release(session))[1])
 
         started = radio.start(recording_key=rows['sf-00']['key'])
@@ -1216,7 +1208,7 @@ def test_membership_publish_single_flight_and_partial_fill_releases_replacements
         entered, release = threading.Event(), threading.Event()
         calls = []
 
-        mirror = store.playlists.mirror_state(s.local_id)
+        mirror = store.youtube.mirror_state(s.local_id)
 
         def slow_publish(local_id, clients):
             calls.append(local_id)
@@ -1224,29 +1216,29 @@ def test_membership_publish_single_flight_and_partial_fill_releases_replacements
             assert release.wait(5)
             return (mirror['provider_playlist_id'], mirror['local_revision'])
 
-        monkeypatch.setattr(store.playlists, 'publish_membership', slow_publish)
-        s.membership_command = None
+        monkeypatch.setattr(store.youtube, 'publish_membership', slow_publish)
+        s.delivery.membership = None
         holder_result = {}
 
         def run_holder():
-            holder_result['mirror'] = radio._send_recording_membership(s, mirror)
+            holder_result['mirror'] = radio.playback.publish(s.delivery, mirror)
 
         thread = threading.Thread(target=run_holder)
         thread.start()
         try:
             assert entered.wait(5)
             t0 = time.monotonic()
-            skipped = radio._send_recording_membership(s, mirror)
+            skipped = radio.playback.publish(s.delivery, mirror)
             elapsed = time.monotonic() - t0
             assert skipped is None
             assert elapsed < 0.5, f'Concurrent membership caller blocked for {elapsed:.2f}s'
-            assert s.membership_dirty is True
+            assert s.delivery.dirty is True
         finally:
             release.set()
             thread.join(timeout=5)
         assert not thread.is_alive()
         assert len(calls) == 1
-        assert s.membership_publishing is False
+        assert s.delivery.publishing is False
 
 
 def test_upgrade_persist_failure_keeps_live_candidates_open_and_closes_retired(store, monkeypatch):

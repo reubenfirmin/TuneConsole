@@ -1,5 +1,5 @@
 """#86 reranking on a rank base: multipliers act consistently regardless of pool composition."""
-from yt_playlist.rec.scoring import axis_adjusted_scores
+from yt_playlist.rec.score_weights import axis_adjusted_scores
 
 
 def _order(d):

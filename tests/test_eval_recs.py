@@ -245,12 +245,12 @@ def test_projection_recall_pins_reference_during_model_publication(store, monkey
 
 
 def test_historical_fit_checks_memory_before_training(no_database, monkeypatch):
-    from yt_playlist.rec import embedding_training, model_refresh
+    from yt_playlist.rec import embedding_training, model_calculations
     store = repository_store(rec_evidence={'evaluation_listening': [], 'rec_baskets_as_of': (
         [[f'a{i}|ab' for i in range(8)], [f'b{i}|bb' for i in range(8)]], {})})
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets',
                         lambda *a, **kw: pytest.fail('fit exceeded memory admission'))
-    with pytest.raises(model_refresh.MemoryBudgetExceeded):
+    with pytest.raises(model_calculations.MemoryBudgetExceeded):
         eval_recs._causal_window(store, 100, 200, 20, 4, 'svd', memory_bytes=1)
 
 

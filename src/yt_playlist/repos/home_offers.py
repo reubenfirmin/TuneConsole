@@ -1,7 +1,5 @@
 """The current Home offer deduplication window, independent of display output."""
-import json
-
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import HOME
 from yt_playlist.repos.recommendation_work import finite
 
 KEY = 'home_shown'
@@ -25,10 +23,9 @@ def parse(value, built_at):
 
 
 def read(conn):
-    raw = worker_settings.read(conn, KEY)
-    if raw is None:
+    value = HOME.read(conn, 'offer-window')
+    if value is None:
         return None
-    value = json.loads(raw)
     return {'epoch': value['epoch'], 'signatures': value['signatures']}
 
 
@@ -37,8 +34,7 @@ def replace(conn, value, built_at):
         raise RuntimeError('Home offer replacement requires an outer transaction')
     parsed = parse(value, built_at)
     if parsed is None:
-        worker_settings.save(conn, KEY, None)
+        HOME.clear(conn, 'offer-window')
         return
     epoch, signatures = parsed
-    value = json.dumps({'epoch': epoch, 'built_at': built_at, 'signatures': signatures})
-    worker_settings.save(conn, KEY, value)
+    HOME.write(conn, 'offer-window', {'epoch': epoch, 'built_at': built_at, 'signatures': signatures})

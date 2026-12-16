@@ -2,18 +2,16 @@
 
 Transitions in road_trip mutate and return this same mapping. The web application owns persistence,
 generation checks and job lifetime. No job handles, clients or library handles belong in this JSON.
-Optional fields are populated lazily; normalization retains unknown fields from older saved drafts.
+Optional fields are populated lazily.
 """
 from typing import NotRequired, TypedDict
 from yt_playlist.util.version_policy import VersionPolicy
 
-from yt_playlist.rec import road_trip_axes as axes
 from yt_playlist.rec.road_trip_mix import (
-    AVG_TRACK_S, _apportion_percentages, _mix_source, _mix_weights, _quota_weights, _quotas, missed_balances,
+    AVG_TRACK_S, _apportion_percentages, _mix_source, _mix_weights,
 )
 
 MAX_OTHER_POOL = 44
-MIN_ARTIST_CAP = 4
 ROW_FIELDS = ("video_id", "title", "artist", "album", "thumbnail", "duration", "source",
               "genre", "family", "year", "decade", "cluster_genre")
 
@@ -45,6 +43,7 @@ class DraftState(TypedDict):
     phase: str | None
     pending: list[dict]
     done_inputs: list[str]
+    build_progress: NotRequired[dict | None]
     own_facts: dict[str, dict]
     own_facts_left: int
     other_limit: int
@@ -56,34 +55,9 @@ class DraftState(TypedDict):
     done_widening: NotRequired[list[str]]
     untagged: NotRequired[dict[str, int]]
     blend_available: NotRequired[bool]
-    mix_version: NotRequired[int]
     build_error: NotRequired[str | None]
     version_policy: NotRequired[VersionPolicy]
     song_source: NotRequired[str]
-
-
-def normalize_shape(state: DraftState) -> DraftState:
-    """Supply legacy defaults in place, without acquisition or redrawing a saved playlist."""
-    # The live library now supplies your side on every repick; discard its stale cached copy.
-    state["pool"] = [c for c in state.get("pool") or [] if c.get("source") != "mine"]
-    for candidate in state["pool"]:
-        candidate.setdefault("cluster_genre", "")
-    state.setdefault("own_facts", {})
-    for key, default in (("phase", None), ("pending", []), ("done_inputs", []), ("banned", []),
-                         ("prev", []), ("building", False), ("build_error", None),
-                         ("saved_playlist_id", None), ("own_facts_left", 0), ("own_facts_done", 0),
-                         ("familiarity_pct", 50), ("other_limit", MAX_OTHER_POOL),
-                         ("other_cap", MIN_ARTIST_CAP)):
-        state.setdefault(key, default)
-    state.setdefault("targets", {})
-    state.setdefault("untagged", {})
-    for party in ("mine", "theirs"):
-        state["targets"].setdefault(party, {})
-        for axis in state.setdefault("axes", {}).setdefault(party, []):
-            axis.setdefault("target", state["targets"][party].get(axis.get("key")))
-            axis.setdefault("share", 0.0)
-        state["axes"][party] = axes.order(state["axes"][party])
-    return state
 
 
 def draft_tracks(state: DraftState) -> list[dict]:
@@ -111,6 +85,4 @@ def restat(state: DraftState) -> None:
                       "yours_count": len(yours), "blend_count": len(blend),
                       "yours_minutes": mins(yours), "blend_minutes": mins(blend),
                       "overlap_count": len(blend),
-                      "balance_short": {party: missed_balances(rows, _quotas(_quota_weights(state, party), len(rows)))
-                                        for party, rows in (("mine", mine), ("theirs", theirs))},
                       "mix_targets": _apportion_percentages(_mix_weights(state), len(picked))}

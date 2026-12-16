@@ -1,4 +1,4 @@
-"""#100 Every /static/nag/*.png a template references must exist on disk. The <img onerror> in the
+"""#100 Every /static/nag/*.webp a template references must exist on disk. The <img onerror> in the
 alert cards silently degrades to .no-art, so a missing file looks like a styling bug, not a 404.
 This walks the templates instead of listing names so a new nag can't ship art-less."""
 import re
@@ -9,7 +9,7 @@ import pytest
 import yt_playlist.web as web
 
 WEB = Path(web.__file__).parent
-REF = re.compile(r"/static/(nag/[a-z0-9_-]+\.png)")
+REF = re.compile(r"/static/(nag/[a-z0-9_-]+\.webp)")
 
 
 def _referenced() -> set[str]:
@@ -22,7 +22,7 @@ def _referenced() -> set[str]:
 
 def test_templates_reference_nag_art():
     # Guard the guard: if the templates stop matching, the test below passes vacuously.
-    assert "nag/takeout.png" in _referenced()
+    assert "nag/takeout.webp" in _referenced()
 
 
 @pytest.mark.parametrize("rel", sorted(_referenced()))

@@ -4,13 +4,15 @@
 </div>
 
 {# Both cards update together so status and coverage stay in sync. #}
-<div id="enrich-stats" hx-get="/enrich/stats" hx-trigger="every 3s" hx-swap="innerHTML">
+<div id="enrich-stats" hx-get="/enrich/stats"
+     hx-trigger="every 3s [document.visibilityState === 'visible' && document.querySelector('#enrich-stats [data-enrich-active]')?.dataset.enrichActive === '1'], every 30s [document.visibilityState === 'visible' && document.querySelector('#enrich-stats [data-enrich-active]')?.dataset.enrichActive !== '1']"
+     hx-swap="innerHTML">
   {% include "_partials/enrich_stats.html" %}
 </div>
 
 <section class="card workflow-console enrich-provider-card" aria-labelledby="enrich-provider-title">
   <h2 id="enrich-provider-title">Genre suggestions and selections</h2>
-  <div id="enrich-provider-chart" hx-get="/enrich/providers" hx-trigger="load, every 30s" hx-sync="this:drop" hx-swap="innerHTML"></div>
+  <div id="enrich-provider-chart" hx-get="/enrich/providers" hx-trigger="load, every 30s [document.visibilityState === 'visible' && document.querySelector('#enrich-stats [data-enrich-active]')?.dataset.enrichActive === '1']" hx-sync="this:drop" hx-swap="innerHTML"></div>
 </section>
 
 <section class="card workflow-console enrich-support-card" aria-labelledby="enrich-support-title">
@@ -21,9 +23,10 @@
 </section>
 
 <div class="card workflow-console">
-  <details class="advanced"{% if request.query_params.get('advanced') == 'genres' %} open{% endif %}>
+  {% set advanced_open = request.query_params.get('advanced') == 'genres' %}
+  <details class="advanced"{% if advanced_open %} open{% else %} hx-get="/enrich/advanced/genres" hx-trigger="toggle once[this.open]" hx-target="#enrich-advanced-genres" hx-swap="outerHTML"{% endif %}>
     <summary>Advanced</summary>
-    {% include "_partials/genre_editor.html" %}
+    {% if advanced_open %}{% include "_partials/genre_editor.html" %}{% else %}<div id="enrich-advanced-genres"></div>{% endif %}
   </details>
 </div>
 {% endblock %}

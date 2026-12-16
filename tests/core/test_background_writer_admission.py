@@ -1,7 +1,7 @@
 """Real background entry points leave serving reads available under WAL contention."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -13,13 +13,13 @@ from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.repos import provider_frontiers
 from yt_playlist.core import db_writes
-from yt_playlist.rec import group_roots
+from yt_playlist.core import group_admission
 
 
 ORIGINAL = {'deezer': {'fingerprint': 'original', 'status': 'available'}}
 CHANGED = {'deezer': {'fingerprint': 'changed', 'status': 'available'}}
 OPERATIONS = ['provider-unchanged', 'provider-changed', 'recommendation-empty',
-              'recommendation-write', 'recommendation-retirement', 'snapshot']
+              'recommendation-write', 'snapshot']
 
 
 @pytest.fixture
@@ -45,10 +45,8 @@ def operation(store, kind, stack):
         snapshot = stack.enter_context(store.read_snapshot())
         snapshot.store.settings.get_setting('input')
         return lambda: publish_result(snapshot, 'published')
-    if kind == 'recommendation-retirement':
-        return store.recommendations.cleanup_pools
     def write():
-        with group_roots.writer(store) as conn:
+        with group_admission.writer(store) as conn:
             if kind == 'recommendation-write':
                 conn.execute("INSERT INTO settings VALUES ('result','published')")
     return lambda: finalize(write)

@@ -1,6 +1,6 @@
 """Bounded artist photography, prepared independently of TV playback."""
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access
 from yt_playlist.providers import wikipedia
 from yt_playlist.util import net
 from yt_playlist.util.matching import search_squash
@@ -20,27 +20,55 @@ def request(store, name, now):
     return store.tv.request_artwork(key, name, now)
 
 
-def images(store, name):
-    key = search_squash(name)
-    photos = []
-    aid = store.artists.resolve(name)
-    if aid is not None:
-        _, artists = store.discovery.present_home_tiles([], [aid])
-        photos.extend(a['thumbnail'] for a in artists.values() if a.get('thumbnail'))
-        summary = store.wiki.get(f'artist:{store.artists.key(aid)}')
-        if summary and summary.get('found') and summary.get('thumbnail'):
-            photos.append(summary['thumbnail'])
+def _artist_notes_by_key(store):
     notes = store.memoized_read('tv-artwork-notes',
         lambda: store.rec_proposals.get_proposals('album_notes') or {})
+    by_key = {}
     for note in notes.values():
         art = note.get('artwork') or {}
-        if search_squash(note.get('artist') or '') == key and art.get('kind') == 'artist' and art.get('url'):
-            photos.append(art['url'])
+        if art.get('kind') == 'artist' and art.get('url'):
+            by_key.setdefault(search_squash(note.get('artist') or ''), []).append(art['url'])
+    return by_key
+
+
+def images_many(store, names):
+    """Fetch artist artwork for many artists in one batched tile/cache lookup."""
+    unique = [name for name in dict.fromkeys(names or ()) if name is not None]
+    if not unique:
+        return {}
+    keys = {name: search_squash(name) for name in unique}
+    aids = {}
+    for name in unique:
+        aid = store.artists.resolve(name)
+        if aid is not None:
+            aids[name] = aid
+    tiles_by_aid = {}
+    if aids:
+        _, tiles_by_aid = store.discovery.present_home_tiles([], list(dict.fromkeys(aids.values())))
+    notes_by_key = store.memoized_read('tv-artwork-notes-by-key', lambda: _artist_notes_by_key(store))
     artwork = store.memoized_read('tv-artwork-images',
         lambda: store.rec_proposals.get_proposals(SURFACE) or {})
-    cached = artwork.get(key, {})
-    photos.extend(cached.get('images', []))
-    return list(dict.fromkeys(photos))[:6], cached
+    results = {}
+    for name in unique:
+        key = keys[name]
+        photos = []
+        aid = aids.get(name)
+        if aid is not None:
+            tile = tiles_by_aid.get(aid)
+            if tile and tile.get('thumbnail'):
+                photos.append(tile['thumbnail'])
+            summary = store.wiki.get(f'artist:{store.artists.key(aid)}')
+            if summary and summary.get('found') and summary.get('thumbnail'):
+                photos.append(summary['thumbnail'])
+        photos.extend(notes_by_key.get(key, ()))
+        cached = artwork.get(key, {})
+        photos.extend(cached.get('images', []))
+        results[name] = (list(dict.fromkeys(photos))[:6], cached)
+    return results
+
+
+def images(store, name):
+    return images_many(store, [name]).get(name, ([], {}))
 
 
 def prepare(store, client, names, now):
@@ -53,7 +81,7 @@ def prepare(store, client, names, now):
 def _search(client, name):
     try:
         check_cancellable_work()
-        return YouTubeMusicAccess.for_client(client).artist_artwork(name), False
+        return account_access(client).artist_artwork(name), False
     except (WorkClosing, WorkBudgetExceeded):
         raise
     except Exception:

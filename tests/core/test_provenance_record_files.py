@@ -59,19 +59,19 @@ def test_pack_bounds_and_invalid_or_changed_input_fail_before_preparing_files(tm
         port.describe([(1, [1], [])])
 
 
-def test_invalid_legacy_chunk_never_replaces_required_evidence(tmp_path):
-    path = tmp_path / files.relative(1)
+def test_invalid_pack_cannot_supply_required_evidence(tmp_path):
+    path = tmp_path / files.file_relative(1)
     raw = canonical({'format': 1, 'calculations': {'1': {}, '129': {}}})
     fao.write(path, raw)
     with pytest.raises(fao.CorruptFile, match='chunk owner'):
-        files.ProvenanceFiles.prune(path, fao.read(path), file_id=None, ready={'1'}, owned={'1'}, before=10**10)
+        files.ProvenanceFiles(tmp_path).read(1, 1, hashlib.sha256(raw).digest(), len(raw))
     assert fao.read(path).bytes == raw
 
 
 def test_collection_has_a_work_budget_keeps_readers_and_honors_pending_grace(tmp_path, monkeypatch):
     port = files.ProvenanceFiles(tmp_path)
     write(port, [(1, [7], [3])])
-    legacy = tmp_path / files.relative(129)
+    legacy = tmp_path / '0' / '1.json'
     fao.write(legacy, canonical({'format': 1, 'calculations': {'129': {'inputs': [7], 'artists': [3]}}}))
     walked, walk = [], file_collection.walk_entries
     def counted(*args, **kwargs):
@@ -86,17 +86,15 @@ def test_collection_has_a_work_budget_keeps_readers_and_honors_pending_grace(tmp
     for _ in range(12):
         walked.clear()
         with port.garbage(limit=8) as candidates:
-            for path, content, identity, group in candidates:
-                found[path] = identity, group
-                port.prune(path, content, file_id=identity, ready=False if identity else set(), owned=set(),
-                           before=time.time() - 30 * 86400)
+            for path, content, identity in candidates:
+                found[path] = identity
+                port.prune(path, content, ready=False, before=time.time() - 30 * 86400)
         assert len(walked) <= 8
-        if len(found) == 2:
-            break
-    assert found == {tmp_path / files.file_relative(257): (257, None), legacy: (None, 1)}
+    assert found == {tmp_path / files.file_relative(257): 257}
+    assert legacy.exists()
     assert all(path.exists() for path in found)
-    for path, (identity, _group) in found.items():
-        port.prune(path, fao.read(path), file_id=identity, ready=True if identity else {'129'}, owned={'129'}, before=10**10)
+    for path in found:
+        port.prune(path, fao.read(path), ready=True, before=10**10)
         assert path.exists()
-        port.prune(path, fao.read(path), file_id=identity, ready=False if identity else set(), owned={'129'}, before=10**10)
+        port.prune(path, fao.read(path), ready=False, before=10**10)
         assert not path.exists()

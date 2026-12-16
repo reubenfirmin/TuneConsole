@@ -1,6 +1,7 @@
 {# Standalone full-screen takeover (deliberately NOT extending base.html: no nav chrome, and no
    transformed ancestor to break the reel's fixed positioning). Uses the shared stylesheet. #}
 {% from "_partials/_aura.html" import aura %}
+{% from "charts/meters.html" import bipolar_scale %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -11,9 +12,9 @@
   <!-- Token layer first, then shared components and feature modules in cascade order. -->
   <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   <!-- CSS token -> canvas bridge; must load before any script that paints. -->
-  <script src="/static/theme.js?v={{ asset_v }}"></script>
-  <script src="/static/story-reel.js?v={{ asset_v }}"></script>
-  <script defer src="/static/vendor/alpine.min.js"></script>
+  <script defer src="/static/theme.js?v={{ asset_v }}"></script>
+  <script defer src="/static/story-reel.js?v={{ asset_v }}"></script>
+  <script defer src="/static/vendor/alpine.min.js?v={{ asset_v }}"></script>
 </head>
 <body class="reel-body">
 {# Alpine auto-runs the component's init() method; do NOT also call it via x-init or the keydown
@@ -77,9 +78,9 @@
       <h1 class="slide-h1 slide-name">{{ b.name }}</h1>
       {% if b.audio_plays is defined %}<p class="slide-sub">{{ b.blurb }}</p>{% endif %}
       <div class="axes">
-        <div class="axis"><span>Calm</span><i class="axis-bar" style="--v: {{ b.axes.energy }}"></i><span>Charged</span></div>
-        <div class="axis"><span>Loyalist</span><i class="axis-bar" style="--v: {{ b.axes.exploration }}"></i><span>Explorer</span></div>
-        <div class="axis"><span>Daylight</span><i class="axis-bar" style="--v: {{ b.axes.rhythm }}"></i><span>Night-owl</span></div>
+        {{ bipolar_scale('Calm', 'Charged', b.axes.energy) }}
+        {{ bipolar_scale('Loyalist', 'Explorer', b.axes.exploration) }}
+        {{ bipolar_scale('Daylight', 'Night-owl', b.axes.rhythm) }}
       </div>
     {% elif b.kind == 'closing' %}
       <div class="close-card" x-ref="card"

@@ -77,10 +77,18 @@ def validate(conn):
     if any(new not in sql for _, new in REPLACEMENTS) or not any(
             check in sql for check in (CONSTRAINT, SCOPE_CHECK)):
         raise MigrationError('App-owned playlist scope storage is missing')
-    for name in GUARDS:
-        row = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
-        if row is None or not any(guard in row[0] for guard in (APP_OWNER, APP_GUARD)):
-            raise MigrationError('App-owned playlist scope guard is missing')
+    has_history = conn.execute("SELECT 1 FROM sqlite_schema WHERE name='schema_changes'").fetchone() is not None
+    if not (has_history and conn.execute(
+        "SELECT 1 FROM schema_changes WHERE name='remove_domain_integrity_guards'"
+    ).fetchone()):
+        for name in GUARDS:
+            row = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
+            if row is None or not any(guard in row[0] for guard in (APP_OWNER, APP_GUARD)):
+                raise MigrationError('App-owned playlist scope guard is missing')
+    if has_history and conn.execute(
+        "SELECT 1 FROM schema_changes WHERE name='playlist_scope_state_cutover'"
+    ).fetchone():
+        return
     for name in REVISION_TRIGGERS:
         row = conn.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
         if row is None or 'account_id IS NOT NULL' not in row[0]:

@@ -11,17 +11,19 @@ from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.controllers.recording_associations import RecordingAssociations
 from yt_playlist.controllers.recording_keys import RecordingKeys
 from yt_playlist.repos.tracks import TrackRepo
+from yt_playlist.repos.recording_associations import RecordingAssociationsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
 
 
 @pytest.fixture
 def associations():
-    repo = create_autospec(TrackRepo, instance=True, spec_set=True)
+    repo = create_autospec(RecordingAssociationsRepo, instance=True, spec_set=True)
+    ratings = create_autospec(TrackRepo, instance=True, spec_set=True)
     repo.association_subjects.return_value = dict(previous=7, target=12, previous_key='old', target_key='target', remaining=None)
-    repo.rating_rows.return_value = []
-    repo.rating_feedback_rows.return_value = []
-    repo.has_youtube_rating.return_value = False
+    ratings.rating_rows.return_value = []
+    ratings.rating_feedback_rows.return_value = []
+    ratings.has_youtube_rating.return_value = False
     repo.record_association.return_value = 20
     repo.association_work.return_value = None
     repo.redirect_recording.return_value = ['alias']
@@ -29,7 +31,7 @@ def associations():
         create_autospec(RecordingKeys, instance=True, spec_set=True),
         create_autospec(Discovery, instance=True, spec_set=True),
         create_autospec(ListeningCalendar, instance=True, spec_set=True),
-        create_autospec(RecommendationModel, instance=True, spec_set=True))
+        create_autospec(RecommendationModel, instance=True, spec_set=True), ratings=ratings)
     controller.discovery.prepare_track_reassociation.return_value = [{}, False, None, []]
     controller.keys.prepare_reassociation.return_value = [{'feedback': [], 'modes': []}, []]
     return controller

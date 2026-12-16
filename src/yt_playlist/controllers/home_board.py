@@ -47,7 +47,7 @@ class HomeBoard:
             self.present(result, now)
         self.audit(result.protos, now, path)
         context = vars(result).copy()
-        if (path in ('/', '/home/cards', '/home/feed') and not result.vibe and not result.genre_notice
+        if (path in ('/', '/home/cards') and not result.vibe and not result.genre_notice
                 and result.slots and len(result.protos) < 4):
             # An incomplete ordinary board can gain a lane when its inputs arrive.
             context['prepare_attempt'] = min(10, attempt + 1)
@@ -72,7 +72,9 @@ class HomeBoard:
             controls['show_tuning'] = True
         return {**controls, 'has_modes': has_modes, **board}
 
-    def discovery_query(self, payload, now):
-        selection = self.discovery(payload, now)
-        self.artist_images(selection, now)
+    def discovery_query(self, payload, now, *, sections=None):
+        selection = (self.discovery(payload, now, sections=sections)
+                     if sections is not None else self.discovery(payload, now))
+        if sections is None or 'artists' in sections:
+            self.artist_images(selection, now)
         return {**selection, 'discovery_busy': self.busy()}

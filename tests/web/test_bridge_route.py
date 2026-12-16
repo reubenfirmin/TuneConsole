@@ -188,9 +188,7 @@ def test_player_status_distinguishes_completion_from_pause(event):
             _ws_barrier(ws, bridge)
             playing = client.get('/bridge/status').json()['now_playing']
             assert playing['ended'] is ended and playing['paused']
-            completion = client.get('/bridge/track-end').json()
-            assert completion['playing']['ended'] is ended
-            assert completion['last_end'] is None
+            assert client.get('/bridge/status').json()['last_end'] is None
 
 
 def test_terminal_resumable_player_survives_the_short_active_presence_window(monkeypatch):
@@ -210,13 +208,11 @@ def test_terminal_resumable_player_survives_the_short_active_presence_window(mon
         assert status['now_playing'] is None
         assert status['resumable_player']['playback_id'] == 'a' * 32
         assert 10 <= status['resumable_player']['snapshot_age'] < 300
-        completion = client.get('/bridge/track-end').json()
-        assert completion['last_end'] is None
-        assert completion['playing']['ended'] is True
-        assert completion['playing']['playback_id'] == 'a' * 32
+        assert status['last_end'] is None
+        assert status['resumable_player']['ended'] is True
 
         clock[0] += 291
-        assert client.get('/bridge/track-end').json()['playing'] is None
+        assert client.get('/bridge/status').json()['resumable_player']['snapshot_age'] >= 300
 
 
 @pytest.mark.parametrize("starting", [False, True])
@@ -235,7 +231,7 @@ def test_status_attributes_saved_radio_before_controller_reattaches(store, start
     local_id = store.playlists.create_device_playlist(
         'Radio Session', [(tid, rec, None)], account_id=iid, generated=True, now=1)
     mirror = MirrorClient()
-    assert settle_mirror(store.playlists, local_id, {iid: mirror}) == 'confirmed'
+    assert settle_mirror(store.youtube, local_id, {iid: mirror}) == 'confirmed'
     remote_id = store.playlists.get_playlist(local_id).provider_playlist_id
     bridge.now_playing = {"title": "Playing song", "artist": "Artist", "video_id": "v1",
                           "playlist_ytm_id": remote_id, "paused": False}
@@ -466,6 +462,71 @@ def test_rich_now_playing_heartbeat_restores_expired_ui_without_recording_play(s
         assert store.history.play_events_since(0) == []
 
 
+@pytest.mark.parametrize('restart,targeted', [(False, True), (True, False), (True, True)],
+                         ids=['joined', 'before-join', 'before-join-episode'])
+def test_native_radio_only_counts_reports_received_before_stop(
+        file_backed_store, monkeypatch, restart, targeted):
+    from contextlib import ExitStack
+    from tests.radio_session_support import wait_for_preparation
+    from tests.test_playlist_mirroring import MirrorClient, _playlist, settle_mirror
+    from yt_playlist.library import live_plays
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('main', None, True)
+    videos = ['radioSong01', 'radioSong02', 'radioSong03']
+    source = _playlist(store, account, *videos)
+    clients, clock = {account: MirrorClient()}, [1000.]
+    entered, release = threading.Event(), threading.Event()
+    handle = live_plays.handle_play_event
+
+    def open_radio(stack):
+        app = _library_app(store, clients=lambda: clients, now_fn=lambda: clock[0])
+        return stack.enter_context(TestClient(app, base_url='http://127.0.0.1:8123')), app.state.ctx
+
+    def hold_first(context, body, at):
+        if body['videoId'] == videos[0]:
+            entered.set()
+            assert release.wait(20)
+        return handle(context, body, at)
+
+    monkeypatch.setattr(live_plays, 'handle_play_event', hold_first)
+    with ExitStack() as stack:
+        client, ctx = open_radio(stack)
+        radio = ctx.radio
+        monkeypatch.setattr(radio.policy, 'next_track', lambda _: None)
+        info = radio.start(playlist_id=source)
+        assert radio.rotate_recording(info['episode_id'], info['entries'][0]['occurrenceId'])['ok']
+        wait_for_preparation(radio)
+        assert settle_mirror(store.youtube, info['local_id'], clients) == 'confirmed'
+        provider = store.playlists.get_playlist(info['local_id']).provider_playlist_id
+        assert provider in store.radio_checkpoints.protected_app_mirrors()
+        assert provider not in store.playlists.radio_playlist_ids()
+        if restart:
+            stack.close()
+            client, ctx = open_radio(stack)
+            assert ctx.radio.session is None
+        native = dict(type='pevent', kind='native-playing', playlist='RDAMPL' + provider,
+                      activePlayback=True, brandKnown=True, brandId='', playingSource='media-event')
+        with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+            try:
+                ws.send_json(dict(type='play', videoId=videos[0], title=videos[0], artist='Artist',
+                                  playlist=provider, brandKnown=True, brandId=''))
+                assert entered.wait(5)
+                _send_at(ws, ctx.bridge, clock, 1050., dict(native, videoId=videos[1], playingAt=1050000), 1)
+                clock[0] = 1080.
+                stop = {'episode_id': info['episode_id']} if targeted else {}
+                stopped = client.post('/radio/stop', json=stop).json()
+                assert stopped['ok'] and not stopped['active']
+                _send_at(ws, ctx.bridge, clock, 1090., dict(native, videoId=videos[2], playingAt=1090000), 2)
+                ctx.work.command(lambda: None)
+                assert provider not in store.radio_checkpoints.protected_app_mirrors()
+            finally:
+                release.set()
+        _wait_for(lambda: not store.playback_feedback.pending(), timeout=15)
+        assert [(row['video_id'], row['played_at']) for row in store.history.play_events_since(0)] == [
+            (videos[0], 1000.), (videos[1], 1050.)]
+
+
 def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatch):
     from types import SimpleNamespace
 
@@ -515,11 +576,14 @@ def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatc
     clock = [10000.0]
     app = _library_app(store, now_fn=lambda: clock[0])
     bridge = app.state.ctx.bridge
-    with TestClient(app) as client, client.websocket_connect(
-            '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        for sequence, (timestamp, frame) in enumerate(frames, 1):
-            _send_at(ws, bridge, clock, timestamp, frame, sequence)
-        _wait_for(lambda: len(store.history.play_events_since(0)) == 11)
+    with TestClient(app) as client:
+        with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+            for sequence, (timestamp, frame) in enumerate(frames, 1):
+                _send_at(ws, bridge, clock, timestamp, frame, sequence)
+        # Socket shutdown joins the history writer. Keep the app running until
+        # the worker has applied every record, including any five-second retry.
+        _wait_for(lambda: not store.playback_feedback.pending(), timeout=15)
+        assert len(store.history.play_events_since(0)) == 11
 
     now = at + 10
     observed = layers.observed_layer_plays(store, now)
@@ -808,7 +872,7 @@ def test_bridge_status_links_to_playing_source(store, playlist, album, expected)
 
 
 @pytest.mark.parametrize("active,playing,kind,url", [
-    (True, "PL_radio", "radio", "/#radio"),
+    (True, "PL_radio", "radio", "/?panel=radio#radio"),
     (True, "PL_other", "playlist", "/playlist/2"),
     (False, "PL_radio", "playlist", "/playlist/1"),
 ])
@@ -1143,7 +1207,7 @@ def test_saved_rating_dispatches_exact_native_intent_without_a_reply(store, like
 def test_rate_uses_library_api_for_exact_target_without_blocking_socket(store, monkeypatch, outcome, like_status):
     from tests.conftest import FakeClient
     from yt_playlist.core.config import AccountConfig
-    from yt_playlist.integrations.identities import build_client
+    from yt_playlist.controllers.youtube.accounts import build_client
     from yt_playlist.library import ratings
 
     bridge = Bridge()
@@ -1192,7 +1256,7 @@ def test_rate_uses_library_api_for_exact_target_without_blocking_socket(store, m
             assert pending.get("projected")
             with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
                 bridge.now_playing = {"video_id": "B", "likeStatus": "LIKE"}
-                app.state.ctx._schedule_journal("rating delivery", app.state.ctx._deliver_ratings)
+                app.state.ctx.background_jobs.wake("rating delivery")
                 retried = _receive_json(ws)
                 assert retried["type"] == "rate-song"
                 assert retried["videoId"] == "A"

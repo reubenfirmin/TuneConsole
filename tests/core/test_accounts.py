@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core.accounts import client_for, select_account_id, select_remaining_master
+from yt_playlist.controllers.youtube.accounts import client_for
+from yt_playlist.core.accounts import select_account_id, select_remaining_master
 from yt_playlist.core.action_errors import ActionInputError
 
 

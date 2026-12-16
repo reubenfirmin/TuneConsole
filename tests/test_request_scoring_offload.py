@@ -16,7 +16,7 @@ from tests.taste_support import _client
 from tests.test_eclecticism import publish_profiles
 from yt_playlist.library import eclecticism, personal_scores
 from yt_playlist.composition import road_trip_composition
-from yt_playlist.rec import embedding_vectors as vectors, rec_params, road_trip_candidates as candidates, scoring, summary_inputs, surfaces
+from yt_playlist.rec import embedding_vectors as vectors, rec_params, road_trip_candidates as candidates, scoring, score_weights, score_traces, taste_context, summary_inputs, surfaces
 from tests import road_trip_support as road_trip
 
 
@@ -78,9 +78,9 @@ def test_2011_taste_sample_and_comparison_reuse_prepared_scores_and_trace_only_d
     _, now, _ = _seed_taste_corpus(store, count=80)
 
     # Exact reference from full-population score_with_traces.
-    pt = scoring.playlist_taste(store, now=now)
+    pt = taste_context.playlist_taste(store, now=now)
     model_keys, V, idx = vectors.load_vectors(store)
-    ref_scores, ref_traces = scoring.score_with_traces(store, pt, model_keys, V, idx, now)
+    ref_scores, ref_traces = score_traces.score_with_traces(store, pt, model_keys, V, idx, now)
 
     # Background worker prepares shared personal scores once.
     assert personal_scores.prepare(store, now) is True
@@ -92,15 +92,15 @@ def test_2011_taste_sample_and_comparison_reuse_prepared_scores_and_trace_only_d
 
     orig_load = vectors.load_vectors
     orig_comp = scoring.personalized_track_components
-    orig_full = scoring.score_with_traces
-    orig_subset = scoring.axis_details_for_subset
+    orig_full = score_traces.score_with_traces
+    orig_subset = score_weights.axis_details_for_subset
 
     monkeypatch.setattr(vectors, 'load_vectors', lambda *a, **kw: (load_calls.append(1), orig_load(*a, **kw))[1])
     monkeypatch.setattr(scoring, 'personalized_track_components',
                         lambda *a, **kw: (comp_calls.append(1), orig_comp(*a, **kw))[1])
-    monkeypatch.setattr(scoring, 'score_with_traces',
+    monkeypatch.setattr(score_traces, 'score_with_traces',
                         lambda *a, **kw: (full_trace_calls.append(1), orig_full(*a, **kw))[1])
-    monkeypatch.setattr(scoring, 'axis_details_for_subset',
+    monkeypatch.setattr(score_weights, 'axis_details_for_subset',
                         lambda st, keys, *a, **kw: (subset_trace_sizes.append(len(keys)),
                                                     orig_subset(st, keys, *a, **kw))[1])
 
@@ -150,9 +150,9 @@ def test_2011_control_change_invalidates_prepared_scores_without_serving_stale_v
     assert len(load_calls) == 1
 
     # Verify fresh scores match exact full-population scoring under the new cap.
-    pt = scoring.playlist_taste(store, now=now)
+    pt = taste_context.playlist_taste(store, now=now)
     model_keys, V, idx = orig_load(store)
-    ref_scores, ref_traces = scoring.score_with_traces(store, pt, model_keys, V, idx, now)
+    ref_scores, ref_traces = score_traces.score_with_traces(store, pt, model_keys, V, idx, now)
     for row in after:
         assert row['score'] == pytest.approx(ref_scores[row['key']])
         _assert_trace_equal(row['trace'], ref_traces[row['key']])
@@ -334,7 +334,7 @@ def test_2014_road_trip_transitions_reuse_prepared_scores_and_match_full_scorer(
     monkeypatch.setattr(vectors, 'load_vectors', lambda *a, **kw: load_v_calls.append(1))
     monkeypatch.setattr(vectors, 'content_space', lambda *a, **kw: content_space_calls.append(1))
     monkeypatch.setattr(scoring, 'personalized_track_components', lambda *a, **kw: comp_calls.append(1))
-    monkeypatch.setattr(scoring, '_apply_axis_weights', lambda *a, **kw: axis_calls.append(1))
+    monkeypatch.setattr(score_weights, '_apply_axis_weights', lambda *a, **kw: axis_calls.append(1))
     monkeypatch.setattr(type(store.rec_model), 'content_vector_pools',
                         lambda self, keys: (content_pool_sizes.append(len(set(keys))),
                                             orig_pools(keys))[1])
@@ -428,55 +428,38 @@ def test_2011_and_2014_personal_scores_succeed_under_background_worker_coordinat
 
 def test_2012_eclecticism_only_dispatch_does_not_mark_model_active():
     import logging
-    import threading
     from types import SimpleNamespace
+    from unittest.mock import Mock
+    from yt_playlist.rec.rec_worker import RecWorker
     from yt_playlist.rec.worker_dispatch import PendingDispatch
-    from yt_playlist.rec.worker_queue import Job, PendingJobs
+    from yt_playlist.rec.worker_queue import Job
 
-    jobs = PendingJobs()
+    store = Mock()
+    store.settings.get_setting.return_value = None
+    worker = RecWorker(SimpleNamespace(store=store, now_fn=time.time, logger=logging.getLogger(__name__)),
+                       enabled=False)
+    jobs = worker.jobs
     jobs.merge(Job.ECLECTICISM)
     assert jobs.visible is False
 
-    active_states = []
     projected = []
     commands = SimpleNamespace(
-        observations_pending=lambda: False,
-        projection=lambda name: projected.append(name),
+        projection=lambda name: projected.append((name, worker.busy)),
+        full_due=lambda: True,
+        rebuild=lambda: projected.append(('full', worker.busy)),
     )
     dispatch = PendingDispatch(
-        jobs, commands,
-        stop=threading.Event(),
-        lock=threading.Lock(),
+        jobs.retry, commands, lock=worker._lock,
         checkpoint=lambda: None,
         schedule=lambda **kwargs: None,
-        active=active_states.append,
-        running=lambda value: None,
         clock=lambda: 100.0,
         logger=logging.getLogger(__name__),
     )
-    list(dispatch.steps())
-    assert projected == ['eclecticism']
-    assert True not in active_states
+    list(worker._run_batches(dispatch))
+    assert projected == [('eclecticism', False)]
 
-    # Sanity check: a visible model job still marks active(True).
     jobs.merge(Job.FULL)
     assert jobs.visible is True
-    active_states.clear()
-    commands_full = SimpleNamespace(
-        observations_pending=lambda: False,
-        full_due=lambda: False,
-        rebuild=lambda: None,
-    )
-    dispatch_full = PendingDispatch(
-        jobs, commands_full,
-        stop=threading.Event(),
-        lock=threading.Lock(),
-        checkpoint=lambda: None,
-        schedule=lambda **kwargs: None,
-        active=active_states.append,
-        running=lambda value: None,
-        clock=lambda: 100.0,
-        logger=logging.getLogger(__name__),
-    )
-    list(dispatch_full.steps())
-    assert True in active_states
+    list(worker._run_batches(dispatch))
+    assert projected[-1] == ('full', True)
+    assert not worker.busy

@@ -29,9 +29,9 @@ def test_radio_starters_and_ranked_pool_include_unmatched_files_once(store, tmp_
     candidates = [{field: row[field] for field in ('key', 'video_id', 'local_id', 'title', 'artist')}
                   for row in rows]
     generation = publish_bundles(store, {'all': {'wheelhouse': candidates}}, now=20)
-    ranked = store.radio_catalog.tuning_ranks(generation, 'home', 'wheelhouse', maximum_duration=600)
+    ranked = store.radio_catalog.tuning_ranks('home', 'wheelhouse', maximum_duration=600)
     assert [row['recording_id'] for row in ranked] == [row['recording_id'] for row in rows]
-    hydrated = store.recommendations.hydrate_radio_ranks(ranked, generation)
+    hydrated = store.recommendations.hydrate_radio_ranks(ranked)
     assert {row['local_id'] for row in hydrated if row['video_id'] is None} == {
         row['local_id'] for row in ranked if row['video_id'] is None}
     assert len(_pick_startup(selected, 4, [], lambda _: True, .5)) == 4
@@ -48,7 +48,7 @@ def test_radio_starters_and_ranked_pool_include_unmatched_files_once(store, tmp_
 def test_on_air_tuning_keeps_local_and_youtube_sources_in_prepared_ranks(store, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from yt_playlist.core.db_writes import atomic_write
-    from yt_playlist.rec import mode_inputs, radio_intensity
+    from yt_playlist.rec import group_ranking, radio_intensity
     from yt_playlist.rec.stored_radio import PreparedRadio
     from yt_playlist.repos import live_group_queries
     from yt_playlist.web.app import create_app
@@ -69,14 +69,15 @@ def test_on_air_tuning_keeps_local_and_youtube_sources_in_prepared_ranks(store, 
         for row in rows:
             assert live_group_queries.advance(store.conn, row['recording_id'], None,
                 destination=group_id, digest=None, cursor=0)
-    head = store.taste_groups.head()
     bundles = {'all': {'wheelhouse': candidates}, '_meta': {'year_cuts': None},
                '_radio': {'generation': store.rec_model.content_generation()['generation'],
                           'members': {'all': [row['key'] for row in rows]}}}
-    mode_inputs._group_prior(store, 20, head, bundles)
     radio_intensity.prepare(store, bundles['_radio'], {}, {})
     generation = publish_bundles(store, bundles, now=20)
-    assert store.radio_catalog.grouped_pool_counts(generation)
+    groups = group_ranking.GroupPass()
+    while groups.run(store, 20):
+        pass
+    assert store.radio_catalog.grouped_pool_counts()
 
     hydrated = []
     original = PreparedRadio.hydrate_tuning_ranks
@@ -116,7 +117,7 @@ def test_on_air_tuning_keeps_local_and_youtube_sources_in_prepared_ranks(store, 
             # can correctly choose only cloud songs. Verify the common ranks
             # and hydration population without imposing a storage quota on picks.
             plan.prepared.hydrate_tuning_ranks(ranks)
-            heads = plan.tuned_heads([seed], seed, {seed['key']}, {}, mix_position=0)
+            heads = plan.streams.tuned_heads([seed], seed, {seed['key']}, {}, mix_position=0)
             assert heads and all(track['key'] != seed['key'] for track in heads)
     assert any(track['local_id'] and not track['video_id'] for track in hydrated), hydrated
     assert any(track['video_id'] and not track['local_id'] for track in hydrated), hydrated
@@ -347,7 +348,7 @@ def test_recording_radio_retries_a_transition_deferred_by_stream_fill(store, tmp
         wait_for_preparation(radio)
         held, allow_fill, caught_up = Event(), Event(), Event()
         prepare = radio.listening.prepare_direction
-        published = radio.direction_jobs.published
+        published = radio.queue.directions.published
         held_once, completed = False, []
 
         def hold_completed(session, slot, **kwargs):
@@ -366,9 +367,9 @@ def test_recording_radio_retries_a_transition_deferred_by_stream_fill(store, tmp
                 caught_up.set()
 
         monkeypatch.setattr(radio.listening, 'prepare_direction', hold_completed)
-        monkeypatch.setattr(radio.direction_jobs, 'published', observe_publication)
+        monkeypatch.setattr(radio.queue.directions, 'published', observe_publication)
         try:
-            radio.work.command(lambda: radio._schedule_recording_directions(radio.session))
+            radio.work.command(lambda: radio.queue.prepare(radio.session))
             assert held.wait(5)
             second, = radio.recording_transition(episode, first, advance=True)['entries']
             assert radio.rotate_recording(episode, second['occurrenceId'])['ok']
@@ -458,7 +459,7 @@ def test_radio_continuation_reuses_append_when_checkpoint_write_fails(store, tmp
         occurrence = started['entries'][0]['occurrenceId']
         assert radio.rotate_recording(episode, occurrence)['ok']
         wait_for_preparation(radio)
-        monkeypatch.setattr(radio.recordings, 'schedule_directions', lambda _: None)
+        monkeypatch.setattr(radio.queue, 'selected', radio.queue.dispatch)
         original_persist = radio._persist
         allow_persist = False
 
@@ -470,7 +471,7 @@ def test_radio_continuation_reuses_append_when_checkpoint_write_fails(store, tmp
         monkeypatch.setattr(radio, '_persist', fail_until_recovery)
         # Appending is now background work after the successor starts. Simulate
         # its completed write with a lost checkpoint, then retry continuation.
-        radio.recordings.fill_forward(radio.session, 1)
+        radio.queue.fill_forward(radio.session, 1)
         with pytest.raises(OSError, match='checkpoint unavailable'):
             radio._persist(radio.session)
         assert radio.work.wait(10)
@@ -509,10 +510,10 @@ def test_recording_radio_recovers_initial_streams_after_transient_planning_failu
         def fail_once(session, slot, **kwargs):
             assert radio.work.coordinator.current
             attempts.append(slot)
-            if slot == 0 and attempts.count(0) == 1:
+            if slot == session.directions.active and attempts.count(slot) == 1:
                 raise RuntimeError('temporary planner failure')
             result = original(session, slot, **kwargs)
-            if slot == 0:
+            if slot == session.directions.active:
                 planned.set()
             return result
 
@@ -528,7 +529,7 @@ def test_recording_radio_recovers_initial_streams_after_transient_planning_failu
         radio.join()
         assert radio.session.monitoring
         assert any(branch['tracks'] for branch in radio.status()['directions'])
-        assert attempts.count(0) > 1
+        assert attempts.count(radio.session.directions.active) > 1
         radio.stop()
         assert radio.work.wait(10)
 
@@ -844,7 +845,7 @@ def test_mirror_account_does_not_break_on_air_checkpoint_or_playback_handoff(sto
         playlist_id = started['local_id']
         # Mirror reconciliation assigns an account to the local playlist while
         # Radio still owns an accountless session and app playlist scope.
-        assert store.playlists.repository.choose_mirror_account(playlist_id, account)
+        assert store.youtube.repository.choose_mirror_account(playlist_id, account)
         assert store.radio_checkpoints.repository.checkpoint_facts()['header']['local_playlist_id'] == playlist_id
 
         stopped = client.post('/radio/stop', json={'episode_id': started['episode_id']})
@@ -859,7 +860,7 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient
     from yt_playlist.library import generated_acquisition as playlist_generated
-    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.controllers.recommendation_jobs import CollectionCommands
     from yt_playlist.web.app import create_app
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
@@ -870,9 +871,12 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
         seed = radio.seeds()['tracks'][0]
         started = radio.start(recording_key=seed['key'])
         local_id = started['local_id']
-        repo = store.playlists.repository
+        repo = store.youtube.repository
         remote = 'PL_ON_AIR_MIRROR'
         marker = 'radio-mirror-test'
+        # Saving the initial successors changes the playlist revision.
+        # Finish that write before attaching the test mirror to the queue.
+        wait_for_preparation(radio)
         revision = repo.mirror_state(local_id)['local_revision']
         assert repo.choose_mirror_account(local_id, account)
         assert repo.set_mirror_attempt(local_id, revision, {'kind': 'create', 'marker': marker})
@@ -880,7 +884,7 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
         assert repo.confirm_mirror(local_id, {'local_revision': revision, 'items': []}, attempt_marker=marker)
         assert any(p.id == local_id for p in store.playlists.get_quarantined_playlists())
 
-        protected = collection_commands(app.state.ctx.rec_worker).protected_playlists
+        protected = CollectionCommands.for_context(app.state.ctx, app.state.ctx.work).protected_playlists
         assert remote in protected()
         assert playlist_generated.gc_generated_playlists(
             store, {account: FakeClient()}, app.state.ctx.now_fn(), protected_playlists=protected) == []
@@ -1028,7 +1032,7 @@ def test_restored_recording_radio_finishes_stream_fill_without_native_observer(s
         saved = store.playlists.device_playlist(started['local_id'])
         resumed = PlaylistRadio(app.state.ctx)
         filled = Event()
-        publish = resumed.direction_jobs.published
+        publish = resumed.queue.directions.published
 
         def observed_fill(session, slot):
             publish(session, slot)
@@ -1038,18 +1042,19 @@ def test_restored_recording_radio_finishes_stream_fill_without_native_observer(s
         def forbidden_observer(*args, **kwargs):
             raise AssertionError('Recording preparation must not request native completion')
 
-        monkeypatch.setattr(resumed.direction_jobs, 'published', observed_fill)
+        monkeypatch.setattr(resumed.queue.directions, 'published', observed_fill)
         monkeypatch.setattr(resumed.playback, 'observe', forbidden_observer, raising=False)
         try:
             state = resumed.join()
             assert state['active'] is not stopped
-            assert resumed.session.monitoring is not stopped
+            # Cold restore without active playback does not launch the background monitor (#2684).
+            assert not resumed.session.monitoring
             resumed.join()  # Repeated rejoin must retain the same maintenance owner.
             if not stopped:
                 assert filled.wait(10), {
                     'pending': resumed.session.directions.pending,
                     'filling': resumed.session.directions.filling,
-                    'lanes': resumed.direction_jobs._lanes,
+                    'lanes': resumed.queue.directions._lanes,
                     'runs': resumed.work.executions.records(),
                 }
                 assert not resumed.session.directions.filling
@@ -1125,8 +1130,7 @@ def test_playlist_radio_keeps_recordings_and_changes_only_unheard_future(store, 
         assert radio.session.tracks[radio.session.position] == current
 
 
-@pytest.mark.parametrize('choice', ['local-policy', 'local-pin', 'youtube-pin', 'repeated-recording'])
-def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(store, tmp_path, monkeypatch, choice):
+def test_selecting_a_saved_radio_song_preserves_its_occurrence_order(store, tmp_path, monkeypatch):
     import time
     from fastapi.testclient import TestClient
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
@@ -1153,8 +1157,7 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         following = radio.recording_transition(started['episode_id'], initial[0]['occurrenceId'], advance=True)
         assert following['entries'][0]['occurrenceId'] == initial[1]['occurrenceId']
         assert radio.rotate_recording(started['episode_id'], initial[1]['occurrenceId'])['ok']
-        if choice == 'repeated-recording':
-            assert radio.rotate_recording(started['episode_id'], initial[2]['occurrenceId'])['ok']
+        assert radio.rotate_recording(started['episode_id'], initial[2]['occurrenceId'])['ok']
         # Application rotation is immediate; wait for scheduled direction
         # preparation explicitly before trying to choose one of its songs.
         deadline = time.monotonic() + 10
@@ -1162,14 +1165,12 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
             time.sleep(.01)
         assert not radio.session.directions_worker_active
         assert radio.work.wait(10)
-        monkeypatch.setattr(radio.recordings, 'schedule_directions', lambda _: None)
-        target_position = 5 if choice == 'repeated-recording' else 3 if choice == 'youtube-pin' else 2
+        monkeypatch.setattr(radio.queue, 'selected', radio.queue.dispatch)
+        target_position = 5
         target = initial[target_position]
-        playlist = store.playlists.device_playlist(started['local_id'])
-        assert api.set_playlist_source(started['local_id'], target['occurrenceId'], playlist['content_hash'],
-            **({'policy': 'local'} if choice == 'local-policy' else {'pin': ordered[target_position]['id']}))
         before = store.playlists.device_playlist(started['local_id'])
-        branch = next(branch for branch in radio.session.directions.slots if branch)
+        directions = radio.session.directions
+        branch = directions.slots[directions.active]
         branch['tracks'] = [radio.session.tracks[target_position]]
         history = list(radio.session.heard)
         selected = client.post('/radio/select', json={
@@ -1180,7 +1181,7 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
         entry = selected['entries'][0]
         assert entry['occurrenceId'] == target['occurrenceId']
         assert entry['sourceId'] == ordered[target_position]['id']
-        assert entry['source'] == ('youtube' if choice == 'youtube-pin' else 'local')
+        assert entry['source'] == 'local'
         assert store.playlists.device_playlist(started['local_id']) == before
         assert radio.session.heard == history
         # Rotation follows the application's requested occurrence; native

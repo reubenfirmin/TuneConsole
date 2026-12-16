@@ -8,10 +8,11 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient as _StarletteTestClient
 
-from tests.conftest import seed_catalog_track
-from tests.test_home_other_genres import (_client as _home_client, genre_bundles, genre_routes,
-                                         seed_genres, template_bytecode)
+from tests.conftest import FakeClient, seed_catalog_track
+from tests.test_home_other_genres import (_client as _home_client, _publish_menu, genre_bundles,
+                                         genre_routes, seed_genres, template_bytecode)
 from tests.home_fixture_support import home_routes_only, returning_listener
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import prepared_template
@@ -20,7 +21,7 @@ from tests.store_fixture_support import bounded_consumer_schema, initialize_cons
 from yt_playlist.composition import pool_composition
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import choice_evidence, fresh_pool, home_cards, home_prepared, library_pool_inputs as library_pool, measurement, rec_params, surfaces, mode_inputs as mode_surfaces
+from yt_playlist.rec import choice_evidence, fresh_pool, home_cards, home_prepared, library_pool_inputs as library_pool, measurement, rec_params, surfaces, mode_rules as mode_surfaces
 from yt_playlist.util.matching import identity_key
 
 
@@ -55,6 +56,19 @@ def genre_candidates_template(_pristine_current_schema):
 def _client(store, *, prepare=True):
     returning_listener(store, 'mixes')
     return _home_client(store, prepare=prepare)
+
+
+def _managed_client(store, *, prepare=True):
+    from yt_playlist.web.app import create_app
+
+    returning_listener(store, 'mixes')
+    account = store.accounts.upsert_account('main', None, True)
+    if prepare and not store.rec_proposals.library_taste_summary():
+        _publish_menu(store, 1000.0)
+    return _StarletteTestClient(
+        create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000.0, background_work=False),
+        base_url='http://127.0.0.1', backend_options={'use_uvloop': True},
+    )
 
 
 def two_ready_cards(store, monkeypatch, *, bundles=None):
@@ -113,8 +127,7 @@ def test_two_ready_mixes_keep_all_four_slots_without_starting_work(two_ready_poo
     from yt_playlist.composition import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=unexpected))
     monkeypatch.setattr(surfaces, "explore_for_you", unexpected)
-    with two_ready_pools.open(':memory:') as store:
-        client = _client(store, prepare=False)
+    with two_ready_pools.open(':memory:') as store, _managed_client(store, prepare=False) as client:
         response = (client.post('/home/mix-genres', data={'genres': ['jazz', 'techno', 'trance']})
                     if operation == 'select' else client.get('/home/cards'))
         assert response.status_code == 200
@@ -161,13 +174,15 @@ def clicked_catalog(tmp_path, clicked_schema, monkeypatch):
                        'video_id': f'v{i}', 'genre': 'Jazz' if i < 15 else 'Classical'}
                       for i in range(16)]
         seed_publication_subjects(store, candidates)
-        rows = [surfaces.ForYouItem(item['title'], item['artist'], '', item['video_id'],
-                    None, 0, '', key=item['key'], genre=item['genre']) for item in candidates]
+        publish_bundles(store, {'all': {**ready, 'explore': candidates}}, now=1000)
         calls = []
-        def rank(reader, now, limit):
-            calls.append(limit)
-            return rows
-        monkeypatch.setattr(surfaces, 'explore_for_you', rank)
+        calculate = library_pool._calculate
+
+        def rank(reader, now, parameters):
+            calls.append(parameters['lane'])
+            return calculate(reader, now, parameters)
+
+        monkeypatch.setattr(library_pool, '_calculate', rank)
         # The genre-control route has its own HTTP owners. Supply its completed
         # persisted request instead of rerunning and rendering that menu here.
         store.rec_ledger.refresh_card('cards', max(1, rec_params.get_param(store, 'erosion_view_cap')), 1000.)
@@ -185,29 +200,24 @@ def clicked_catalog(tmp_path, clicked_schema, monkeypatch):
         protos = [home_cards._proto(store, lane, lane.title(), tracks, 1000.) |
                   {'recipe': {'lane': lane, 'journey': 'shuffle', 'dj': {}}}
                   for lane, tracks in ready.items()]
-        service = home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__))
-        by_lane = {proto['lane']: proto for proto in protos}
-        slots = [{'proto': by_lane.get(lane), 'pool': None if lane in by_lane else
-                  service.pool_view({**parameters, 'lane': lane}, genre_options=options)}
-                 for lane in ('wheelhouse', 'explore', 'fresh', 'comfort')]
-        result = home_cards.CardsResult(protos, slots, None, None, options,
-                                       parameters['include_genres'], 1, None)
-        client = _client(store, prepare=False)
-        excluded = [rows[0].key] + [item['key'] for item in siblings]
-        data = {**parameters, 'exclude_keys': json.dumps(excluded)}
-        yield SimpleNamespace(store=store, client=client, rows=rows, calls=calls,
-                              parameters=parameters, excluded=excluded, data=data)
+        from yt_playlist.rec import stored_home
+        monkeypatch.setattr(stored_home, 'unmodeled_cards', lambda *args, **kwargs: deepcopy(protos))
+        with _managed_client(store, prepare=False) as client:
+            excluded = [candidates[0]['key']] + [item['key'] for item in siblings]
+            data = {**parameters, 'exclude_keys': json.dumps(excluded)}
+            yield SimpleNamespace(store=store, client=client, calls=calls,
+                                  parameters=parameters, excluded=excluded, data=data)
 
 
 def test_catalog_click_leaves_requests_available_while_ranking(clicked_catalog, monkeypatch):
     case = clicked_catalog
     started, release = threading.Event(), threading.Event()
-    original = surfaces.explore_for_you
+    original = library_pool._calculate
     def rank(reader, now, limit):
         started.set()
         assert release.wait(3), 'Catalog ranker was not released'
         return original(reader, now, limit)
-    monkeypatch.setattr(surfaces, "explore_for_you", rank)
+    monkeypatch.setattr(library_pool, '_calculate', rank)
     client = case.client
     response = client.post("/home/library-pool", data=case.data)
     try:
@@ -221,7 +231,7 @@ def test_catalog_click_leaves_requests_available_while_ranking(clicked_catalog, 
     finally:
         release.set()
     assert client.app.state.ctx.work.wait(3), 'Catalog work did not finish'
-    assert case.calls == [300]
+    assert case.calls == ['explore']
 
 
 def test_catalog_job_rejoins_one_worker_and_keeps_the_original_exclusions(clicked_catalog, monkeypatch):
@@ -229,12 +239,12 @@ def test_catalog_job_rejoins_one_worker_and_keeps_the_original_exclusions(clicke
 
     case = clicked_catalog
     started, release = threading.Event(), threading.Event()
-    original = surfaces.explore_for_you
+    original = library_pool._calculate
     def rank(reader, now, limit):
         started.set()
         assert release.wait(3)
         return original(reader, now, limit)
-    monkeypatch.setattr(surfaces, 'explore_for_you', rank)
+    monkeypatch.setattr(library_pool, '_calculate', rank)
     ctx = case.client.app.state.ctx
     job = start_library_pool(ctx, case.parameters, case.excluded)
     try:
@@ -247,7 +257,7 @@ def test_catalog_job_rejoins_one_worker_and_keeps_the_original_exclusions(clicke
         release.set()
     assert ctx.work.wait(3)
     assert job.done and job.error is None
-    assert case.calls == [300]
+    assert case.calls == ['explore']
 
 
 @pytest.fixture
@@ -275,11 +285,12 @@ def test_completed_catalog_job_renders_filtered_card_and_survives_app_recreation
     assert recipe["genre_request"] == {"kind": "chosen_genres", "include": ["jazz", "techno", "trance"]}
     # Recreate the HTTP app as in the original case. The same committed Store
     # supplies the saved menu; this does not claim database crash recovery.
-    recreated = _client(case.store).get("/home/cards").text
+    with _managed_client(case.store) as recreated_client:
+        recreated = recreated_client.get("/home/cards").text
     assert any(track['title'].startswith('Catalog song ') for payload in re.findall(
         r"data-tracks='([^']*)'", recreated)
         for track in json.loads(html.unescape(payload)))
-    assert case.calls == [300]
+    assert case.calls == ['explore']
 
 
 def test_catalog_refresh_expires_job_and_rejects_the_previous_choice_window(completed_catalog_job):
@@ -293,7 +304,7 @@ def test_catalog_refresh_expires_job_and_rejects_the_previous_choice_window(comp
         'lane': 'explore', 'epoch': 2, 'include_genres': ['jazz', 'techno', 'trance'],
         'avoid_genres': []}) == []
     assert case.client.post('/home/library-pool', data=case.data).status_code == 400
-    assert case.calls == [300]
+    assert case.calls == ['explore']
 
 
 @pytest.mark.parametrize('failed', [False, True], ids=['empty', 'failed'])
@@ -351,36 +362,22 @@ def test_library_pool_rejects_invalid_requests(store, monkeypatch):
 
 
 def test_catalog_build_reaches_unmodeled_library_beyond_other_genres(store, monkeypatch):
-    # This coordinator must request the whole catalog before genre filtering.
-    # The scorer honors its limit, so a regression to the default 300-item head
-    # loses every Jazz row. Real unmodeled scoring is owned by
-    # test_explore.test_catalog_includes_owned_tracks_without_model_coverage;
-    # click/rejoin/render/restart is owned by the skeleton-click case above.
-    rows, keys = [], []
-    with atomic_write(store):
-        for i in range(340):
-            title, artist = f"Song {i}", f"Artist {i}"
-            key = identity_key(title, artist)
-            genre = 'Jazz' if i >= 310 else 'Techno'
-            # Only matching candidates need SQL metadata in this unit. The
-            # complete library inventory is the controlled DAO result below.
-            if i >= 310:
-                seed_catalog_track(store, key, title, artist, video_id=f"v{i}", genre=genre)
-            keys.append(key)
-            rows.append(surfaces.ForYouItem(title, artist, '', f'v{i}', None,
-                                           0, '', key=key, genre=genre))
-    monkeypatch.setattr(type(store.rec_query), 'library_keys', lambda self: set(keys))
-    limits = []
-    def score(reader, now, limit):
-        limits.append(limit)
-        return rows[:limit]
-    monkeypatch.setattr(surfaces, 'explore_for_you', score)
+    tracks = [dict(key=f'song {i}|artist {i}', title=f'Song {i}', artist=f'Artist {i}',
+                   video_id=f'v{i}', genre='Jazz' if i >= 310 else 'Techno')
+              for i in range(340)]
+    keys = [row['key'] for row in tracks]
+    seed_publication_subjects(store, tracks)
+    publish_bundles(store, {'all': {'explore': tracks}}, now=900)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('An explicit mix must use the current ranking')
+
+    monkeypatch.setattr(surfaces, 'explore_for_you', unexpected)
     parameters = {'lane': 'explore', 'epoch': 0, 'include_genres': ['jazz'], 'avoid_genres': []}
 
     pool_composition.prepare_library(store, 1000, parameters)
     result = library_pool.pick(store, 1000, parameters, exclude_keys=keys[310:322])
 
-    assert limits == [340]
     assert len(result) >= 12
     assert {track['key'] for track in result} == set(keys[322:])
     assert all(track['genre'] == 'Jazz' for track in result)

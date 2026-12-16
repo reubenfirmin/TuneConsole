@@ -60,8 +60,6 @@ def test_bounded_cleanup_keeps_live_and_fresh_files_and_expires_abandoned_record
     age = fao.read(expired).info
     delta = 20 * 60 * 10**9
     fao.write(expired, fao.Content(encoded, metadata=replace(age, mtime_ns=age.mtime_ns - delta)))
-    legacy = tmp_path / integrity[0][:2] / (integrity[0] + '.json')
-    fao.write(legacy, encoded)
     collector = recommendation_outputs.OrphanCollector(tmp_path)
     try:
         with files.retained(), collector.candidates(limit=2) as names:
@@ -75,8 +73,8 @@ def test_bounded_cleanup_keeps_live_and_fresh_files_and_expires_abandoned_record
             removed += progress.files
             if not progress.pending:
                 break
-        assert removed == 2
+        assert removed == 1
         assert Path(current).is_file() and Path(fresh).is_file()
-        assert not Path(expired).exists() and not legacy.exists()
+        assert not Path(expired).exists()
     finally:
         collector.close()

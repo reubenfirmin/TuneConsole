@@ -1,4 +1,6 @@
 """Track Info traces used values independently of later or other-release offers."""
+from datetime import datetime
+
 import pytest
 
 from tests.test_track_web import (songs, store, detail_routes, _pristine_current_schema,
@@ -32,13 +34,49 @@ def test_selected_year_and_all_providers_values_are_visible_without_provider_req
     result, response = rows(songs)
     year = result['mb_year']
     assert year['text'] == '2001' and year['selected']['provider'] == 'MusicBrainz'
-    assert {(offer['text'], offer['provider']) for offer in year['alternatives']} == {
-        ('2001', 'MusicBrainz'), ('1997', 'Deezer'), ('1997', 'iTunes')}
-    mb = next(offer for offer in year['alternatives'] if offer['provider'] == 'MusicBrainz')
-    assert {link['url'] for link in mb['links']} == {
+    alternative, = year['alternatives']
+    assert alternative['text'] == '1997'
+    assert {source['provider'] for source in alternative['sources']} == {'Deezer', 'iTunes'}
+    assert {link['url'] for link in year['selected']['links']} == {
         f'https://musicbrainz.org/recording/{MBID}', f'https://musicbrainz.org/release/{RELEASE}'}
     assert result['label']['alternatives'][0]['text'] == 'Daft Life'
     assert 'Dance' in response.text and store.conn.total_changes == changes
+
+
+def test_agreeing_reports_keep_dates_and_precise_values_without_repeating_selections(songs):
+    store = songs['store']
+    entry = store.tracks.track_ids_for_videos(['owned-song'])['owned-song']
+    fields = {'bpm': 104.887, 'music_key': 'D#', 'music_scale': 'minor', 'danceability': .9024}
+    store.metadata_choices.select_fields(entry, fields, 'acousticbrainz', now=100)
+    provider_result(store, entry, 'acousticbrainz', {**fields, 'mb_recording_id': MBID}, now=200)
+    provider_result(store, entry, 'deezer', {'bpm': 104.9}, now=300)
+    provider_result(store, entry, 'itunes', {'bpm': 104.887}, now=400)
+    result, response = rows(songs)
+    tempo = result['bpm']
+    assert (tempo['text'], tempo['precise']) == ('105 BPM', '104.887 BPM')
+    assert tempo['selected']['at'] == datetime.fromtimestamp(100).strftime('%d %b %Y, %H:%M')
+    assert tempo['selected']['reported'] == [datetime.fromtimestamp(200).strftime('%d %b %Y, %H:%M')]
+    assert [source['provider'] for source in tempo['agreeing']] == ['iTunes']
+    other, = tempo['alternatives']
+    assert other['precise'] == '104.9 BPM' and other['sources'][0]['provider'] == 'Deezer'
+    assert result['danceability']['text'] == '90%' and result['danceability']['precise'] == '90.24%'
+    assert result['music_key']['scale']['text'] == 'minor'
+    assert 'D# minor' in response.text
+    assert 'Selection ' not in response.text.split('id="track-metadata-sources"')[1].split('</table>')[0]
+
+
+def test_year_without_matching_report_keeps_recording_link_separate(songs):
+    store = songs['store']
+    entry = store.tracks.track_ids_for_videos(['owned-song'])['owned-song']
+    store.metadata_choices.select(entry, 'mb_year', '1994', 'musicbrainz', now=100)
+    store.metadata_choices.select(entry, 'mb_recording_id', MBID, 'musicbrainz', now=200)
+    provider_result(store, entry, 'musicbrainz', {'mb_recording_id': MBID, 'mb_release_ids': [RELEASE]}, now=300)
+    result, _ = rows(songs)
+    assert result['mb_year']['selected']['links'] == []
+    recording = result['mb_recording_id']
+    assert recording['url'] == f'https://musicbrainz.org/recording/{MBID}'
+    assert recording['alternatives'] == []
+    assert any(link['url'].endswith(RELEASE) for link in recording['selected']['links'])
 
 
 def test_new_report_does_not_relabel_selected_old_value_and_overrides_are_explicit(songs):
@@ -49,13 +87,14 @@ def test_new_report_does_not_relabel_selected_old_value_and_overrides_are_explic
     provider_result(store, entry, 'musicbrainz', {'year': '2003'}, now=20, run_id='second')
     result, _ = rows(songs)
     assert result['mb_year']['text'] == '2001'
-    assert '1970' in result['mb_year']['selected']['at']
-    assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'2001', '2003'}
+    assert result['mb_year']['selected']['at'] == datetime.fromtimestamp(10).strftime('%d %b %Y, %H:%M')
+    assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'2003'}
     store.metadata_choices.choose(entry, 'mb_year', '1995', now=30)
-    result, _ = rows(songs)
+    result, response = rows(songs)
     assert result['mb_year']['text'] == '1995'
     assert result['mb_year']['selected']['provider'] == 'Your edit'
     assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'2001', '2003'}
+    assert 'Earlier report' in response.text
     store.metadata_choices.choose(entry, 'mb_year', withdraw=True, now=40)
     assert rows(songs)[0]['mb_year']['selected']['provider'] == 'MusicBrainz'
 
@@ -105,14 +144,14 @@ def test_release_values_and_native_year_follow_the_source_that_supplied_each_fie
         'year', '2002', 'release', 'other-release', 'reported')], run_id='native-year', now=25)
     result, _ = rows(songs)
     assert result['mb_year']['text'] == '1997'
-    assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'1997'}
+    assert result['mb_year']['alternatives'] == []
     assert {offer['text'] for offer in result['bpm']['alternatives']} == {'120 BPM', '121 BPM'}
     # A missing year falls back to the second source; provenance must follow it.
     store.metadata_choices.select(first, 'mb_year', None, 'youtube', now=30)
     store.metadata_choices.select(second, 'mb_year', '2001', 'musicbrainz', now=20)
     result, _ = rows(songs)
     assert result['mb_year']['text'] == '2001'
-    assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'2001', '2002'}
+    assert {offer['text'] for offer in result['mb_year']['alternatives']} == {'2002'}
 
 
 def test_recording_override_from_another_source_and_unknown_attribution(songs):
@@ -125,7 +164,7 @@ def test_recording_override_from_another_source_and_unknown_attribution(songs):
     result, _ = rows(songs)
     assert result['title']['text'] == 'My title'
     assert result['title']['selected']['provider'] == 'Your edit'
-    assert result['title']['selected']['identity'].startswith('Choice ')
+    assert result['title']['selected']['at'] == datetime.fromtimestamp(20).strftime('%d %b %Y, %H:%M')
     store.metadata_choices.choose(second, 'title', withdraw=True, now=30)
     result, _ = rows(songs)
     assert result['title']['text'] == 'Owned Song'
@@ -145,9 +184,11 @@ def test_native_partial_evidence_keeps_field_timestamp_and_missing_provider_answ
     assert result['bpm']['selected']['provider'] == 'Unknown'
     assert result['bpm']['alternatives'][0]['text'] == '120 BPM'
     assert result['danceability']['alternatives'][0]['text'] == '50%'
-    assert result['bpm']['alternatives'][0]['links'][0]['url'].endswith(MBID)
-    assert result['bpm']['alternatives'][0]['at'].startswith('14 Nov 2023')
-    assert result['danceability']['alternatives'][0]['at'].startswith('15 Nov 2023')
+    bpm = result['bpm']['alternatives'][0]['sources'][0]
+    dance = result['danceability']['alternatives'][0]['sources'][0]
+    assert bpm['links'][0]['url'].endswith(MBID)
+    assert bpm['at'] == datetime.fromtimestamp(1700000000).strftime('%d %b %Y, %H:%M')
+    assert dance['at'] == datetime.fromtimestamp(1700086400).strftime('%d %b %Y, %H:%M')
 
 
 def test_missing_report_keeps_selected_lineage_and_never_guesses_provider_links(songs, monkeypatch):
@@ -164,7 +205,7 @@ def test_missing_report_keeps_selected_lineage_and_never_guesses_provider_links(
     result, _ = rows(songs)
     assert result['mb_year']['text'] == '2001'
     assert result['mb_year']['selected']['provider'] == 'MusicBrainz'
-    assert result['mb_year']['selected']['identity'].startswith('Selection ')
+    assert result['mb_year']['selected']['at'] == datetime.fromtimestamp(10).strftime('%d %b %Y, %H:%M')
     assert result['mb_year']['alternatives'] == []
     assert result['mb_year']['selected']['links'] == []
 
@@ -182,6 +223,7 @@ def test_local_tags_and_youtube_source_share_one_page_without_borrowing_release_
     result, response = rows(songs)
     assert result['mb_year']['text'] == '1985'
     assert result['mb_year']['selected']['provider'] == 'File tags'
-    assert result['mb_year']['selected']['identity'] == 'tagged.mp3'
+    assert result['mb_year']['selected']['filename'] == 'tagged.mp3'
+    assert 'tagged.mp3' in response.text
     assert result['album']['text'] == response.context['track']['album']
     assert {row['source_type'] for row in response.context['variant_tracks']} == {'youtube', 'local'}

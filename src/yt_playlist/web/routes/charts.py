@@ -3,13 +3,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from yt_playlist.composition.analytics_composition import queries
-from yt_playlist.web import analytics_views as views
+from yt_playlist.web import analytics_views as views, artist_links
 from yt_playlist.web.commands import journal_endpoint
 from yt_playlist.web.analytics_views import more_albums as _more_albums
-from yt_playlist.rec.ticker import periods as _ticker_periods
 
 _WINDOWS = {'all': None, '90d': 90, '30d': 30, '7d': 7}
-_TICKER_DIMS = ('genre', 'year', 'album', 'playlist', 'artist')
+_RANKING_VIEWS = ('songs', 'artists', 'genres', 'years', 'albums', 'playlists')
 
 
 def build(ctx) -> APIRouter:
@@ -54,6 +53,32 @@ def build(ctx) -> APIRouter:
         return Response(encoded, media_type='application/json',
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
 
+    def ranking_context(view, window, request=None):
+        data = views.rankings(commands.rankings(view.removesuffix('s'), _WINDOWS.get(window)))
+        if request is not None and view == 'songs' and data.get('songs'):
+            artist_links.preload(request, ctx.store.artists, tracks=data['songs'])
+        return data
+
+    @router.get('/charts/panel')
+    def chart_panel(request: Request, view: str, window: str = 'all'):
+        if view == 'home':
+            edition = commands.prepared()['edition'] if listening_enabled else {}
+            if not edition.get('available'):
+                raise HTTPException(404)
+            return templates.TemplateResponse(request, '_partials/charts_lazy_panel.html', {
+                'initial_view': 'home', 'listening_edition': edition,
+                'window': window if window in _WINDOWS else 'all'})
+        if view == 'analytics':
+            if not listening_enabled:
+                raise HTTPException(404)
+            return templates.TemplateResponse(request, '_partials/charts_lazy_panel.html', {
+                'initial_view': 'analytics',
+                'window': window if window in _WINDOWS else 'all'})
+        if view not in _RANKING_VIEWS:
+            raise HTTPException(404)
+        return templates.TemplateResponse(request, 'charts/panel.html', {
+            'initial_view': view, **ranking_context(view, window, request)})
+
     @router.get('/charts')
     def charts_page(request: Request):
         requested = request.query_params.get('view')
@@ -63,17 +88,14 @@ def build(ctx) -> APIRouter:
         available, edition = prepared['analytics'].get('available', False), prepared['edition']
         if requested == 'home' and not edition.get('available'):
             return RedirectResponse('/charts', status_code=303)
-        initial = requested if requested in ('home', 'analytics', 'songs', 'artists', 'genres', 'years', 'albums', 'playlists') else (
+        initial = requested if requested in ('home', 'analytics', *_RANKING_VIEWS) else (
             'home' if edition.get('available') else 'songs')
         win = request.query_params.get('window', 'all')
         context = {'initial_view': initial, 'listening_edition': edition, 'listening_available': available,
                    'window': win if win in _WINDOWS else 'all'}
-        if initial in ('home', 'analytics'):
-            return templates.TemplateResponse(request, 'charts.html', {
-                'songs': [], 'tickers': {dim: {'rows': []} for dim in _TICKER_DIMS},
-                'prepared_only': True, **context})
-        return templates.TemplateResponse(request, 'charts.html', {
-            **views.rankings(commands.rankings(_WINDOWS.get(win))), **context})
+        if initial in _RANKING_VIEWS:
+            context.update(ranking_context(initial, win, request))
+        return templates.TemplateResponse(request, 'charts.html', context)
 
     @router.get('/artist')
     def artist_page(request: Request):

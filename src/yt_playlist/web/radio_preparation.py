@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from yt_playlist.core.activity import cancellable_work
 from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.rec.stored_radio import PUBLICATION_SURFACES
 from yt_playlist.controllers.radio_inputs import inputs_for
 from yt_playlist.rec.radio_policy import FeedbackUpdate
 
@@ -43,7 +42,7 @@ class RadioPreparation:
 
     def upgrade(self, view, history, candidates_factory):
         """Load published groups on a reader without planning all four streams."""
-        ready = self.store.recommendations.radio_group_pools_ready(PUBLICATION_SURFACES)
+        ready = self.store.recommendations.radio_group_pools_ready()
         if not ready:
             return None
         candidates = candidates_factory(self.store, self.now_fn(), view.candidates.tuning,
@@ -87,7 +86,9 @@ class RadioPreparation:
         not a request for player state or permission to prepare a stream.
         """
         now = self.now_fn()
-        mirror = self.store.playlists.mirror_state(view.playlist_id)
+        mirror = (self.store.youtube.mirror_header(view.playlist_id)
+                  if callable(getattr(self.store.youtube, 'mirror_header', None))
+                  else self.store.youtube.mirror_state(view.playlist_id))
         context = replace(context,
             playlist=mirror['provider_playlist_id'] if mirror else None,
             identity=mirror['account_id'] if mirror else None)

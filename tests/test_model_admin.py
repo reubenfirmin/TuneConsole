@@ -228,7 +228,7 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     for consumer, sources in {
         'mixtapes': {'mix-tape-preparation', 'starter-artists'},
         'tv': {'tv-queue-selection', 'video-motion'},
-        'tv-queue-selection': {'published-video-pool', 'video-motion', 'metadata', 'tv'},
+        'tv-queue-selection': {'published-video-pool', 'video-motion', 'metadata', 'tv', 'taxonomy'},
         'published-video-pool': {'tv-video-preparation'},
         'albums': {'prepared-album-candidates'},
         'artist-discovery': {'prepared-artist-selections', 'metadata'},

@@ -1,7 +1,7 @@
 """Readers and coordinator work make progress without a shared request gate."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest

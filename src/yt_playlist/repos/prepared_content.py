@@ -1,12 +1,10 @@
 """Guarded, restartable content inputs; no provider calls or fitting on the writer."""
 from contextlib import contextmanager, ExitStack
 
-from yt_playlist.core.db_revisions import column_group_reads, keyed_reads, setting_reads
+from yt_playlist.core.db_revisions import column_group_reads, keyed_reads
 from yt_playlist.repos import embedding_file_references, prepared_inputs
-from yt_playlist.repos import content_work
+from yt_playlist.repos import content_preparation_state, content_work
 from yt_playlist.repos.catalog_query import library_recordings_sql
-from yt_playlist.repos.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
-from yt_playlist.repos.worker_settings import numbers, save
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.core.sql import in_placeholders
 
@@ -30,10 +28,6 @@ class PreparedContentRepo(Repo):
         marks = in_placeholders(keys)
         return dict(self.conn.execute('SELECT identity_key,id FROM recordings '
             f'WHERE identity_key IN ({marks}) AND redirect_recording_id IS NULL', keys))
-
-    @synchronized
-    def counters(self):
-        return numbers(self.conn, CONTENT_REVISION, EVIDENCE_REVISION)
 
     @synchronized
     def progress(self):
@@ -104,22 +98,43 @@ class PreparedContentRepo(Repo):
 
     @synchronized
     def publish_capture(self, rows, now):
+        rows = list(rows)
         with self.conn.atomic(join=True):
+            if not rows:
+                prepared_inputs.publish_changes(self.conn, group=False, evidence=False)
+                return 0
             changed = 0
-            serial = self.counters()[0]
+            group = evidence = False
+            serial = max(self.serial(), content_preparation_state.fitted_revision(self.conn))
+            keys = list(dict.fromkeys(row[0] for row in rows))
+            marks = in_placeholders(keys)
+            owners = dict(self.conn.execute(
+                f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks}) '
+                'AND redirect_recording_id IS NULL', keys))
+            owner_ids = list(owners.values())
+            previous_by_owner = (dict(self.conn.execute(
+                f'SELECT recording_id,digest FROM prepared_recording_inputs '
+                f'WHERE recording_id IN ({in_placeholders(owner_ids)})', owner_ids)) if owner_ids else {})
+            unresolved = [key for key in keys if key not in owners]
+            previous_by_raw = (dict(self.conn.execute(
+                f'SELECT raw_key,digest FROM prepared_recording_inputs '
+                f'WHERE raw_key IN ({in_placeholders(unresolved)})', unresolved)) if unresolved else {})
             for key, fields, digest, empty in rows:
-                owner = self.conn.execute('SELECT r.id FROM recordings r WHERE r.identity_key=? '
-                    'AND r.redirect_recording_id IS NULL', (key,)).fetchone()
-                previous = (self.conn.execute('SELECT digest FROM prepared_recording_inputs WHERE recording_id=?',
-                                             (owner[0],)).fetchone() if owner else
-                            self.conn.execute('SELECT digest FROM prepared_recording_inputs WHERE raw_key=?',
-                                              (key,)).fetchone())
-                if previous and previous[0] == digest:
+                rid = owners.get(key)
+                prev_digest = previous_by_owner.get(rid) if rid is not None else previous_by_raw.get(key)
+                if prev_digest == digest:
                     continue
                 changed += 1
-                prepared_inputs.upsert_values(self.conn, key, fields, digest, now, serial + changed, empty=empty)
-            if changed:
-                save(self.conn, CONTENT_REVISION, serial + changed)
+                updated_group, updated_evidence = prepared_inputs.upsert_values(
+                    self.conn, key, fields, digest, now, serial + changed, empty=empty, notify=False,
+                    owner_id=rid, previous_digest=prev_digest if rid is not None else None)
+                if rid is not None:
+                    previous_by_owner[rid] = digest
+                else:
+                    previous_by_raw[key] = digest
+                group |= updated_group
+                evidence |= updated_evidence
+            prepared_inputs.publish_changes(self.conn, group=group, evidence=evidence)
         return changed
 
     @synchronized
@@ -180,14 +195,12 @@ class PreparedContentRepo(Repo):
         """
         cursor = 'AND r.identity_key>? ' if after is not None else ''
         args = (after, limit) if after is not None else (limit,)
-        with column_group_reads(self._store, 'prepared_recording_inputs', 'repair'), setting_reads(
-                self._store, (content_work.SEQUENCE,)):
+        with column_group_reads(self._store, 'prepared_recording_inputs', 'repair'):
             return [row[0] for row in self.conn.execute(
                 'SELECT r.identity_key FROM recordings r '
                 'LEFT JOIN prepared_recording_inputs p ON p.recording_id=r.id '
-                f"LEFT JOIN settings q ON q.key='{content_work.PREFIX}'||r.identity_key "
-                'WHERE p.recording_id IS NULL AND r.content_pending_position IS NULL '
-                'AND q.key IS NULL AND r.redirect_recording_id IS NULL '
+                'LEFT JOIN content_refresh_queue q ON q.identity_key=r.identity_key '
+                'WHERE p.recording_id IS NULL AND q.identity_key IS NULL AND r.redirect_recording_id IS NULL '
                 + cursor + 'ORDER BY r.identity_key LIMIT ?', args)]
 
     @synchronized

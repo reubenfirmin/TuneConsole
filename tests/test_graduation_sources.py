@@ -1,7 +1,7 @@
 import pytest
 
 from yt_playlist.repos import radio_provenance
-from yt_playlist.rec import graduation, scoring, rec_params
+from yt_playlist.rec import graduation, score_weights, rec_params
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key
 
@@ -80,7 +80,7 @@ def test_explicit_genre_mute_survives_every_graduation_source(store, source):
         else:
             graduation.graduate_play_exposure(s, later)
         assert s.rec_model.get_weights(now=later)[axis] == 0.0
-        assert scoring.discovery_facet_weight(s, "techno", later) is None
+        assert score_weights.discovery_facet_weight(s, "techno", later) is None
     # Each funnel actually crossed the threshold; this must not pass just because nothing learned.
     assert any(row["axis"] == axis and row["source"] == source for row in s.rec_signals.graduation_audit_rows())
 
@@ -146,6 +146,6 @@ def test_play_graduated_day_roundtrip(store):
 def test_axis_weights_fold_standing_lean(store):
     s = _store_with_genre(store, {"s|band": ("v", "s", "band", "Techno")})
     s.rec_model.set_lean("genre:" + genre_map.family("Techno"), 1.5, 1000.0)
-    mult = scoring._axis_weights_for(s, ["s|band"], now=1000.0)
+    mult = score_weights._axis_weights_for(s, ["s|band"], now=1000.0)
     assert mult is not None
     assert mult["s|band"] > 1.0    # the standing lean lifts this track's multiplier

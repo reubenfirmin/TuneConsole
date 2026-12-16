@@ -11,7 +11,7 @@ from tests.test_home_other_genres import (
     _client, _publish_menu, genre_bundles, genre_http_inputs, genre_route_context,
     genre_routes, install_genre_http_inputs, offered, template_bytecode,
 )
-from yt_playlist.rec import home_cards as home, home_prepared, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.rec import home_cards as home, home_prepared, taste_analysis, mode_rules as mode_surfaces
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'genre_http_inputs')
 
@@ -61,7 +61,7 @@ def rotation_candidates(rotation_schema):
 def test_rotation_inputs_keep_six_real_modes_and_every_lane(rotation_candidates):
     source = rotation_candidates.source
     assert source.conn.execute('SELECT COUNT(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 72
-    assert source.recommendations.head('home') is not None
+    assert source.recommendations.available('home')
     selections = [(str(mode), lane, -1) for mode in range(6) for lane in mode_surfaces.CARD_SURFACES]
     # Capture one actual read view and use the serving owner's bounded batch,
     # instead of admitting 24 independent reader snapshots to inspect one input.
@@ -110,7 +110,7 @@ def requested_menu(request, rotation_menu, template_bytecode):
                    rotation_menu.result['menus'][0]['protos']
                    for track in proto['tracks']}
         before = (source.rec_model.get_weights(), source.rec_model.get_leans(),
-                  source.recommendations.head('home'))
+                  source.recommendations.pool('home', 'all', 'wheelhouse'))
         with pytest.MonkeyPatch.context() as patch:
             install_home_routes(patch)
             install_genre_http_inputs(patch)
@@ -130,7 +130,7 @@ def test_genre_request_changes_themes_without_changing_taste_or_pools(requested_
     result = requested_menu.result
     source = requested_menu.source
     assert (source.rec_model.get_weights(), source.rec_model.get_leans(),
-            source.recommendations.head('home')) == result['before']
+            source.recommendations.pool('home', 'all', 'wheelhouse')) == result['before']
     assert home._epoch(source, 'cards') == 1
     saved = source.rec_proposals.get_proposals('home_genre_request')
     assert saved['epoch'] == 1
@@ -167,4 +167,4 @@ def test_genre_request_survives_preview_and_expires_on_refresh(requested_menu, o
             assert home._epoch(store, 'cards') == 1
         before = requested_menu.result['before']
         assert (store.rec_model.get_weights(), store.rec_model.get_leans(),
-                store.recommendations.head('home')) == before
+                store.recommendations.pool('home', 'all', 'wheelhouse')) == before

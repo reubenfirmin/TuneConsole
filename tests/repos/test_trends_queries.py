@@ -30,9 +30,13 @@ def test_play_day_counts_and_meta(store):
 
 def test_track_cards_and_month_track_plays(store):
     _track(store, "k1", "A1", "house")               # ensure the tracks row carries title/thumbnail
-    store.conn.execute("UPDATE track_sources SET thumbnail='http://x/1.jpg', album_browse_id='MPRE1' "
-                       "WHERE video_id='vk1'")
-    store.conn.commit()
+    with store.conn:
+        eid = store.conn.execute(
+            "UPDATE track_sources SET thumbnail='http://x/1.jpg', album_browse_id='MPRE1' "
+            "WHERE video_id='vk1' RETURNING id"
+        ).fetchone()[0]
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (eid,))
     _snap(store, 2, ["k1"]); _snap(store, 5, ["k1"])
     cards = store.trends.track_cards(["k1"])
     assert cards["k1"]["thumbnail"] == "http://x/1.jpg" and cards["k1"]["album_browse_id"] == "MPRE1"

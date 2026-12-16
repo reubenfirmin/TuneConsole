@@ -12,16 +12,16 @@ from yt_playlist.util.action_kinds import COPY_PLAYLIST
 
 
 def _copy_entries(store, playlist_id):
-    """Read ordered occurrences without losing repeats or exact source choices."""
+    """Read ordered occurrences without losing repeats."""
     saved = store.playlists.device_playlist(playlist_id)
     if saved:
-        return [(item['track_source_id'], item['recording_id'], item['recording_reference'],
-                 item['playback_source_policy'], item['source_pin_id']) for item in saved['entries']]
+        return [(item['track_source_id'], item['recording_id'], item['recording_reference'])
+                for item in saved['entries']]
     entries = []
     for source_id in store.playlists.get_playlist_track_ids(playlist_id):
         source = store.tracks.catalog_subject(source_id)
         if source:
-            entries.append((source_id, source['recording_id'], None, None, None))
+            entries.append((source_id, source['recording_id'], None))
     return entries
 
 

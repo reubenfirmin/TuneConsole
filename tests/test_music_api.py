@@ -22,7 +22,8 @@ from yt_playlist.web.music_player import MusicPlayer
 @pytest.fixture
 def music_api(store):
     return MusicAPI(MusicAPIRepo(store), profiles=store.musical_profiles, tracks=store.tracks,
-        playlists=store.playlists.repository, music=SimpleNamespace(catalog={'tracks': {}, 'copies': {}, 'albums': {}}))
+        playlists=store.playlists.repository, predictions=store.vibe_predictions,
+        music=SimpleNamespace(catalog={'tracks': {}, 'copies': {}, 'albums': {}}))
 
 
 def song(store, video, *, saved=True, **fields):
@@ -40,8 +41,10 @@ def test_structured_search_scopes_precede_metrics_and_missing_is_not_zero(store,
     a, _ = song(store, 'dub')
     missing, _ = song(store, 'unknown')
     outside, _ = song(store, 'outside', saved=False)
-    store.conn.execute('UPDATE recordings SET bpm=95 WHERE id IN (?,?)', (a, outside))
-    store.conn.commit()
+    with store.conn:
+        store.conn.execute('UPDATE recordings SET bpm=95 WHERE id IN (?,?)', (a, outside))
+        from yt_playlist.repos import catalog_metadata
+        catalog_metadata.refresh_recordings(store.conn, (a, outside))
     result = music_api.search(SearchMusic(metrics={'bpm': {'minimum': 80, 'maximum': 110}}))
     assert [r['track_id'] for r in result['results']] == [a]
     all_rows = music_api.search(SearchMusic(sort='bpm', descending=True))['results']
@@ -101,36 +104,14 @@ def test_metadata_listens_keep_every_timestamp_and_actual_audible_duration(store
     assert data.duration_seconds == 200
 
 
-def test_metadata_reports_reused_selected_pool_once_without_ppr_or_old_surfaces(store, music_api):
+def test_metadata_reports_current_rank_without_ppr(store, music_api):
     recording, _ = song(store, 'song')
-    with store.conn as conn:
-        generations = [conn.execute('''INSERT INTO recommendation_generations
-            (external_key,output_digest,input_revision,created_at) VALUES (?,?,0,1)''',
-            (f'g-{i}', str(i) * 64)).lastrowid for i in range(2)]
-        pools = []
-        for i, purpose in enumerate(('card', 'ppr', 'card')):
-            pool = conn.execute('''INSERT INTO recommendation_pools
-                (pool_key,input_fingerprint,content_digest,purpose,eligible_count)
-                VALUES (?,?,?,?,1)''', (f'pool-{i}', 'a' * 64, str(i) * 64, purpose)).lastrowid
-            conn.execute('INSERT INTO recommendation_candidates(pool_id,recording_id,rank,score) VALUES (?,?,0,?)',
-                         (pool, recording, None if purpose == 'ppr' else .7))
-            conn.execute('UPDATE recommendation_pools SET complete=1 WHERE id=?', (pool,))
-            pools.append(pool)
-        for generation, selections in ((generations[0], [pools[0], pools[0], pools[1]]),
-                                       (generations[1], [pools[2]])):
-            conn.execute('''INSERT INTO recommendation_generation_surfaces
-                (generation_id,surface,pool_count,output_count) VALUES (?,'home',?,0)''',
-                (generation, len(selections)))
-            for mode, pool in enumerate(selections):
-                conn.execute('''INSERT INTO recommendation_surface_pools
-                    (generation_id,surface,mode_key,purpose,pool_id) VALUES (?,'home',?,'card',?)''',
-                    (generation, str(mode), pool))
-            conn.execute("UPDATE recommendation_generations SET status='published',published_at=2 WHERE id=?", (generation,))
-        conn.execute('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=?',
-                     (generations[0],))
+    from yt_playlist.core.recommendation_pools import RankingChange
+    for lane in ('wheelhouse', 'ppr'):
+        store.recommendations.revise_rankings('home', 'all', lane, [RankingChange(recording, 0, .7)], evaluated_at=2)
     result = music_api.metadata(recording).personalized_predictions
     assert len(result) == 1
-    assert result[0]['pool_key'] == 'pool-0' and result[0]['score'] == .7
+    assert result[0]['pool_key'] == 'wheelhouse' and result[0]['score'] == .7
 
 
 def test_create_device_playlist_preserves_order_without_implicit_source_pins(store, music_api):
@@ -141,11 +122,8 @@ def test_create_device_playlist_preserves_order_without_implicit_source_pins(sto
     assert result['status'] == 'confirmed'
     saved = store.playlists.repository.device_playlist(result['playlist_id'])
     assert [r['recording_id'] for r in saved['entries']] == [b, a]
-    assert all(row['source_pin_id'] is None for row in saved['entries'])
-    assert all(row['playback_source_policy'] is None for row in saved['entries'])
     queue = music_api.queue(PlayMusic(kind='playlist', id=result['playlist_id']))
     assert [r['videoId'] for r in queue] == ['second', 'first']
-    assert all('sourcePolicy' not in entry for entry in queue)
     results = music_api.search(SearchMusic(kind='playlists', query='Ordered'))
     assert results['results'][0]['id'] == result['playlist_id']
 
@@ -247,7 +225,6 @@ def test_append_preserves_existing_occurrences_order_repeats_and_undo(store, mus
     after = store.playlists.device_playlist(pid)
     assert [row['recording_id'] for row in after['entries']] == [a, b, a, b]
     assert after['entries'][0]['id'] == before['entries'][0]['id']
-    assert all(row['source_pin_id'] is None for row in after['entries'])
     assert store.playlists.edit_device_playlist(pid, after['content_hash'], 'undo')
     assert store.playlists.device_playlist(pid)['entries'] == before['entries']
 
@@ -447,16 +424,18 @@ def test_album_search_and_playback_require_the_complete_order(store, music_api):
 
 
 def local_album_track(store, music_api, title, album, *, saved=True):
-    from yt_playlist.repos import local_sources, track_sources, worker_settings
+    from yt_playlist.repos import local_sources, track_sources
 
     recording, remote = song(store, title, saved=saved)
     identity = 'local-' + uuid5(NAMESPACE_URL, title).hex
     with store.conn:
         source = track_sources.create(store.conn, recording, None, None, title, 'Artist',
             local={'local_id': identity, 'local_root': '/controlled', 'local_path': '/controlled/' + identity + '.wav',
-                   'local_revision': '[1,2,3,4]', 'local_details': json.dumps({
-                       'title': title, 'artist': 'Artist', 'album': album, 'tagged': True}), 'local_present': 1})
+                   'local_file': {'revision': [1, 2, 3, 4], 'details': {
+                       'title': title, 'artist': 'Artist', 'album': album, 'tagged': True}}, 'local_present': 1})
         store.conn.execute('UPDATE track_sources SET mb_year=?,available=1 WHERE id=?', ('2001', source))
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (source,))
     store.tracks.set_track_genre(remote, 'Dub')
     entry = {'source': 'local', 'localId': identity, 'title': title, 'artist': 'Artist', 'album': album,
              'mediaUrl': '/local-audio/' + identity, 'available': True, 'thumbnail': None}
@@ -467,9 +446,10 @@ def local_album_track(store, music_api, title, album, *, saved=True):
         local_id: {'root': '/controlled', 'file': local_id + '.wav', 'revision': [1, 2, 3, 4],
                    'title': item['title'], 'artist': item['artist'], 'album': item['album'], 'tagged': True}
         for local_id, item in music_api.music.catalog['tracks'].items()}}
-    with store.conn as conn:
-        worker_settings.save(conn, local_sources.CONFIG_KEY, json.dumps({'folders': snapshot['folders']}))
-        local_sources.publish_albums(conn, snapshot, 1)
+    with store.conn.atomic():
+        from yt_playlist.repos import local_document_state
+        local_document_state.put(store.conn, {local_sources.CONFIG_KEY: json.dumps({'folders': snapshot['folders']})})
+        local_sources.publish_albums(store.conn, snapshot, 1)
     album_id = store.conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='local' AND provider_id=?",
                                   (aid,)).fetchone()[0]
     return album_id, identity, recording, source, remote
@@ -713,23 +693,20 @@ def test_playlist_creation_saves_order_and_repeats_without_implicit_source_pins(
     assert playlist.title == 'User choice'
     assert playlist.account_id == account and playlist.provider_playlist_id is None
     assert store.playlists.get_playlist_track_ids(playlist.id) == [sa, sb, sa]
-    saved = store.playlists.device_playlist(playlist.id)['entries']
-    assert all(item['source_pin_id'] is None for item in saved)
-    assert all(item['playback_source_policy'] is None for item in saved)
 
 
-def test_radio_playlist_entries_use_the_same_ordered_pinned_playback_as_music_api(store, music_api):
+def test_radio_playlist_entries_use_the_same_ordered_playback_as_music_api(store, music_api):
     from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback
 
     first, first_source = song(store, 'radio-first')
     second, second_source = song(store, 'radio-second')
     account = store.accounts.get_accounts()[0].id
     playlist = store.playlists.create_device_playlist('On Air', [
-        (first_source, first, None, 'youtube', first_source),
-        (second_source, second, None, 'youtube', second_source),
-        (first_source, first, None, 'youtube', first_source),
+        (first_source, first, None),
+        (second_source, second, None),
+        (first_source, first, None),
     ], account_id=account, generated=True)
-    radio = RecordingRadioPlayback(store, lambda: music_api, None, lambda: 0, lambda: None)
+    radio = RecordingRadioPlayback(store, lambda: music_api, lambda: 0)
     session = SimpleNamespace(local_id=playlist, episode_id='radio-copy')
 
     ordinary = music_api.queue(PlayMusic(kind='playlist', id=playlist))
@@ -741,57 +718,6 @@ def test_radio_playlist_entries_use_the_same_ordered_pinned_playback_as_music_ap
     assert starting[-1]['sourceId'] == continuing[0]['sourceId'] == first_source
     assert starting[-1]['occurrenceId'] == continuing[0]['occurrenceId']
     assert all(row['radio']['episode_id'] == 'radio-copy' for row in starting + continuing)
-
-
-def test_saved_exact_pin_fails_closed_and_unpinned_occurrence_uses_available_source(store, music_api):
-    _, local_id, recording, local, video_source = local_album_track(store, music_api, 'dual', 'Dual album')
-    pid = music_api.create_playlist(CreateMusicPlaylist(name='Recording', tracks=[{
-        'track_id': recording, 'source_id': local, 'source_pin_id': local, 'source': 'local',
-    }]))['playlist_id']
-    occurrence = store.playlists.device_playlist(pid)['entries'][0]['id']
-    saved = store.playlists.device_playlist(pid)['entries'][0]
-    assert (saved['source_pin_id'], saved['playback_source_policy']) == (local, 'local')
-    music_api.music.catalog['tracks'][local_id]['available'] = False
-    queued, = music_api.queue(PlayMusic(kind='playlist', id=pid))
-    assert queued['recordingId'] == recording and 'sourceId' not in queued
-    assert music_api.playlist_source(pid, occurrence) is None
-    assert music_api.playlist_source(pid, occurrence, media_id=local_id) is None
-    flexible = music_api.create_playlist(CreateMusicPlaylist(name='Automatic', tracks=[{
-        'track_id': recording,
-    }]))['playlist_id']
-    flexible_occurrence = store.playlists.device_playlist(flexible)['entries'][0]['id']
-    assert music_api.playlist_source(flexible, flexible_occurrence)['sourceId'] == video_source
-
-
-def test_saved_source_choice_can_be_recovered_without_changing_occurrence(store, music_api):
-    _, local_id, recording, local, video_source = local_album_track(store, music_api, 'choice', 'Choice album')
-    pid = music_api.create_playlist(CreateMusicPlaylist(name='Choice', tracks=[{
-        'track_id': recording, 'source_pin_id': local,
-    }]))['playlist_id']
-    before = store.playlists.device_playlist(pid)
-    occurrence = before['entries'][0]['id']
-    music_api.music.catalog['tracks'][local_id]['available'] = False
-
-    choices = music_api.playlist_source_choices(pid, occurrence)
-    assert choices['pin'] == local
-    assert {source['source_id'] for source in choices['sources']} == {local, video_source}
-    assert music_api.playlist_unavailable_sources(pid)[occurrence]
-    assert music_api.playlist_source(pid, occurrence) is None
-    with pytest.raises(ActionInputError):
-        music_api.set_playlist_source(pid, occurrence, before['content_hash'], pin=local)
-
-    assert music_api.set_playlist_source(pid, occurrence, before['content_hash'])
-    after = store.playlists.device_playlist(pid)
-    assert after['entries'][0]['id'] == occurrence
-    assert after['entries'][0]['recording_id'] == recording
-    assert after['entries'][0]['source_pin_id'] is None
-    assert occurrence not in music_api.playlist_unavailable_sources(pid)
-    assert music_api.playlist_source(pid, occurrence)['sourceId'] == video_source
-    assert music_api.set_playlist_source(pid, occurrence, after['content_hash'], pin=video_source)
-    assert store.playlists.device_playlist(pid)['entries'][0]['source_pin_id'] == video_source
-    pinned = store.playlists.device_playlist(pid)
-    assert store.playlists.edit_device_playlist(pid, pinned['content_hash'], 'undo')
-    assert store.playlists.device_playlist(pid)['entries'][0]['source_pin_id'] is None
 
 
 def test_playlist_creation_does_not_depend_on_provider_write(store, music_api):

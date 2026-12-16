@@ -198,7 +198,8 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
     from yt_playlist.controllers.discovery_preparation import DiscoveryPreparation
     from yt_playlist.controllers.generated_playlists import GeneratedPlaylists
     from yt_playlist.controllers.listening_analytics import ListeningAnalytics
-    from yt_playlist.library import executor, playlist_deletion, playlist_undo
+    from yt_playlist.library import executor
+    from yt_playlist.controllers.youtube import playlist_deletion, undo
     from yt_playlist.rec import onboarding, road_trip_candidates
 
     caplog.set_level(logging.DEBUG)
@@ -305,32 +306,43 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
         onboarding.radio_sample(store, bad_home, 100.0)
 
     # 8. executor._remote_keys
-    monkeypatch.setattr(executor, "_remote_snapshot", Mock(side_effect=RuntimeError("remote-keys-boom")))
+    monkeypatch.setattr(executor, "read_playlist", Mock(side_effect=RuntimeError("remote-keys-boom")))
     assert executor._remote_keys(object(), "PL1") is None
     assert "remote-keys-boom" in caplog.text
 
-    # 9. playlist_undo._find_created
+    # 9. YouTube Undo marker recovery
     undo_client = SimpleNamespace(
         get_library_playlists=lambda limit=None: [{"playlistId": "PLX"}],
         get_playlist=Mock(side_effect=RuntimeError("undo-scan-boom")),
     )
     with pytest.raises(ValueError):
-        playlist_undo._find_created(undo_client, "marker-1")
+        undo.find_created(undo_client, "marker-1")
     assert "undo-scan-boom" in caplog.text
 
 
 def test_setup_import_routes_log_unexpected_exceptions(store, monkeypatch, caplog):
     from yt_playlist.controllers.history_imports import HistoryImports
 
+    store.accounts.upsert_account("Main", None, True)
     app = create_app(store, lambda: {}, now_fn=lambda: 1000.0)
 
-    async def boom(self, source, raw):
+    def boom_start(self, source, raw):
         raise RuntimeError(f"unexpected-{source}-boom")
 
-    monkeypatch.setattr(HistoryImports, "run", boom)
+    async def boom_run(self, source, raw):
+        raise RuntimeError(f"unexpected-{source}-boom")
+
+    monkeypatch.setattr(HistoryImports, "start", boom_start)
+    monkeypatch.setattr(HistoryImports, "run", boom_run)
+    spotify_payload = (
+        b'[{"ts":"2026-01-01T00:00:00Z","ms_played":60000,'
+        b'"master_metadata_track_name":"Song",'
+        b'"master_metadata_album_artist_name":"Artist",'
+        b'"spotify_track_uri":"spotify:track:1"}]'
+    )
     caplog.set_level(logging.ERROR)
     with TestClient(app) as client:
-        r1 = client.post("/import/spotify", files={"file": ("h.json", b"[]")})
+        r1 = client.post("/import/spotify", files={"file": ("h.json", spotify_payload)})
         r2 = client.post("/import/takeout", files={"file": ("h.json", b"[]")})
         assert r1.status_code == 200 and "History import failed" in r1.text
         assert r2.status_code == 200 and "History import failed" in r2.text

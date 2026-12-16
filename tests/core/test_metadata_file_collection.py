@@ -3,7 +3,7 @@ from yt_playlist.core import file_collection
 from yt_playlist.repos.managed_file_candidates import Orphans
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from yt_playlist.core import fao
 from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 from yt_playlist.repos.metadata_observations import MetadataObservation
@@ -121,7 +121,11 @@ def test_expiry_retires_only_superseded_native_files(runtime_store):
         state.record_metadata_observations(track, 'native', [MetadataObservation(
             'mood_party', value, 'recording', 'identity', 'prediction', unit='classifier_probability')],
             run_id=f'native-{revision}', now=now + revision)
-    key, current_revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+    provider, scope, entity, current_revision = store.conn.execute(
+        'SELECT provider,scope,entity_id,revision FROM rec_musical_sources'
+    ).fetchone()
+    key = native_source_key(provider, scope, entity)
     old = files.reference_path(store.conn, 'native', (key,), current_revision - 1)
     current = files.reference_path(store.conn, 'native', (key,), current_revision)
     assert old.is_file() and current.is_file()
@@ -168,16 +172,19 @@ def test_rolled_back_and_unlinked_metadata_collect_without_losing_committed_hist
             raise RuntimeError('rollback publication')
     orphan, = set((p for p in file_collection.walk_entries(root) if p is not None)) - before
     if kind == 'unlinked-native':
+        from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+        sid, provider, scope, entity, revision = store.conn.execute(
+            'SELECT id,provider,scope,entity_id,revision FROM rec_musical_sources'
+        ).fetchone()
+        key = native_source_key(provider, scope, entity)
+        orphan = files.reference_path(store.conn, 'native', (key,), revision)
         native(store, track, recording, .6, 'second', at + 2)
-        key, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
-        # The new revision reused the prospective pathname. The old first
-        # revision becomes orphaned even with no recording left to enumerate.
-        orphan = root / files.relative('native', (key,), revision - 1)
         with store.conn:
-            store.conn.execute('DELETE FROM rec_musical_links WHERE source_key=?', (key,))
-    committed = {str(root / files.relative(kind_, owner, revision)): fao.read(root / files.relative(kind_, owner, revision)).bytes
+            store.conn.execute('DELETE FROM rec_musical_links WHERE source_id=?', (sid,))
+    committed = {str(path): fao.read(path).bytes
                  for kind_, owner, revision, required in files.references(store.conn)
-                 if required and kind_ != 'conflicts'}
+                 if required and kind_ != 'conflicts'
+                 for path in [files.reference_path(store.conn, kind_, owner, revision)]}
     assert committed and str(orphan) not in committed
     future = at + 31 * 86400
     assert root in collect(store, at)
@@ -207,8 +214,8 @@ def test_stale_collector_keeps_replacement_and_incomplete_publication(runtime_st
     with pytest.raises(RuntimeError):
         with store.conn:
             catalog.choose_field(store.conn, track, 'bpm', 140)
+            orphan = files.reference_path(store.conn, 'choices', (1,), 2)
             raise RuntimeError('rollback')
-    orphan = root / files.relative('choices', (1,), 2)
     assert orphan.exists()
     original = fao.delete
     replaced = []
@@ -295,10 +302,11 @@ def test_orphan_traversal_is_bounded_and_restarts_make_progress(runtime_store):
         catalog.choose_field(store.conn, track, 'bpm', 120)
     root = files.directory(store.conn)
     orphans = []
-    with store.conn:
+    with pytest.raises(RuntimeError, match='rollback'), store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
         for revision in range(2, 42):
             orphans.append(files.publish(store.conn, 'choices', (1,), revision, {'prospective': revision}))
+        raise RuntimeError('rollback')
     future = time.time() + 3600
     work = Orphans(store.retention.managed.contracts)
     store.retention.database._managed_file_orphans = work
@@ -310,4 +318,4 @@ def test_orphan_traversal_is_bounded_and_restarts_make_progress(runtime_store):
         store.retention.managed.close()
     collect(store, future)
     assert not any(path.exists() for path in orphans)
-    assert files.owns_file(store.conn, root / files.relative('choices', (1,), 1))
+    assert files.owns_file(store.conn, files.reference_path(store.conn, 'choices', (1,), 1))

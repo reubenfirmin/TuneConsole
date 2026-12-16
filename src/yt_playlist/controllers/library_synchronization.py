@@ -12,7 +12,7 @@ from yt_playlist.util.retry import error_summary, with_retry
 from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.integrations.youtube_music_errors import PlaylistBrowseShell, PlaylistSnapshot
 from yt_playlist.library.playlist_metadata import is_generated_description
-from yt_playlist.library.playlist_snapshot import is_complete_playlist, validate_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import is_complete_playlist, validate_playlist
 from yt_playlist.library.sync_outcomes import (combined_status,
                                                resource, retained, Schedule)
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -804,7 +804,7 @@ def _materialize_album_tracks_steps(store, clients, saved, on_progress):
     """Fold each saved album's TRACKS into the library so they count in the taste corpus (the model
     is built from your tracks; metadata alone doesn't). Incremental: a cached full track list
     proves materialization. An incidental playlist track cannot stand in for a complete album."""
-    from yt_playlist.core.accounts import catalog_client
+    from yt_playlist.controllers.youtube.accounts import catalog_client
     client = catalog_client(clients)
     if client is None:
         return resource("skipped", "Account unavailable")

@@ -10,8 +10,10 @@ def due(store):
 
 
 def source_step(store, now, *, batch=32, seconds=2):
-    store.musical_profiles.queue_stale(profiles.VERSION, batch)
     key = store.musical_profiles.pending()
+    if not key:
+        store.musical_profiles.queue_stale(profiles.VERSION, batch)
+        key = store.musical_profiles.pending()
     if not key:
         return False
     dependencies, observation_ids = store.musical_profiles.source_dependencies(key)
@@ -61,23 +63,3 @@ def recordings(rows, *, inputs):
         profile['sources_truncated'] = truncated
         result.append((key, profiles.canonical(profile), profiles.VERSION, profiles.digest(profile)))
     return result
-
-
-def masked_recordings(rows, *, inputs):
-    """Prepare metadata conditioning with own observations removed before resolve.
-
-    Source scope admission must precede the repository's source/byte limits.
-    Prepared target profiles cannot be unmasked, so always start from inputs.
-    """
-    masked, allowed = [], {}
-    for key, revision, raw, digest, different in rows:
-        content = json.loads(raw)
-        for features in content.values():
-            if features is not None:
-                features['audio'] = {}
-        sources, overrides, truncated = inputs[key]
-        if any(source['scope'] not in ('artist', 'release') for source in sources):
-            raise ValueError('Masked metadata requires source admission before source limits')
-        allowed[key] = (sources, {name: value for name, value in overrides.items() if name == 'genre'}, truncated)
-        masked.append((key, revision, json.dumps(content), digest, different))
-    return recordings(masked, inputs=allowed)

@@ -1,7 +1,8 @@
-"""#97: real extension state and polling control the player animation and buttons."""
+"""#97: Extension events control the player animation and buttons."""
 import json
 import re
 
+from tests.browser.playback_socket import mock_playback
 import pytest
 from playwright.sync_api import expect
 from websockets.sync.client import connect
@@ -51,31 +52,10 @@ def test_pause_resume_reaches_global_player(live_app, page, path, width):
         while frame == {"ping": 1}:
             frame = json.loads(extension.recv(timeout=5))
         assert frame == {"type": "playpause", "action": "play", "videoId": "v_pause"}
-        # A transient absent player is not a resumed acknowledgement. Keep the
-        # observer installed across that response and the later real status poll.
-        absent = []
-        def absent_once(route):
-            if not absent:
-                absent.append(True)
-                route.fulfill(json={"connected": True, "now_playing": None})
-            else:
-                route.continue_()
-        page.route("**/bridge/status", absent_once)
-
-        def resumed(response):
-            if not response.url.endswith("/bridge/status"):
-                return False
-            state = response.json().get("now_playing") or {}
-            return state.get("video_id") == "v_pause" and state.get("paused") is False
-
-        with page.expect_response(resumed, timeout=8000):
-            with page.expect_response(lambda response: response.url.endswith("/bridge/status")
-                                      and response.json().get("now_playing") is None):
-                page.evaluate("window.playbackStatus.refresh()")
-            assert absent == [True]
-            extension.send(json.dumps({"type": "pevent", "kind": "state", "state": "playing",
-                                       "videoId": "v_pause", "position": 21, "duration": 200}))
-            page.evaluate("window.playbackStatus.refresh()")
+        extension.send(json.dumps({"type": "player-closed"}))
+        expect(widget).to_be_hidden()
+        extension.send(json.dumps({"type": "now-heartbeat", "videoId": "v_pause",
+                                   "title": "Pause test", "artist": "Player artist", "paused": False}))
         expect(widget).to_be_visible()
         expect(widget.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
         expect(page.locator('#playback-error')).to_have_count(0)
@@ -87,7 +67,7 @@ def test_pause_resume_reaches_global_player(live_app, page, path, width):
 def test_card_waits_for_confirmation_and_reports_failed_requests(live_app, page, tmp_path, failure):
     status = {"connected": True, "now_playing": {
         "title": "Confirmed song", "artist": "Artist", "video_id": "confirmed", "paused": False}}
-    page.route("**/bridge/status", lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     requests = []
     page.route("**/now-playing/toggle?*", lambda route: requests.append(route))
     page.set_viewport_size({"width": 1280, "height": 900})
@@ -109,6 +89,7 @@ def test_card_waits_for_confirmation_and_reports_failed_requests(live_app, page,
         requests[0].fulfill(content_type="text/plain", body="unavailable")
     else:
         status["now_playing"]["paused"] = True
+        push()
         requests[0].fulfill(json={"ok": True, "paused": True})
     if failure:
         expect(pause).to_be_enabled()
@@ -121,6 +102,7 @@ def test_card_waits_for_confirmation_and_reports_failed_requests(live_app, page,
         assert len(requests) == 2
         assert 'action=pause' in requests[1].request.url and 'videoId=confirmed' in requests[1].request.url
         status['now_playing']['paused'] = True
+        push()
         requests[1].fulfill(json={'ok': True, 'paused': True})
         expect(player.get_by_role('button', name='Play', exact=True)).to_be_enabled()
     else:

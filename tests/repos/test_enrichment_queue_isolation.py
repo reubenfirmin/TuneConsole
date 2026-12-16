@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import threading
 
 import pytest
+from yt_playlist.repos import track_sources
 
 
 @pytest.fixture
@@ -92,12 +93,12 @@ def test_snapshot_candidates_are_revalidated_before_job_admission(database, monk
                     database.enrichment_state.defer_integration('deezer', now=1000, retry_after=1030, error='new outage')
             elif change == "removed":
                 with database.conn:
-                    database.conn.execute("UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?", (first["id"],))
+                    track_sources.remove_from_library(database.conn, 'one')
             elif change == "input_changed":
                 replacement = database.tracks.upsert_track("replacement", "First", "Artist", None, 200)
                 assert replacement != first["id"]
                 with database.conn:
-                    database.conn.execute("UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?", (first["id"],))
+                    track_sources.remove_from_library(database.conn, 'one')
             elif change.startswith("provider_"):
                 database.enrichment_state.reconcile_provider_configuration({"deezer": {
                     "fingerprint": "changed", "status": "disabled" if change == "provider_disabled" else "available"}})
@@ -189,7 +190,7 @@ def test_resweep_rechecks_current_inputs_after_snapshot_selection(database, monk
         else:
             with database.conn:
                 if change == 'removed':
-                    database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (first['id'],))
+                    track_sources.remove_from_library(database.conn, 'one')
                 elif change == 'provider':
                     database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='changed' WHERE provider='deezer'")
                 elif change == 'pending':

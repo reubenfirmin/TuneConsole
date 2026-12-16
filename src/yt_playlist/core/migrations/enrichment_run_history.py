@@ -12,6 +12,9 @@ def install(conn, _context):
 
 
 def validate(conn):
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_changes'").fetchone():
+        if conn.execute("SELECT 1 FROM schema_changes WHERE name='catalog_credits_and_relationships_cutover'").fetchone():
+            return
     table = definitions(conn, ('recordings',)).get('recordings', '')
     if 'enrichment_run_history' not in table:
         raise MigrationError('Enrichment run history is missing from recordings')

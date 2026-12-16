@@ -85,7 +85,7 @@
                  title="No extra vibe. Your genre focus and dials still apply.">
             <input type="radio" name="vibe" value="" :checked="!vibe" aria-label="Take it as it comes">
             <span class="fp-vibe-content">
-              <img class="fp-vibe-art" src="/static/vibes/natural.webp" width="480" height="480" alt="" decoding="async">
+              <img class="fp-vibe-art" src="/static/vibes/natural.webp" width="480" height="480" alt="" decoding="async" loading="lazy">
               <span class="fp-vibe-check" aria-hidden="true">✓</span>
               <strong>Take it as it comes</strong><span class="fp-vibe-description">Your taste, without a mood in mind.</span>
             </span>
@@ -94,7 +94,7 @@
           <label class="fp-vibe-card" data-color="{{ preset.color }}" title="{{ preset.signals }}">
             <input type="radio" name="vibe" value="{{ key }}" :checked="vibe === '{{ key }}'" aria-label="{{ preset.label }}">
             <span class="fp-vibe-content">
-              <img class="fp-vibe-art" src="/static/vibes/{{ key }}.webp" width="480" height="480" alt="" decoding="async">
+              <img class="fp-vibe-art" src="/static/vibes/{{ key }}.webp" width="480" height="480" alt="" decoding="async" loading="lazy">
               <span class="fp-vibe-check" aria-hidden="true">✓</span>
               <strong>{{ preset.label }}</strong><span class="fp-vibe-description">{{ preset.description }}</span>
             </span>
@@ -135,11 +135,11 @@
       {# Genre picker: an autosuggest combo (same widget family as the Clusters genre filter). Filters
          the full taxonomy client-side so reset/close are instant; a pick POSTs to /home/fingerprint/add
          and swaps #fp-genre-bars with the re-rendered bars (the new one included). #}
-      <div class="fp-genre-pick" x-data="genrePicker()" x-init="load()" @click.outside="open = false">
-        <div class="cg-box" :class="{ on: query }" @click="open = true; $refs.gq.focus()">
+      <div class="fp-genre-pick" x-data="genrePicker()" @click.outside="open = false">
+        <div class="cg-box" :class="{ on: query }" @click="load(); open = true; $refs.gq.focus()">
           <span class="cg-icon">⌕</span>
           <input type="text" x-ref="gq" x-model="query" placeholder="Add a genre…"
-                 @focus="open = true" @input="open = true; sel = -1"
+                 @focus="load(); open = true" @input="load(); open = true; sel = -1"
                  @keydown.down.prevent="open = true; move(1)" @keydown.up.prevent="move(-1)"
                  @keydown.enter.prevent="choose()" @keydown.escape="reset()"
                  autocomplete="off" spellcheck="false" aria-label="Find a genre to adjust">
@@ -187,7 +187,7 @@
   <p id="home-preference-status" class="fp-feedback" role="status">Start with your listening. Adjust to taste.</p>
   </div>
   <div class="fp-footer">
-    <p class="section-note"><span class="fp-session-label">Just for now</span>Resets 4 hours after your last change.</p>
+    <p class="section-note"><span class="fp-session-label">Just for now</span>Resets when your listening session ends, or after 30 minutes if you don’t start listening.</p>
     <button type="button" class="fp-reset"
             hx-post="/home/fingerprint/reset" hx-target="#fingerprint" hx-swap="outerHTML"
             hx-sync="#fingerprint:replace" hx-disabled-elt="this"

@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from yt_playlist.core import road_trip_contract as policy
 from yt_playlist.core.catalog_state import rekey_state
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.util.genre_catalog import normalize
 
 
@@ -20,12 +20,13 @@ class RoadTrips:
 
     def save_road_trip_recipe(self, recipe_id, name, own_pct, artists, genres,
                               target_minutes, now, familiarity_pct=policy.DEFAULT_FAMILIARITY_PCT,
-                              blacklist_genres=None, song_source='all'):
+                              blacklist_genres=None, broad_genres=None, song_source='all'):
         policy.validate_recipe_values(own_pct, familiarity_pct, target_minutes, now)
         excluded = blacklist_genres or []
+        broad = broad_genres or []
         values = dict(name=name, own_pct=own_pct, target_minutes=target_minutes, familiarity_pct=familiarity_pct,
                       updated_at=now)
-        policy.validate_selections(artists, genres, excluded)
+        policy.validate_selections(artists, genres, excluded, broad)
         with self.repository.transaction():
             resolved_artists = []
             for label in artists:
@@ -47,7 +48,7 @@ class RoadTrips:
                 candidates = self.repository.artist_candidates(label, artist_id=identity)
                 resolved_artists.append((label, policy.select_identity(candidates)))
             resolved_genres, custom = [], {}
-            for role, labels in (('include', genres), ('exclude', excluded)):
+            for role, labels in (('include', genres), ('broad', broad), ('exclude', excluded)):
                 identities = []
                 for label in labels:
                     candidates = self.repository.genre_candidates(label, normalize(label))
@@ -126,11 +127,12 @@ class RoadTrips:
                 # File serialization/publication stays outside write ownership;
                 # save_draft rechecks the concrete owner and expected revision.
                 integrity = self.recovery.describe('road-trip-draft', owner, recovery)
-                file_id = self.repository.reserve_draft_file(owner, integrity)
+                file_id = finalize(self.repository.reserve_draft_file, owner, integrity)
                 reference = self.recovery.publish_reserved(file_id, 'road-trip-draft', owner, recovery,
                                                             expected=integrity)
-                if self.repository.save_draft(recipe_id, owner, account, revision, status, reference, selections, now,
-                        file_id=file_id, expected_revision=expected_revision, conditional=conditional):
+                if finalize(self.repository.save_draft, recipe_id, owner, account, revision, status,
+                            reference, selections, now, file_id=file_id,
+                            expected_revision=expected_revision, conditional=conditional):
                     return True
                 if conditional:
                     return False
@@ -157,11 +159,11 @@ class RoadTrips:
                 revised.pop('picks')
                 revised.pop('banned')
                 integrity = self.recovery.describe('road-trip-draft', row['id'], revised)
-                file_id = self.repository.reserve_draft_file(row['id'], integrity)
+                file_id = finalize(self.repository.reserve_draft_file, row['id'], integrity)
                 reference = self.recovery.publish_reserved(file_id, 'road-trip-draft', row['id'], revised,
                                                            expected=integrity)
-                saved = self.repository.rekey_draft_reference(row['id'], row['revision'], revision, reference,
-                                                              file_id=file_id)
+                saved = finalize(self.repository.rekey_draft_reference, row['id'], row['revision'],
+                                 revision, reference, file_id=file_id)
                 if not saved:
                     raise RuntimeError('Draft changed during catalog key update')
 

@@ -14,11 +14,14 @@ result, which closes the loading screen and opens the saved playlist.
 """
 import json
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse, Response
 
 from yt_playlist.core.activity import activity_for
-from yt_playlist.core.road_trip_contract import MIN_TARGET_MINUTES, MAX_TARGET_MINUTES
+from yt_playlist.core.road_trip_contract import (
+    MIN_TARGET_MINUTES, MAX_TARGET_MINUTES, custom_genre_key, parse_youtube_artist_choice,
+)
+from yt_playlist.util.genre_catalog import normalize
 from yt_playlist.web.context import Ctx, request_form
 from yt_playlist.composition.road_trip_composition import drafts as compose_drafts
 
@@ -31,11 +34,72 @@ def _clean_list(raw):
     return [v.strip() for v in vals if isinstance(v, str) and v.strip()]
 
 
+def _dedupe_role_genres(labels, store):
+    deduped, seen = [], set()
+    repo = store.road_trip.repository
+    for label in labels:
+        candidates = repo.genre_candidates(label, normalize(label))
+        if len(candidates) == 1:
+            key = ('canonical', next(iter(candidates)))
+        elif not candidates:
+            key = ('custom', custom_genre_key(label))
+        else:
+            deduped.append(label)
+            continue
+        if key not in seen:
+            seen.add(key)
+            deduped.append(label)
+    return deduped
+
+
 def _pct(raw, default):
     try:
         return max(0, min(100, int(float(raw))))
     except (TypeError, ValueError):
         return default
+
+
+def _clean_targets(raw):
+    try:
+        vals = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(vals, dict):
+        return None
+    out = {}
+    for k, v in vals.items():
+        if isinstance(k, str) and k.startswith(("artist:", "genre:", "mine:genre:")):
+            try:
+                out[k] = max(0.0, min(1.0, float(v)))
+            except (TypeError, ValueError):
+                continue
+    return out or None
+
+
+def _default_route_name(artists, genres, broad_genres, store):
+    labels = []
+    for raw in artists:
+        if parsed := parse_youtube_artist_choice(raw):
+            name = parsed[1]
+        elif raw.startswith("@artist:"):
+            row = store.artists.get_artist(raw)
+            name = row["name"] if row else ""
+        else:
+            name = raw
+        if name and name not in labels:
+            labels.append(name)
+    if not labels:
+        for genre in (*genres, *broad_genres):
+            if genre and genre not in labels:
+                labels.append(genre)
+    labels = labels[:3]
+    if not labels:
+        return "Road Trip"
+    if len(labels) == 1:
+        return labels[0]
+    if len(labels) == 2:
+        return f"{labels[0]} & {labels[1]}"
+    return f"{labels[0]}, {labels[1]} & {labels[2]}"
 
 
 def build(ctx) -> APIRouter:
@@ -72,7 +136,6 @@ def build(ctx) -> APIRouter:
             recipe_id = int(form.get("id")) if form.get("id") else None
         except (TypeError, ValueError):
             recipe_id = None
-        name = (form.get("name") or "").strip() or "Road Trip"
         own_pct = _pct(form.get("own_pct"), 50)
         familiarity_pct = _pct(form.get("familiarity_pct"), 50)
         try:
@@ -80,9 +143,20 @@ def build(ctx) -> APIRouter:
                                  min(MAX_TARGET_MINUTES, int(form.get("target_minutes") or 60)))
         except (TypeError, ValueError):
             target_minutes = 60
-        artists, genres = _clean_list(form.get("artists")), _clean_list(form.get("genres"))
-        recipe_id = commands.save_recipe(recipe_id, name, own_pct, artists, genres, target_minutes,
-            familiarity_pct=familiarity_pct, blacklist_genres=_clean_list(form.get("blacklist_genres")))
+        artists = _clean_list(form.get("artists"))
+        genres = _dedupe_role_genres(_clean_list(form.get("genres")), store)
+        broad_genres = _dedupe_role_genres(_clean_list(form.get("broad_genres")), store)
+        blacklist_genres = _dedupe_role_genres(_clean_list(form.get("blacklist_genres")), store)
+        name = (form.get("name") or "").strip() or _default_route_name(artists, genres, broad_genres, store)
+        try:
+            recipe_id = commands.save_recipe(recipe_id, name, own_pct, artists, genres, target_minutes,
+                familiarity_pct=familiarity_pct, blacklist_genres=blacklist_genres,
+                broad_genres=broad_genres)
+        except ValueError as exc:
+            return _body(request, recipe_id, error=str(exc))
+        if form.get("build") == "1":
+            result = commands.build(recipe_id, initial_targets=_clean_targets(form.get("initial_targets")))
+            return _body(request, recipe_id, error=result.get("error"))
         return _body(request, recipe_id)
 
     @router.delete("/road_trip/recipes/{recipe_id}")
@@ -104,10 +178,25 @@ def build(ctx) -> APIRouter:
         return _body(request, recipe_id, error=result.get('error'))
 
     @router.get("/road_trip/draft/{recipe_id}/progress")
-    def draft_progress(request: Request, recipe_id: int):
-        """What the panel polls while a build is running. Plain re-render: the worker is writing the
-        draft, this just shows where it got to."""
-        return _body(request, recipe_id)
+    def draft_progress(request: Request, recipe_id: int, rev: str = ''):
+        """What the panel polls while a build is running. Returns 204 when unchanged."""
+        if rev:
+            progress_rev_fn = getattr(commands.drafts, 'progress_revision', None)
+            if callable(progress_rev_fn) and progress_rev_fn(recipe_id) == rev:
+                return Response(status_code=204)
+        data = commands.page(recipe_id)
+        draft = data.get('draft')
+        if rev and draft and draft.get('recipe_id') == recipe_id:
+            state = draft['state']
+            stats = state.get('stats') or {}
+            current_rev = (
+                f"{int(bool(state.get('building')))}:{state.get('phase') or ''}:"
+                f"{len(state.get('done_inputs') or ())}:{len(state.get('pending') or ())}:"
+                f"{stats.get('own_count', 0)}:{stats.get('their_count', 0)}"
+            )
+            if rev == current_rev:
+                return Response(status_code=204)
+        return templates.TemplateResponse(request, "_partials/road_trip_body.html", data)
 
     def _rendered(request, recipe_id, state):
         """Most changes are pure re-picks. One isn't: dragging a slider past what the pool holds
@@ -148,7 +237,7 @@ def build(ctx) -> APIRouter:
     @router.delete("/road_trip/draft/{recipe_id}")
     def discard_draft(request: Request, recipe_id: int):
         commands.delete(recipe_id)
-        return _body(request)
+        return _body(request, recipe_id)
 
     @router.post("/road_trip/draft/{recipe_id}/save")
     async def save_draft(request: Request, recipe_id: int, form=Depends(request_form)):
@@ -169,6 +258,11 @@ def build(ctx) -> APIRouter:
         name = name.strip()
         return JSONResponse({"genre": (commands.artist_genre(name) or "") if name
                              else ""})
+
+    @router.get("/road_trip/artist_genres")
+    def artist_genres(name: list[str] = Query(default=[])):
+        names = list(dict.fromkeys(item.strip() for item in name if item and item.strip()))
+        return JSONResponse({"genres": {item: (commands.artist_genre(item) or "") for item in names}})
 
     @router.get("/road_trip/autocomplete/artists")
     def autocomplete_artists(q: str = ""):

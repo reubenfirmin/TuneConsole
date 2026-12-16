@@ -1,26 +1,71 @@
-"""Startup changes SQL only; workers clear labels without rewriting old facts."""
+"""Upgrades preserve calculated scores and evidence while removing obsolete labels."""
 from contextlib import closing
 from dataclasses import replace
+from importlib import import_module
 import hashlib
 import json
-import sqlite3
 
 import pytest
 
 from tests.genre_catalog_support import bound_catalog
+from tests.core.predecessor_catalog import seed_entry
+from tests.vibe_upgrade_support import save_old_measured_vibe
 from tests.test_audio_vibes import sample
+from tests.core.test_repository_publication_guards_2249 import CUTOVERS as LATER_CUTOVERS
 from yt_playlist.core import destination_schema, fao, vibe_model_files
 from yt_playlist.composition import vibe_provenance
 from yt_playlist.composition import vibe_models
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
+from yt_playlist.core.migrations import migrate, regular, schema_bootstrap, vibe_file_layout
 from yt_playlist.core.migrations import action_history_retention, consolidate_schema_triggers
+from yt_playlist.core.migrations.schema_definition import _LEGACY_SEED_SETTINGS
+from yt_playlist.core.migrations import audio_file_layout, metadata_file_layout
 from yt_playlist.core.migrations import drop_dead_schema_columns, optimize_schema_views, query_index_cleanup
 from yt_playlist.core.migrations import radio_command_retirement, retire_legacy_modes_and_mood_events
+from yt_playlist.core.migrations import recommendation_policy_retirement, retire_recommendation_counters
+from yt_playlist.core.migrations import remove_library_update_triggers
+from yt_playlist.core.migrations import remove_recommendation_input_triggers
+from yt_playlist.core.migrations import remove_playlist_and_playback_refresh_triggers
+from yt_playlist.core.migrations import remove_feedback_write_triggers
+from yt_playlist.core.migrations import remove_artist_credit_triggers
+from yt_playlist.core.migrations import remove_vibe_accuracy_triggers
+from yt_playlist.core.migrations import remove_vibe_evidence_triggers, remove_vibe_link_triggers, remove_album_evidence_triggers
+from yt_playlist.core.migrations import remove_recovery_operation_triggers
+from yt_playlist.core.migrations import remove_recovery_reference_triggers
+from yt_playlist.core.migrations import remove_prepared_input_triggers
+from yt_playlist.core.migrations import remove_native_queue_triggers
+from yt_playlist.core.migrations import remove_sample_embedding_triggers
+from yt_playlist.core.migrations import remove_catalog_refresh_triggers, remove_source_projection_triggers, remove_album_work_triggers
+from yt_playlist.core.migrations import remove_recommendation_publication_guards, remove_embedding_publication_guards
+from yt_playlist.core.migrations import remove_vibe_calculation_guards, remove_served_impression_triggers, remove_classifier_retirement_triggers
 from yt_playlist.core.migrations import simplify_recommendation_publication, slow_sql_indexes
+from yt_playlist.core.migrations import retire_credit_checkpoint, retire_vibe_labels
 from yt_playlist.core.migrations import source_metadata_checked, vibe_version_removal
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import vibe_score_labels
+
+
+def predecessor_seeds(document):
+    for sql in document['destination_seeds']:
+        if sql.startswith('INSERT INTO "collection_file_writes" VALUES('):
+            sql = 'INSERT INTO "collection_file_writes"(id,ownership_revision,selected) VALUES(0,4,0);'
+        elif sql.startswith('INSERT INTO "rec_vibe_pending" VALUES('):
+            sql = sql.replace(
+                'INSERT INTO "rec_vibe_pending" VALUES(',
+                'INSERT INTO "rec_vibe_pending"(position,group_key,revision,cursor,evidence_revision,accuracy_revision) VALUES(',
+                1,
+            ).removesuffix(',1,0);') + ');'
+        yield sql
+    for key, value in _LEGACY_SEED_SETTINGS.items():
+        escaped = value.replace("'", "''")
+        yield f'INSERT OR IGNORE INTO "settings" VALUES(\'{key}\',\'{escaped}\');'
+
+
+def before_file_documents(statements):
+    for change in reversed(regular.CHANGES[339:]):
+        predecessor = getattr(import_module(change.apply.__module__), 'predecessor', None)
+        if predecessor is not None:
+            statements = predecessor(statements)
+    return statements
 
 
 def predecessor(store, monkeypatch):
@@ -32,7 +77,7 @@ def predecessor(store, monkeypatch):
         migrate(conn)
     store._bind_repositories()
     for video in ('original', 'target'):
-        store.tracks.upsert_track(video, video, 'Artist')
+        seed_entry(conn, video, video, 'Artist')
     rid = store.tracks.recording_for_source('original')
     target = store.tracks.recording_for_source('target')
     captured = sample()
@@ -54,9 +99,8 @@ def predecessor(store, monkeypatch):
         'recording': rid, 'measurement': mids[0], 'artists': [], 'genre': None, 'album': None,
         'source': 'audio_measurement/first-score-code', 'version': 'first-score-code',
         'score': .25, 'support': 1., 'input_digest': 'same-excerpts'}]}
-    generation, staged = vibe_models.stage(conn, manifest)
-    with closing(staged):
-        staged.publish()
+    generation = hashlib.sha256(canonical(manifest)).hexdigest()
+    fao.write(vibe_models.directory(conn) / vibe_file_layout.hash_path(generation), canonical(manifest))
     receipt = vibe_model_files.receipt(generation, [], .01, .05)
     with conn.atomic():
         pid = conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,policy_version_id,'
@@ -64,25 +108,21 @@ def predecessor(store, monkeypatch):
             "VALUES (?,'relax',.25,.5,'artist',?,4.,?,?,?,'ready')",
             (target, versions[0], bytes.fromhex(generation), hashlib.sha256(canonical(receipt)).digest(),
              len(canonical(receipt)))).lastrowid
-        fao.write(vibe_provenance.directory(conn) / vibe_provenance.relative(pid),
+        fao.write(vibe_provenance.directory(conn) / vibe_file_layout.chunk_path(pid // 128),
                   canonical({'format': 1, 'calculations': {str(pid): receipt}}))
     return rid, mids, pid, receipt, manifest
 
 
-def forbid_historical_files(*args, **kwargs):
-    raise AssertionError('Startup opened or rewrote historical Vibe files')
-
-
 @pytest.mark.parametrize('interrupted', [False, True])
-def test_sql_only_upgrade_preserves_old_files_scores_and_labels(tmp_path, monkeypatch, interrupted):
+def test_upgrade_preserves_original_scores_and_prediction_evidence(tmp_path, monkeypatch, interrupted):
     bound_catalog(monkeypatch)
     store = Store(tmp_path / 'installed.db')
     with closing(store.conn) as conn:
         rid, mids, pid, receipt, manifest = predecessor(store, monkeypatch)
         history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         links = list(map(tuple, conn.execute('SELECT * FROM measurement_samples ORDER BY measurement_id')))
-        archive = vibe_models.directory(conn) / vibe_model_files.relative(receipt['generation'])
-        provenance = vibe_provenance.directory(conn) / vibe_provenance.relative(pid)
+        archive = vibe_models.directory(conn) / vibe_file_layout.hash_path(receipt['generation'])
+        provenance = vibe_provenance.directory(conn) / vibe_file_layout.chunk_path(pid // 128)
         raw = archive.read_bytes(), provenance.read_bytes()
         if interrupted:
             with monkeypatch.context() as failure:
@@ -97,58 +137,69 @@ def test_sql_only_upgrade_preserves_old_files_scores_and_labels(tmp_path, monkey
             assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
             assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 1
 
-        with monkeypatch.context() as no_files:
-            no_files.setattr(vibe_model_files, 'read', forbid_historical_files)
-            no_files.setattr(vibe_model_files, 'stage', forbid_historical_files)
-            no_files.setattr(vibe_model_files.ModelWrite, 'publish', forbid_historical_files)
-            no_files.setattr(vibe_provenance, '_read', forbid_historical_files)
-            store.init_schema()
-        assert (archive.read_bytes(), provenance.read_bytes()) == raw
-        assert json.loads(fao.read(archive).bytes) == manifest
+            assert (archive.read_bytes(), provenance.read_bytes()) == raw
+        store.init_schema()
+        assert not archive.exists() and not provenance.exists()
         assert [tuple(row) for row in conn.execute('SELECT id,score,input_digest FROM measurements ORDER BY id')] == [
             (mids[0], .25, 'same-excerpts'), (mids[1], .75, 'same-excerpts')]
         assert list(map(tuple, conn.execute('SELECT * FROM measurement_samples ORDER BY measurement_id'))) == links
         assert conn.execute('SELECT measurement_id FROM recording_vibes WHERE recording_id=?', (rid,)).fetchone()[0] == mids[1]
         current = vibe_provenance.read(conn, pid)
         assert current['inputs'] == [mids[0]]
-        assert current['generation'] == receipt['generation']
+        assert current['generation'] != receipt['generation']
         normalized = store.vibe_models.read(current['generation'])
+        assert normalized['format'] == 4
+        assert current['generation'] == hashlib.sha256(canonical(normalized)).hexdigest()
         assert normalized['inputs'][0] == {key: value for key, value in manifest['inputs'][0].items()
                                            if key not in ('source', 'version')} | {'source': 'audio_measurement'}
-        assert conn.execute("SELECT value FROM recordings,json_each(acousticbrainz_estimates) "
-                            "WHERE key='relax'").fetchone()[0] == '[0.3519489107300503,"old-provider-code"]'
+        assert conn.execute('SELECT acousticbrainz_relax FROM recordings WHERE acousticbrainz_relax IS NOT NULL').fetchone()[0] == .3519489107300503
         assert not conn.execute('PRAGMA foreign_key_check').fetchone()
         for table, column in vibe_version_removal.LABELS.items():
-            assert {row[1]: row[3] for row in conn.execute(f'PRAGMA table_info({table})')}[column] == 0
-        assert conn.execute('SELECT count(*) FROM vibe_versions').fetchone()[0] == 2
-        assert conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (mids[1],)).fetchone()[0]
+            assert column not in {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='vibe_versions'").fetchone()
         store.init_schema()
         assert vibe_provenance.read(conn, pid) == current
-        assert (archive.read_bytes(), provenance.read_bytes()) == raw
+        assert not archive.exists() and not provenance.exists()
 
 
-def test_clearing_labels_preserves_immutable_originals_and_current_work(tmp_path, monkeypatch):
+def test_label_removal_rolls_back_and_preserves_mixed_scores_without_reprocessing(tmp_path, monkeypatch):
     bound_catalog(monkeypatch)
     store = Store(tmp_path / 'installed.db')
     with closing(store.conn) as conn:
-        rid, mids, pid, _receipt, _manifest = predecessor(store, monkeypatch)
-        store.init_schema()
-        before = list(map(tuple, conn.execute('SELECT id,score,support,source,input_digest,used_by_model '
-                                               'FROM measurements ORDER BY id')))
-        unused, predictions = vibe_score_labels.unused(conn, 1)
-        assert unused == [mids[0]] and predictions == [pid]
+        change = next(c for c in regular.CHANGES if c.name == retire_vibe_labels.NAME)
+        document = destination_schema.definition()
+        statements = retire_credit_checkpoint.predecessor(before_file_documents(document['destination_statements']))
         with conn.atomic():
-            vibe_score_labels.retire(conn, [*unused, mids[1]], predictions, 1)
-        assert conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (mids[0],)).fetchone()[0] is None
-        assert conn.execute('SELECT model_version_id FROM measurements WHERE id=?', (mids[1],)).fetchone()[0]
-        assert conn.execute('SELECT policy_version_id FROM predictions WHERE id=?', (pid,)).fetchone()[0] is None
-        for sql in ('UPDATE measurements SET score=.9 WHERE id=?',
-                    "UPDATE measurements SET source='provider_measurement' WHERE id=?",
-                    'UPDATE measurements SET used_by_model=0 WHERE id=?'):
-            with pytest.raises(sqlite3.IntegrityError, match='immutable'), conn.atomic():
-                conn.execute(sql, (mids[0],))
-        assert list(map(tuple, conn.execute('SELECT id,score,support,source,input_digest,used_by_model '
-                                           'FROM measurements ORDER BY id'))) == before
+            seeds = list(predecessor_seeds(document))
+            schema_bootstrap.install(conn, vibe_version_removal.grooming(statements),
+                                     seeds, document['regular_history'][:change.version-1], 1.)
+        raw = json.dumps({'relax': [.72, 'old-provider'], 'cruise': .12345678901234568})
+        with conn.atomic():
+            rid = conn.execute("INSERT INTO recordings(identity_key,title,artist,acousticbrainz_estimates) "
+                               "VALUES ('outside','Outside','Artist',?)", (raw,)).lastrowid
+            save_old_measured_vibe(conn, rid, 'release', .6)
+        pending_query = ('SELECT position,group_key,revision,cursor,evidence_revision,accuracy_revision '
+                         'FROM rec_vibe_pending ORDER BY position')
+        pending = list(map(tuple, conn.execute(pending_query)))
+
+        def interrupted(connection, context):
+            change.apply(connection, context)
+            raise RuntimeError('interrupted label removal')
+
+        with monkeypatch.context() as failure:
+            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:change.version-1],
+                                                 replace(change, apply=interrupted)))
+            with pytest.raises(RuntimeError, match='interrupted label removal'):
+                migrate(conn)
+        assert conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == change.version-1
+        assert conn.execute('SELECT acousticbrainz_estimates FROM recordings WHERE id=?', (rid,)).fetchone()[0] == raw
+        assert conn.execute('SELECT model_version_id FROM measurements').fetchone()[0]
+        store.init_schema()
+        scores = conn.execute('SELECT acousticbrainz_relax,acousticbrainz_cruise FROM recordings WHERE id=?', (rid,)).fetchone()
+        assert tuple(scores) == (.72, .12345678901234568)
+        assert tuple(conn.execute('SELECT score,input_digest FROM measurements').fetchone()) == (.6, 'fixture-excerpts')
+        assert list(map(tuple, conn.execute(pending_query))) == pending
+        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 @pytest.mark.parametrize('applied', [285, 286])
@@ -157,16 +208,59 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
     store = Store(tmp_path / 'already-converted.db')
     with closing(store.conn) as conn:
         document = destination_schema.definition()
-        statements = retire_legacy_modes_and_mood_events.predecessor(document['destination_statements'])
+        statements = retire_credit_checkpoint.predecessor(before_file_documents(document['destination_statements']))
+        statements = audio_file_layout.predecessor(statements)
+        statements = metadata_file_layout.predecessor(statements)
+        for upgrade in reversed(LATER_CUTOVERS):
+            statements = upgrade.predecessor(statements)
+        for upgrade in (remove_classifier_retirement_triggers, remove_served_impression_triggers,
+                        remove_vibe_calculation_guards, remove_embedding_publication_guards,
+                        remove_recommendation_publication_guards):
+            statements = upgrade.predecessor(statements)
+        statements = remove_album_work_triggers.predecessor(statements)
+        statements = remove_source_projection_triggers.predecessor(statements)
+        statements = remove_catalog_refresh_triggers.predecessor(statements)
+        statements = remove_sample_embedding_triggers.predecessor(statements)
+        statements = remove_native_queue_triggers.predecessor(statements)
+        statements = remove_prepared_input_triggers.predecessor(statements)
+        statements = remove_recovery_reference_triggers.predecessor(statements)
+        statements = remove_recovery_operation_triggers.predecessor(statements)
+        statements = remove_album_evidence_triggers.predecessor(statements)
+        statements = remove_vibe_link_triggers.predecessor(statements)
+        statements = remove_vibe_evidence_triggers.predecessor(statements)
+        statements = remove_vibe_accuracy_triggers.predecessor(statements)
+        statements = remove_artist_credit_triggers.predecessor(statements)
+        statements = remove_feedback_write_triggers.predecessor(statements)
+        statements = remove_playlist_and_playback_refresh_triggers.predecessor(statements)
+        statements = remove_recommendation_input_triggers.predecessor(statements)
+        statements = remove_library_update_triggers.predecessor(statements)
+        statements = retire_recommendation_counters.predecessor(statements)
+        statements = retire_legacy_modes_and_mood_events.predecessor(statements)
         statements = simplify_recommendation_publication.predecessor(statements)
         statements = drop_dead_schema_columns.predecessor(statements)
         statements = optimize_schema_views.predecessor(statements)
         statements = consolidate_schema_triggers.predecessor(statements)
-        added_indexes = (*query_index_cleanup.ADDED_INDEXES, *slow_sql_indexes.ADDED_INDEXES)
+        # These installations predate the inline-provenance retirement too.
+        # Restore its actual table and indexes before recording old history.
+        served_indexes = ('ix_rec_served_pool', 'ix_rec_served_video_at')
+        statements = tuple(
+            recommendation_policy_retirement.IMPRESSION_REPLACEMENT.replace(
+                'rec_served_impressions_replacement', 'rec_served_impressions')
+            if sql.startswith('CREATE TABLE "rec_served_impressions" ') else sql
+            for sql in statements
+            if not any(sql.startswith(f'CREATE INDEX {name} ') for name in served_indexes)
+        )
+        statements += tuple(sql for sql in destination_schema.release_definition()['statements']
+                            if any(sql.startswith(f'CREATE INDEX {name} ') for name in served_indexes))
+        added_indexes = (*query_index_cleanup.ADDED_INDEXES, *slow_sql_indexes.ADDED_INDEXES,
+                         'playlist_merge_dismissal_member_scope')
+        added_tables = {'genre_catalog_state', 'genre_default_baseline',
+                        'playlist_merge_dismissals', 'playlist_merge_dismissal_members'}
         statements = tuple(
             sql.replace(action_history_retention.NEW_WHEN, action_history_retention.OLD_WHEN, 1)
             if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} ') else sql
             for sql in statements
+            if not (sql.startswith('CREATE TABLE ') and sql.split()[2].strip('"') in added_tables)
             if not any(sql.startswith(f'CREATE INDEX {idx} ') or sql.startswith(f'CREATE UNIQUE INDEX {idx} ')
                        for idx in added_indexes)
         )
@@ -182,7 +276,8 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
             statements = radio_command_retirement.predecessor(statements)
         seeds = [
             sql.replace(');', ',NULL);') if sql.startswith('INSERT INTO "vibe_definitions" VALUES(') else sql
-            for sql in document['destination_seeds']
+            for sql in predecessor_seeds(document)
+            if not sql.startswith('INSERT INTO "genre_catalog_state" ')
         ]
         with conn.atomic():
             schema_bootstrap.install(conn, statements, seeds,
@@ -197,7 +292,6 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
         with conn.atomic():
             save_measured_vibe(conn, recording, 'relax', .6)
         assert store.vibe_predictions.fit_scores([store.tracks.identity_key_for_video('song')], 'relax')
-        assert not vibe_score_labels.available(conn)
-        assert store.vibe_predictions.retire_labels(1) == 0
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='vibe_versions'").fetchone()
         store.init_schema()
         assert list(map(tuple, conn.execute('SELECT * FROM schema_changes'))) == history

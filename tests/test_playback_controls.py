@@ -30,7 +30,12 @@ const context = vm.createContext({window,document,fetch: (url,options) => {
   setTimeout: (fn,ms) => {deadlines.set(++timerId,{fn,ms}); return timerId;},
   clearTimeout: id => deadlines.delete(id)});
 const source = fs.readFileSync('src/yt_playlist/web/static/playback-controls.js','utf8');
-const controllerSource = fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8');
+const controllerSource = [
+  'playback-sources.js',
+  'playback-storage.js',
+  'playback-radio.js',
+  'playback-controller.js',
+].map(file => fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8')).join('\n;\n');
 vm.runInContext(controllerSource,context);
 const controller = window.playbackController;
 vm.runInContext(controllerSource,context);
@@ -48,7 +53,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(session.playbackState,'playing'); assert.equal(session.metadata.title,'Song');
   assert(key().defaultPrevented); await flush();
   assert.equal(calls.length,1,'script remount does not duplicate a Space command');
-  assert.equal(calls[0].url,'/now-playing/toggle?action=toggle'); assert.equal(refreshes,1);
+  assert.equal(calls[0].url,'/now-playing/toggle?action=toggle'); assert.equal(refreshes,0);
   for (const property of ['repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey']) {
     assert(!key({[property]:true}).defaultPrevented);
   }
@@ -160,13 +165,12 @@ let remoteSamples = 0, sequence = 0, connected = true, elapsed = 0, failure, pla
 let remoteEnded = false, nativeTerminal = false, observationUnavailable = false, takeoverFails = false;
 const send = json => ({ok: true, json: async () => json});
 const fetch = async (path, options) => {
-  if (path === '/radio/status') return send({active: false});
   if (path.startsWith('/playback/playlist/42/17?')) return send({entry: remoteA});
   if (path.startsWith('/playback/local-alternative/first-remote?')) {
     return send({entry: {source: 'youtube', videoId: 'first-remote'}});
   }
-  if (path === '/bridge/track-end' || path === '/bridge/status') {
-    if (observationUnavailable) throw new Error('observation unavailable');
+  if (path === 'test-sensor') {
+    if (observationUnavailable) return send(null);
     const outputReady = remotePlaying != null && ++remoteSamples >= 2 && !remoteEnded;
     if (remotePlaying != null && remoteSamples === 1) {
       end = {sequence: ++sequence, video_id: remotePlaying, playback_id: 'previous'};
@@ -206,8 +210,11 @@ const fetch = async (path, options) => {
 };
 const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortSignal, AbortController,
-  performance: {now: () => performance.now() + elapsed}, setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8'), context);
+  performance: {now: () => performance.now() + elapsed},
+  setTimeout: (fn, ms) => setTimeout(fn, ms === 8000 ? 50 : ms), clearTimeout, console});
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const local = {
   async start(entry, onEnded) {
     assert.equal(remotePlaying, null);
@@ -228,13 +235,13 @@ const remoteA = {source: 'youtube', videoId: 'first-remote', playlistId: 42, occ
 const remoteB = {source: 'youtube', videoId: 'second-remote'};
 const entries = process.argv[1] === 'local-first' ? [first, remoteA, second] : [remoteA, first, remoteB];
 
+async function pushStatus() {
+  const status = await fetch('test-sensor').then(response => response.json());
+  if (status) await queue.observeYouTube(status, performance.now() + elapsed + 1);
+}
 async function waitFor(index, finished = false) {
   for (let i = 0; i < 200; i++) {
-    // Normal status polling updates presentation. It must not complete a
-    // YouTube command or advance a YouTube queue; boundary monitoring alone
-    // owns the switch to a following local file.
-    const status = await fetch('/bridge/status').then(response => response.json()).catch(() => null);
-    if (status) await queue.observeYouTube(status, performance.now() + elapsed + 1);
+    await pushStatus();
     const current = queue.state();
     if (finished ? current === null || (current?.entry.source === 'youtube' && remoteEnded && current.paused)
         : current?.index === index && !current.paused) return;
@@ -275,8 +282,7 @@ async function waitFor(index, finished = false) {
   await waitFor(0);
   connected = false;
   elapsed += 9000;
-  const gapRead = observation;
-  while (observation === gapRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(failure, undefined, 'telemetry gaps do not establish that audio stopped');
   assert(queue.state()?.index === 0 && !queue.state().paused && !queue.state().failed);
   assert(!localPlaying);
@@ -311,23 +317,23 @@ async function waitFor(index, finished = false) {
   await waitFor(0);
   const skipped = 'previous-playback-token';
   const currentPlayback = playbackId;
-  const firstRead = observation;
   end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: skipped};
-  while (observation === firstRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(queue.state().index, 0, 'delayed end from the same video must not advance the queue');
   assert.equal(playbackId, currentPlayback);
-  const audibleRead = observation;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  while (observation <= audibleRead + 1) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
+  uncertainEnd = null;
+  await pushStatus();
+  await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(queue.state().index, 0, 'a stale anonymous end must not interrupt audible playback');
   assert.equal(remotePlaying, remoteA.videoId);
   failure = undefined;
   remoteEnded = true;
-  const uncertainRead = observation;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  while (observation === uncertainRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   assert.equal(queue.state().index, 0, 'an uncertain boundary must first reconcile remote silence');
   observationUnavailable = true;
   elapsed += 9000;
@@ -345,8 +351,7 @@ async function waitFor(index, finished = false) {
   remoteEnded = true;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
-  const failedRead = observation;
-  while (observation === failedRead) await new Promise(resolve => setTimeout(resolve, 10));
+  await pushStatus();
   observationUnavailable = true;
   elapsed += 9000;
   for (let i = 0; i < 200 && !queue.state()?.failed; i++) await new Promise(resolve => setTimeout(resolve, 10));
@@ -382,15 +387,10 @@ let sent = false, observed;
 const waiting = new Promise(resolve => { observed = resolve; });
 const confirmed = body => ({ok: true, json: async () => body});
 const fetch = async (url, {signal}) => {
-  if (url === '/radio/status') return confirmed({active: false});
-  if (url === '/bridge/track-end') {
-    if (!sent) return confirmed({connected: true});
-    observed();
-    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
-  }
   if (url === '/play') {
     operations.push('youtube play');
     sent = true;
+    setImmediate(observed);
     return confirmed({ok: true, playback_id: 'unconfirmed-start'});
   }
   assert(url === '/home/tv/takeover' || url.startsWith('/now-playing/toggle?'));
@@ -401,7 +401,9 @@ const fetch = async (url, {signal}) => {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal, performance,
   setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const local = {async start() {
   assert(!sent, 'local can only start after the remote stop is confirmed');
   operations.push('local play');
@@ -471,7 +473,9 @@ const fetch = async url => {
 const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
 const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortController, AbortSignal,
   performance, setTimeout, clearTimeout, console, crypto});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const source = {
   async start(entry, finish) { starts.push(entry.recordingId); ended = finish; },
   async stop() {}, async setPaused() {}, async pauseIfPlaying() {},
@@ -560,7 +564,9 @@ window.playbackStatus = {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController,
   setTimeout, clearTimeout, console});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controls.js', 'utf8'), context);
 const pressSpace = () => {
   const event = new Event('keydown', {cancelable: true});
@@ -576,14 +582,14 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/now-playing/toggle?action=toggle');
-  assert.equal(followUps, 1);
+  assert.equal(followUps, 0);
 
   // 2) Pressing Space again before the tab's snapshot updates still sends action=toggle so the server toggles live state.
   assert(pressSpace().defaultPrevented);
   await flush();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].url, '/now-playing/toggle?action=toggle');
-  assert.equal(followUps, 2);
+  assert.equal(followUps, 0);
 
   // 3) Targeted toggle keeps expectedVideo while still letting the server resolve play vs pause.
   assert.equal(await window.playbackController.command('toggle', 'V5e79-sOH3Q'), true);
@@ -608,7 +614,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_playback_status_refresh_soon_coalesces_and_cancels():
+def test_playback_status_never_polls_when_socket_unavailable():
     node = shutil.which('node')
     if not node:
         pytest.skip('Node.js is required to exercise playback status')
@@ -634,26 +640,15 @@ vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-status.js',
 const flush = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
   await flush();
-  assert.equal(fetches, 1);
-  // Coalesces multiple refreshSoon calls into one bounded follow-up timer.
-  window.playbackStatus.refreshSoon(250);
-  window.playbackStatus.refreshSoon(250);
-  const followUps = [...timeouts.entries()].filter(([, t]) => t.ms === 250);
-  assert.equal(followUps.length, 1);
-  timeouts.delete(followUps[0][0]);
-  followUps[0][1].fn();
+  assert.equal(fetches, 0);
+  window.dispatchEvent(new Event('focus'));
+  window.dispatchEvent(new Event('pageshow'));
+  document.dispatchEvent(new Event('visibilitychange'));
   await flush();
-  assert.equal(fetches, 2);
-  // Explicit refresh cancels a pending follow-up timer.
-  window.playbackStatus.refreshSoon(250);
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 1);
-  await window.playbackStatus.refresh();
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
-  assert.equal(fetches, 3);
-  // stop() cancels a pending follow-up timer.
-  window.playbackStatus.refreshSoon(250);
+  assert.equal(fetches, 0);
+  assert.equal(timeouts.size, 0);
   window.playbackStatus.stop();
-  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
+  assert.equal(timeouts.size, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
@@ -675,8 +670,6 @@ let now = 5000;
 const fakePerformance = {now: () => now};
 const confirmed = body => ({ok: true, json: async () => body});
 const fetch = async url => {
-  if (url === '/radio/status') return confirmed({active: false});
-  if (url === '/bridge/track-end') return confirmed({connected: true});
   if (url === '/play') return confirmed({ok: true, playback_id: 'tok-current'});
   return confirmed({ok: true});
 };
@@ -684,7 +677,9 @@ const context = vm.createContext({
   window, document, fetch, URLSearchParams, AbortController, AbortSignal,
   performance: fakePerformance, setTimeout, clearTimeout, console, CustomEvent,
 });
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const controller = new window.playbackController.constructor();
 (async () => {
   await controller.play([{source: 'youtube', videoId: 'vid-1'}]);
@@ -711,6 +706,176 @@ const controller = new window.playbackController.constructor();
     now_playing: {video_id: 'vid-1', paused: false, output_ready: true, snapshot_age: 0.5},
   }, now + 10);
   assert.equal(controller.state().paused, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_space_toggle_honors_state_flip_while_previous_command_response_is_pending():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback controls')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+const calls = [];
+let resolveFirstToggle, resolveSecondToggle;
+window.navigator = {locks: {request: (_, __, callback) => callback({})}};
+window.playbackStatus = {
+  snapshot: {connected: true, now_playing: {video_id: 'radiohead', paused: false, output_ready: true}},
+};
+const context = vm.createContext({
+  window, document, URLSearchParams, AbortController, AbortSignal, console,
+  setTimeout, clearTimeout,
+  fetch: url => {
+    calls.push(url);
+    if (calls.length === 1) return new Promise(resolve => { resolveFirstToggle = resolve; });
+    return new Promise(resolve => { resolveSecondToggle = resolve; });
+  },
+});
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'playback-controls.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
+const pressSpace = () => {
+  const event = new Event('keydown', {cancelable: true});
+  Object.assign(event, {key: ' ', code: 'Space'});
+  document.dispatchEvent(event);
+  return event;
+};
+const flush = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  // First Space while playing dispatches pause toggle, and remains pending.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 1);
+
+  // Duplicate Space while still on the exact same (video_id, paused) state stays deduplicated.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 1);
+
+  // Live WebSocket snapshot arrives showing paused=true BEFORE the first toggle HTTP handler finishes.
+  window.playbackStatus.snapshot.now_playing.paused = true;
+  // Second Space must NOT be dropped: state flipped to paused=true.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+
+  resolveFirstToggle({ok: true, json: async () => ({ok: true})});
+  await flush();
+  assert.equal(calls.length, 2, 'Space after state flip must dispatch instead of reusing pending toggle');
+  resolveSecondToggle({ok: true, json: async () => ({ok: true})});
+  await flush();
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ownership_lock_waits_for_web_lock_release_and_inflight_acquire():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise ownership lock handoff')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+
+let holderCallbackPromise;
+let lockHeld = false;
+let releaseAsyncLock;
+let finishAsyncLockCallback;
+const channels = [];
+
+class FakeBroadcastChannel {
+  constructor(name) {
+    this.name = name;
+    this.listeners = [];
+    channels.push(this);
+  }
+  addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+  removeEventListener(type, fn) { if (type === 'message') this.listeners = this.listeners.filter(f => f !== fn); }
+  postMessage(data) {
+    for (const ch of channels) {
+      if (ch !== this && ch.name === this.name) {
+        for (const fn of [...ch.listeners]) fn({data});
+      }
+    }
+  }
+}
+
+function makeEnv({asyncAcquire = false} = {}) {
+  const window = new EventTarget();
+  const document = new EventTarget();
+  window.navigator = {
+    locks: {
+      request: async (_name, opts, fn) => {
+        if (asyncAcquire) {
+          await new Promise(resolve => { releaseAsyncLock = resolve; });
+        }
+        if (opts?.ifAvailable && lockHeld) return fn(null);
+        lockHeld = true;
+        try {
+          await fn({name: _name});
+          // Simulate browser LockManager async teardown after callback resolves.
+          await new Promise(resolve => { finishAsyncLockCallback = resolve; });
+        } finally {
+          lockHeld = false;
+        }
+      },
+    },
+  };
+  const context = vm.createContext({
+    window, document, BroadcastChannel: FakeBroadcastChannel,
+    crypto: {randomUUID: () => 'handoff-1', getRandomValues: a => a},
+    setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-sources.js', 'utf8'), context);
+  return window.playbackSources;
+}
+
+(async () => {
+  const events = [];
+  let idle = false;
+  const ownerSources = makeEnv();
+  const owner = ownerSources.createOwnershipLock({
+    onRelease: async () => { idle = true; events.push('onRelease'); },
+    isIdle: () => idle,
+  });
+  let releaseInside;
+  const heldDone = owner.whileOwned(() => new Promise(resolve => { releaseInside = resolve; }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert(owner.hasLock());
+  releaseInside();
+  await heldDone;
+
+  // Second tab requests handoff while owner still holds lock (not idle yet).
+  const receiverSources = makeEnv();
+  const receiver = receiverSources.createOwnershipLock({
+    onRelease: async () => {},
+    isIdle: () => true,
+  });
+  // Listen for the BroadcastChannel reply on the receiver channel.
+  channels[1].addEventListener('message', ({data}) => {
+    if (data?.kind === 'released') events.push('broadcast-released:' + lockHeld);
+  });
+
+  const handoffPromise = receiver.whileOwned(async () => {
+    events.push('receiver-acquired:' + lockHeld);
+    return true;
+  }, () => false, true);
+
+  await new Promise(resolve => setImmediate(resolve));
+  // Owner released JS callback, but LockManager teardown hasn't finished yet!
+  assert.equal(lockHeld, true);
+  assert(!events.some(e => e.startsWith('broadcast-released:')),
+    'released must NOT broadcast before navigator.locks finishes releasing');
+
+  finishAsyncLockCallback();
+  const acquired = await handoffPromise;
+  assert.equal(acquired, true);
+  assert(events.includes('broadcast-released:false'), events);
+  assert(events.includes('receiver-acquired:true'), events);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],

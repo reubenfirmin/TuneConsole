@@ -114,7 +114,7 @@ def test_direct_rebuild_hands_scheduled_continuations_to_one_runner(scheduled, m
         calls.append('full')
         worker._schedule(full=False, ratings=True, home=True, stories=True)
         worker.trigger_artist_images([4, 3, 2, 1])
-    monkeypatch.setattr(worker, '_do_rebuild', rebuild)
+    monkeypatch.setattr(worker, '_rebuild', rebuild)
     monkeypatch.setattr(worker.tasks, 'ratings', lambda: calls.append('ratings') or set())
     monkeypatch.setattr(worker.tasks, 'home', lambda: calls.append('home') or False)
     monkeypatch.setattr(worker.tasks, 'artwork', lambda ids: calls.append(tuple(ids)))
@@ -150,7 +150,7 @@ def test_model_backoff_does_not_delay_other_scheduled_jobs(scheduled, monkeypatc
         worker.jobs.retry[Job.FULL].started(now[0])
         calls.append('full')
         raise RuntimeError('temporary model failure')
-    monkeypatch.setattr(worker, '_do_rebuild', fail)
+    monkeypatch.setattr(worker, '_rebuild', fail)
     monkeypatch.setattr(worker.tasks, 'ratings', lambda: calls.append('rating') or set())
     for moment in (100, 159, 160):
         now[0] = moment
@@ -190,7 +190,7 @@ def test_prepared_bundles_survive_a_failed_model_fit(scheduled, monkeypatch):
     def fail():
         calls.append('full')
         raise RuntimeError('Model fit failed after preparation')
-    monkeypatch.setattr(worker, '_do_rebuild', fail)
+    monkeypatch.setattr(worker, '_rebuild', fail)
     monkeypatch.setattr(worker, '_refresh_bundles', lambda: calls.append('bundles'))
     worker._schedule(full=True, prepare=True, bundles=True)
     targets.pop()()
@@ -256,7 +256,7 @@ def test_shutdown_cancels_disposable_jobs_and_rejects_rebuild(scheduled, monkeyp
     for job in Job:
         worker.jobs.merge(job, {1} if job == Job.ARTWORK else True)
         worker.jobs.retry[job].dirty = True
-    monkeypatch.setattr(worker, '_do_rebuild', lambda: calls.append('rebuild'))
+    monkeypatch.setattr(worker, '_rebuild', lambda: calls.append('rebuild'))
     worker.shutdown()
     worker.rebuild()
     worker._groom()

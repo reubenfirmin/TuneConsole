@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from contextlib import ExitStack, closing, nullcontext
 
@@ -11,13 +11,13 @@ import pytest
 from tests.group_support import publish_keyed
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.recommendation_support import mark_video_unavailable
-from tests.repos.test_typed_recommendation_publication import publish, plan, collect
+from tests.publication_support import publish, ranked_plan as plan
 from tests.rec.test_stored_fresh import fresh
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, mock_snapshot_coordinator,
     native_sql_calls, without_query_timing,
 )
-from yt_playlist.core import recommendation_pools as pools
+from tests import publication_support as pools
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.db_reads import MAX_BACKGROUND_READERS
 from yt_playlist.core.read_role import background_reads
@@ -25,76 +25,11 @@ from yt_playlist.rec import musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates, CLUSTER_POOL_LIMIT
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_genres import GenrePolicy
-from yt_playlist.rec.stored_radio import PUBLICATION_SURFACES, PreparedRadio
-from yt_playlist.repos import recommendation_publication as publication
-from yt_playlist.repos import live_group_queries
+from yt_playlist.rec.stored_radio import PreparedRadio
+from tests import publication_support as publication
+from yt_playlist.repos import live_group_queries, track_sources
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-
-
-@pytest.fixture
-def reader_store(tmp_path, native_sql_calls, without_query_timing):
-    # Lifetime roots use real writer transactions; only the seed publisher needs
-    # snapshot coordination, supplied separately below the close operation.
-    with bounded_consumer_schema((('rock', 'Rock'),), snapshot_guards=False) as schema:
-        with _file_consumer_store(tmp_path, schema, snapshot_guards=False) as store:
-            yield store
-
-
-@pytest.mark.parametrize('blocked_by', ['sql_writer', 'cancelled_work'])
-def test_database_close_releases_radio_readers_when_retirement_cannot_commit(reader_store, monkeypatch, blocked_by):
-    from tests.recommendation_support import publish_bundles
-    from yt_playlist.core import group_admission, group_documents
-    from yt_playlist.core.activity import WorkClosing, cancellable_work
-    from yt_playlist.composition.store import Store
-    from yt_playlist.rec import group_roots
-
-    store = reader_store
-    store.conn.execute('PRAGMA synchronous=OFF')
-    # Keep the actual competing SQLite writer. Each retirement can encounter
-    # SQLITE_BUSY immediately rather than spending a second retrying this
-    # deliberately held lock; writer retry timing has its own tests.
-    atomic_write = group_admission.atomic_write
-    monkeypatch.setattr(group_admission, 'atomic_write',
-                        lambda target: atomic_write(target, wait_seconds=0))
-    with mock_snapshot_coordinator(store, monkeypatch):
-        publish_bundles(store, {'all': {}}, now=1000)
-    readers = [PreparedRadio(store, 1001) for _ in range(2)]
-    directory = group_documents.root_for_database(store._db_path, store._evidence_key) / '.pending'
-    assert all(reader._lifetime.alive for reader in readers)
-    assert len(list(directory.glob('*.lock'))) == 2
-    other = sqlite3.connect(store._db_path, timeout=0)
-    cancelled = [False]
-    try:
-        if blocked_by == 'sql_writer':
-            other.execute('BEGIN IMMEDIATE')
-            scope = nullcontext()
-            outcome = nullcontext()
-        else:
-            scope = cancellable_work(lambda: cancelled[0])
-            outcome = pytest.raises(WorkClosing)
-        with outcome:
-            with scope:
-                cancelled[0] = blocked_by == 'cancelled_work'
-                store.conn.close()
-                with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
-                    store.conn.execute('SELECT 1')
-                assert not store.conn._before_close_callbacks
-        assert len(list(directory.glob('*.lock'))) == 2
-    finally:
-        other.rollback()
-        other.close()
-        for reader in readers:
-            reader.close()
-        store.conn.close()
-    reopened = Store.open_current(store._db_path)
-    try:
-        assert len(reopened.group_evidence.identities('pending', '', 128)) == 2
-        group_roots.reap_pending(reopened)
-        assert not reopened.group_evidence.identities('pending', '', 128)
-        assert not list(directory.glob('*.lock'))
-    finally:
-        reopened.conn.close()
 
 
 def seed_stored_radio(store):
@@ -103,9 +38,9 @@ def seed_stored_radio(store):
     # Four discoveries remain in Fresh. The other recordings are Library
     # members and can belong to the current likeness partition.
     with store.conn:
-        store.conn.execute("UPDATE track_sources SET library_origin='observed',library_added_at=3 "
-                           "WHERE video_id GLOB 'fresh-video-*' "
-                           "AND CAST(substr(video_id,13) AS INTEGER)>=4")
+        entries = store.conn.execute("SELECT id FROM track_sources WHERE video_id GLOB 'fresh-video-*' "
+                                     "AND CAST(substr(video_id,13) AS INTEGER)>=4")
+        track_sources.save_to_library(store.conn, (row[0] for row in entries), 3)
         live_group_queries.ensure_scoped_rows(store.conn)
         group_id = live_group_queries.create_group(store.conn,
             {'name': 'Rock', 'subtitle': 'Rock', 'rep_keys': keys[4:10], 'display': True}, 3)
@@ -131,7 +66,7 @@ def seed_stored_radio(store):
         publication.Slot('radio', group, 'ppr', ppr)), framing=publication.Framing(
             presence=sum(1 << bit for bit in (5, 6, 7, 8)), radio_generation=None, radio_space='',
             intensity_version=radio_intensity.VERSION, radio_profile_version=musical_character.VERSION))
-    generation = publish(store, prepared).generation_id
+    generation = publish(store, prepared)
     return generation, prepared, group
 
 
@@ -160,7 +95,7 @@ def test_starter_picker_reads_published_group_ranks_without_a_session_planner(ra
         tracks, context, _ = starter_tracks(reader, 10, count=4)
     assert len(tracks) == 4
     assert {track['_radio_mode'] for track in tracks} == {group}
-    assert context['recommendation_generations'] == [generation]
+    assert 'recommendation_generations' not in context
     assert [track['serving_context']['recommendation_pool_rank'] for track in tracks] == list(range(4, 8))
 
 
@@ -225,7 +160,7 @@ def test_fresh_and_combined_fill_keep_recording_rank_when_switching_video(fresh)
     store.discovery.repository.add_track_membership(track['recording_id'], entry, 1)
 
     def ranks(surface, purpose, **options):
-        rows = store.radio_catalog.tuning_ranks(generation, surface, purpose, maximum_duration=300, **options)
+        rows = store.radio_catalog.tuning_ranks(surface, purpose, maximum_duration=300, **options)
         return [row for row in rows if row['key'] == 'fresh-0']
 
     preferred, = ranks('fresh', 'fresh')
@@ -247,17 +182,33 @@ def test_fresh_and_combined_fill_keep_recording_rank_when_switching_video(fresh)
     assert ranks('radio', 'membership', fresh_surface='fresh') == []
 
 
-def test_upgrade_readiness_uses_the_same_publication_as_the_radio_reader(radio):
-    store, home_generation, prepared, _ = radio
-    _, _, membership, ppr = prepared.slots
-    publish(store, replace(prepared, external_key='membership-only', slots=(membership,), outputs=()))
-    assert store.recommendations.radio_group_pools_ready(PUBLICATION_SURFACES) is True
-
-    newest = publish(store, replace(prepared, external_key='ppr-only', slots=(ppr,), outputs=())).generation_id
-    assert store.recommendations.head('home')['id'] == home_generation
-    with store.read_view() as reader:
-        assert PreparedRadio(reader, 10).generation == newest
-        assert reader.recommendations.radio_group_pools_ready(PUBLICATION_SURFACES) is False
+def test_running_session_reads_independent_radio_home_and_fresh_lists(radio):
+    from yt_playlist.repos import recording_library
+    store, original, plan, group = radio
+    with store.conn:
+        recording_library.refresh_discovery(store.conn, range(3, 7))
+        track_sources.refresh_projection(store.conn, range(3, 7))
+    fresh, wheelhouse, membership, ppr = plan.slots
+    with closing(RadioCandidates(store, 10)) as model:
+        issued = model.seed_offer(4)
+        assert issued
+        before = [dict(track) for track in issued]
+        publish(store, replace(plan, external_key='separate-radio', slots=(membership, ppr),
+                                       outputs=()))
+        newest = publish(store, replace(plan, external_key='separate-fresh',
+                                        slots=(replace(fresh, surface='fresh'),), outputs=()))
+        with model.prepared.planning_read():
+            choices = model.prepared.tracks('home', 'all', 'wheelhouse', allowed=lambda track: True)
+            assert {t['serving_context']['recommendation_pool_id'] for t in choices} == {
+                store.recommendations.pool('home', 'all', 'wheelhouse')['id']}
+            ranks = model.prepared.tuning_ranks('membership', energy=False, include_fresh=True)
+            membership_id = store.recommendations.pool('radio', 'all', 'membership')['id']
+            assert {row['purpose']: row['pool_id'] for row in ranks} == {
+                'membership': membership_id, 'fresh': newest}
+            selected = model.prepared.hydrate_tuning_ranks([next(row for row in ranks if row['purpose'] == lane)
+                                                          for lane in ('membership', 'fresh')])
+            assert [t['serving_context']['recommendation_pool_id'] for t in selected] == [membership_id, newest]
+        assert issued == before
 
 
 def test_small_initial_lookahead_uses_point_ppr_ranks_and_keeps_exact_publication(radio, monkeypatch):
@@ -271,16 +222,15 @@ def test_small_initial_lookahead_uses_point_ppr_ranks_and_keeps_exact_publicatio
     monkeypatch.setattr(RecommendationPublications, 'candidate_pages', page)
     candidates = RadioCandidates(store, 10)
     try:
-        assert candidates.prepared.generation == generation
         assert candidates.cluster_members == {group: 256}
         assert not pages
         assert len(candidates._initial_track_group_pool(group)) == 4
         assert candidates.prepared.positions(group, ['fresh-0', 'fresh-259', 'missing']) == {
             'fresh-0': 259, 'fresh-259': 0}
-        assert candidates.choice_context['recommendation_generations'] == [generation]
+        assert 'recommendation_generations' not in candidates.choice_context
         assert pages and all(limit >= count for limit, count in pages)
         assert len(pages) == 4, 'Read each ranked lane once, without 128-row batches'
-        assert all(track['serving_context']['recommendation_generation_id'] == generation
+        assert all(track['serving_context']['recommendation_pool_id'] == store.recommendations.pool('radio', 'all', 'membership')['id']
                    for track in candidates.seed_offer(4))
     finally:
         candidates.close()
@@ -300,7 +250,7 @@ def test_pinned_rare_genre_refills_beyond_two_complete_pages_without_full_vector
         assert {track['key'] for track in tracks} == {'fresh-258', 'fresh-259'}
         assert len(tracks) == 2
         assert len(tracks) <= CLUSTER_POOL_LIMIT
-        assert {track['serving_context']['recommendation_generation_id'] for track in tracks} == {generation}
+        assert {track['serving_context']['recommendation_pool_id'] for track in tracks} == {store.recommendations.pool('radio', 'all', 'membership')['id']}
         assert not candidates._cluster_pool(group, tracks, set(), genres=genres)
     finally:
         candidates.close()
@@ -327,19 +277,6 @@ def test_intensity_reads_selected_rare_region_and_rechecks_live_source_metadata(
         assert priority == radio_intensity.band_priority(40, preference)
         assert [(track['key'], track['title'], track['duration']) for track in tracks] == [
             ('fresh-259', 'corrected', 200)]
-    finally:
-        candidates.close()
-
-
-def test_old_intensity_bands_do_not_override_current_group_membership(radio):
-    store, _, prepared, group = radio
-    legacy = replace(prepared.framing, intensity_version=2)
-    publish(store, replace(prepared, framing=legacy, external_key='legacy-radio-bands'))
-    candidates = RadioCandidates(store, 10)
-    try:
-        assert group in candidates.cluster_members
-        assert not candidates.prepared.has_intensity
-        assert candidates.prepared.intensity_headings() == {}
     finally:
         candidates.close()
 
@@ -455,16 +392,16 @@ def test_planning_facts_accept_iterators_and_forget_reads_after_the_pass(radio):
 
 
 def test_stream_choices_reuse_recording_links_only_within_their_planning_pass(radio, monkeypatch):
-    from yt_playlist.repos import recording_relationships
+    from yt_playlist.repos import recording_versions
 
     store, _, _, _ = radio
-    query, reads = recording_relationships.policy, []
+    query, reads = recording_versions.policy, []
 
     def policy(*args, **kwargs):
         reads.append(None)
         return query(*args, **kwargs)
 
-    monkeypatch.setattr(recording_relationships, 'policy', policy)
+    monkeypatch.setattr(recording_versions, 'policy', policy)
     with closing(RadioCandidates(store, 10)) as candidates:
         reads.clear()
         directions = RadioDirections(candidates, {'key': 'fresh-4'})
@@ -481,21 +418,16 @@ def test_stream_choices_reuse_recording_links_only_within_their_planning_pass(ra
             assert len(reads) == 2
 
 
-def test_active_radio_outlives_head_switch_then_releases_generation_on_close(radio):
+def test_active_radio_follows_head_switch_without_pinning_old_lists(radio):
     store, generation, prepared, group = radio
     candidates = RadioCandidates(store, 10)
     try:
-        next_generation = publish(store, replace(prepared, external_key='new-radio-head')).generation_id
-        collect(store)
-        assert store.recommendations.head('radio')['id'] == next_generation
-        assert candidates.prepared.generation == generation
+        next_generation = publish(store, replace(prepared, external_key='new-radio-head'))
+        assert next_generation != generation
         assert candidates.prepared.positions(group, ['fresh-259']) == {'fresh-259': 0}
-        assert store.conn.execute('SELECT 1 FROM recommendation_generations WHERE id=?', (generation,)).fetchone()
     finally:
         candidates.close()
         candidates.close()
-    collect(store)
-    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE id=?', (generation,)).fetchone()
 
 
 def test_home_and_new_radio_sessions_project_regrouped_recordings_over_the_same_ranks(radio):
@@ -503,7 +435,7 @@ def test_home_and_new_radio_sessions_project_regrouped_recordings_over_the_same_
 
     store, generation, _, old_group = radio
     key = 'fresh-4'
-    slot = ('home', generation, 'all', 'wheelhouse')
+    slot = ('home', 'all', 'wheelhouse')
 
     def home(group):
         with store.read_view() as reader:
@@ -521,10 +453,10 @@ def test_home_and_new_radio_sessions_project_regrouped_recordings_over_the_same_
                 destination=new_id, digest=None, cursor=0)
         new_group = live_group_queries.member_keys(store.conn, [key])[key]
         assert new_group != old_group
-        assert stored_groups.Selection(store, generation, 12).source('wheelhouse') == slot
+        assert stored_groups.Selection(store, 12).source('wheelhouse') == slot
         assert home(new_group)[key] == rank and key not in home(old_group)
-        assert store.recommendations.head('home')['id'] == generation
-        assert store.recommendations.head('radio')['id'] == generation
+        assert store.recommendations.available('home')
+        assert store.recommendations.available('radio')
         with closing(RadioCandidates(store, 12)) as current:
             assert current.cluster_members[new_group] == 1
             old, = playing.prepared.tracks('radio', new_group, 'membership', limit=1,
@@ -533,7 +465,6 @@ def test_home_and_new_radio_sessions_project_regrouped_recordings_over_the_same_
                                            allowed=lambda _: True, sample_membership=False)
             assert old['key'] == new['key'] == key
             assert old['serving_context'] == new['serving_context']
-        assert store.radio_catalog.launch_pools(key)['radio']['mode_key'] == new_group
 
 
 def test_radio_reads_only_needed_connections_once_per_plan_and_observes_later_changes(radio, monkeypatch):
@@ -582,11 +513,11 @@ def test_radio_reads_only_needed_connections_once_per_plan_and_observes_later_ch
 def test_band_headers_page_independently_and_filtered_queries_use_region_index(radio):
     store, generation, _, group = radio
     repo = store.recommendations
-    assert repo.band_page('radio', 'all', 'membership', generation=generation, limit=1) == [
+    assert repo.band_page('radio', 'all', 'membership', limit=1) == [
         {'intensity_band': 12, 'genre_key': 'rock'}]
-    assert repo.band_page('radio', 'all', 'membership', generation=generation, after=(12, 'rock'), limit=1) == [
+    assert repo.band_page('radio', 'all', 'membership', after=(12, 'rock'), limit=1) == [
         {'intensity_band': 40, 'genre_key': 'jazz'}]
-    assert repo.band_page('radio', 'all', 'membership', generation=generation, band=40) == [
+    assert repo.band_page('radio', 'all', 'membership', band=40) == [
         {'intensity_band': 40, 'genre_key': 'jazz'}]
     queries = []
     # Production snapshot reads execute on the private connection, so trace
@@ -594,22 +525,22 @@ def test_band_headers_page_independently_and_filtered_queries_use_region_index(r
     with store.read_view() as reader:
         reader.conn.set_trace_callback(queries.append)
         try:
-            rows = reader.recommendations.page('radio', 'all', 'membership', generation=generation,
+            rows = reader.recommendations.page('radio', 'all', 'membership',
                                                 band=40, genres=['jazz'], group_key=group)
-            genre_rows = reader.recommendations.page('radio', 'all', 'membership', generation=generation,
+            genre_rows = reader.recommendations.page('radio', 'all', 'membership',
                                                      after=rows[0]['rank'], genres=['jazz'], group_key=group)
         finally:
             reader.conn.set_trace_callback(None)
         assert [row['key'] for row in rows] == ['fresh-258', 'fresh-259']
         assert [row['key'] for row in genre_rows] == ['fresh-259']
         for index, terms in (
-            ('ix_recommendation_radio_band', ('pool_id=?', 'intensity_band=?', 'genre_key=?', 'rank>?')),
+            ('ix_recommendation_radio_band', ('pool_id=?', 'intensity_band=?', 'genre_key=?')),
             ('ix_recommendation_radio_genre', ('pool_id=?', 'genre_key=?')),
         ):
             query = next(query for query in queries
                          if f'JOIN recommendation_candidates c INDEXED BY {index}' in query)
             details = [row[3] for row in reader.conn.execute('EXPLAIN QUERY PLAN ' + query)]
-            assert any(f'SEARCH c USING INDEX {index}' in detail
+            assert any('SEARCH c USING' in detail and f'INDEX {index}' in detail
                        and all(term in detail for term in terms) for detail in details), [
                            detail for detail in details if 'SEARCH c' in detail]
 
@@ -618,7 +549,7 @@ def test_unprepared_radio_uses_bounded_catalog_fallback_without_legacy_json(reco
     forbid_bundle(monkeypatch)
     candidates = RadioCandidates(recommendations, 10)
     try:
-        assert candidates.prepared.generation is None and not candidates.choice_context
+        assert not candidates.choice_context
         assert candidates.seed_offer() == []
     finally:
         candidates.close()

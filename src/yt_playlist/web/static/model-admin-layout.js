@@ -280,6 +280,7 @@ window.createModelMapLayout = function(data) {
     node.x = node.branchX = Math.max(node.x, precursorX(node, target));
     node.branchY = anchors.get(node.id);
     node.branchStrength = 1.1;
+    node.precursor = true;
   }
   let active = new Set();
   const updateActive = values => { active = new Set(values); };

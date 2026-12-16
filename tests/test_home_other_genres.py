@@ -13,7 +13,7 @@ from tests.home_fixture_support import home_routes_only, install_home_routes
 from tests.prepared_fixture_support import capture_template, prepared_template
 from tests.recommendation_support import publish_bundles, seed_library_favorites, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.rec import choice_evidence, home_prepared, home_themes, measurement, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.rec import choice_evidence, home_prepared, home_themes, measurement, taste_analysis, mode_rules as mode_surfaces
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key
 from yt_playlist.rec import home_cards as home
@@ -84,7 +84,7 @@ def genre_control_candidates(genre_controls_schema):
 
 def test_genre_control_candidates_keep_all_four_lanes_and_the_real_typed_head(genre_control_candidates):
     template = genre_control_candidates
-    assert template.source.recommendations.head('home')
+    assert template.source.recommendations.pool('home', 'all', 'wheelhouse')
     assert template.source.rec_proposals.get_proposals('home_prepared') is None
     assert template.source.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 24
     for mid in map(str, range(6)):
@@ -101,7 +101,7 @@ def genre_controls_template(genre_control_candidates):
 
 def test_genre_controls_input_keeps_four_real_recordings_per_family_and_prepared_menu(genre_controls_template):
     template = genre_controls_template
-    assert template.source.recommendations.head('home')
+    assert template.source.recommendations.pool('home', 'all', 'wheelhouse')
     assert template.source.rec_proposals.library_taste_summary()
     assert template.source.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 24
     for mid in map(str, range(6)):
@@ -282,7 +282,7 @@ def test_other_genres_uses_current_library_genres_before_rendering(store, genre_
     bundles = genre_controls
     # The worker cached Techno; enrichment has since corrected these tracks to Jazz.
     # Leave other alternatives available so this must succeed without the usual-mix fallback.
-    generation = store.recommendations.head('home')
+    generation = store.recommendations.pool('home', 'all', 'wheelhouse')
     for item in {item['key']: item for items in bundles["1"].values() for item in items}.values():
         assert item['genre'] == 'Techno'
         entry = store.tracks.track_detail(item['video_id'])
@@ -299,7 +299,7 @@ def test_other_genres_uses_current_library_genres_before_rendering(store, genre_
     assert "Different genres for this set" in response.text
     assert offered(response) == {"ambient"}
     assert "jazz" not in offered(client.get("/home/cards"))
-    assert store.recommendations.head('home') == generation
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == generation
 
 
 def test_genre_filter_resolves_library_metadata_without_mutating_candidates(store):
@@ -390,7 +390,7 @@ def skeleton_client(skeleton_menu, template_bytecode):
     with pytest.MonkeyPatch.context() as patch:
         install_home_routes(patch)
         install_genre_http_inputs(patch)
-        with genre_route_context(patch, template_bytecode), skeleton_menu.open(':memory:') as store:
+        with skeleton_menu.open(':memory:') as store, genre_route_context(patch, template_bytecode):
             yield _client(store, prepare=False)
 
 

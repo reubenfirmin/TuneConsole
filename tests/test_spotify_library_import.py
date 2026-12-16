@@ -164,7 +164,7 @@ def test_spotify_import_preserves_repeated_song_occurrences(store):
     playlist, = store.playlists.get_playlists()
     expected = ['yt-One', 'yt-One', 'yt-Two']
     assert playlist_videos(store, playlist.id) == expected
-    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
 
@@ -188,7 +188,7 @@ def test_import_saves_the_performer_instead_of_a_user_upload_channel(store, monk
 
     account = store.accounts.upsert_account('main', None, True)
     client = VideoClient()
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     result = import_spotify_library(store, raw, YouTubeMusicAccess(client), account, 100)
     assert result['tracks_imported'] == 1 and result['tracks_unmatched'] == 0
     playlist, = store.playlists.get_playlists()
@@ -234,7 +234,7 @@ def test_playlist_duplicate_detection_preserves_song_counts(store, same_export):
                   for playlist in playlists) == expected
     from tests.test_playlist_mirroring import settle_mirror
     for playlist in playlists:
-        assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+        assert settle_mirror(store.youtube, playlist.id, {identity: client}) == 'confirmed'
     assert sorted([track['videoId'] for track in client._tracks[playlist.provider_playlist_id]]
                   for playlist in playlists) == expected
 
@@ -262,7 +262,7 @@ def test_playlist_duplicate_detection_ignores_order_with_equal_song_counts(store
     assert len(client.created) == 1
     assert playlist_videos(store, playlist.id) == expected
     from tests.test_playlist_mirroring import settle_mirror
-    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
 
@@ -581,7 +581,7 @@ def test_failed_second_batch_keeps_complete_local_order_and_resumes_same_mirror(
 
 @pytest.mark.parametrize('published_prefix', [False, True])
 def test_prior_provider_first_import_keeps_remote_and_local_identity(store, published_prefix):
-    from yt_playlist.controllers.spotify_library import _fingerprint, _song_key
+    from yt_playlist.controllers.spotify_library_parse import _fingerprint, _song_key
     from yt_playlist.util.matching import normalize
 
     identity = store.accounts.upsert_account('Main', None, True)
@@ -735,7 +735,7 @@ def test_later_import_match_does_not_restore_a_song_the_user_removed(store, monk
     assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [
         'yt-Two']
     from tests.test_playlist_mirroring import settle_mirror
-    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == ['yt-Two']
     saved = store.playlists.device_playlist(playlist.id)
     store.playlists.edit_device_playlist(playlist.id, saved['content_hash'], 'undo')

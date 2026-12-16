@@ -6,11 +6,11 @@ from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.repos.commands import CommandsRepo
 
 
-def custom_commands(ctx):
+def start_custom_commands(ctx):
     store = ctx.store
     repo = CommandsRepo(store)
-    return CustomCommands(
-        store.settings,
+    commands = CustomCommands(
+        repo,
         CommandLog(logs_dir() / 'command-executions.jsonl'),
         lambda recording: music_api(ctx).metadata(recording),
         repo.resolve,
@@ -19,3 +19,11 @@ def custom_commands(ctx):
         work=ctx.work,
         now=ctx.now_fn,
     )
+    store.command_hooks.connect_commands(commands)
+    return commands
+
+
+def stop_custom_commands(ctx):
+    commands = ctx.custom_commands
+    ctx.store.command_hooks.disconnect_commands(commands)
+    commands.shutdown()

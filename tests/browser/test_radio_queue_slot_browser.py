@@ -18,7 +18,7 @@ def test_seed_and_stream_click_rotate_app_slots_without_youtube_feedback(page, r
     page.set_viewport_size({'width': viewport[0], 'height': viewport[1]})
     rotations, selections, paths = [], [], []
     page.on('request', lambda request: paths.append(urlsplit(request.url).path))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True, 'now_playing': None}))
+    api.silent_player = True
     page.route('**/bridge/track-end', lambda route: pytest.fail('Pure YouTube queue started a completion monitor'))
     page.route('**/now-playing/toggle?*', lambda route: route.fulfill(json={'ok': True}))
 

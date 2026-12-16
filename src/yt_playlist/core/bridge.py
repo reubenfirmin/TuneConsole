@@ -128,13 +128,18 @@ class Bridge:
             self.now_playing_seen_at = timestamp
             self.resumable_player = dict(copied)
             self.resumable_player_seen_at = timestamp
+            resumed = False
             if (self._mixed_playback and copied.get('output_ready')
                     and copied.get('video_id')
                     and (copied.get('playback_id') == self._mixed_playback[1]
                          or (copied.get('video_id') == self._mixed_playback[0]
                              and copied.get('playback_id') is None))):
                 self._mixed_output_observed = True
-        self._emit('observe', (previous, prev_seen), (copied, timestamp))
+                if (self.last_uncertain_end and not copied.get('paused')
+                        and not copied.get('muted') and not copied.get('tab_muted')):
+                    self.last_uncertain_end = None
+                    resumed = True
+        self._emit('resume' if resumed else 'observe', (previous, prev_seen), (copied, timestamp))
         return copied
 
     def player_snapshot(self):
@@ -231,6 +236,10 @@ class Bridge:
             self._emit('bye')
 
     def track_ended(self, video_id: str, playback_id):
+        if self._record_end(video_id, playback_id):
+            self._emit('end')
+
+    def _record_end(self, video_id, playback_id):
         with self._lock:
             # A token identifies the requested occurrence even when YouTube
             # substitutes its YouTube source. It never establishes a catalog association.
@@ -260,12 +269,14 @@ class Bridge:
                         'playback_id': self._mixed_playback[1], 'seen_at': time.monotonic(),
                     }
                     logger.debug('ignored tokenless end for repeated mixed YouTube source %s', video_id)
-                    return
+                    return True
                 playback_id = self._mixed_playback[1]
             if self.last_track_end and (self.last_track_end['video_id'], self.last_track_end['playback_id']) == (video_id, playback_id):
                 return
             self.last_track_end = {'sequence': next(self._track_end_sequence), 'video_id': video_id,
                                    'playback_id': playback_id}
+            self.last_uncertain_end = None
+            return True
 
     @property
     def connection_id(self):

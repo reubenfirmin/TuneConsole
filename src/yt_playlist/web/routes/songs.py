@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.navigation import playlist_url
 

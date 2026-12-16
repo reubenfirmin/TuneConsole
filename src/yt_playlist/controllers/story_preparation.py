@@ -9,6 +9,28 @@ from yt_playlist.rec import story_rules as rules
 from yt_playlist.util.matching import is_remix
 
 
+class _PublishCharts:
+    """Reuse expensive immutable snapshot chart reads across one publication pass."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._activity = {}
+        self._corpus = {}
+
+    def story_activity(self, since):
+        if since not in self._activity:
+            self._activity[since] = self._inner.story_activity(since)
+        return self._activity[since]
+
+    def corpus_distribution(self, dimension):
+        if dimension not in self._corpus:
+            self._corpus[dimension] = self._inner.corpus_distribution(dimension)
+        return self._corpus[dimension]
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 class StoryPreparation:
     def __init__(self, *, charts, genres, wiki, proposals, ledger, leans, snapshot=None, fetch=None,
                  taxonomy=rules.EMPTY_TAXONOMY, published=None):
@@ -135,6 +157,16 @@ class StoryPreparation:
         summaries = summaries or {}
         with self.snapshot() as source:
             reader = source.inputs
+            original_charts = getattr(reader, 'charts', None)
+            if original_charts is not None:
+                reader.charts = _PublishCharts(original_charts)
+            try:
+                return self._publish_pool_with_reader(source, reader, now, summaries)
+            finally:
+                if original_charts is not None:
+                    reader.charts = original_charts
+
+    def _publish_pool_with_reader(self, source, reader, now, summaries):
             song_choices = {}
 
             def songs(subject, group):

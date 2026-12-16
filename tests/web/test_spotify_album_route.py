@@ -88,4 +88,4 @@ def test_ambiguous_album_is_not_guessed_and_is_downloadable(store):
         assert not remote.album_ratings and not remote.created
         sheet = web.get("/import/spotify-library/unimported.csv").text
         assert "One" in sheet and "Artist" in sheet
-        assert "Several different recordings match" in sheet
+        assert "Several different albums match" in sheet

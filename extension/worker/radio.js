@@ -4,7 +4,10 @@
 function createRadioSession({pickTab, warn, report = () => false, hasPendingPlaylist = () => false}) {
   const RETRY_DELAYS_MS = [400, 600, 1000, 1500, 3000, 3000, 5000];
   let lastReport = '';
-  let forceRefreshPlaylist = null;
+  let forceRefreshAll = false;
+  const forceRefreshPlaylists = new Set();
+  let forceRefreshGeneration = 0;
+  let lastAttemptedForceGeneration = 0;
   const intent = createRetainedIntent({
     key: 'radio-intent', apply, warn, lifetimeMs: 15 * 60 * 1000,
     retryMs: attempt => RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)],
@@ -12,10 +15,11 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
 
   async function apply(frame, {current, checkpoint, state}) {
     let result;
-    const forceRefresh = !!(forceRefreshPlaylist &&
-      (forceRefreshPlaylist === '*' || forceRefreshPlaylist === frame.playlist));
-    if (forceRefresh) forceRefreshPlaylist = null;
-    const deferRefresh = !forceRefresh && !!frame.refresh && hasPendingPlaylist(frame.playlist);
+    const playlist = frame.playlist || '';
+    const currentForceGen = forceRefreshGeneration;
+    const forceRefresh = forceRefreshAll || (!!playlist && forceRefreshPlaylists.has(playlist));
+    if (forceRefresh) lastAttemptedForceGeneration = Math.max(lastAttemptedForceGeneration, currentForceGen);
+    const deferRefresh = !forceRefresh && !!frame.refresh && hasPendingPlaylist(playlist);
     const enforceNext = state?.enforceRetired ? null : (frame.enforceNext ?? null);
     try {
       const tab = await pickTab();
@@ -36,6 +40,11 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
           enforceNext}],
       });
       result = results[0]?.result || {ok: false, error: "The playlist observer returned no result."};
+      if (forceRefresh && current() && forceRefreshGeneration === currentForceGen &&
+          (result.refresh === 'requested' || result.playback_synced === true || !frame.refresh)) {
+        forceRefreshAll = false;
+        if (playlist) forceRefreshPlaylists.delete(playlist);
+      }
       if (enforceNext && result.enforce?.status === 'confirmed' && current()) {
         await checkpoint({enforceRetired: true});
       }
@@ -75,14 +84,39 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
     });
   }
 
+  async function cancel() {
+    forceRefreshAll = false;
+    forceRefreshPlaylists.clear();
+    return intent.cancel();
+  }
+
   async function reconciled(playlist) {
-    forceRefreshPlaylist = playlist || '*';
+    if (playlist) {
+      if (forceRefreshPlaylists.size >= 32 && !forceRefreshPlaylists.has(playlist)) {
+        forceRefreshPlaylists.delete(forceRefreshPlaylists.values().next().value);
+      }
+      forceRefreshPlaylists.add(playlist);
+    } else {
+      forceRefreshAll = true;
+    }
+    const gen = ++forceRefreshGeneration;
     const result = await intent.tick({resetBackoff: true});
-    // If a tick was already in flight before forceRefreshPlaylist was set,
-    // run one immediate follow-up pass to consume the forced refresh.
-    if (forceRefreshPlaylist) return intent.tick({resetBackoff: true});
+    // If an older tick was already in flight before this forced refresh was
+    // latched, run one immediate follow-up pass to attempt the forced refresh.
+    const stillForced = forceRefreshAll || (!!playlist && forceRefreshPlaylists.has(playlist));
+    if (stillForced && lastAttemptedForceGeneration < gen) {
+      return intent.tick({resetBackoff: true});
+    }
     return result;
   }
 
-  return {update: intent.set, stage: intent.stage, tick: intent.tick, reconciled, cancel: intent.cancel, cancelTab};
+  async function settled(playlist) {
+    const active = await intent.activeFrame();
+    if (playlist && active?.playlist === playlist) {
+      return reconciled(playlist);
+    }
+    return intent.tick({resetBackoff: true});
+  }
+
+  return {update: intent.set, stage: intent.stage, tick: intent.tick, reconciled, settled, cancel, cancelTab};
 }

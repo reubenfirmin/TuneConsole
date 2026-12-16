@@ -14,6 +14,13 @@
     <tbody>{% for r in s.runs %}<tr><th scope="row"><a href="#selection-run-{{ r.id }}">{{ r.date }}</a></th><td>{{ outcomes[r.status] }}</td><td>{{ r.previous.label if r.status == 'restored' else r.selected.label }}</td><td>{% if r.followup.trials %}{{ '%+.1f'|format((r.followup.score - r.followup.previous_score) * 100) }} percentage points · {{ r.followup.trials }} tracks{% else %}No later measurements{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% else %}<p>No automatic comparisons have run yet.</p>{% endif %}
+  {% if history_pages|default(1) > 1 %}
+  <nav class="local-track-pages" aria-label="Model selection history pages">
+    {% if history_page > 1 %}<a class="btn btn-ghost" href="/taste/model-selection/history?page={{ history_page - 1 }}">Previous</a>{% endif %}
+    <span>Page {{ history_page }} of {{ history_pages }}</span>
+    {% if history_page < history_pages %}<a class="btn btn-ghost" href="/taste/model-selection/history?page={{ history_page + 1 }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
 
   {% for r in s.runs %}
   <section class="selection-report" id="selection-run-{{ r.id }}" aria-labelledby="selection-run-title-{{ r.id }}">

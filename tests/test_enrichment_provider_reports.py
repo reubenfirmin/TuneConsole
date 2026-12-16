@@ -5,7 +5,6 @@ import json
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
 from tests.enrichment_support import complete_entries
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
-from yt_playlist.repos import metadata_runtime
 
 
 @pytest.fixture(scope='module')
@@ -14,11 +13,8 @@ def _pristine_current_schema():
         yield schema
 
 
-@pytest.fixture(params=['evidence', 'runtime'])
-def provider_store(store, request, monkeypatch):
-    if request.param == 'runtime':
-        with store.conn:
-            metadata_runtime.activate(store.conn)
+@pytest.fixture
+def provider_store(store, monkeypatch):
     monkeypatch.setattr(store.enrichment_reports, 'now_fn', lambda: 1_000_000.)
     return store
 
@@ -191,11 +187,16 @@ def test_older_result_summaries_resume_and_survive_answer_cleanup(provider_store
     _result(store, entry, 'deezer', {'genre': 'Rock'}, apply=True, at=20.)
     complete_entries(store, [entry], now=21.)
     with store.conn.atomic():
-        store.conn.execute("UPDATE enrichment_provider_state SET outcomes='[]'")
+        store.conn.execute('DELETE FROM enrichment_provider_outcomes')
     report = store.enrichment_reports.provider_outcomes()
     assert report['run_wins'] == 1
-    saved = store.conn.execute('SELECT outcomes FROM enrichment_provider_state').fetchone()[0]
-    assert json.loads(saved) == [[20., True, 'Rock']]
+    saved = [
+        (row[0], bool(row[1]), row[2])
+        for row in store.conn.execute(
+            'SELECT completed_at,found,offered_genre FROM enrichment_provider_outcomes ORDER BY position'
+        )
+    ]
+    assert saved == [(20., True, 'Rock')]
     store.enrichment_state.expire_provider_alternatives(22. + ALTERNATIVE_SECONDS)
     monkeypatch.setattr(store.enrichment_reports, 'read_document',
                         lambda *a, **kw: pytest.fail('Prepared summary should not reread answer files'))
@@ -219,10 +220,18 @@ def test_genre_chart_excludes_other_fields_in_both_periods(provider_store, provi
     assert (row['checked'], row['offered'], row['used'], row['offer_pct']) == (1, 0, 0, 0.)
     assert (row['run_checked'], row['run_offered'], row['run_used'], row['run_offer_pct']) == (1, 0, 0, 0.)
     # Reporting must not change the general success used by provider scheduling.
-    saved = store.conn.execute('SELECT status,outcomes FROM enrichment_provider_state WHERE provider=?',
+    saved = store.conn.execute('SELECT status FROM enrichment_provider_state WHERE provider=?',
                                (provider,)).fetchone()
     assert saved['status'] == 'found'
-    assert json.loads(saved['outcomes']) == [[20., True, None]]
+    outcomes = [
+        (row[0], bool(row[1]), row[2])
+        for row in store.conn.execute(
+            'SELECT completed_at,found,offered_genre FROM enrichment_provider_outcomes '
+            'WHERE provider=? ORDER BY position',
+            (provider,),
+        )
+    ]
+    assert outcomes == [(20., True, None)]
 
     # A later answer with a genre changes All, not the completed run's result.
     _result(store, entry, provider, {**fields, 'genre': 'Rock'}, at=30.)

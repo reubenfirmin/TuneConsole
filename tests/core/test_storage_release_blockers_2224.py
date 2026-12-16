@@ -1,6 +1,6 @@
 """Regression tests for release-blocking storage, churn, retention, and WAL fixes (#2224, #2231, #2372, #2373, #2374)."""
 import os
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -24,26 +24,31 @@ def test_device_generated_playlist_edits_do_not_bump_evidence_and_ordinary_appen
     gen_pid = store.playlists.create_device_playlist('On Air', entries[:5], generated=True)
     rev = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
 
-    ev_before = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
-    rf_before = int(store.settings.get_setting('recommendation_refresh_revision') or '0')
+    def _refresh_rev():
+        return store.conn.execute(
+            'SELECT refresh_revision FROM rec_vibe_pending WHERE position=0'
+        ).fetchone()[0]
+
+    rf_before = _refresh_rev()
     assert store.playlists.edit_device_playlist(gen_pid, rev, 'append', added=[entries[5]])
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_before
-    assert int(store.settings.get_setting('recommendation_refresh_revision') or '0') == rf_before
+    assert _refresh_rev() == rf_before
 
     rev2 = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (gen_pid,)).fetchone()[0]
     first_occ = store.conn.execute(
         'SELECT id FROM playlist_items WHERE playlist_id=? ORDER BY position LIMIT 1', (gen_pid,)
     ).fetchone()[0]
     assert store.playlists.edit_device_playlist(gen_pid, rev2, 'truncate_after', occurrence=first_occ)
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_before
+    assert _refresh_rev() == rf_before
+    assert store.settings.get_setting('recommendation_refresh_revision') is None
     assert store.conn.execute('SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?', (gen_pid,)).fetchone()[0] == 1
 
     # Ordinary device playlist append inserts only the new suffix row (+1, not 2N+1)
     ord_pid = store.playlists.create_device_playlist('My Mix', entries[:5], generated=False)
     ord_rev = store.conn.execute('SELECT local_revision FROM playlists WHERE id=?', (ord_pid,)).fetchone()[0]
-    ev_ord = int(store.settings.get_setting('recommendation_evidence_revision') or '0')
+    before = store.rec_refresh.pending_count()
     assert store.playlists.edit_device_playlist(ord_pid, ord_rev, 'append', added=[entries[5]])
-    assert int(store.settings.get_setting('recommendation_evidence_revision') or '0') == ev_ord + 1
+    assert store.rec_refresh.pending_count() == before + 1
+    assert store.settings.get_setting('recommendation_evidence_revision') is None
 
 
 def test_artist_invalidation_respects_cooldown_and_embedding_pack_reuse(tmp_path, monkeypatch):
@@ -104,7 +109,7 @@ def test_empty_retry_skips_alternatives_file_and_conflicts_dedup_ignores_timesta
                             {'provider': 'discogs', 'value': 'Techno', 'at': 1002.0}], now=1003.0
     )
     conflict_count_1 = store.conn.execute(
-        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND owner_id->>0='conflicts'"
+        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND receipt_subkind='conflicts'"
     ).fetchone()[0]
     # Re-upsert with newer timestamps but identical (provider, value) candidates -> no new file!
     store.enrichment.upsert_conflict(
@@ -112,7 +117,7 @@ def test_empty_retry_skips_alternatives_file_and_conflicts_dedup_ignores_timesta
                             {'provider': 'discogs', 'value': 'Techno', 'at': 2002.0}], now=2003.0
     )
     conflict_count_2 = store.conn.execute(
-        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND owner_id->>0='conflicts'"
+        "SELECT COUNT(*) FROM collection_file_writes WHERE kind='runtime-metadata' AND receipt_subkind='conflicts'"
     ).fetchone()[0]
     assert conflict_count_2 == conflict_count_1
 
@@ -198,7 +203,7 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
     assert 'ix_collection_file_writes_pending' in plan_pending
     plan_emb = ' '.join(
         r[3] for r in store.conn.execute(
-            "EXPLAIN QUERY PLAN SELECT 1 FROM recording_embedding_files WHERE publication=? AND file_id IS NULL LIMIT 1",
+            "EXPLAIN QUERY PLAN SELECT 1 FROM recording_embedding_files WHERE publication=? LIMIT 1",
             (b'0' * 32,),
         ).fetchall()
     )
@@ -221,8 +226,8 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
     rec_root.mkdir(parents=True, exist_ok=True)
     with store.conn.atomic():
         store.conn.execute(
-            "INSERT INTO collection_file_writes(kind, owner_id, content_digest, byte_size, file_status, selected) "
-            "VALUES ('listening-evidence', json_array('artifact', 'ev-blocked'), ?, 8, 'ready', 0)",
+            "INSERT INTO collection_file_writes(kind, receipt_subkind, owner_id, content_digest, byte_size, file_status, selected) "
+            "VALUES ('listening-evidence', 'artifact', 'ev-blocked', ?, 8, 'ready', 0)",
             ('a' * 64,),
         )
     managed.pending = False
@@ -231,8 +236,8 @@ def test_retention_indexes_and_blocked_collector_preserves_cursor_and_pending(fi
         assert managed.pending is True
     with store.conn.atomic():
         store.conn.execute(
-            "INSERT INTO collection_file_writes(kind, owner_id, content_digest, byte_size, file_status) "
-            "VALUES ('recommendation-output', json_array(90011, 'prepared_outputs', 'home', '0'), ?, 9, 'ready')",
+            "INSERT INTO collection_file_writes(kind, subject_id, receipt_subkind, owner_id, owner_revision, content_digest, byte_size, file_status) "
+            "VALUES ('recommendation-output', 90011, 'prepared_outputs', 'home', '0', ?, 9, 'ready')",
             ('b' * 64,),
         )
     managed.pending = False

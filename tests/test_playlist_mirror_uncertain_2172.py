@@ -34,7 +34,7 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
     healthy_pid = _make_uncertain_playlist(store, account, 'PL_HEALTHY', 'Healthy Playlist')
 
     # Record an uncertain prior remote action on PL_BLOCKED.
-    original_guard = store.playlists.require_known_remote
+    original_guard = store.youtube.require_known_remote
 
     def guard(acc, remote):
         if remote == 'PL_BLOCKED':
@@ -44,7 +44,7 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
             )
         return original_guard(acc, remote)
 
-    store.playlists.require_known_remote = guard
+    store.youtube.require_known_remote = guard
 
     seen = []
 
@@ -61,7 +61,7 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
 
     # Direct call without defer_uncertain still raises ValueError and touches nothing.
     with pytest.raises(UncertainRemoteOutcomeError):
-        store.playlists.reconcile_mirror(blocked_pid, {account: client})
+        store.youtube.reconcile_mirror(blocked_pid, {account: client})
     assert seen == []
 
     app = create_app(store, lambda: {account: client}, background_work=False)
@@ -69,7 +69,7 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
     jobs._dirty_mirror_cursor = 0
     jobs._mirror_cursor = 0
 
-    with caplog.at_level(logging.INFO, logger='yt_playlist.controllers.playlists'):
+    with caplog.at_level(logging.INFO, logger='yt_playlist.controllers.youtube'):
         # First scheduled turn hits blocked_pid: defers cleanly and logs context.
         first = jobs._mirror()
         assert isinstance(first, Again)

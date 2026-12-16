@@ -55,8 +55,6 @@ def test_explicit_source_survives_dispatch_and_next(store, music_api, requested,
     assert observed['errors'] == [], observed
     assert observed['index'] == 1, observed
     assert observed['starts'] == [expected, expected], observed
-    assert all(item['source_pin_id'] is None and item['playback_source_policy'] is None
-               for item in store.playlists.device_playlist(pid)['entries'])
 
 
 @pytest.mark.parametrize('requested', ['local', 'youtube'])
@@ -67,8 +65,10 @@ def test_explicit_unavailable_source_never_uses_the_other_copy(store, music_api,
     request = PlayMusic(kind='playlist', id=pid, source=requested)
     initial = music_api.queue(request)
     with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?',
-                           (local if requested == 'local' else remote,))
+        target_source = local if requested == 'local' else remote
+        store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?', (target_source,))
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (target_source,))
     if missing_at_queue:
         initial = music_api.queue(request)
     ctx = SimpleNamespace(store=store, local_music=music_api.music,
@@ -86,8 +86,6 @@ def test_explicit_unavailable_source_never_uses_the_other_copy(store, music_api,
     assert observed['starts'] == [], observed
     assert observed['errors'], observed
     assert len(observed['requests']) == 1, observed
-    saved = store.playlists.device_playlist(pid)['entries'][0]
-    assert saved['source_pin_id'] is None and saved['playback_source_policy'] is None
 
 
 def run_playback(initial, dispatch, *, advance=True):
@@ -113,7 +111,9 @@ const fetch = async path => {
 };
 const context = vm.createContext({window, document, fetch, URL, URLSearchParams, CustomEvent,
   AbortSignal, AbortController, performance, setTimeout, clearTimeout, console, crypto});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const source = {async start(entry) {starts.push(entry.source);}, async stop() {},
   async pauseIfPlaying() {}};
 const controller = new window.playbackController.constructor({local: source, youtube: source,

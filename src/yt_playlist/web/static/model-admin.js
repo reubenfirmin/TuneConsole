@@ -96,11 +96,110 @@
       root.querySelector('#mm-visible-count').textContent = `${visible.size} of ${nodes.size}`;
       hover(null);
     }
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = text;
+      return node;
+    }
+    function arrowSvg() {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('width', '22'); svg.setAttribute('height', '22');
+      svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'M3 12h17m-7-7 7 7-7 7'); path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '3.5');
+      path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
+      svg.append(path);
+      return svg;
+    }
+    function renderNodeDetail(node) {
+      const frag = document.createDocumentFragment();
+      const heading = el('div', 'mm-detail-heading');
+      const category = node.area === 'feature'
+        ? `${node.app_area} · ${node.feature_type === 'backend' ? 'Backend process' : 'User-facing feature'}`
+        : `${node.group} · ${node.kind}`;
+      heading.append(el('p', 'mm-category', category));
+      const h2 = el('h2', '', node.title); h2.id = 'mm-detail-title';
+      heading.append(h2, el('p', 'mm-detail-summary', node.summary));
+      if (node.area === 'feature') {
+        const dl = el('dl', 'mm-location');
+        dl.append(el('dt', '', 'Where to find it'), el('dd', '', node.ui_location));
+        heading.append(dl);
+      }
+      const periodsWrap = el('div', 'mm-detail-periods');
+      const layers = new Set(node.layers || []);
+      for (const period of (data.periods || [])) {
+        if (!layers.has(period.id)) continue;
+        const badge = el('span', 'mm-period', period.title);
+        badge.dataset.period = period.id;
+        periodsWrap.append(badge);
+      }
+      heading.append(periodsWrap);
+      frag.append(heading);
+      if (node.example && node.example.length) {
+        const fig = el('figure', 'mm-example');
+        fig.setAttribute('aria-label', 'Example of how this model works');
+        fig.append(el('figcaption', '', 'Illustration'));
+        const ol = document.createElement('ol');
+        node.example.forEach(([title, desc], idx) => {
+          const li = document.createElement('li');
+          li.append(el('strong', '', title), el('p', '', desc));
+          if (idx + 1 < node.example.length) li.append(arrowSvg());
+          ol.append(li);
+        });
+        fig.append(ol);
+        frag.append(fig);
+      }
+      if (node.area !== 'feature') {
+        const dl = el('dl', node.example && node.example.length ? 'mm-definition mm-definition-columns' : 'mm-definition');
+        const addRow = (term, val) => { const d = document.createElement('div'); d.append(el('dt', '', term), el('dd', '', val)); dl.append(d); };
+        addRow('Predicts or represents', node.output);
+        addRow('Data & evidence', node.inputs);
+        const mDiv = document.createElement('div');
+        const mDd = el('dd', 'mm-maintenance');
+        for (const step of String(node.maintenance || '').split('\n')) mDd.append(el('p', '', step));
+        mDiv.append(el('dt', '', 'Maintenance & grooming'), mDd);
+        dl.append(mDiv);
+        addRow('Time horizon', node.temporal);
+        frag.append(dl);
+      }
+      if (node.caution) frag.append(el('p', 'mm-caveat', node.caution));
+      for (const [direction, label] of [['incoming', 'Inputs from'], ['outgoing', 'Used by']]) {
+        const items = node[direction] || [];
+        if (!items.length) continue;
+        const sec = el('section', 'mm-connections');
+        sec.setAttribute('aria-label', label);
+        const h3 = el('h3', '', `${label} `);
+        h3.append(el('span', '', String(items.length)));
+        sec.append(h3);
+        for (const conn of items) {
+          const btn = el('button', 'mm-connection');
+          btn.type = 'button'; btn.dataset.inspect = conn.id;
+          btn.append(el('strong', '', conn.title), el('span', '', conn.detail));
+          if (conn.condition) btn.append(el('em', '', conn.condition));
+          sec.append(btn);
+        }
+        frag.append(sec);
+      }
+      const det = el('details', 'mm-sources');
+      det.append(el('summary', '', 'Implementation references'));
+      if (node.technical_notes) det.append(el('p', '', node.technical_notes));
+      const ul = document.createElement('ul');
+      for (const src of (node.sources || [])) {
+        const li = document.createElement('li');
+        li.append(el('code', '', src));
+        ul.append(li);
+      }
+      det.append(ul);
+      frag.append(det);
+      return frag;
+    }
     function open(id) {
       if (!nodes.has(id)) return;
       anchor = id; hovered = null; tooltip.hidden = true; hideResults();
       isolate.disabled = false;
-      detail.replaceChildren(root.querySelector(`#mm-detail-${id}`).content.cloneNode(true));
+      detail.replaceChildren(renderNodeDetail(nodes.get(id)));
       highlight(id);
       if (!dialog.open) dialog.showModal();
       dialog.scrollTop = 0;

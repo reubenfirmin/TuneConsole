@@ -1,20 +1,21 @@
 """Music selection and metadata presentation for local clients."""
-from pathlib import Path
 from typing import get_args
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import MusicValue, TrackMetadata, TrackSelection, Vibe
 from yt_playlist.core.metadata_values import DEFAULT_UNIT, PROBABILITIES, RECORDING_FIELDS
 from yt_playlist.library import playback_sources
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.navigation import album_url, playlist_url, track_url
+from yt_playlist.util.thumbnails import needs_art
 from yt_playlist.util.version_policy import VersionSelection
 
 class MusicAPI:
-    def __init__(self, repository, *, profiles, tracks, playlists, music, prepare_album=None):
+    def __init__(self, repository, *, profiles, tracks, playlists, music, predictions, prepare_album=None):
         self.repository, self.profiles = repository, profiles
         self.tracks, self.playlists, self.music = tracks, playlists, music
         self.prepare_album = prepare_album
+        self.predictions = predictions
 
     def album_identity(self, browse):
         return self.repository.album_identity(browse)
@@ -77,11 +78,17 @@ class MusicAPI:
                 unit=DEFAULT_UNIT.get(field), scale=[0, 1] if field in PROBABILITIES else None,
                 provenance={k: event[k] for k in ('id', 'changed_at', 'operation') if k in event})
 
+        current_artists = sorted({credit['artist_id'] for credit in data['artist_credits']})
+        prediction_artists = self.predictions.target_artists(
+            {fit['prediction_id'] for fit in data['fits'] if fit['prediction_id'] is not None})
+
         def fitted(fit):
             return MusicValue(value=fit['score'], kind='measurement' if fit['source'] == 'audio_measurement' else 'estimate',
                 source=fit['source'], unit='fit', scale=[0, 1],
                 support=fit['support'], variance=fit['variance'], provenance={
-                    k: fit[k] for k in ('measurement_id', 'prediction_id', 'artist_key', 'subgenre_key', 'recordings')})
+                    **{k: fit[k] for k in ('measurement_id', 'prediction_id', 'subgenre_key', 'recordings')},
+                    'artists': prediction_artists.get(fit['prediction_id'], []) if fit['prediction_id'] is not None
+                        else current_artists})
 
         vibes = {v: MusicValue(unit='fit', scale=[0, 1]) for v in get_args(Vibe)}
         predictions = {v: MusicValue(kind='estimate', unit='fit', scale=[0, 1]) for v in get_args(Vibe)}
@@ -99,10 +106,16 @@ class MusicAPI:
                 'catalog': item, 'local': {key: local[key] for key in (
                     'root', 'file', 'original_tags', 'audio_layout', 'duration', 'recording_tag') if key in local}
                 if source['local_id'] else None})
+        artwork = row.get('thumbnail')
+        if needs_art({'thumbnail': artwork}):
+            artwork = next(
+                (item['thumbnail'] for item in rows if not needs_art(item)),
+                artwork,
+            )
         return TrackMetadata(track_id=identity, identity_key=data['identity_key'], title=row.get('title'),
             artist=row.get('artist'), artist_credits=data['artist_credits'], releases=data['releases'],
             playlists=data['playlists'], groups=data['groups'],
-            year=row.get('mb_year'), duration_seconds=row.get('duration_s'), artwork=row.get('thumbnail'),
+            year=row.get('mb_year'), duration_seconds=row.get('duration_s'), artwork=artwork,
             href=sources[0]['href'] if sources else None, playback_sources=sources, identifiers=data['identifiers'],
             source_metadata=source_metadata,
             genres=[observed('genre')], listening=data['listening'], feedback=data['feedback'], vibes=vibes,
@@ -116,26 +129,27 @@ class MusicAPI:
     def select(self, selection, *, sources=None):
         sources = self.repository.sources(selection.track_id) if sources is None else sources
         # The caller has already chosen a recording. A source_id selects audio
-        # for this request; only source_pin_id is a durable exact choice.
+        # for this request.
         for row in sources:
             source = self.source(row)
             if selection.source_id is not None and source['source_id'] != selection.source_id:
                 continue
-            if selection.source_pin_id is not None and source['source_id'] != selection.source_pin_id:
-                continue
             if selection.source != 'all' and selection.source != source['source']:
                 continue
             if source['available'] and (entry := playback_sources.entry(self.music, {**row, 'local_id': source['local_id']})):
+                if needs_art(entry):
+                    fallback_thumb = next(
+                        (item['thumbnail'] for item in sources if not needs_art(item)),
+                        None,
+                    )
+                    if fallback_thumb:
+                        entry = {**entry, 'thumbnail': fallback_thumb}
                 return row, source, {**entry, 'sourceId': source['source_id']}
         raise ValueError('Requested playback source is unavailable')
 
     @staticmethod
-    def playlist_entry(row, entry, selection=None):
-        # Only the caller's explicit source choice becomes a durable override;
-        # generated and background selections stay flexible.
-        policy = selection.source if selection and selection.source != 'all' else None
-        return (row['id'], row['recording_id'], entry.get('recordingReference'),
-                policy, selection.source_pin_id if selection else None)
+    def playlist_entry(row, entry):
+        return (row['id'], row['recording_id'], entry.get('recordingReference'))
 
     def add_recording(self, playlist_id, selection, *, allow_version_conflict=False, allow_duplicate=False,
                       version_policy=None):
@@ -152,7 +166,7 @@ class MusicAPI:
         if not allow_version_conflict and not VersionSelection(policy, existing=existing).take(row['identity_key']):
             raise ActionInputError('version_conflict')
         if not self.playlists.edit_device_playlist(playlist_id, playlist['content_hash'], 'append',
-                added=[self.playlist_entry(row, entry, selection)],
+                added=[self.playlist_entry(row, entry)],
                 membership_revision=policy['membership_revision']):
             raise ValueError('Playlist not found')
         return {'added': True, 'already_present': False}
@@ -180,8 +194,6 @@ class MusicAPI:
                     entry = {**member['metadata'], 'recordingId': member['recording_id'],
                         'href': track_url({'recording_id': member['recording_id']}),
                         'requestedSource': request.source,
-                        'sourceChoiceRequired': member['source_pin_id'] is not None or
-                            member['playback_source_policy'] in ('local', 'youtube'),
                         **self._occurrence(request.id, member)}
             else:
                 entry = self.select(TrackSelection(track_id=member['recording_id'], source=request.source),
@@ -206,11 +218,7 @@ class MusicAPI:
                                     'url': playlist_url(playlist_id)}}
 
     def _playlist_entry(self, playlist_id, member, *, source='all', media_id=None, video_id=None):
-        # Carry this playback request through dispatch and continuation without
-        # turning it into a saved per-occurrence source policy or exact pin.
         requested_source = source
-        # A saved exact pin fails closed if that source disappears. Unpinned
-        # occurrences can use another available copy of the same recording.
         sources = playback_sources.playlist_sources(member, source)
         if media_id is not None or video_id is not None:
             sources = [row for row in sources if (media_id is None or row.get('local_id') == media_id)
@@ -222,66 +230,15 @@ class MusicAPI:
         return {**entry, 'requestedSource': requested_source, **self._occurrence(playlist_id, member)}
 
     def playlist_source(self, playlist_id, occurrence, *, source='all', media_id=None, video_id=None):
-        """Resolve the recording's available audio when playback reaches it.
-
-        A seek continues on the copy already playing. A saved source choice
-        constrains future dispatch until the user changes that choice.
-        """
+        """Resolve the recording's available audio when playback reaches it."""
         members = self.repository.member_sources('playlist', playlist_id, occurrence=occurrence)
         if not members:
             return None
         return self._playlist_entry(playlist_id, members[0], source=source, media_id=media_id, video_id=video_id)
 
-    def playlist_source_choices(self, playlist_id, occurrence):
-        """Current exact-recording copies and the occurrence's saved choice."""
-        members = self.repository.member_sources('playlist', playlist_id, occurrence=occurrence)
-        if not members or self.playlists.device_playlist(playlist_id) is None:
-            return None
-        member = members[0]
-        files = getattr(self.music, 'snapshot', {}).get('files', {})
-        counts = {kind: sum(row['source_type'] == kind for row in member['sources'])
-                  for kind in ('local', 'youtube')}
-        sources = []
-        for row in member['sources']:
-            source = self.source(row)
-            if source['source'] == 'local':
-                file = files.get(source['local_id'], {}).get('file')
-                source['label'] = ('This local file' if counts['local'] == 1 else
-                                   'Local file · ' + (Path(file).name if file else str(source['source_id'])))
-            else:
-                source['label'] = ('This YouTube source' if counts['youtube'] == 1 else
-                                   'YouTube source · ' + (row.get('title') or row.get('video_id') or 'Unknown'))
-            sources.append(source)
-        return {'policy': member['playback_source_policy'], 'pin': member['source_pin_id'],
-                'sources': sources}
-
-    def playlist_unavailable_sources(self, playlist_id):
-        """Unplayable occurrences, with whether a saved choice needs attention."""
-        unavailable = {}
-        for member in self.repository.member_sources('playlist', playlist_id):
-            if self._playlist_entry(playlist_id, member) is None:
-                unavailable[member['occurrence_id']] = (
-                    member['source_pin_id'] is not None or
-                    member['playback_source_policy'] in ('local', 'youtube'))
-        return unavailable
-
-    def set_playlist_source(self, playlist_id, occurrence, revision, *, policy=None, pin=None):
-        """Change an explicit source choice without changing the recording."""
-        choices = self.playlist_source_choices(playlist_id, occurrence)
-        if choices is None:
-            return False
-        if policy not in (None, 'local', 'youtube') or (pin is not None and policy is not None):
-            raise ActionInputError('device_playlist_source')
-        if pin is not None and not any(source['source_id'] == pin and source['available']
-                                       for source in choices['sources']):
-            raise ActionInputError('device_playlist_source')
-        return self.playlists.edit_device_playlist(playlist_id, revision, 'source', occurrence=occurrence,
-                                                   source_policy=policy, source_pin_id=pin)
-
     def copy_playlist(self, identities, name, *, target=None, generated=False):
         members = self.repository.playlist_entries(identities)
-        entries = [(m['source_id'], m['recording_id'], m['recording_reference'],
-                    m['playback_source_policy'], m['source_pin_id']) for m in members]
+        entries = [(m['source_id'], m['recording_id'], m['recording_reference']) for m in members]
         if target is None:
             # Copy saved occurrences exactly, including deliberate repeats.
             pid = self.playlists.create_device_playlist(name, entries, generated=generated)
@@ -296,8 +253,7 @@ class MusicAPI:
             for member in members:
                 if member['recording_id'] in present or not versions.take(member['identity_key']):
                     continue
-                entries.append((member['source_id'], member['recording_id'], member['recording_reference'],
-                                member['playback_source_policy'], member['source_pin_id']))
+                entries.append((member['source_id'], member['recording_id'], member['recording_reference']))
                 present.add(member['recording_id'])
             if entries:
                 self.playlists.edit_device_playlist(target, playlist['content_hash'], 'append', added=entries,
@@ -311,11 +267,11 @@ class MusicAPI:
         sources = self.repository.sources_for({selection.track_id for selection in selections})
         for position, selection in enumerate(selections):
             try:
-                row, source, entry = self.select(selection, sources=sources.get(selection.track_id, []))
-                rows.append((row, source, entry, selection))
+                row, _, entry = self.select(selection, sources=sources.get(selection.track_id, []))
+                rows.append((row, entry))
             except ValueError as error:
                 rejected.append({'position': position, 'track_id': selection.track_id, 'reason': str(error)})
-        return [self.playlist_entry(row, entry, selection) for row, source, entry, selection in rows], rejected
+        return [self.playlist_entry(row, entry) for row, entry in rows], rejected
 
     def create_playlist(self, request):
         """Save explicit selections in order, including repeats and related versions.

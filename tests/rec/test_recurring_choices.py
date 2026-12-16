@@ -484,9 +484,9 @@ def test_publication_survives_reopen_and_revisits_corrected_evidence(tmp_path, m
         updated = recurring_choices.publication(reopened)
         assert updated['id'] != first['id']
         assert updated['document']['decisions']['radio_seed']['choices'] == 127
-        with reopened.conn:
-            reopened.conn.execute('UPDATE settings SET value=? WHERE key=?',
-                                  ('invalid', 'choice_learned:recurring_now'))
+        from yt_playlist.repos.state_document_files import PATTERNS
+        with reopened.conn.atomic():
+            PATTERNS.write(reopened.conn, 'current', {**updated, 'document': {}})
         assert recurring_choices.publication(reopened) is None
         recurring_choice_composition.prepare(reopened, morning)
         restored = recurring_choices.publication(reopened)
@@ -575,14 +575,14 @@ def test_listening_contexts_shift_multiple_directions_with_half_weight_and_one_c
     captured = recurring_choices.context(now + 8 * 3600, 'UTC')
     chosen = learning.fit(list(comparisons()), now=now, half_life=30)
     sparse = {'choices': 0, 'days': 0, 'contexts': {}}
-    from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SCHEMA, SURFACE
+    from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SURFACE
     from yt_playlist.rec import musical_character
     from yt_playlist.util import genre_catalog
 
-    document = {'schema': SCHEMA, 'watermark': 'fixtures', 'generation': 'groups-1', 'timezone': 'UTC',
+    document = {'watermark': 'fixtures', 'generation': 'groups-1', 'timezone': 'UTC',
                 'context_policy': CONTEXT_POLICY, 'at': now, 'expires_at': now + learning.DAY,
                 'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION,
-                'listening_inputs': [0, 0, 0, 0], 'listening': listening, 'mix_facets': {},
+                'listening_inputs': [0] * 9, 'listening': listening, 'mix_facets': {},
                 'vibe_selections': {'choices': 0, 'days': 0, 'developing': []},
                 'live_checks': {key: learning.live_check([]) for key in
                                 ('mix_card', 'radio_seed', 'radio_switch', 'home_vibe')},

@@ -195,7 +195,7 @@ def test_rotation_uses_the_app_queue_without_extension_output_and_keeps_refill_o
     second = started['entries'][1]['occurrenceId']
     entered, release = Event(), Event()
     requests_for_directions = []
-    schedule_directions = radio._schedule_recording_directions
+    schedule_directions = radio.queue.prepare
 
     def held_fill(session, position):
         assert current_thread().name.startswith('worker-reader')
@@ -210,8 +210,8 @@ def test_rotation_uses_the_app_queue_without_extension_output_and_keeps_refill_o
     def forbidden(*args, **kwargs):
         pytest.fail('App queue rotation consulted extension output or dispatched playback')
 
-    monkeypatch.setattr(radio, '_fill_recording_forward', held_fill)
-    monkeypatch.setattr(radio, '_schedule_recording_directions', requested)
+    monkeypatch.setattr(radio.queue, 'fill_forward', held_fill)
+    monkeypatch.setattr(radio.queue, 'prepare', requested)
     for owner, name in ((radio, '_playing'), (radio.playback, 'observe'), (radio.playback, 'current'),
                         (radio.ctx.bridge, 'request_control_sync'), (radio.ctx.bridge, 'send_control')):
         monkeypatch.setattr(owner, name, forbidden, raising=False)
@@ -245,8 +245,8 @@ def test_rotation_rejects_another_episode_without_scheduling_work(radio_app, mon
         pytest.fail('Unowned queue rotation attempted work')
 
     with monkeypatch.context() as rejected:
-        rejected.setattr(radio, '_schedule_recording_directions', forbidden)
-        rejected.setattr(radio, '_schedule_recording_fill', forbidden)
+        rejected.setattr(radio.queue, 'prepare', forbidden)
+        rejected.setattr(radio.queue, 'schedule_fill', forbidden)
         result = client.post('/radio/rotate', json={
             'episode_id': 'superseded', 'occurrence_id': started['entries'][1]['occurrenceId']})
     assert result.status_code == 200 and not result.json()['ok']

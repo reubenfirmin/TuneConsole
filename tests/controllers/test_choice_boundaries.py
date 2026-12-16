@@ -12,7 +12,6 @@ from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.controllers.choice_evidence import ChoiceEvidence
 from yt_playlist.controllers.choice_learning import ChoiceLearning
 from yt_playlist.controllers.feedback_publication import FeedbackPublication
-from yt_playlist.controllers.pending_roots import PendingRoots
 from yt_playlist.controllers.choice_storage import ChoiceStorage
 from yt_playlist.controllers.playback_choices import PlaybackChoices
 from yt_playlist.core import choice_contexts
@@ -109,11 +108,10 @@ def test_response_retry_keeps_original_clock_without_republishing_or_retaining_a
     ledger = Mock(spec_set=['get', 'put'])
     ledger.get.side_effect = [dict(id='offer', format='mixes', at=100, context='original',
         options=[{'id': 'one'}]), dict(opportunity_id='offer', kind='choice', option_id='one', at=101)]
-    retain = Mock()
-    command = ChoiceEvidence(ledger, publish_mix=Mock(), retain=retain)
+    command = ChoiceEvidence(ledger, publish_mix=Mock())
     assert command.respond('offer', 'choice', 110, option_id='one', action_id='action', visible=(), details={}) is False
     ledger.put.assert_not_called()
-    retain.assert_not_called()
+
 
 
 @pytest.mark.parametrize('stored', [None, 'different', 'matching'])
@@ -137,28 +135,10 @@ def test_feedback_acknowledges_only_confirmed_matching_publication(stored):
     advance.assert_called_once_with(7)
 
 
-def test_pending_root_failed_release_leaves_reapable_marker_and_close_is_idempotent():
-    marker = Mock(spec_set=['close'])
-    files = Mock(spec_set=['reserve', 'claim'])
-    files.reserve.return_value = marker
-    callbacks = []
-    command = PendingRoots(files, admission=lambda **kw: nullcontext(), writer=nullcontext,
-        retain=Mock(return_value=True), release=Mock(side_effect=WorkBudgetExceeded('busy')), before_close=callbacks)
-    captured, close = command.capture(lambda: {'original': True}, 100)
-    assert captured == {'original': True} and callbacks == [close]
-    close()
-    close()
-    assert callbacks == []
-    marker.close.assert_called_once_with()
-    command.release.assert_called_once()
-
-
 @pytest.mark.parametrize('deferred', [False, True])
 def test_storage_intent_uses_evidence_owned_writes_without_an_outer_transaction(monkeypatch, deferred):
     evidence_files = Mock(spec_set=['update_maintenance'])
     store = SimpleNamespace(_evidence_state_lock=RLock(), _evidence_maintenance=0, evidence_files=evidence_files)
-    monkeypatch.setattr(choice_evidence.group_roots, 'writer',
-                        Mock(side_effect=AssertionError('Storage intent commits in its repository')))
     monkeypatch.setattr(choice_evidence.group_roots, 'admission', lambda _: nullcontext())
     monkeypatch.setattr(choice_evidence, '_maintain_storage', lambda *args, **kwargs: {'deferred': deferred})
     assert choice_evidence.maintain_storage(store, 100) == {'deferred': deferred}

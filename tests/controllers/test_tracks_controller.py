@@ -12,6 +12,8 @@ from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.albums import Albums
 from yt_playlist.controllers.recording_keys import RecordingKeys
 from yt_playlist.repos.tracks import TrackRepo
+from yt_playlist.repos.local_sources import LocalSourcesRepo
+from yt_playlist.repos.catalog_grooming import CatalogGroomingRepo
 from yt_playlist.util.matching import identity_key
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -30,10 +32,14 @@ def tracks():
     repo.item_rating_inputs.return_value = ({}, {})
     repo.rating_rows.return_value = []
     repo.rating_feedback_rows.return_value = []
+    local_sources = create_autospec(LocalSourcesRepo, instance=True, spec_set=True)
+    local_sources.has_local_sources.return_value = False
     return Tracks(repo, create_autospec(MetadataChoices, instance=True, spec_set=True),
-                  create_autospec(Artists, instance=True, spec_set=True),
-                  create_autospec(Albums, instance=True, spec_set=True),
-                  create_autospec(RecordingKeys, instance=True, spec_set=True), Mock(), record_metadata=Mock())
+                  local_sources=local_sources, grooming=create_autospec(CatalogGroomingRepo, instance=True, spec_set=True),
+                  artists=create_autospec(Artists, instance=True, spec_set=True),
+                  albums=create_autospec(Albums, instance=True, spec_set=True),
+                  keys=create_autospec(RecordingKeys, instance=True, spec_set=True), associate_item=Mock(),
+                  record_metadata=Mock())
 
 
 @pytest.mark.parametrize(('changes', 'same'), [

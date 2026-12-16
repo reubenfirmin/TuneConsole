@@ -11,7 +11,7 @@ from tests.repos.test_album_aliases import OLD, ALIAS, release
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
 from yt_playlist.composition.store import Store
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.rec import choice_evidence, scoring
+from yt_playlist.rec import choice_evidence, taste_context
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -96,7 +96,7 @@ def test_confirmed_return_days_follow_verified_release_in_both_spaces(store, fir
     assert store.collection.album_id(first) == store.collection.album_id(second)
     projection = store.rec_proposals.get_proposals('choice_interests')
     assert projection['album_track_days'] == {first: {keys[0]: 2}}
-    for taste in (scoring.playlist_taste(store, now=now + 1), scoring.content_taste(store, now=now + 1)):
+    for taste in (taste_context.playlist_taste(store, now=now + 1), taste_context.content_taste(store, now=now + 1)):
         source, = [row for row in taste.sources if row['kind'] == 'album']
         assert source['saved'] is saved
         assert source['return_days'] == 2
@@ -166,7 +166,7 @@ def test_album_return_report_and_standing_support_use_the_listener_calendar(stor
     context, = projection['contexts']
     assert (report['starts'], report['return_days'], context['episodes'], context['days']) == (2, days - 1, 2, days)
     assert projection['album_track_days'] == {OLD: {keys[0]: days}}
-    taste = scoring.content_taste(store, now=now)
+    taste = taste_context.content_taste(store, now=now)
     album_contexts = [row for row in getattr(taste, 'sources', ()) if row['kind'] == 'album']
     if days == 2:
         album, = album_contexts

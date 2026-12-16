@@ -71,6 +71,6 @@ def test_reading_summaries_preserves_evidence(listener):
 
 
 def test_summary_read_projection_cannot_become_an_independent_evidence_writer(listener):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     with pytest.raises(sqlite3.OperationalError,match='view'):
         listener.conn.execute("INSERT INTO trend_first_play VALUES ('artist','Name',1,86400,'invented')")

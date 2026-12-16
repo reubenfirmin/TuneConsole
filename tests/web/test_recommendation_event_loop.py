@@ -11,7 +11,6 @@ from tests.conftest import FakeClient, _track, seed_catalog_track
 from tests.home_fixture_support import returning_listener, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
 from tests.test_playlist_mirroring import MirrorClient, settle_mirror
-from tests.test_rating_capture import eventually
 from yt_playlist.web.app import create_app
 
 
@@ -139,12 +138,26 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
                                           {'journey': 'shuffle'}, 1000)
     app = create_app(store, lambda: clients, now_fn=lambda: 1000, background_work=False)
     monkeypatch.setattr(app.state.ctx.bridge, 'send_control', lambda frame, *, intent: True)
+    if rating_request:
+        from yt_playlist.library import rating_actions
+
+        delivered = threading.Event()
+        deliver = rating_actions.deliver
+
+        def observe_rating_delivery(*args, **kwargs):
+            count = deliver(*args, **kwargs)
+            # A completed delivery includes acknowledgement of the saved rating.
+            if count:
+                delivered.set()
+            return count
+
+        monkeypatch.setattr(rating_actions, 'deliver', observe_rating_delivery)
     if path == '/home/vibe':
         from tests.web.test_vibe_event_loop import render_preset
-        from yt_playlist.composition import vibes_access_composition
+        from yt_playlist.rec import account_growth
         from yt_playlist.web.routes.home_views import HomeViews
 
-        assert vibes_access_composition.allowed(store, 1000)
+        assert account_growth.vibes_allowed(store, 1000)
         monkeypatch.setattr(HomeViews, 'cards_safe', render_preset)
     elif guarded_home:
         from yt_playlist.web.routes.home_access import state
@@ -176,8 +189,6 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
         # the fixture closes its database, including requests that start jobs.
         async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://127.0.0.1') as client:
-            # Startup warms its own database reads. Hold the lock only after
-            # they finish so the request is tested against a live contention.
             holder = threading.Thread(target=hold_connection)
             holder.start()
             try:
@@ -209,9 +220,10 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
                 if rating_request:
                     assert result.json()['ok'] is True
                     assert store.tracks.item_rating(account, 'song')['status'] == 'LIKE'
-                    # Delivery runs after the saved response. Let the live app
-                    # finish it before shutting down its disposable workers.
-                    await asyncio.to_thread(eventually, lambda: provider.rated == [('song', 'LIKE')])
+                    assert await asyncio.to_thread(delivered.wait, 5), {
+                        'calls': provider.rated, 'pending': store.choice_capture.file.has_kinds(('recording_rating',)),
+                        'active': app.state.ctx.work.active}
+                    assert not store.choice_capture.file.has_kinds(('recording_rating',))
                 return result
             finally:
                 release.set()
@@ -219,6 +231,8 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
                 assert not holder.is_alive()
 
     result = asyncio.run(exercise())
+    if rating_request:
+        assert provider.rated == [('song', 'LIKE')]
     expected = ((204,) if path == '/home/format' and data == {'panel': 'directions'} else
                 (409,) if path in ('/home/format', '/home/growth/format') else
                 (200, 400))
@@ -239,7 +253,7 @@ def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, r
         assert f'data-generated-playlist="{playlist.id}"' in result.text
         # Home launches can confirm the mirror after the authoritative save.
         # The same local receipt and complete order survive another reconciliation.
-        assert settle_mirror(store.playlists, playlist.id, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.youtube, playlist.id, {account: provider}) == 'confirmed'
         assert provider.creations == 1
         assert [track['videoId'] for track in provider.playlists['PL_MIRROR_1']['tracks']] == ['song']
     if path == '/clusters/save':
@@ -338,11 +352,11 @@ def test_cluster_save_keeps_event_loop_responsive_throughout(store, monkeypatch,
     async def exercise():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://127.0.0.1') as http:
-            started = time.monotonic()
             request = asyncio.create_task(http.post('/clusters/save', data={
                 'name': 'Mix', 'keep_keys': json.dumps([key]), 'journey': 'shuffle'}))
             try:
-                assert await asyncio.to_thread(entered.wait, 1)
+                assert await asyncio.to_thread(entered.wait, 5), f'Cluster save did not reach {phase}'
+                started = time.monotonic()
                 response = await http.get('/_test/event-loop')
                 assert response.status_code == 200 and time.monotonic() - started < 1
                 assert not request.done()
@@ -364,5 +378,5 @@ def test_cluster_save_keeps_event_loop_responsive_throughout(store, monkeypatch,
     asyncio.run(exercise())
     playlist, = store.playlists.get_playlists()
     mirror = MirrorClient()
-    assert settle_mirror(store.playlists, playlist.id, {iid: mirror}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {iid: mirror}) == 'confirmed'
     assert [track['videoId'] for track in mirror.playlists['PL_MIRROR_1']['tracks']] == ['v1']

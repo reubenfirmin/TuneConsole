@@ -10,7 +10,7 @@
   </select>
   {% for playlist in parsed.playlists %}
   <p><label><input type="checkbox" name="playlist_index" value="{{ loop.index0 }}" checked>
-    {{ playlist.name }} · {{ playlist.tracks|length }} tracks</label></p>
+    {{ playlist.name }} · {{ playlist.tracks|length }} track{{ '' if playlist.tracks|length == 1 else 's' }}</label></p>
   {% endfor %}
   {% if parsed.albums %}
   <p><label><input type="checkbox" name="include_albums" checked>

@@ -14,7 +14,7 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.composition import taste_reading_composition
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import embedding_training as training, model_refresh, model_selection, rec_worker
+from yt_playlist.rec import embedding_training as training, model_selection, rec_worker
 from yt_playlist.web.app import create_app
 
 
@@ -90,9 +90,11 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
         finally:
             finished.set()
 
-    from yt_playlist.composition import mode_composition
-    monkeypatch.setattr(model_refresh, 'rebuild', completed_fit)
-    monkeypatch.setattr(mode_composition, 'scheduled', completed_candidates)
+    from types import SimpleNamespace
+    from yt_playlist.composition import model_composition, pool_composition
+    monkeypatch.setattr(model_composition, 'preparation', lambda owner:
+        SimpleNamespace(rebuild=lambda now, **options: completed_fit(owner, now, **options)))
+    monkeypatch.setattr(pool_composition, 'scheduled', completed_candidates)
     monkeypatch.setattr(model_selection, 'maintain', lambda *args, **kwargs: None)
     monkeypatch.setattr(training, 'build_vectors_from_baskets', forbidden)
     monkeypatch.setattr(rec_worker.RecWorker, 'start_ticker',
@@ -109,7 +111,11 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
             assert client.get('/taste').status_code == 200
             pending = client.get('/taste/panels/overview')
             assert pending.status_code == 200
-            assert 'hx-trigger="every 3s"' in pending.text
+            assert (
+                'hx-trigger="every 3s '
+                "[document.visibilityState === 'visible' && document.querySelector('.taste-overview-cards')?.offsetParent !== null]\""
+                in pending.text
+            )
             assert 'Updating your music groups automatically' in pending.text
             assert not finished.is_set()
         finally:
@@ -122,6 +128,6 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
         assert calls == ['models', 'candidates']
         current = client.get('/taste/panels/overview')
         assert current.status_code == 200
-        assert 'hx-trigger="every 3s"' not in current.text
+        assert 'hx-trigger="every 3s' not in current.text
         assert 'genre groups need to be updated' not in current.text
         assert taste_reading_composition.read(store, 'overview', 2000.)['recent']['n'] == 4

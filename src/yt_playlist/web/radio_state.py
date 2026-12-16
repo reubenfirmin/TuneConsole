@@ -8,9 +8,14 @@ from uuid import uuid4
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, FeedbackUpdate, PlaybackHistory
-from yt_playlist.web.radio_edits import RadioEdits
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RadioEdits:
+    """Retained saved tails used only to identify retired output for presentation."""
+    recent_states: list = field(default_factory=list)
 
 
 class Phase(StrEnum):
@@ -77,11 +82,13 @@ class Session:
     # confirms or clears this intent. The app's rotation consumes it.
     selected_occurrence_id: int | None = None
     heard: list = field(default_factory=list)
+    journal: list = field(default_factory=list)
     rejected: set = field(default_factory=set)
     monitoring: bool = False
     feedback_dirty: bool = False
-    # Last command published by this job; never extension completion evidence.
-    queue_command: object | None = None
+    metadata_dirty: bool = False
+    last_active_at: float = 0.0
+    delivery: object | None = None
     playback_intent: int | None = None
     seed_playback_id: str | None = None
     # Exact source from explicit app Play, independent of card observations.
@@ -95,8 +102,8 @@ class Session:
     now_refreshing: bool = False
     now_requested_at: float | None = None
     last_rotation_at: float = 0.0
-    membership_publishing: bool = False
-    membership_dirty: bool = False
+    # Substituted YouTube video IDs observed playing for saved occurrences.
+    observed_slot_videos: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     def candidate_view(self):
         future_start = max(0, self.position, self.furthest) + 1

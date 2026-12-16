@@ -174,7 +174,7 @@ def test_first_song_youtube_create_does_not_wait_for_interactive_db_worker(file_
                     'playlistId': saved['playlist_id'], 'occurrenceId': saved['occurrence_id'],
                 }, headers=headers)
                 assert r_play.status_code == 200 and r_play.json()['ok'] is True
-                mirror = store.playlists.mirror_state(saved['playlist_id'])
+                mirror = store.youtube.mirror_state(saved['playlist_id'])
                 assert mirror['provider_playlist_id'] == 'PL_2080_1'
 
                 r_mix = client.post('/home/generate/seed', json={
@@ -218,6 +218,9 @@ def test_background_radio_publish_does_not_block_foreground_radio_start(file_bac
 
 def test_non_writer_playback_endpoints_complete_while_sqlite_writer_is_held(file_backed_store, monkeypatch):
     monkeypatch.setattr(rec_access, 'check', lambda *a, **kw: True)
+    # The scripted menu switches from branch-0 to branch-1 before testing
+    # a second, unchanged selection. Starting on branch-1 skips the read.
+    monkeypatch.setattr('yt_playlist.web.radio_recording_playback.randrange', lambda count: 0)
     store = file_backed_store
     account, videos = _seed_tracks(store, count=12)
     app = create_app(store, lambda: {account: _CountingClient()}, now_fn=lambda: 1_750_000_000.0,
@@ -327,7 +330,6 @@ def test_playback_status_and_ws_observations_ignore_artifact_collector_lock_and_
         assert col_entered.wait(2.0)
         try:
             assert client.get('/bridge/status').status_code == 200
-            assert client.get('/bridge/track-end').status_code == 200
             assert client.get('/radio/status').status_code == 200
             assert client.post('/radio/continue', json={
                 'episode_id': s.episode_id, 'occurrence_id': entries[0]['id'],

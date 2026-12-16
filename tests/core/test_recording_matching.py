@@ -175,7 +175,7 @@ def test_user_upload_title_supplies_performer_without_treating_channel_as_artist
                 'artists': [{'name': 'Uploader channel', 'id': 'UC-channel',
                              'pageType': 'MUSIC_PAGE_TYPE_USER_CHANNEL'}],
                 'duration_seconds': seconds}
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     from types import SimpleNamespace
     described, = YouTubeMusicAccess(SimpleNamespace(search=lambda *a, **kw: [original])).search('Song')
     wanted = song('Song (Named Remix)', duration_s=180)
@@ -189,7 +189,7 @@ def test_user_upload_title_supplies_performer_without_treating_channel_as_artist
 
 
 def test_official_performer_credits_cannot_be_replaced_by_a_video_title_prefix():
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     from types import SimpleNamespace
     original = {'title': 'Artist - Song', 'videoId': 'official', 'videoType': 'MUSIC_VIDEO_TYPE_ATV',
                 'artists': [{'name': 'Other Artist', 'pageType': 'MUSIC_PAGE_TYPE_ARTIST'}],
@@ -208,7 +208,7 @@ def test_video_search_uses_attributed_upload_title_and_preserves_raw_evidence():
     client = youtube_client()
     client.search.side_effect = lambda query, filter, **options: [upload] if filter == 'videos' else []
     wanted = song('Psychic Attack', 'Rod Modell', duration_s=366.106)
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     result = RecordingMatcher(retry=lambda call: call()).youtube(wanted, YouTubeMusicAccess(client))
     assert result['match']['videoId'] == 'nTPowpLULsw'
     assert result['match']['artists'] == [{'name': 'ROD MODELL'}]

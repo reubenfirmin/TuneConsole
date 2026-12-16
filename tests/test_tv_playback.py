@@ -50,6 +50,7 @@ global.window = new EventTarget();
 browserApis();
 global.document = {
   addEventListener() {},
+  removeEventListener() {},
   body: {classList: {toggle() {}}},
   createElement() { return {remove() {}}; },
   head: {append(script) { scriptTag = script; }},
@@ -74,7 +75,7 @@ function respond(payload, ok = true) {
   assert.equal(pending.length, 1, 'one actual pending request');
   pending.shift().resolve(Response.json(payload, {status: ok ? 200 : 503}));
 }
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -162,13 +163,13 @@ global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   destroy() {}
 }}});
 browserApis();
-global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
+global.document = {addEventListener() {}, removeEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
 global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
   url.endsWith('/refill') ? Promise.resolve(Response.json({preparing: true}, {status: 202})) :
   url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -225,12 +226,12 @@ global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   destroy() {}
 }}});
 browserApis();
-global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
+global.document = {addEventListener() {}, removeEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
 global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
   url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-for (const file of ['playback-controller.js', 'tv.js']) {
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'tv.js']) {
   vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
 }
 const model = tvHome();
@@ -264,7 +265,7 @@ def test_native_audio_reclaims_tv_only_after_the_confirmed_takeover():
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-let now = 90, respond, mounted;
+let now = 90, socket, mounted;
 const calls = [], flush = () => new Promise(setImmediate);
 global.window = new EventTarget();
 browserApis();
@@ -276,7 +277,12 @@ global.location = {origin: 'http://localhost'};
 global.ResizeObserver = class { observe() {} disconnect() {} };
 global.requestAnimationFrame = () => 1;
 global.cancelAnimationFrame = () => {};
-global.fetch = url => url === '/bridge/status' ? new Promise(resolve => { respond = resolve; }) :
+global.location = new URL('http://localhost/');
+global.WebSocket = class extends EventTarget {
+  constructor() { super(); socket = this; }
+  close() { this.dispatchEvent(new Event('close')); }
+};
+global.fetch = url =>
   Promise.resolve({ok: true, status: 202, json: async () => ({ok: true, preparing: true})});
 window.YT = {Player: class {
   constructor(mount, options) {
@@ -292,7 +298,9 @@ window.YT = {Player: class {
 }};
 const root = 'src/yt_playlist/web/static/';
 vm.runInThisContext(fs.readFileSync(root + 'playback-status.js', 'utf8'));
-vm.runInThisContext(fs.readFileSync(root + 'playback-controller.js', 'utf8'));
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInThisContext(fs.readFileSync(root + file, 'utf8'));
+}
 vm.runInThisContext(fs.readFileSync(root + 'tv.js', 'utf8'));
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};
@@ -302,8 +310,9 @@ const audio = {video_id: 'audio-song', title: 'Audio song', paused: false, posit
   duration: 180, snapshot_age: 0, source: {kind: 'playlist', url: '/playlist/1'}};
 const data = changes => ({connected: true, radio: true, radio_ready: true,
   now_playing: {...audio, ...changes}, resumable_player: {video_id: 'saved-radio', paused: true}});
-async function read(changes) {
-  const pending = owner.refresh(); respond({ok: true, json: async () => data(changes)}); await pending;
+function read(changes) {
+  socket.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({type: 'playback', state: data(changes)})}));
 }
 function tvOwns() {
   assert.equal(window.tvPlaybackControls.active(), true);
@@ -314,9 +323,10 @@ function tvOwns() {
   assert.equal(owner.snapshot.resumable_player, null);
 }
 try {
-  const staleRead = owner.refresh(); // This read starts before audio is paused for TV.
+  owner.start();
+  read({});
   now = 100; await model.select(0); await flush();
-  now = 300; respond({ok: true, json: async () => data({})}); await staleRead;
+  now = 300; read({snapshot_age: .21});
   tvOwns();
   assert.equal(owner.audioSnapshot.now_playing.video_id, 'audio-song');
   now = 400; await read({snapshot_age: .5}); tvOwns();
@@ -342,7 +352,7 @@ try {
   // Re-publishing that cached audio observation after a new TV Play cannot steal it.
   model.publish(); tvOwns();
   now = 1200; await read({snapshot_age: .2}); tvOwns();
-  const failed = owner.refresh(); respond({ok: false}); await failed; tvOwns();
+  socket.close(); tvOwns();
   assert.deepEqual(calls, ['play', 'pause', 'play']);
 } finally { model.destroy(); owner.stop(); }
 '''

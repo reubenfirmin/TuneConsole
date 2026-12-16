@@ -3,7 +3,7 @@ import json
 from fastapi.testclient import TestClient
 
 from yt_playlist.library import local_filename_formats as formats
-from yt_playlist.library import local_music
+from yt_playlist.library import local_audio_files
 from yt_playlist.integrations.acoustid import FingerprintMatch
 from yt_playlist.providers import acoustid, musicbrainz
 from yt_playlist.web.app import create_app
@@ -64,7 +64,7 @@ def test_new_format_reconsiders_saved_candidates_without_fingerprinting_again(st
     (tmp_path / '02. Sia :: Chandelier.mp3').write_bytes(b'local audio')
     acoustic_matches(store, monkeypatch, {})
     store.settings.set_setting(formats.SETTING, '[]')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {'duration': 216})
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 216})
     calls = []
     right = '11111111-1111-4111-8111-111111111111'
     other = '22222222-2222-4222-8222-222222222222'

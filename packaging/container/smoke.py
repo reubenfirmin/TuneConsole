@@ -96,6 +96,7 @@ with Path('/music/Fixture.wav').open('rb') as audio:
 import importlib.metadata, json, os
 from yt_playlist.composition import updatecheck
 from yt_playlist.core import paths
+from yt_playlist.core import sqlite as pinned_sqlite
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 assert os.getuid() != 0, 'The app must run as a regular user'
 assert str(paths.data_dir()) == '/data'
@@ -103,11 +104,15 @@ assert str(paths.config_path()) == '/data/config.toml'
 assert os.environ['YT_PLAYLIST_CONTAINER'] == '1'
 assert paths.app_log_path().is_file()
 assert updatecheck.is_dev_install() or updatecheck.install_kind() == 'container'
+assert pinned_sqlite.verify_sqlite_version() == pinned_sqlite.PINNED_SQLITE_VERSION
+assert pinned_sqlite.sqlite_version == '3.55.0', pinned_sqlite.sqlite_version
 print(json.dumps({'version': importlib.metadata.version('yt-playlist'),
-                  'origin': EXTENSION_ORIGIN}))
+                  'origin': EXTENSION_ORIGIN,
+                  'sqlite_version': pinned_sqlite.sqlite_version}))
 """))
         if args.version:
             assert info["version"] == args.version, info
+        assert info["sqlite_version"] == "3.55.0", info
 
         run("exec", name, "python", "-c", """
 from contextlib import closing

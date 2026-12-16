@@ -86,7 +86,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(calls[3].url, '/track/rating?video_id=song');
   calls[3].resolve({status:'LIKE'}); await reconcile;
   assert.equal(calls.length, 4, 'a captured lost reply is not replayed');
-  assert.equal(refreshes, 3);
+  assert.equal(refreshes, 0);
   const dislike = player.rate('dislike');
   player.rate('dislike'); await flush();
   assert.equal(calls.length, 5, 'dislike/skip cannot be issued twice while pending');

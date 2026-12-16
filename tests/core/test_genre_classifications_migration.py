@@ -1,5 +1,5 @@
 """Catalog display follows canonical identities without rewriting source labels."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -16,7 +16,7 @@ def test_current_provider_choice_and_reset_follow_label_without_changing_evidenc
     with store.conn:
         store.conn.execute("UPDATE genre_catalog SET name='Jazz renamed' WHERE key='jazz'")
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (entry,)).fetchone()[0] == 'Jazz renamed'
-    from yt_playlist.repos.catalog_writes import withdraw_choice
+    from tests.catalog_write_support import withdraw_choice
     with store.conn:
         withdraw_choice(store.conn, entry, 'genre', now=30)
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (entry,)).fetchone()[0] == 'Drum & Bass'

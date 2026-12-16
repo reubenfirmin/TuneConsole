@@ -1,4 +1,4 @@
-"""Native cutouts and physical trails in festival-grounds-v4.png (1536 x 1024).
+"""Native cutouts and physical trails in festival-grounds-v4.webp (1536 x 1024).
 
 The core journey climbs a wooded switchback, crosses the stream and visits the
 lake islands by boardwalk. Optional venues have short dead-end spurs. Geometry

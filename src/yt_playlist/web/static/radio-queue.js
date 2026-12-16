@@ -8,6 +8,7 @@
     return typeof episode === 'string' && episode &&
       Number.isSafeInteger(entry?.playlistId) && entry.playlistId > 0 &&
       Number.isSafeInteger(entry?.occurrenceId) && entry.occurrenceId > 0 ?
-      {episode_id: episode, occurrence_id: entry.occurrenceId} : null;
+      {episode_id: episode, occurrence_id: entry.occurrenceId,
+        ...(entry.radio.previous ? {previous: entry.radio.previous} : {})} : null;
   });
 })();

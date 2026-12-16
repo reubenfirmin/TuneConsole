@@ -1,5 +1,5 @@
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest
@@ -8,7 +8,7 @@ from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.migrations.runner import validate_version
 from yt_playlist.core.migrations.registry import MIGRATIONS
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import model_refresh
+from yt_playlist.composition import model_composition
 
 
 @pytest.fixture
@@ -152,15 +152,14 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     target = store.artists.track_credits(known)[0]['artist_id']
     store.collection.add_saved_album({'browse':'album','title':'Album','artist':'Artist'})
     store.tracks.set_track_genre(tid,'Techno')
-    assert model_refresh.rebuild(store,100)
+    assert model_composition.preparation(store).rebuild(100)
     assert artists.token(old) in dict(store.rec_model.get_rec_artist_content_vectors())
     track_space = store.rec_model.content_generation()
     store.discovery.upsert_discovered_artist('Artist', 1, [], [], None, 99, artist_id=old)
     saved_home = {'discovery_artists': [{'artist_id': old, 'artist': 'Artist', 'genre': 'Techno'}],
                   'discovery_albums': [], 'discovery_tracks': []}
     store.rec_proposals.publish_prepared_home(json.dumps(saved_home),100, surface='home_discovery')
-    with store.conn:
-        store.conn.execute("INSERT INTO rec_model_selection_runs(started_at,result_json,identity_version) VALUES (1,'{}',2)")
+    store.model_selection.start_selection(1, {})
     if via=='track':
         refresh(store)
     else:
@@ -179,7 +178,7 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     assert store.rec_refresh.has_pending_changes()
     assert store.rec_model.artist_state().fit_fingerprint is None
     assert store.conn.execute('SELECT identity_version FROM rec_model_selection_runs').fetchone()[0]==0
-    prepared = model_refresh.rebuild(store,101)
+    prepared = model_composition.preparation(store).rebuild(101)
     assert prepared is not None and 'rec_artist_content_vectors' in prepared['vectors']
     rebuilt = dict(store.rec_model.get_rec_artist_content_vectors())
     assert artists.token(target) in rebuilt and artists.token(old) not in rebuilt
@@ -211,21 +210,20 @@ def test_retained_impressions_do_not_erase_surviving_discovery_count(store,survi
         store.conn.execute('UPDATE artists SET discovery_candidate=0 WHERE id=?', (retired_candidate,))
     refresh(store)
     assert store.discovery.get_discovered_artists()[0]['offered_count']==1
-    assert store.conn.execute('SELECT count(*) FROM artists a,json_each(a.discovery_views)').fetchone()[0] == 1
+    assert store.conn.execute("SELECT count(*) FROM discovery_impressions WHERE kind='artist'").fetchone()[0] == 1
 
 
 def test_redirects_reject_unverified_targets_verified_sources_and_chains(store):
     old = store.artists.ensure_artist('Provisional')
     other = store.artists.ensure_artist('Other provisional')
     target = store.artists.ensure_artist('Verified',provider='youtube',provider_id='verified')
-    set_redirect = 'UPDATE artists SET redirect_artist_id=?,redirect_source=?,redirect_created_at=1 WHERE id=?'
-    for source,destination in [(old,other),(target,old)]:
+    with store.conn.atomic():
+        for source,destination in [(old,other),(target,old)]:
+            with pytest.raises(sqlite3.IntegrityError,match='identity evidence and canonical target'):
+                artists.redirect(store.conn, source, destination, 'test', 1)
+        artists.redirect(store.conn, old, target, 'test', 1)
         with pytest.raises(sqlite3.IntegrityError,match='identity evidence and canonical target'):
-            store.conn.execute(set_redirect,(destination,'test',source))
-    store.conn.execute(set_redirect,(target,'test',old))
-    with pytest.raises(sqlite3.IntegrityError,match='identity evidence and canonical target'):
-        store.conn.execute(set_redirect,(old,'test',other))
-    store.conn.commit()
+            artists.redirect(store.conn, other, old, 'test', 1)
 
 
 def test_contextual_reconciliation_preserves_all_feedback_and_similarity_edges(store):

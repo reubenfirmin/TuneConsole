@@ -16,6 +16,7 @@ from yt_playlist.web.routes.home_tuning import build as _build_tuning
 from yt_playlist.web.routes.home_tv import build as _build_tv
 from yt_playlist.web.routes.home_views import HomeViews, PoolJobs, after_response, card_view, prepare_attempt
 from yt_playlist.web.update_labels import update_instruction
+from yt_playlist.web import artist_links
 from yt_playlist.web.artist_links import navigation, radio_navigation
 
 
@@ -45,6 +46,27 @@ def preload_templates(environment):
         environment.get_template(name)
         source, _, _ = environment.loader.get_source(environment, name)
         pending.extend(_referenced_templates(environment, name, source))
+
+
+def _preload_home_artists(request, artists, model):
+    tracks = [
+        *[track for card in (model.get('protos') or ()) for track in (card.get('tracks') or ())],
+        *[track for slot in (model.get('slots') or ()) if slot.get('proto')
+          for track in (slot['proto'].get('tracks') or ())],
+        *(model.get('discovery_tracks') or ()),
+        *(model.get('rediscover_tracks') or ()),
+        *[track for playlist in (model.get('rediscover') or ()) for track in (playlist.get('tracks') or ())],
+        *[song for card in ((model.get('story_board') or {}).get('cards') or ())
+          for song in (card.get('songs') or ())],
+    ]
+    albums = [
+        *(model.get('discovery_albums') or ()),
+        *(model.get('rediscover_albums') or ()),
+        *((model.get('album_board') or {}).get('albums') or ()),
+    ]
+    artist_ids = [artist.get('artist_id') for artist in (model.get('discovery_artists') or ())]
+    if tracks or albums or artist_ids:
+        artist_links.preload(request, artists, tracks=tracks, albums=albums, artist_ids=artist_ids)
 
 
 def page_view(model, artists):
@@ -89,9 +111,15 @@ def build(ctx) -> APIRouter:
                     toast=request.query_params.get('toast'), attempt=prepare_attempt(request),
                 ) as (model, reader):
                     request.state.account_growth = model['growth']
+                    _preload_home_artists(request, reader.artists, model)
                     local_music = request.app.state.local_music
                     context = {**page_view(model, reader.artists), 'home_fragment': fragment,
-                               'has_local_starter': bool(local_music.catalog['entries']) and not ctx.clients(),
+                               'has_local_starter': (
+                                   not fragment and bool(model.get('onboarding'))
+                                   and reader.tracks.local_sources.has_present_local_sources()
+                                   and not ctx.clients()
+                                   and bool(local_music.catalog['entries'])
+                               ),
                                'show_acoustid_nudge': local_music.acoustid_reminder_due(reader.settings, now)}
                     template = '_partials/home_panel.html' if fragment else 'home.html'
                     with timing.measure('template'):

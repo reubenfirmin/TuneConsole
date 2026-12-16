@@ -10,13 +10,14 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.home_fixture_support import home_page_bytecode, publish_cards, returning_listener, without_metadata_providers
+from tests.recommendation_support import current_lists
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.repos.test_album_aliases import ALIAS, OLD, release
 from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store)
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
-from yt_playlist.composition import mode_composition, pool_composition
+from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
+from yt_playlist.composition import pool_composition
 from yt_playlist.rec import discover, fresh_pool, home_cards, home_prepared, home_vibe, surfaces
 from yt_playlist.web.app import create_app
 
@@ -175,7 +176,7 @@ def test_persisted_recommendations_are_ready_when_discover_opens_and_survive_ref
     monkeypatch.setattr(discover.ContentProjection, "fit", forbidden)
     monkeypatch.setattr(surfaces, "cold_candidates", forbidden)
     monkeypatch.setattr(pool_composition, "prepare_fresh", forbidden)
-    monkeypatch.setattr(mode_composition, "scheduled", forbidden)
+    monkeypatch.setattr(pool_composition, "scheduled", forbidden)
     initial = client.get("/")
     assert initial.status_code == 200
     assert 'hx-get="/?panel=discover&amp;fragment=1"' in initial.text
@@ -382,7 +383,7 @@ def test_discovery_survives_model_cache_invalidation_and_rechecks_eligibility(st
     monkeypatch.setattr(discover.ContentProjection, 'fit', forbidden)
     monkeypatch.setattr(surfaces, 'cold_candidates', forbidden)
     monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
-    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
+    monkeypatch.setattr(pool_composition, 'scheduled', forbidden)
     # The journey gate may read the existing ranked Fresh reserve. Forbid
     # ranking itself, rather than its bounded, eligibility-filtered reader.
     monkeypatch.setattr(home_vibe, 'rank', forbidden)
@@ -444,10 +445,10 @@ def test_discovery_publishes_even_when_mix_assembly_is_deferred(store, monkeypat
 def test_new_discovery_pool_is_served_while_mix_projection_is_unchanged(store, discovery_songs):
     assert home_prepared.prepare_discovery(store, 3) is not None
     assert home_prepared.load_discovery(store)['discovery_albums'] == []
-    ranks = store.recommendations.heads()
+    ranks = current_lists(store)
     store.discovery.upsert_discovered_album('new-album', 'Artist', 'Fresh arrival', '2026', None, 4)
     assert home_prepared.prepare_discovery(store, 4) is not None
-    assert store.recommendations.heads() == ranks
+    assert current_lists(store) == ranks
     assert store.rec_proposals.get_proposals('home_prepared') is None
     selection = home_prepared.discovery(store, None, 4)
     assert [a['browse_id'] for a in selection['discovery_albums']] == ['new-album']

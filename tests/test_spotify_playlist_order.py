@@ -62,7 +62,7 @@ def _settle(t, *, movable=None):
 
     store, identity, _, client = t
     playlist, = store.playlists.get_playlists()
-    return settle_mirror(store.playlists, playlist.id, {identity: client}, movable_video_ids=movable)
+    return settle_mirror(store.youtube, playlist.id, {identity: client}, movable_video_ids=movable)
 
 
 def _state(t):
@@ -190,7 +190,7 @@ def test_unresolved_remote_order_stays_retryable(transfer, monkeypatch, problem)
         assert _run(t, 101)["playlists_imported"] == 1
         store, identity, _, _ = t
         playlist, = store.playlists.get_playlists()
-        assert store.playlists.reconcile_mirror(playlist.id, {identity: client}) == "pending_update"
+        assert store.youtube.reconcile_mirror(playlist.id, {identity: client}) == "pending_update"
         assert _order(t) != ["yt-One", "yt-Two", "yt-Three"]
         client.reject_move = False
         assert _settle(t) == "confirmed"

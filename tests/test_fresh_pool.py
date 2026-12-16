@@ -20,9 +20,8 @@ from tests.store_fixture_support import (
     reuse_reporting_reader, without_query_timing,
 )
 from yt_playlist.core.activity import Activity
-from yt_playlist.rec import embedding_vectors as embed, fresh_pool, road_trip_candidates, surfaces, mode_inputs as mode_surfaces
-from yt_playlist.composition import pool_composition, mode_composition
-from yt_playlist.rec import mode_inputs
+from yt_playlist.rec import embedding_vectors as embed, fresh_pool, road_trip_candidates, surfaces
+from yt_playlist.composition import pool_composition
 
 
 def stub_acquisition(monkeypatch, populate):
@@ -75,7 +74,7 @@ def test_fresh_card_waits_for_metadata_then_renders_discoveries(metadata_store):
     # Catalog ingestion is below the metadata gate. Preserve all twelve raw,
     # unenriched discoveries without repeating delivery and artist inference.
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
-    mode_composition.prepare_bundles(store, 200)
+    pool_composition.scheduled(store, 200)
 
     with _client(store) as client:
         waiting = client.get("/home/cards")
@@ -284,7 +283,13 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         release.wait()
     stub_acquisition(monkeypatch, populate)
     tracks, rankings = [], []
-    monkeypatch.setattr(surfaces, "cold_candidates", lambda *a, **k: rankings.append(True) or tracks)
+    rank = pool_composition.recording_ranking.run_batch
+
+    def observed(*args, **kwargs):
+        rankings.append(True)
+        return rank(*args, **kwargs)
+
+    monkeypatch.setattr(pool_composition.recording_ranking, 'run_batch', observed)
     preview = client.post("/home/mix-genres", data={"genres": ["jazz", "techno"]})
     assert 'class="fresh-pool-art"' in preview.text
     assert not calls  # merely rendering the slot does not start discovery
@@ -301,7 +306,8 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         assert not job.done
         assert calls[0]["include_genres"] == ["jazz", "techno"]
         assert 'aria-busy="true"' in response.text
-        assert 'hx-trigger="every 2s"' in response.text
+        assert 'hx-trigger="every 2s [' in response.text
+        assert "document.visibilityState === 'visible'" in response.text
         assert 'hx-post="/home/generate"' not in response.text
         assert not rankings  # polling and refreshing a running job must stay cheap
         # The clicked job prepares the new cold pool without waiting for a periodic mode rebuild.
@@ -321,7 +327,7 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         ready = client.get(f"/home/fresh-pool/{job_id}")
-        if 'hx-trigger="every 2s"' not in ready.text:
+        if 'hx-trigger="every 2s' not in ready.text:
             break
         time.sleep(.01)
     assert '"title": "New ' in ready.text
@@ -336,16 +342,14 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
     assert rankings == [True]  # ready cards reuse the persisted ranking across renders/restarts
 
 
-@pytest.mark.parametrize('deferred', [False, True])
-def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatch, deferred):
+def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatch):
     from unittest.mock import Mock
     from yt_playlist.web.jobs import SyncJobs, start_fresh_pool
 
     started, release = threading.Event(), threading.Event()
     ctx = SimpleNamespace(work=Activity(), jobs=SyncJobs(), now_fn=lambda: 1000,
-        store=SimpleNamespace(recommendations=SimpleNamespace(head=Mock(return_value={'id': 17}))),
+        store=object(),
         client_provider=lambda: {1: object()},
-        rec_worker=SimpleNamespace(trigger_candidate_refresh=Mock(), trigger_home_refresh=Mock()),
         logger=logging.getLogger(__name__))
     parameters = {'include_genres': ['jazz', 'techno'], 'avoid_genres': []}
     calls = []
@@ -358,8 +362,8 @@ def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatc
         assert release.wait(2)
 
     stub_acquisition(monkeypatch, populate)
-    prepare = Mock(return_value=None if deferred else {})
-    monkeypatch.setattr(mode_composition, 'scheduled', prepare)
+    prepare = Mock(return_value=False)
+    monkeypatch.setattr(pool_composition, 'scheduled', prepare)
     job = start_fresh_pool(ctx, parameters)
     try:
         assert started.wait(1) and not job.done
@@ -370,15 +374,7 @@ def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatc
         release.set()
         assert ctx.work.wait(2)
     prepare.assert_called_once_with(ctx.store, 1000)
-    assert job.result == {'generation': 17, 'requested_at': 1000}
-    assert job.done is not deferred and job.error is None
-    ctx.rec_worker.trigger_home_refresh.assert_not_called()
-    if deferred:
-        assert job.outcome == 'waiting'
-        ctx.rec_worker.trigger_candidate_refresh.assert_not_called()
-        assert start_fresh_pool(ctx, parameters) is job and len(calls) == 1
-    else:
-        ctx.rec_worker.trigger_candidate_refresh.assert_not_called()
+    assert job.done and job.error is None and job.result is None
 
 
 def test_loading_and_choosing_genres_do_not_discover_or_rank_a_fresh_pool(fresh_workflow_home, monkeypatch):
@@ -469,30 +465,17 @@ def test_failed_or_empty_search_stops_polling_and_allows_retry(store, monkeypatc
 
 
 def test_completed_search_with_insufficient_tracks_is_retryable(empty_search_home, monkeypatch):
-    from yt_playlist.rec import candidate_refresh
     store, client = empty_search_home
     stub_acquisition(monkeypatch, lambda *args, **kwargs: 0)
     monkeypatch.setattr(surfaces, "cold_candidates", lambda *args, **kwargs: [])
-    # This route owns completed/deferrable empty-search handling. Ranking has
-    # independent owners; retain real candidate publication and job settlement.
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', lambda *args, **kwargs: ({}, []))
     previous = None
-    for deferred in (False, True):
-        if deferred:
-            candidate_refresh.checked(store, 940)
+    for _ in range(2):
         response = client.post("/home/fresh-pool", data={"include_genres": ["jazz"]})
         assert client.app.state.ctx.work.wait(20)
         job = client.app.state.ctx.jobs.latest('fresh_pool', {'include_genres': ['jazz'], 'avoid_genres': []})
         assert job is not None and job is not previous
         previous = job
         match = re.search(r'hx-get="/home/fresh-pool/(\d+)"', response.text)
-        if deferred:
-            assert match
-            assert job.outcome == 'waiting' and not job.done
-            waiting = client.get(f'/home/fresh-pool/{job.id}')
-            assert 'Not enough matching songs yet' not in waiting.text
-            assert 'hx-trigger="every 2s"' in waiting.text
-            assert pool_composition.prepare_fresh(store, 4540) is not None
         if match:
             for _ in range(100):
                 response = client.get(f"/home/fresh-pool/{match[1]}")
@@ -522,10 +505,6 @@ def test_board_refresh_checks_completed_search_before_declaring_old_slot_empty(f
     for track in tracks:
         seed_discovered_enrichment(store, track['key'], track['genre'], None)
 
-    def ranked(reader, now):
-        return {'all': {'fresh': tracks}}, tracks
-
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranked)
     assert pool_composition.prepare_fresh(store, 1000) is not None
     job.done = True
     # Refresh the board before the job's final poll. The published result is

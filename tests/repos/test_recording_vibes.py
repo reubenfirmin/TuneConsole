@@ -3,7 +3,7 @@ from pathlib import Path
 from contextlib import closing
 import hashlib
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 from functools import partial
 
@@ -21,7 +21,7 @@ from tests.test_audio_vibes import sample
 from yt_playlist.composition import vibe_provenance
 from yt_playlist.repos import sample_files, profile_files
 from yt_playlist.repos import prepared_inputs
-from yt_playlist.repos import content_work
+from yt_playlist.repos import content_work, vibe_model_queries
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import vibe_preparation
 from yt_playlist.rec import home_vibe
@@ -84,8 +84,8 @@ def normalized_vibe_schema():
 
 def test_versioned_score_input_has_expected_storage_contract(versioned_store):
     conn = versioned_store.conn
-    assert {row[1]: row[3] for row in conn.execute('PRAGMA table_info(measurements)')}['model_version_id'] == 0
-    assert not conn.execute('SELECT 1 FROM vibe_versions').fetchone()
+    assert 'model_version_id' not in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
+    assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='vibe_versions'").fetchone()
     assert 'used_by_model' in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
     assert not conn.execute('PRAGMA foreign_key_check').fetchone()
 
@@ -363,12 +363,8 @@ def test_completed_scores_remain_served_without_remeasurement(versioned_store, m
     embedded = {original: {'dimensions': {'kept': True},
         'vibes': {'fits': {'relax': {'score': 1}}}}}
     assert store.vibe_predictions.overlay(embedded)[original]['vibes']['fits']['relax']['source'] == 'audio_measurement'
-    assert store.vibe_predictions.joint_inputs('relax', 32)
-    artist = store.conn.execute('SELECT artist_key FROM recording_vibes WHERE recording_id=? AND vibe=?',
-                                (store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',
-                                                    (original,)).fetchone()[0], 'relax')).fetchone()[0]
-    group = json.dumps(['artist', artist, None], separators=(',', ':'))
-    assert store.vibe_predictions.groups([group])[group]['stats']
+    artists = set(store.vibe_predictions.inputs([original])[original]['artist'])
+    assert store.vibe_predictions.joint_inputs(['relax'], 32, artists)['relax']
 
     # The ordinary worker need not recreate old measurements to serve them.
     assert not vibe_preparation.due(store)
@@ -393,7 +389,7 @@ def test_completed_scores_remain_served_without_remeasurement(versioned_store, m
     after = {row[0] for row in store.conn.execute('SELECT id FROM measurements')}
     assert before == after
     assert store.audio_vibes.sample_receipts(samples[0]['run_id']) == receipts
-    assert store.vibe_predictions.joint_inputs('relax', 32)
+    assert store.vibe_predictions.joint_inputs(['relax'], 32, artists)['relax']
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
@@ -421,11 +417,16 @@ def test_measurements_reject_wrong_recording_and_changes_to_original_evidence(st
     other_sample = store.conn.execute("SELECT s.id FROM sample_attributes s JOIN recordings r ON r.id=s.recording_id "
                                       'WHERE r.identity_key=? LIMIT 1', (two,)).fetchone()[0]
     with pytest.raises(sqlite3.IntegrityError, match='another recording'), store.conn:
-        store.conn.execute('INSERT INTO measurement_samples VALUES (?,?)', (own['id'], other_sample))
-    with pytest.raises(sqlite3.IntegrityError, match='immutable'), store.conn:
-        store.conn.execute("UPDATE measurements SET vibe='release' WHERE id=?", (own['id'],))
+        vibe_model_queries.link_samples(store.conn, ((own['id'], other_sample),))
+    before = dict(own)
+    with store.conn:
+        vibe_model_queries.retain_measurements(store.conn, (own['id'],))
+    drain(store)
+    retained = dict(store.conn.execute('SELECT * FROM measurements WHERE id=?', (own['id'],)).fetchone())
+    assert retained == {**before, 'used_by_model': 1}
+    from yt_playlist.repos import sample_identity
     with pytest.raises(sqlite3.IntegrityError, match='Retire measurement'), store.conn:
-        store.conn.execute('UPDATE sample_attributes SET recording_id=? WHERE id=?', (own['recording_id'], other_sample))
+        sample_identity.reassign_recording(store.conn, own['recording_id'], sample_id=other_sample)
 
 
 def test_missing_or_misidentified_files_fall_back_and_can_be_recovered(store):
@@ -441,8 +442,9 @@ def test_missing_or_misidentified_files_fall_back_and_can_be_recovered(store):
     assert fits(store, target) == before
     # A valid content-addressed file from a different excerpt is still not this sample.
     wrong = store.conn.execute('SELECT filename FROM sample_attributes WHERE id=?', (newer[1]['id'],)).fetchone()[0]
-    with store.conn:
-        store.conn.execute('UPDATE sample_attributes SET filename=? WHERE id=?', (wrong, first[0]['id']))
+    from yt_playlist.repos import sample_identity
+    with store.conn.atomic():
+        sample_identity.remap_files(store.conn, [(wrong, first[0]['id'])])
     drain(store)
     assert fits(store, original)['relax']['support'] == pytest.approx(2. / 3.)
     assert 0. < fits(store, target)['relax']['support'] < before['relax']['support']
@@ -518,11 +520,14 @@ def test_dense_cohort_finishes_one_recording_with_exact_inputs(
     donor_digest = hashlib.sha256(json.dumps(donor_inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     accepted = (*prepared_inputs.flatten(donor_inputs), 1, donor_digest, 1)
     with store.conn:
-        store.conn.executemany("INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,'Shared artist')", donors)
+        store.conn.executemany("INSERT INTO recordings(id,identity_key,title,artist,has_saved_source) VALUES (?,?,?,'Shared artist',1)", donors)
         end = first + len(donors)
         store.conn.execute('INSERT INTO track_sources(id,recording_id,video_id,title,artist,library_origin,source_type) '
             "SELECT ?+id-?,id,identity_key,title,artist,'fixture','youtube' FROM recordings WHERE id>=? AND id<?",
             (first_entry, first, first, end))
+        store.conn.execute('INSERT INTO entry_artists(entry_id,position,artist_id,credit,source) '
+            "SELECT id,0,?,'Shared artist','fixture' FROM track_sources WHERE recording_id>=? AND recording_id<?",
+            (artist[0], first, end))
         columns = ','.join(prepared_inputs.COLUMNS)
         store.conn.execute(f'INSERT INTO prepared_recording_inputs(recording_id,{columns}) SELECT id,'
             + ','.join('?' for _ in accepted) + ' FROM recordings WHERE id>=? AND id<?',
@@ -535,13 +540,13 @@ def test_dense_cohort_finishes_one_recording_with_exact_inputs(
             'FROM recordings WHERE id>=? AND id<?',
             (first_measurement, first, first, end))
         store.conn.execute('INSERT INTO recording_vibes '
-            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
-            "SELECT recording_id,vibe,score,support,source,id,NULL,?,'psybient',NULL,NULL "
-            'FROM measurements WHERE recording_id>=? AND recording_id<?', (artist, first, end))
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance) '
+            "SELECT recording_id,vibe,score,support,source,id,NULL,'psybient',NULL,NULL "
+            'FROM measurements WHERE recording_id>=? AND recording_id<?', (first, end))
         store.conn.execute('UPDATE rec_musical_sources SET pending_position=NULL,pending_cursor=NULL')
         store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
-        store.conn.execute('UPDATE recordings SET content_pending_position=NULL,content_pending_revision=NULL '
-                           'WHERE id>=? AND id<?', (first, end))
+        store.conn.execute('DELETE FROM content_refresh_queue WHERE identity_key IN (SELECT identity_key '
+                           'FROM recordings WHERE id>=? AND id<?)', (first, end))
         content_work.enqueue(store.conn, (target,))
     # This bulk fixture has a dense artist cohort. Let SQLite select its
     # existing ordered index from the actual distribution. Statistics cost
@@ -560,9 +565,8 @@ def test_dense_cohort_finishes_one_recording_with_exact_inputs(
     assert vibe_provenance.read(store.conn, pid)['inputs'] == list(range(first_measurement, first_measurement + len(donors)))
 
 
-def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_recording(dense_cohort_store):
+def test_artist_fanout_keeps_partial_evidence_and_skips_directly_measured_channels(dense_cohort_store):
     from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
-    from yt_playlist.rec import vibe_prediction
 
     store = dense_cohort_store
     keys = ('a-measured', 'b-partial', 'c-fallback', 'd-unrelated', 'e-unprepared')
@@ -570,21 +574,30 @@ def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_rec
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,has_saved_source) VALUES (?,?,?,?,1)',
                                [(index, key, key, 'Shared') for index, key in enumerate(keys, 1)])
+        first_artist = store.conn.execute("INSERT INTO artists(name,provisional) VALUES ('Shared',1)").lastrowid
+        other_artist = store.conn.execute("INSERT INTO artists(name,provisional) VALUES ('Other',1)").lastrowid
+        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,source_type) '
+            "VALUES (?,?,?,?,'Shared','youtube')", [(index, index, key, key) for index, key in enumerate(keys, 1)])
+        store.conn.executemany('INSERT INTO entry_artists(entry_id,position,artist_id,credit,source) '
+            "VALUES (?,0,?,'Shared','fixture')", [(index, other_artist if index >= 4 else first_artist)
+                                                 for index in range(1, len(keys) + 1)])
         originals = [(index, 1, channel) for index, channel in enumerate(channels, 1)]
         originals.append((len(originals) + 1, 2, 'relax'))
         store.conn.executemany('INSERT INTO measurements(id,recording_id,vibe,score,support,source,'
             "input_digest,measured_at) VALUES (?,?,?,.8,1,'provider_measurement','fixture',1)", originals)
         store.conn.executemany('INSERT INTO recording_vibes '
-            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance) '
             'VALUES (?,?,.8,1,\'provider_measurement\',?,NULL, '
-            '\'[1]\',\'psybient\',NULL,NULL)',
+            '\'psybient\',NULL,NULL)',
             [(rid, channel, mid) for mid, rid, channel in originals])
+        store.conn.execute("UPDATE measurements SET source='audio_measurement' WHERE recording_id=1")
+        store.conn.execute("UPDATE recording_vibes SET source='audio_measurement' WHERE recording_id=1")
         store.conn.executemany('INSERT INTO recording_vibes '
-            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance) '
             'VALUES (?,?,.5,0,\'heuristic\',NULL,NULL, '
-            '?,?,NULL,NULL)', [(2, 'energize', '[1]', 'psybient'),
-                              (3, 'relax', '[1]', 'psybient'),
-                              (4, 'relax', '[2]', None)])
+            '?,NULL,NULL)', [(2, 'energize', 'psybient'),
+                            (3, 'relax', 'psybient'),
+                            (4, 'relax', None)])
         content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
         store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
 
@@ -595,15 +608,43 @@ def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_rec
             assert store.vibe_predictions.fanout(1)
         pytest.fail('Single-recording fanout pages did not finish')
 
-    # Each dependency kind must retain partially measured and unmeasured
-    # recipients, without reprocessing independent measured recordings.
-    for group in vibe_prediction.groups('[1]', 'psybient'):
-        store.vibe_predictions.repository.queue([group])
+    # Provider values remain eligible; the fully measured recording does not.
+    for vibe in ('relax', 'energize'):
+        store.vibe_predictions.repository.queue([f'@joint-artist:{vibe}:{first_artist}'])
         drain_pages()
         assert {key for key, _ in content_work.pending(store.conn, 10)} == {
             'b-partial', 'c-fallback'}
         with store.conn:
             content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
+    # Sibling vibes at the same cursor coalesce into a single artist scan, while
+    # advancing their shared cursor together and preserving a bumped revision's follow-up pass.
+    pages = []
+    original_page = store.vibe_predictions.repository._joint_artist_page
+
+    def count_pages(artist, vibes, cursor, limit):
+        pages.append((artist, vibes, cursor, limit))
+        return original_page(artist, vibes, cursor, limit)
+
+    store.vibe_predictions.repository._joint_artist_page = count_pages
+    try:
+        store.vibe_predictions.repository.queue([
+            f'@joint-artist:relax:{first_artist}',
+            f'@joint-artist:energize:{first_artist}',
+        ])
+        assert store.vibe_predictions.fanout(2)
+        assert pages == [(str(first_artist), ('relax', 'energize'), '', 2)]
+        assert list(map(tuple, store.conn.execute(
+            'SELECT group_key,revision,cursor FROM rec_vibe_pending WHERE position>0 ORDER BY group_key'))) == [
+            (f'@joint-artist:energize:{first_artist}', 1, '2'),
+            (f'@joint-artist:relax:{first_artist}', 1, '2'),
+        ]
+        assert store.vibe_predictions.fanout(32)
+        assert len(pages) == 2
+        assert {key for key, _ in content_work.pending(store.conn, 10)} == {'b-partial', 'c-fallback'}
+    finally:
+        store.vibe_predictions.repository._joint_artist_page = original_page
+    with store.conn:
+        content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
     assert not store.vibe_predictions.pending()
     assert not content_work.pending(store.conn, 10)
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()

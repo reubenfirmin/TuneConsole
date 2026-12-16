@@ -34,7 +34,8 @@ def album_clients(monkeypatch, request):
             clients.enter_context(client)
             # These tests explicitly advance the journal before checking saved
             # demand. Keep capture independent of worker scheduling races.
-            store.choice_capture.wake = lambda: None
+            for job in ('frontend journal', 'observation journal', 'rating delivery'):
+                client.app.state.ctx.work.coordinator.cancel(job)
             client.app.state.ctx.work.command(lambda: None)
             return client, remote, identity
         monkeypatch.setattr(test_album_web, '_client', create)

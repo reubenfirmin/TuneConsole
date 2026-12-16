@@ -75,7 +75,7 @@
 
   {% if not onboarding or show_acoustid_nudge %}
   {% set has_notices = show_takeout_nag or actions or show_intro or show_lastfm_nudge or
-      show_identities_nudge or show_backend_update or recap or spotify_library_job or show_acoustid_nudge %}
+      show_identities_nudge or show_backend_update or recap or spotify_library_job or spotify_history_job or show_acoustid_nudge %}
   <div class="home-dashboard"
        :data-panel="panel"
        :class="{'is-radio': panel === 'radio', 'is-unlocks': panel === 'unlocks'}"
@@ -153,6 +153,9 @@
   <div class="home-first-stage">
     {% if spotify_library_job %}
       {% with job=spotify_library_job %}{% include "_partials/spotify_library_notice.html" %}{% endwith %}
+    {% endif %}
+    {% if spotify_history_job %}
+      {% with job=spotify_history_job %}{% include "_partials/spotify_history_job_notice.html" %}{% endwith %}
     {% endif %}
     {% include "_partials/onboarding_feed.html" %}
   </div>

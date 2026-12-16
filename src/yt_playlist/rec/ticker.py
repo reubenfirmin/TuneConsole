@@ -5,7 +5,7 @@ The chart reads as a ranked bar chart (like the Songs/Artists tabs): bar length 
 recent listen share, so rows visibly shrink down the ranking. Layered on top: a per-row dashed
 tick at the category's CORPUS share (bar past the tick = over-indexed, "punching above its
 weight"), a faint marker for where it sat a year ago, and a thin whisker for its min/max share
-across the periods. Pure functions. DB queries live in ChartsRepo, SVG/CSS in the template.
+across the periods. Pure functions. DB queries live in ChartsRepo, SVG/CSS and chart geometry live in web.
 """
 def periods(earliest, now, window_days=None):
     """Disjoint newest-first windows, retaining the complete all-time history."""
@@ -25,13 +25,6 @@ def _shares(dist: dict) -> dict:
     if total <= 0:
         return {}
     return {k: v / total for k, v in dist.items()}
-
-
-def _pct(v, axis_max) -> float:
-    """Map an absolute share onto the 0..axis_max axis as a percentage, clamped to [0, 100]."""
-    if axis_max <= 0:
-        return 0.0
-    return max(0.0, min(100.0, v / axis_max * 100.0))
 
 
 def ticker_rows(corpus: dict, windows: dict) -> dict:
@@ -84,21 +77,3 @@ def ticker_rows(corpus: dict, windows: dict) -> dict:
     rows.sort(key=lambda r: (-r["close"], -r["corpus_share"], r["cat"]))
     axis_max = max((max(r["close"], r["corpus_share"]) for r in rows), default=0.0)
     return {"rows": rows, "axis_max": axis_max or 1.0}
-
-
-def candle_geometry(row: dict, axis_max: float) -> dict:
-    """Map one row's absolute shares onto the 0..axis_max axis as percentages (0-100).
-
-    Returns the ranked bar length (bar_pct = recent share), the corpus baseline tick, the earlier
-    marker, the whisker ends, whether the bar is over-indexed, and the trend class. Guards
-    axis_max <= 0 -> all zero; clamps to [0, 100].
-    """
-    return {
-        "bar_pct": _pct(row["close"], axis_max),
-        "corpus_pct": _pct(row["corpus_share"], axis_max),
-        "open_pct": _pct(row["open"], axis_max) if row["open"] is not None else None,
-        "whisker_lo_pct": _pct(row["low"], axis_max),
-        "whisker_hi_pct": _pct(row["high"], axis_max),
-        "over": row["close"] >= row["corpus_share"] and row["corpus_share"] > 0,
-        "trend": row["trend"],
-    }

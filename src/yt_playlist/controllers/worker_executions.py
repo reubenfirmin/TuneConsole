@@ -28,6 +28,7 @@ class WorkerExecutions:
         self._observed = self._origin
         self._session, self._sequence = uuid4().hex, 0
         self._active, self._closed = {}, []
+        self._provisional_ids = set()
         self._history, self._pending = deque(), deque()
 
     def _at(self, tick):
@@ -40,16 +41,24 @@ class WorkerExecutions:
             if phase == (current['phase'] if current else None):
                 return phase
             previous = self._active.pop(id(execution), None)
-            if previous:
+            if previous and tick > previous['start']:
                 self._closed.append({**previous, 'end': tick})
             if phase:
-                self._active[id(execution)] = dict(job=job, phase=phase, start=tick)
+                self._active[id(execution)] = dict(exec_id=id(execution), job=job, phase=phase, start=tick)
             return previous['phase'] if previous else None
 
-    def _snapshot(self, tick, identity):
+    def _discard(self, execution):
+        with self._lock:
+            exec_id = id(execution)
+            self._active.pop(exec_id, None)
+            self._closed = [entry for entry in self._closed if entry.get('exec_id') != exec_id]
+
+    def _snapshot(self, tick, identity, *, include_provisional=True):
         intervals, jobs = {'read': [], 'finalize': []}, {}
         read_span, fin_span = None, None
         for phase in (*self._closed, *self._active.values()):
+            if not include_provisional and phase.get('exec_id') in self._provisional_ids:
+                continue
             start, end = max(self._observed, phase['start']), min(tick, phase.get('end', tick))
             if end <= start:
                 continue
@@ -103,10 +112,22 @@ class WorkerExecutions:
             tick = max(self._observed, self.monotonic())
             if not force and tick - self._observed < self.phase_flush_interval:
                 return
+            if not force and not self._closed and not self._active:
+                self._observed = tick
+                return
+            record = self._snapshot(tick, f'{self._session}:{self._sequence + 1}',
+                                    include_provisional=force)
+            if not force and not record['jobs']:
+                if not self._provisional_ids:
+                    self._observed = tick
+                    self._closed.clear()
+                return
             self._sequence += 1
-            record = self._snapshot(tick, f'{self._session}:{self._sequence}')
             self._observed = tick
-            self._closed.clear()
+            if force or not self._provisional_ids:
+                self._closed.clear()
+            else:
+                self._closed = [entry for entry in self._closed if entry.get('exec_id') in self._provisional_ids]
             self._history.append(record)
             self._pending.append(record)
             cutoff = self._at(tick) - 3600
@@ -140,7 +161,7 @@ class WorkerExecutions:
             return self._at(tick), tuple(records.values())
 
     @contextmanager
-    def track(self, job):
+    def track(self, job, *, provisional=False):
         job = getattr(job, 'value', job)
         running = _RUNNING.get()
         # A direct job call and its scheduler can share this boundary safely.
@@ -148,7 +169,11 @@ class WorkerExecutions:
             if controller is self and key == job:
                 yield execution
                 return
-        execution = Execution()
+        execution = Execution(provisional=provisional)
+        exec_id = id(execution)
+        if provisional:
+            with self._lock:
+                self._provisional_ids.add(exec_id)
         started_at, started = self.now(), self.monotonic()
         parent = running[-1] if running else None
         previous = parent[0]._switch(parent[2], parent[1], None) if parent else None
@@ -168,8 +193,15 @@ class WorkerExecutions:
         finally:
             try:
                 finished_at, duration = self.now(), max(0., self.monotonic() - started)
-                self._switch(execution, job, None)
-                self.observe()
+                if provisional:
+                    execution.provisional = False
+                    with self._lock:
+                        self._provisional_ids.discard(exec_id)
+                if execution.record:
+                    self._switch(execution, job, None)
+                    self.observe()
+                else:
+                    self._discard(execution)
                 if parent:
                     parent[0]._switch(parent[2], parent[1], previous)
                 record = dict(job=job, started_at=started_at, finished_at=finished_at,
@@ -184,7 +216,7 @@ class WorkerExecutions:
                 _RUNNING.reset(token)
 
     def run(self, job, target, *args, outcome=None, skip_empty=False, **kwargs):
-        with self.track(job) as execution:
+        with self.track(job, provisional=bool(skip_empty)) as execution:
             try:
                 result = target(*args, **kwargs)
             finally:
@@ -206,6 +238,16 @@ class WorkerExecutions:
 
     def records(self):
         return self.ledger.records()
+
+    def audit_snapshot(self):
+        """Return runs, current monotonic/wall tick, and retained phases from a single ledger audit."""
+        runs, retained = self.ledger.audit(lambda: self._at(self.monotonic()))
+        records = {row['id']: row for row in retained}
+        with self._lock:
+            tick = max(self._observed, self.monotonic())
+            records.update((row['id'], row) for row in self._history)
+            records['live'] = self._snapshot(tick, 'live')
+            return runs, self._at(tick), tuple(records.values())
 
     def audit_records(self):
         runs, _ = self.ledger.audit(lambda: self._at(self.monotonic()))

@@ -1,7 +1,6 @@
 """Eligibility and bounded selection for On Air's initial queue."""
 from collections import Counter, defaultdict
 from contextlib import nullcontext
-import hashlib
 import math
 import random
 
@@ -173,10 +172,9 @@ def starter_tracks(reader, now, count=16):
     for track in selected:
         if track['key'] in profiles:
             track['musical'] = profiles[track['key']]
-        if 'pool_generation' in track:
-            track['serving_context'] = {'recommendation_generation_id': track['pool_generation'],
-                'recommendation_pool_id': track['pool_id'], 'recommendation_pool_rank': track['pool_rank']}
-    context = {'recommendation_generations': sorted({row['pool_generation'] for row in selected if 'pool_generation' in row})}
+        if 'pool_id' in track:
+            track['serving_context'] = {'recommendation_pool_id': track['pool_id'], 'recommendation_pool_rank': track['pool_rank']}
+    context = {}
     if definitions:
         context['musical_groups'] = [{key: group[key] for key in ('group_id', 'name')}
                                      for group in definitions.values()]
@@ -228,75 +226,3 @@ def _pick_startup(pool, count, history, allowed, comfort):
         radio_rotation.issue(pick)
         picks.append(pick)
     return picks
-
-
-def prepared_launch_tracks(reader, history, count, now, maximum, *, selected=None):
-    """Validate the selection and pick successors using one set of current facts."""
-    seed = history[0]
-    pools = reader.radio_catalog.launch_pools(seed['key'])
-    if not pools:
-        return []
-    records = reader.rec_model.weight_records()
-    muted = {artist.casefold() for artist in reader.rec_model.muted_artists()}
-    weights = reader.rec_model.get_weights(now=now, records=records)
-    genre_mutes = {axis for axis, value in weights.items() if axis.startswith('genre:') and value == 0}
-
-    def candidates(pool, selection):
-        tracks = _launch_pool_tracks(reader, pool, seed['key'], now) if pool else []
-        keys = {track['key'] for track in tracks}
-        labels = {track.get('genre') for track in tracks} if genre_mutes else set()
-        if selection is not None:
-            keys.add(selection['key'])
-            if genre_mutes:
-                labels.add(selection.get('genre'))
-        blocked = reader.rec_model.suppressed_keys('for_you', now, keys=keys, records=records)
-        axes = reader.genres.feature_axes(labels) if labels else {}
-
-        def genre_allowed(label):
-            family, genre = axes.get(label, ('', None))
-            return f'genre:{family}' not in genre_mutes and f'genre:{genre}' not in genre_mutes
-
-        def allowed(track):
-            return allowed_seed(track, blocked, muted, maximum, genre_allowed)
-
-        if selection is not None and not allowed(selection):
-            return None
-        facts = reader.radio_catalog.rotation_facts(keys)
-        if selection is not None:
-            seed.update(radio_rotation.metadata(facts.get(selection['key'])))
-            radio_rotation.issue(seed)
-        for track in tracks:
-            track.update(radio_rotation.metadata(facts.get(track['key'])))
-        _artist_credits(reader, [*tracks, *history[-radio_rotation.ARTIST_GAP:]])
-        return [track for track in tracks if allowed(track)]
-
-    group, reserve = pools.get('radio'), pools.get('home')
-    tracks = candidates(group or reserve, selected)
-    if tracks is None:
-        return []
-    comfort = radio_tuning.DEFAULTS['comfort']
-    picks = _pick_startup(tracks, count, history, lambda _: True, comfort)
-    # A single-artist group has enough songs to fill the queue but cannot keep
-    # them spaced. Try the reserve before relaxing, while the picks are still
-    # tentative. Scarce libraries can still continue from the combined pool.
-    if group and reserve and len(radio_rotation.spaced_prefix(picks, history)) < count:
-        tracks.extend(candidates(reserve, None))
-        picks = _pick_startup(tracks, count, history, lambda _: True, comfort)
-    return picks
-
-
-def _launch_pool_tracks(reader, pool, seed_key, now):
-    size, limit = pool['eligible_count'], 48
-    seed_bytes = repr((seed_key, int(now // 7200))).encode()
-    start = int.from_bytes(hashlib.sha256(seed_bytes).digest()[:8]) % size if size > limit else 0
-    wrap = max(0, start + limit - size) if start else 0
-    tracks = reader.radio_catalog.starting_group_tracks(pool['id'], start, limit, wrap,
-        group_key=pool['mode_key'])
-    for track in tracks:
-        track.update(_radio_catalog_score=track['score'] or 0,
-                     serving_context={'recommendation_generation_id': pool['generation_id'],
-                                      'recommendation_pool_id': pool['id'],
-                                      'recommendation_pool_rank': track['pool_rank']})
-        if pool['surface'] == 'radio':
-            track['_radio_mode'] = pool['mode_key']
-    return tracks

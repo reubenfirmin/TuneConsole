@@ -8,6 +8,7 @@ from playwright.sync_api import expect
 from websockets.sync.client import connect
 
 from tests.home_fixture_support import returning_listener
+from tests.browser.playback_socket import mock_playback
 from tests.onboarding_support import publish_personal_mix
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
@@ -16,7 +17,7 @@ def test_source_link_survives_a_source_free_player_transition(live_app, page):
     status = {'connected': True, 'now_playing': {
         'video_id': 'playing', 'title': 'Sourced song', 'artist': 'Artist', 'paused': False,
         'source': {'kind': 'album', 'title': 'An album', 'url': '/album?browse=MPRE'}}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    mock_playback(page, status)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(live_app + '/artists')
@@ -34,12 +35,11 @@ def test_source_link_survives_a_source_free_player_transition(live_app, page):
     assert not errors
 
 
-def test_now_playing_retains_the_song_during_a_status_read_failure(live_app, page):
+def test_now_playing_retains_the_song_during_a_socket_failure(live_app, page):
     song = {'video_id': 'playing', 'title': 'Still playing', 'artist': 'Artist',
             'paused': False, 'position': 40, 'duration': 180}
     status = {'connected': True, 'now_playing': song}
-    page.route('**/bridge/status', lambda route: route.fulfill(
-        json=status) if status is not None else route.fulfill(status=503))
+    push = mock_playback(page, lambda: status)
     commands = []
     page.on('request', lambda request: commands.append(request.url)
             if request.method == 'POST' and '/now-playing/' in request.url else None)
@@ -51,7 +51,7 @@ def test_now_playing_retains_the_song_during_a_status_read_failure(live_app, pag
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
 
     status = None
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Still playing')
     expect(card.get_by_role('progressbar', name='Track progress')).to_be_hidden()
     expect(card.get_by_role('button', name='Play or pause')).to_be_disabled()
@@ -60,11 +60,11 @@ def test_now_playing_retains_the_song_during_a_status_read_failure(live_app, pag
     assert not commands
 
     status = {'connected': True, 'now_playing': {**song, 'video_id': 'next', 'title': 'Next song'}}
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Next song')
     expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
     status = {'connected': False}
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card).to_be_hidden()
 
 
@@ -119,7 +119,6 @@ def test_space_pauses_and_resumes_radio_while_home_tab_keeps_focus(live_app, pag
             assert frame == {'type': 'playpause', 'action': 'pause' if paused else 'play',
                              'videoId': 'radio-song', 'playlist': 'PLRADIO'}
             heartbeat(paused)
-            page.evaluate('window.playbackStatus.refresh()')
             expect(player.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
             expect(tab).to_be_focused()
             expect(tab).to_have_attribute('aria-selected', 'true')
@@ -189,10 +188,7 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
         remote['playing']['paused'] = True
         route.fulfill(json={'ok': True})
 
-    page.route('**/bridge/status', lambda route: route.fulfill(
-        json={'connected': True, 'now_playing': remote['playing']}))
-    page.route('**/bridge/track-end', lambda route: route.fulfill(
-        json={'connected': True, 'playing': remote['playing'], 'seen_at': len(launches) + len(skips), 'last_end': None}))
+    push = mock_playback(page, lambda: {'connected': True, 'now_playing': remote['playing']})
     page.route('**/playback/playlist/**', resolve)
     page.route('**/play', launch)
     page.route('**/now-playing/next', next_track)
@@ -201,12 +197,12 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
     page.goto(live_app + '/artists')
     card = page.locator('.global-now-playing')
     page.evaluate('entries => window.playbackController.play(entries)', entries[:2])
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('White Lies')
     next_button = card.get_by_role('button', name='Next / skip')
     with page.expect_response('**/now-playing/next'):
         next_button.click()
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(card.locator('.hs-now-title')).to_have_text('Radiohead')
     expect(next_button).not_to_be_focused()
     controls.clear()
@@ -218,7 +214,7 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
                 page.keyboard.up('Space')
             else:
                 page.keyboard.press('Space')
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(card.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
         assert remote['playing']['paused'] is paused
         assert launches == ['white-lies']
@@ -230,7 +226,7 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
     for key, occurrence in (('Space', 13), ('Enter', 14)):
         with page.expect_response('**/now-playing/next'):
             page.keyboard.press(key)
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(card.locator('.hs-now-title')).to_have_text(entries[occurrence - 11]['title'])
         expect(next_button).to_be_focused()
     assert launches == ['white-lies']
@@ -240,12 +236,13 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
 def test_space_controls_playback_without_intercepting_search_or_focused_buttons(live_app, page, store):
     status = {'connected': True, 'now_playing': {
         'video_id': 'keyboard', 'title': 'Song', 'artist': 'Artist', 'paused': False}}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     commands = []
 
     def toggle(route):
         commands.append(route.request.url)
         status['now_playing']['paused'] = not status['now_playing']['paused']
+        push()
         route.fulfill(json={'ok': True})
 
     page.route('**/now-playing/toggle*', toggle)

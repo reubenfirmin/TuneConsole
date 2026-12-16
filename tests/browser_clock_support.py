@@ -26,6 +26,7 @@ def discovery_dwell(page, tile, endpoint='/discovery/impressions'):
     # Wait for this tile's write before inspecting its persisted view count.
     with page.expect_response(records_tile):
         page.clock.fast_forward(1000)
+        page.clock.run_for(100)
 
 
 def discovery_interval(page, tile):

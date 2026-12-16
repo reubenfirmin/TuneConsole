@@ -1,5 +1,5 @@
 """DAO suite for AccountRepo (the managed YouTube Music accounts)."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 from yt_playlist.core.config import AccountConfig

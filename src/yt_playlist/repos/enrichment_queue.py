@@ -3,11 +3,14 @@ import json
 import uuid
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.core.db_revisions import column_group_reads, setting_reads
+from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_contract import CAUGHT_UP, clock
-from yt_playlist.repos import graph_gap
+from yt_playlist.repos import graph_gap, worker_settings
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
-from yt_playlist.repos.enrichment_sql import LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE, pending_coverage
+from yt_playlist.repos.enrichment_sql import (
+    LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE,
+    actionable_pending_coverage, degraded_provider_sql, pending_coverage,
+)
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
 from yt_playlist.core.sql import in_placeholders
 
@@ -43,9 +46,28 @@ def _eligible_providers(*, coverage=False):
         f"AND {mb_cycle})))"
         " OR p.value NOT IN ('acousticbrainz','wikidata'))"
     )
+    degraded_pred = (
+        f"{degraded_provider_sql('p.value', mb_cycle=mb_cycle)} "
+        f"AND (p.value<>'wikidata' OR ({WIKIDATA_READY}))"
+    )
+    stranded_guard = ("t.first_enriched_at IS NULL AND " if coverage
+                      else "(t.first_enriched_at IS NULL OR t.last_enriched_at < :stale_before) AND ")
+    stranded_degraded = (
+        f"({stranded_guard}EXISTS ("
+        "SELECT 1 FROM json_each(:providers) p "
+        "JOIN enrichment_provider_state s ON s.recording_id=t.recording_id "
+        "  AND s.provider=p.value AND s.cycle=COALESCE(t.last_enriched_at,-1) "
+        "  AND s.status IN ('found','no_match') AND s.queued=0 "
+        f"WHERE {input_ready}) "
+        f"AND EXISTS (SELECT 1 {pending} AND {degraded_pred}) "
+        f"AND NOT EXISTS (SELECT 1 {pending} AND NOT ({degraded_pred}) "
+        f"  AND (p.value<>'wikidata' OR ({WIKIDATA_READY}))) "
+        f"AND NOT EXISTS (SELECT 1 FROM json_each(:providers) p WHERE p.value='lastfm' AND NOT ({LASTFM_READY})))"
+    )
     return (f"(:providers IS NULL OR EXISTS (SELECT 1 {pending} AND {input_ready}"
             " AND COALESCE(s.retry_at,0)<=:now AND COALESCE(c.cooldown_retry_at,0)<=:now"
             f" AND COALESCE(ca.cooldown_retry_at,0)<=:now AND {mb_ready}) "
+            f"OR {stranded_degraded} "
             f"OR (NOT EXISTS (SELECT 1 {pending}) AND EXISTS "
             f"(SELECT 1 FROM json_each(:providers) p WHERE {input_ready})))")
 
@@ -54,21 +76,21 @@ _PRIMARY_ELIGIBILITY = (f"(t.first_enriched_at IS NULL OR {pending_coverage()}) 
                         f"AND {_eligible_providers(coverage=True)}")
 _PRIORITY_ELIGIBILITY = ("(genre IS NULL OR genre='' OR mb_year IS NULL OR mb_year='') "
     "AND (first_enriched_at IS NULL OR last_enriched_at<:stale_before OR "
-    f"{pending_coverage()}) AND {_eligible_providers()}")
+    f"{actionable_pending_coverage()}) AND {_eligible_providers()}")
 def _resweep_eligibility(conn):
     return ("t.first_enriched_at IS NOT NULL AND t.last_enriched_at < :stale_before "
         "AND (t.genre IS NULL OR t.genre='' OR t.mb_year IS NULL OR t.mb_year='' "
         f"OR t.bpm IS NULL OR t.danceability IS NULL OR {graph_gap.sql('t', conn=conn)}) "
-        f"AND NOT {pending_coverage()} AND {_eligible_providers()}")
+        f"AND NOT {actionable_pending_coverage()} AND {_eligible_providers()}")
 
 
 class EnrichmentQueueRepo(Repo):
     def _active_run(self):
-        row = self.conn.execute('SELECT value FROM settings WHERE key=?', (_ACTIVE_RUN,)).fetchone()
-        if row is not None:
-            return row['value']
+        run_id = worker_settings.read(self.conn, _ACTIVE_RUN)
+        if run_id is not None:
+            return run_id
         run_id = uuid.uuid4().hex
-        self.conn.execute('INSERT INTO settings(key,value) VALUES (?,?)', (_ACTIVE_RUN, run_id))
+        worker_settings.save(self.conn, _ACTIVE_RUN, run_id)
         return run_id
 
     @synchronized
@@ -77,23 +99,28 @@ class EnrichmentQueueRepo(Repo):
         with self.conn.atomic(join=True):
             return self._active_run()
 
+    @lookup_read
+    def active_run_id(self):
+        return worker_settings.read(self.conn, _ACTIVE_RUN)
+
     @synchronized
     def finish_run(self):
+        if worker_settings.read(self.conn, _ACTIVE_RUN) is None:
+            return
         with self.conn.atomic(join=True):
-            self.conn.execute('DELETE FROM settings WHERE key=?', (_ACTIVE_RUN,))
+            worker_settings.save(self.conn, _ACTIVE_RUN, None)
 
     @lookup_read
     def caught_up_at(self):
-        with setting_reads(self._store, (CAUGHT_UP,)):
-            row = self.conn.execute('SELECT value FROM settings WHERE key=?', (CAUGHT_UP,)).fetchone()
-            return float(row[0]) if row is not None else None
+        value = worker_settings.read(self.conn, CAUGHT_UP)
+        return float(value) if value is not None else None
 
     @synchronized
     def save_caught_up_at(self, now, *, initialize=False):
         with self.conn.atomic(join=True):
-            self.conn.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) '
-                              'DO UPDATE SET value=excluded.value WHERE NOT ? AND value IS NOT excluded.value',
-                              (CAUGHT_UP, str(clock(now)), initialize))
+            if initialize and worker_settings.read(self.conn, CAUGHT_UP) is not None:
+                return
+            worker_settings.save(self.conn, CAUGHT_UP, str(clock(now)))
 
     @synchronized
     def mark_recordings_enriched(self, recording_ids, now):
@@ -101,12 +128,28 @@ class EnrichmentQueueRepo(Repo):
             return
         with self.conn.atomic(join=True):
             run_id = self._active_run()
-            self.conn.executemany('''UPDATE recordings SET
-                enrichment_run_history=CASE
-                    WHEN enrichment_run_history->>'$[#-1][1]'=? THEN enrichment_run_history
-                    ELSE json_insert(enrichment_run_history,'$[#]',json_array(?,?,enrichment_run_history<>'[]'))
-                END WHERE id=?''',
-                [(now, run_id, now, rid) for rid in recording_ids])
+            for rid in dict.fromkeys(recording_ids):
+                row = self.conn.execute(
+                    'SELECT first_enriched_at, last_enriched_at FROM recordings WHERE id=?',
+                    (rid,),
+                ).fetchone()
+                if row is None or row['last_enriched_at'] == now:
+                    continue
+                is_refresh = int(row['first_enriched_at'] is not None)
+                next_pos = self.conn.execute(
+                    'SELECT COALESCE(MAX(position) + 1, 0) FROM recording_enrichment_runs WHERE recording_id=?',
+                    (rid,),
+                ).fetchone()[0]
+                self.conn.execute(
+                    'INSERT INTO recording_enrichment_runs(recording_id,position,run_id,completed_at,is_refresh) '
+                    'VALUES (?,?,?,?,?)',
+                    (rid, next_pos, run_id, now, is_refresh),
+                )
+                self.conn.execute(
+                    'UPDATE recordings SET first_enriched_at=COALESCE(first_enriched_at,?), last_enriched_at=? '
+                    'WHERE id=?',
+                    (now, now, rid),
+                )
 
     # Track plays and the play sums of each track's playlist, album and artist containers.
     _QUEUE_CTES = """
@@ -115,14 +158,16 @@ class EnrichmentQueueRepo(Repo):
                 SELECT DISTINCT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
                 FROM play_events pe
                 LEFT JOIN recordings r ON r.id=pe.recording_id
-                WHERE pe.day IS NOT NULL AND pe.is_generated=1 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+                WHERE pe.day IS NOT NULL AND pe.is_generated=1
+                  AND EXISTS(SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id)
             )
             SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c
             FROM (
                 SELECT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
                 FROM play_events pe
                 LEFT JOIN recordings r ON r.id=pe.recording_id
-                WHERE pe.day IS NOT NULL AND COALESCE(pe.is_generated,0)=0 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+                WHERE pe.day IS NOT NULL AND COALESCE(pe.is_generated,0)=0
+                  AND EXISTS(SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id)
                 UNION
                 SELECT o.account_id, COALESCE(r.identity_key, o.unresolved_subject_key) AS identity_key, o.day
                 FROM listening_observations o
@@ -310,19 +355,60 @@ class EnrichmentQueueRepo(Repo):
         params = {"limit": limit, "offset": offset, "priorities": priorities,
                   "providers": json.dumps(providers) if providers is not None else None,
                   "now": now}
-        rows = self.conn.execute("WITH " + TRACKS_CTE + """, chosen AS MATERIALIZED (
-            SELECT t.queue_order,CAST(priority.key AS INTEGER) AS priority,
-              COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s
-                WHERE s.recording_id=t.recording_id AND s.status<>'queued'
-                  AND s.cycle=COALESCE(t.last_enriched_at,-1)),0) AS attempted
-            FROM json_each(:priorities) priority CROSS JOIN enrichment_tracks t
-              ON t.queue_order=priority.value AND t.recording_id=t.queue_order
-            WHERE """ + _PRIMARY_ELIGIBILITY + """
-            ORDER BY attempted,CAST(priority.key AS INTEGER) LIMIT :limit OFFSET :offset
-          ) SELECT """ + ",".join("t." + field for field in _QUEUE_FIELDS) + """
-            FROM chosen CROSS JOIN enrichment_tracks t
-              ON t.queue_order=chosen.queue_order AND t.recording_id=t.queue_order
-            ORDER BY chosen.attempted,chosen.priority""", params).fetchall()
+        scope_rec = (
+            "scope_rec AS ("
+            "  SELECT r.id AS recording_id, r.id AS queue_order, r.first_enriched_at, r.last_enriched_at,"
+            "         r.effective_title AS title, r.effective_artist AS artist,"
+            "         r.effective_mb_recording_id AS mb_recording_id"
+            "  FROM recordings r"
+            "  WHERE r.redirect_recording_id IS NULL"
+            "    AND ((r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)"
+            "         OR r.discovery_entry_id IS NOT NULL)"
+            "    AND (r.first_enriched_at IS NULL OR EXISTS ("
+            "         SELECT 1 FROM enrichment_provider_state j WHERE j.recording_id=r.id AND j.queued=1))"
+            "    AND (CASE WHEN (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)"
+            "              THEN EXISTS (SELECT 1 FROM track_sources e WHERE e.recording_id=r.id)"
+            "              ELSE EXISTS (SELECT 1 FROM track_sources e WHERE e.id=r.discovery_entry_id) END)"
+            ")"
+        )
+        queue_cols = ",".join("t." + field for field in _QUEUE_FIELDS)
+        # Fast path: unattempted rows preserve priority order without sorting the whole queue.
+        if limit > 0:
+            fast_rows = self.conn.execute(
+                f"WITH {TRACKS_CTE}, {scope_rec}, chosen AS MATERIALIZED ("
+                "  SELECT t.queue_order, CAST(priority.key AS INTEGER) AS priority"
+                "  FROM json_each(:priorities) priority"
+                "  CROSS JOIN scope_rec t ON t.queue_order=priority.value"
+                "  WHERE COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s"
+                "    WHERE s.recording_id=t.recording_id AND s.status<>'queued'"
+                "      AND s.cycle=COALESCE(t.last_enriched_at,-1)),0)<=0"
+                f"    AND ({_PRIMARY_ELIGIBILITY})"
+                "  LIMIT :limit OFFSET :offset"
+                f") SELECT {queue_cols} FROM chosen"
+                " CROSS JOIN enrichment_tracks t ON t.queue_order=chosen.queue_order"
+                " AND t.recording_id=t.queue_order"
+                " ORDER BY chosen.priority",
+                params,
+            ).fetchall()
+            if len(fast_rows) == limit:
+                return [dict(row) for row in fast_rows]
+
+        rows = self.conn.execute(
+            f"WITH {TRACKS_CTE}, {scope_rec}, chosen AS MATERIALIZED ("
+            "  SELECT t.queue_order, CAST(priority.key AS INTEGER) AS priority,"
+            "    COALESCE((SELECT MAX(s.at) FROM enrichment_provider_state s"
+            "      WHERE s.recording_id=t.recording_id AND s.status<>'queued'"
+            "        AND s.cycle=COALESCE(t.last_enriched_at,-1)),0) AS attempted"
+            "  FROM json_each(:priorities) priority"
+            "  CROSS JOIN scope_rec t ON t.queue_order=priority.value"
+            f"  WHERE {_PRIMARY_ELIGIBILITY}"
+            "  ORDER BY attempted, CAST(priority.key AS INTEGER) LIMIT :limit OFFSET :offset"
+            f") SELECT {queue_cols} FROM chosen"
+            " CROSS JOIN enrichment_tracks t ON t.queue_order=chosen.queue_order"
+            " AND t.recording_id=t.queue_order"
+            " ORDER BY chosen.attempted, chosen.priority",
+            params,
+        ).fetchall()
         return [dict(row) for row in rows]
 
     @synchronized

@@ -10,20 +10,21 @@ class Charts:
         self.repository = repository
         self.presentation = presentation
 
-    def album_labels(self):
-        return {key: title or 'Album' for key, title in self.repository.album_labels().items()}
+    def album_labels(self, ids=None):
+        return {key: title or 'Album' for key, title in self.repository.album_labels(ids=ids).items()}
 
-    def artist_labels(self):
-        return self.repository.artist_labels()
+    def artist_labels(self, ids=None):
+        return self.repository.artist_labels(ids=ids)
 
-    def playlist_labels(self):
-        return {key: title or 'Playlist' for key, title in self.repository.playlist_labels().items()}
+    def playlist_labels(self, ids=None):
+        return {key: title or 'Playlist' for key, title in self.repository.playlist_labels(ids=ids).items()}
 
-    def get_playlist_playback_stats(self):
-        return self.repository.get_playlist_playback_stats(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS)
+    def get_playlist_playback_stats(self, *, gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS):
+        return self.repository.get_playlist_playback_stats(gap_seconds=gap_seconds)
 
-    def playlist_session_starts(self):
-        return self.repository.playlist_session_starts(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS)
+    def playlist_session_starts(self, *, since=None, until=None, gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS):
+        return self.repository.playlist_session_starts(
+            gap_seconds=gap_seconds, since=since, until=until)
 
     def recently_played_playlist_scopes(self, since, until, *, scope=None):
         return self.repository.recently_played_playlist_scopes(since, until, scope=scope)
@@ -43,11 +44,11 @@ class Charts:
                     break
         return songs
 
-    def ticker_thumbnails(self, dimension):
-        return self.repository.ticker_thumbnails(dimension)
+    def ticker_thumbnails(self, dimension, ids=None):
+        return self.repository.ticker_thumbnails(dimension, ids=ids)
 
-    def album_browse_ids(self):
-        return self.repository.album_browse_ids()
+    def album_browse_ids(self, ids=None):
+        return self.repository.album_browse_ids(ids=ids)
 
     def history_bounds(self):
         return self.repository.history_bounds()
@@ -55,10 +56,13 @@ class Charts:
     def corpus_distribution(self, dimension):
         return self.repository.corpus_distribution(dimension)
 
+    def ticker_distributions(self, dimension, periods):
+        return self.repository.ticker_distributions(dimension, periods)
+
     def listen_distribution(self, dimension, since=None, until=None):
         if dimension == 'playlist':
             counts = {}
-            for pid, at in self.playlist_session_starts():
+            for pid, at in self.playlist_session_starts(since=since, until=until):
                 if (since is None or at >= since) and (until is None or at < until):
                     key = f'@playlist:{pid}'
                     counts[key] = counts.get(key, 0) + 1
@@ -92,6 +96,18 @@ class Charts:
 
     def playlist_tracks_detail(self, playlist_id):
         return self.presentation(self.repository.playlist_tracks_detail(playlist_id))
+
+    def playlist_track_cells(self, playlist_id):
+        return self.repository.playlist_track_cells(playlist_id)
+
+    def playlist_track_headers(self, playlist_id):
+        return self.repository.playlist_track_headers(playlist_id)
+
+    def playlist_track_basic(self, playlist_id, video_id):
+        return self.repository.playlist_track_basic(playlist_id, video_id)
+
+    def tv_playlist_tracks(self, playlist_id):
+        return self.repository.tv_playlist_tracks(playlist_id)
 
     def playlist_track_detail(self, playlist_id, video_id):
         result = self.repository.playlist_track_detail(playlist_id, video_id)

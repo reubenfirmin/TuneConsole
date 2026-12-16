@@ -5,11 +5,12 @@ from html import unescape
 
 import numpy as np
 import pytest
-from yt_playlist.rec import home_cards, journeys, taste_analysis, mode_inputs as mode_surfaces
-from yt_playlist.composition import mode_composition
+from yt_playlist.rec import home_cards, journeys, taste_analysis, mode_rules as mode_surfaces
+from yt_playlist.composition import pool_composition
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.home_fixture_support import home_control_routes, home_routes_only, prepared_client, publish_cards, publish_menu, without_metadata_providers
+from tests.recommendation_support import current_lists
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.web_support import account_client
 
@@ -31,14 +32,14 @@ def _client(store, now=1000.0):
 
 def prepare_home(store, now=1000.0):
     """Seed eligible subjects, then prepare candidate pools before Home as the worker does."""
-    if (not store.recommendations.head('home') and not store.recommendations.head('fresh')
+    if (not store.recommendations.pool('home', 'all', 'wheelhouse') and not store.recommendations.available('fresh')
             and store.rec_query.library_keys()):
-        assert mode_composition.prepare_bundles(store, now) is not None
+        assert pool_composition.scheduled(store, now) is not None
     taste_analysis.prepare_library_summary(store, now)
 
 
 def _seed_bundles(store):
-    from yt_playlist.rec import mode_inputs as ms
+    from yt_playlist.rec import mode_rules as ms
     def items(p, g):
         return [{"key": f"{p}{i}", "video_id": "v", "title": f"Song {p}{i}", "artist": f"Art {p}{i}",
                  "album": "", "thumbnail": None, "plays": 0, "reason": "", "lane": "", "genre": g}
@@ -276,12 +277,70 @@ def test_prepared_mode_card_copies_keep_sql_and_files_private(
         assert taste_analysis.library_summary(store) == expected
         assert taste_analysis.library_summary(other) == expected
 
-        heads = template.source.recommendations.heads()
-        assert heads == store.recommendations.heads() == other.recommendations.heads()
+        heads = current_lists(template.source)
+        assert heads == current_lists(store) == current_lists(other)
         store.settings.set_setting('mode_cards_private', 'changed')
         store.rec_proposals.publish_library_taste_summary({**expected, 'private': True}, 1001)
         assert taste_analysis.library_summary(store)['private']
         for owner in (other, template.source):
             assert owner.settings.get_setting('mode_cards_private') is None
             assert taste_analysis.library_summary(owner) == expected
-        assert template.source.recommendations.heads() == other.recommendations.heads() == heads
+        assert current_lists(template.source) == current_lists(other) == heads
+
+
+def test_listening_response_accepts_batched_visible_exposures(store, monkeypatch):
+    from html import unescape
+    from tests.test_rating_capture import eventually
+    from yt_playlist.composition.playback_feedback import drain
+
+    prepared = publish_menu(store, prefix='batch', count=2, mode_ids=(1, 2))
+    serve_ranked_result(monkeypatch, prepared['menus'][0]['protos'])
+    for track in [track for proto in prepared['menus'][0]['protos'] for track in proto['tracks']]:
+        store.discovery.upsert_discovered_track(
+            track['key'], track['video_id'], track['title'], track['artist'], '', None, track['genre'], None, None, 1000)
+    with prepared_client(store, background_work=False) as client:
+        r = client.get('/home/cards')
+        assert r.status_code == 200
+        recipes = [json.loads(unescape(value)) for value in re.findall(r"data-recipe='([^']*)'", r.text)]
+        assert len(recipes) >= 2
+        eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
+        bad = client.post('/home/listening-response', json={
+            'items': [
+                {'opportunity_id': recipes[0]['opportunity_id'], 'option_id': recipes[0]['option_id'], 'kind': 'visible'},
+                {'opportunity_id': recipes[1]['opportunity_id'], 'option_id': recipes[1]['option_id'], 'kind': 'bogus'},
+            ],
+        })
+        assert bad.status_code == 400
+        good = client.post('/home/listening-response', json={
+            'items': [
+                {'opportunity_id': recipe['opportunity_id'], 'option_id': recipe['option_id'], 'kind': 'visible'}
+                for recipe in recipes
+            ],
+        })
+        assert good.status_code == 204
+        eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
+    responses = store.rec_ledger.evidence().records('response')
+    assert {row['option_id'] for row in responses} == {recipe['option_id'] for recipe in recipes}
+
+
+def test_cards_fragment_preloads_artist_links(store, monkeypatch):
+    from yt_playlist.web import artist_links
+
+    prepared = publish_menu(store, prefix='preload', count=1, mode_ids=(1,))
+    serve_ranked_result(monkeypatch, prepared['menus'][0]['protos'])
+    for track in [track for proto in prepared['menus'][0]['protos'] for track in proto['tracks']]:
+        store.discovery.upsert_discovered_track(
+            track['key'], track['video_id'], track['title'], track['artist'], '', None, track['genre'], None, None, 1000)
+
+    preload_calls = []
+    orig_preload = artist_links.preload
+
+    def counted_preload(request, artists, *, tracks=(), albums=(), artist_ids=()):
+        preload_calls.append((request.url.path, len(tracks)))
+        return orig_preload(request, artists, tracks=tracks, albums=albums, artist_ids=artist_ids)
+
+    monkeypatch.setattr(artist_links, 'preload', counted_preload)
+
+    with prepared_client(store, background_work=False) as client:
+        assert client.get('/home/cards').status_code == 200
+        assert any(path == '/home/cards' and count > 0 for path, count in preload_calls)

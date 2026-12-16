@@ -12,12 +12,12 @@ from tests.genre_catalog_support import bound_catalog
 from tests.home_fixture_support import publish_menu
 from tests.musical_support import prepare_profiles
 from tests.prepared_fixture_support import prepared_template
-from tests.recommendation_support import publish_bundles
+from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, reuse_reporting_reader)
 from yt_playlist.composition.store import Store
 from yt_playlist.composition import pool_composition
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.util import genre_catalog, genre_map
 from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool_inputs as library_pool,
                              mix_tuning, musical_character, musical_profiles,
@@ -46,8 +46,8 @@ def controlled_profiles(monkeypatch):
     # Profile inference and its replacement publication remain real in the
     # independent profile-stamp test below and in test_vibe_prediction.
     profiles = {}
-    monkeypatch.setattr(MusicalProfiles, 'by_keys',
-                        lambda _repo, keys: {key: deepcopy(profiles[key]) for key in keys if key in profiles})
+    monkeypatch.setattr(MusicalProfiles, 'profile_pages',
+                        lambda _repo, keys: [{key: deepcopy(profiles[key]) for key in keys if key in profiles}])
 
     def add(key, intensity):
         profile = measured_profile({preset: intensity if preset in ('energize', 'release') else 1 - intensity
@@ -65,7 +65,8 @@ def character_consumer(monkeypatch, controlled_profiles):
     reader = SimpleNamespace(
         _read_only=True,
         settings=SimpleNamespace(get_setting=lambda key: None),
-        recommendations=SimpleNamespace(framing=lambda *args, **kwargs: {}),
+        recommendations=SimpleNamespace(framing=lambda *args, **kwargs: {},
+                                        pool=lambda *args: {'live': False}),
         rec_ledger=SimpleNamespace(card_views=lambda lane: 0),
         musical_profiles=MusicalProfiles.__new__(MusicalProfiles),
         artists=SimpleNamespace(track_keys=lambda *, keys: {}),
@@ -224,10 +225,9 @@ def test_fit_precedes_pool_heads_within_explicit_genres_in_cached_fallbacks(
         return {lane: deepcopy(pools['fresh'] if lane == 'fresh' else pools['library']
                               if lane in ('wheelhouse', 'explore') else []) for lane in lanes}
 
-    monkeypatch.setattr(vibe_pools, '_stored_pools', stored)
-    store.recommendations.framing = lambda *args, **kwargs: {'vibe_version': home_vibe.VERSION, 'generation_id': 1}
-    store.recommendations.vibe_fresh_candidates = lambda *args, **kwargs: [
-        {**item, '_mix_selection': 'vibe:relax'} for item in pools['fresh']]
+    monkeypatch.setattr(vibe_pools, 'live_reserves', stored)
+    store.recommendations.selected_candidates = lambda surface, selections: [
+        stored(store, surface, [lane], (), ())[lane] for _, lane, keys in selections]
     store.recommendations.explain_mix = lambda tracks: None
     fit_reads = []
 
@@ -282,15 +282,20 @@ def test_selected_genre_has_reserved_candidates_beyond_the_global_vibe_head(stor
         controlled_profiles(key, .04 if genre == 'Techno' else .2)
         items.append({'key': key, 'video_id': key, 'title': key, 'artist': f'Artist {i}', 'genre': genre})
     bundles = {'all': {'fresh': items}}
-    vibe_pools.prepare(store, bundles, 1000)
+    from tests import vibe_ranking_support
+    vibe_ranking_support.prepare(store, bundles, 1000)
+    seed_publication_subjects(store, items, discoveries=[item['key'] for item in items])
+    publish_bundles(store, bundles)
     _controlled_eligibility(monkeypatch, store, [], items)
-    assert all(t['genre'] == 'Techno' for t in vibe_pools.candidates(store, 'relax', 'fresh', bundles=bundles))
-    focused = vibe_pools.pick(store, 1000, 'relax', 'fresh', bundles=bundles, include_genres=['jazz'])
-    other = vibe_pools.pick(store, 1000, 'relax', 'fresh', bundles=bundles, avoid_genres=['techno'])
+    head = vibe_pools.candidates(store, 'relax', 'fresh')
+    assert len(head) == vibe_pools.POOL_LIMIT
+    assert all(t['genre'] == 'Techno' for t in head)
+    focused = vibe_pools.pick(store, 1000, 'relax', 'fresh', include_genres=['jazz'])
+    other = vibe_pools.pick(store, 1000, 'relax', 'fresh', avoid_genres=['techno'])
     assert len(focused) == len(other) == 12
     assert all(t['genre'] == 'Jazz' for t in focused + other)
     # A thin or exhausted explicit choice must not silently expand to other genres.
-    assert vibe_pools.pick(store, 1000, 'relax', 'fresh', bundles=bundles, include_genres=['metal']) == []
+    assert vibe_pools.pick(store, 1000, 'relax', 'fresh', include_genres=['metal']) == []
 
 
 def test_unknown_intensity_stays_neutral_and_weaker_than_a_known_endpoint_fit():
@@ -368,10 +373,10 @@ def test_taste_breaks_equal_vibe_scores_and_preserves_small_score_differences():
 def test_clicked_library_fallback_prepares_the_shared_pools(store, monkeypatch):
     store.settings.set_setting(home_vibe.SETTING, 'release')
     calls = []
-    from yt_playlist.composition import mode_composition
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
-        SimpleNamespace(prepare=lambda now: calls.append((owner, now))))
-    pool_composition.prepare_library(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
+    from yt_playlist.composition import pool_composition
+    monkeypatch.setattr(pool_composition, 'scheduled', lambda owner, now: calls.append((owner, now)))
+    with home_vibe.access_policy(lambda owner, now: True):
+        pool_composition.prepare_library(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
     assert calls == [(store, 1000)]
 
 

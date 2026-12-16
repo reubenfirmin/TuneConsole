@@ -1,5 +1,7 @@
 """The listener's accumulated onboarding evidence, in one managed local file."""
+from copy import deepcopy
 import json
+import os
 
 from . import fao, file_paths
 
@@ -22,11 +24,23 @@ def references(conn):
 class OnboardingProgress:
     def __init__(self, root, lock):
         self.path, self.lock = root / 'progress', lock
+        self._cached = None
 
     def read(self):
         try:
+            st = os.stat(self.path)
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            self._cached = None
+            return {'facts': {}, 'usable': [], 'used': [], 'unlocked': [],
+                    'setup_complete': False, 'complete_at': None}
+        cached = self._cached
+        if cached is not None and cached[0] == stamp:
+            return deepcopy(cached[1])
+        try:
             value = json.loads(fao.read(self.path, max_bytes=MAX_BYTES).bytes)
         except FileNotFoundError:
+            self._cached = None
             return {'facts': {}, 'usable': [], 'used': [], 'unlocked': [],
                     'setup_complete': False, 'complete_at': None}
         if (not isinstance(value, dict) or not isinstance(value.get('facts'), dict)
@@ -34,6 +48,7 @@ class OnboardingProgress:
                 or not isinstance(value.get('setup_complete'), bool)
                 or value.get('complete_at') is not None and not isinstance(value['complete_at'], (int, float))):
             raise fao.CorruptFile('Invalid onboarding progress')
+        self._cached = (stamp, deepcopy(value))
         return value
 
     def record(self, now, *, facts=None, usable=(), used=(), unlocked=(), setup_complete=False,
@@ -79,4 +94,9 @@ class OnboardingProgress:
             if value != prior or not self.path.is_file():
                 encoded = json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
                 fao.write(self.path, fao.Content(encoded, max_bytes=MAX_BYTES))
+                try:
+                    st = os.stat(self.path)
+                    self._cached = ((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), deepcopy(value))
+                except FileNotFoundError:
+                    self._cached = None
             return value

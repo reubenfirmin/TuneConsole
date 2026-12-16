@@ -2,12 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from tests.derived_rating_support import seed_dislike
 from contextlib import ExitStack, contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work
+from yt_playlist.core.db_context import RequestRead
 from yt_playlist.repos.base import Repo, lookup_read
 
 
@@ -61,7 +62,7 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
              lambda: store.recording_keys.repository.listening_keys(subject['recording_id']),
              lambda: store.tracks.repository.catalog_metadata_inputs(entry, ('genre',)),
              lambda: store.tracks.repository.artwork_inputs(entry),
-             lambda: store.tracks.repository.has_local_sources(),
+             lambda: store.tracks.local_sources.has_local_sources(),
              lambda: store.artists.repository.credit_observation_inputs(entry),
              lambda: store.albums.repository.linked_artist_inputs(album)]
     expected = [read() for read in reads]
@@ -111,13 +112,13 @@ def test_admission_only_opens_local_comparison_for_present_files(file_backed_sto
             yield reader
 
     monkeypatch.setattr(store, 'read_view', observed_view)
-    assert store.tracks.repository.has_local_sources() is True
+    assert store.tracks.local_sources.has_local_sources() is True
     readers.clear()
     store.tracks.upsert_track('present-upload', 'Unrelated', 'Other Artist', duration_s=200)
     present = len(readers)
     store.conn.execute("UPDATE track_sources SET local_present=0 WHERE source_type='local'")
     store.conn.commit()
-    assert store.tracks.repository.has_local_sources() is False
+    assert store.tracks.local_sources.has_local_sources() is False
     readers.clear()
     store.tracks.upsert_track('absent-upload', 'Unrelated Two', 'Other Artist', duration_s=200)
     # Present local files add exactly the two local comparison lookups.
@@ -145,6 +146,49 @@ def test_composed_read_keeps_its_original_snapshot_after_an_independent_commit(f
         assert store.settings.get_setting('probe') == 'new commit'
     finally:
         store.conn.close()
+
+
+def test_vector_count_only_retains_files_for_composed_reads(file_backed_store, monkeypatch):
+    store = file_backed_store
+    with store.conn:
+        store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('song')")
+    rows = [('song', b'\x00\x00\x80\x3f')]
+    store.rec_model.replace_rec_vectors(rows)
+    retained = store._retained_readers
+    leases = []
+
+    @contextmanager
+    def observed():
+        with retained():
+            leases.append('open')
+            yield
+            leases.append('closed')
+
+    monkeypatch.setattr(store, '_retained_readers', observed)
+    count = store.rec_model.rec_vectors_count
+    store._close_reader_pool(permanent=False)
+    assert count() == 1
+    pooled, = store._reader_pool
+    assert count() == 1
+    assert store._reader_pool == [pooled]
+    with store._lock:
+        try:
+            store.conn.execute('DELETE FROM recording_embedding_files')
+            assert count() == 0
+            with ThreadPoolExecutor(1) as pool:
+                assert pool.submit(count).result(timeout=5) == 1
+        finally:
+            store.conn.rollback()
+    assert leases == []
+    with RequestRead(store).entered():
+        assert count() == 1
+        assert leases == ['open']
+        assert store.rec_model.get_rec_vectors() == rows
+    assert leases == ['open', 'closed']
+    with store.read_snapshot() as snapshot:
+        store.rec_model.replace_rec_vectors([])
+        assert snapshot.store.rec_model.rec_vectors_count() == 1
+        assert count() == 0
 
 
 def test_reporting_composition_reads_new_commits_without_a_transaction(file_backed_store):
@@ -307,7 +351,8 @@ def test_home_reads_keep_owned_changes_and_finish_before_a_busy_writer(file_back
             store.tracks.upsert_track('v2', 'Second', 'Artist', None, 100, thumbnail='/second.png')
             read = lambda: [(row['video_id'], row['thumbnail']) for row in
                             store.charts.video_tracks_detail(['v2', 'absent', 'v1', 'v2'])]
-            change = ("UPDATE track_sources SET thumbnail='/uncommitted.png' WHERE video_id='v1'", ())
+            change = ("UPDATE track_sources SET thumbnail='/uncommitted.png', effective_thumbnail='/uncommitted.png' "
+                      "WHERE video_id='v1'", ())
             committed = [('v2', '/second.png'), ('v1', '/committed.png'), ('v2', '/second.png')]
             uncommitted = [('v2', '/second.png'), ('v1', '/uncommitted.png'), ('v2', '/second.png')]
         else:

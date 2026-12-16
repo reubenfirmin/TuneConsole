@@ -11,7 +11,7 @@ from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from tests.repository_mock_support import no_database, repository_store, transient_repository_store
 from yt_playlist.composition import listening_composition as layers, taste_reading_composition
-from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, scoring, taste_display, transient
+from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, score_weights, taste_context, taste_display, transient
 from yt_playlist.rec.layers import LayerPlays
 
 
@@ -41,7 +41,7 @@ def transparency_store(no_database):
         rec_signals={'theme_rows': []},
         rec_model={'weight_records': {}, 'get_rec_vectors': []},
         rec_query={'genre_play_distribution': {}, 'era_play_distribution': {}},
-        rec_proposals={'group_checkpoint': None},
+        rec_proposals={'group_checkpoint': None, 'library_taste_summary': None},
         charts={'top_artist_shares': []},
         values={'conn': conn},
     )
@@ -398,7 +398,7 @@ def test_chain_multiplies_permanent_by_standing_by_transient(transparency_store)
 
 
 def test_effective_equals_the_multiplier_scoring_actually_applies(transparency_store):
-    """The whole point of the card: `effective` must be the number `scoring._axis_mult` composes, not
+    """The whole point of the card: `effective` must be the number `score_weights._axis_mult` composes, not
     a re-clamped lookalike. A weight above the genre band would previously be shown clamped here and
     applied unclamped there."""
     store = transparency_store
@@ -415,7 +415,7 @@ def test_effective_equals_the_multiplier_scoring_actually_applies(transparency_s
     fparams = (rec_params.get_param(store, "facet_gain"),
                rec_params.get_param(store, "facet_mult_min"),
                rec_params.get_param(store, "facet_mult_max"))
-    expected = scoring._axis_mult(gw, "genre", "jazz", store.rec_model.get_leans(),
+    expected = score_weights._axis_mult(gw, "genre", "jazz", store.rec_model.get_leans(),
                                   transient.facet_leans(store, now), fparams)
     assert row["effective"] == pytest.approx(expected)
 
@@ -863,7 +863,7 @@ def test_engine_panel_reports_counts_without_loading_playlist_model(no_database,
     def unexpected(*args, **kwargs):
         raise AssertionError("Technical setup must not load playlist taste")
 
-    monkeypatch.setattr(scoring, "playlist_taste", unexpected)
+    monkeypatch.setattr(taste_context, "playlist_taste", unexpected)
     panel = taste_viz.engine_panel(store)
     assert panel["vectors"] == 0
     store.rec_model.rec_vectors_count.assert_called_once_with()

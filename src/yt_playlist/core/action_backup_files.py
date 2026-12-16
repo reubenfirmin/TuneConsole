@@ -3,7 +3,7 @@ import hashlib
 from uuid import uuid4
 
 from yt_playlist.core import fao
-from .action_backup_paths import record_path, record_id
+from .file_paths import action_backup_record_path as record_path
 
 MAX_BYTES = 64 * 1024 * 1024
 

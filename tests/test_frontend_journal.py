@@ -34,22 +34,22 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         original = store.tracks.associate_local_metadata
 
         def associate(*args, **kwargs):
-            if kwargs.get('video') == 'older-song':
+            if kwargs.get('video') == 'new-live-song':
                 hold()
             return original(*args, **kwargs)
 
         monkeypatch.setattr(store.tracks, 'associate_local_metadata', associate)
-        store.playback_feedback.capture('live', account, {'videoId': 'older-song',
+        store.playback_feedback.capture('live', account, {'videoId': 'new-live-song',
             'title': 'Earlier playback', 'artist': 'Artist', 'videoVerified': True,
             'metadataVerified': True, 'brandKnown': True}, 100.)
     elif job == 'attribution':
         original = playback_feedback._attribute
 
-        def attribute(subject, row, result):
+        def attribute(subject, row, result, *, rating_confirmed):
             if row['body'].get('videoId') == 'older-song':
                 assert subject.player_events.event_for_capture(account, 100., row['capture_id']) is not None
                 hold()
-            return original(subject, row, result)
+            return original(subject, row, result, rating_confirmed=rating_confirmed)
 
         monkeypatch.setattr(playback_feedback, '_attribute', attribute)
         store.playback_feedback.capture('player', account, {'kind': 'rate',
@@ -88,14 +88,14 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         store.playback_feedback.capture('live', account, {'videoId': 'older-song',
             'title': 'Earlier playback', 'artist': 'Artist'}, 100.)
     else:
-        original = store.rec_proposals.get_proposals
+        original = store.album_notes.repository.outputs_for
 
-        def notes(surface):
-            if surface == 'album_notes':
+        def notes(browses):
+            if 'album-a' in browses:
                 hold()
-            return original(surface)
+            return original(browses)
 
-        monkeypatch.setattr(store.rec_proposals, 'get_proposals', notes)
+        monkeypatch.setattr(store.album_notes.repository, 'outputs_for', notes)
         store.playback_feedback.capture('album_notes', None, {'data': {
             'albums': [{'browse_id': 'album-a', 'title': 'Album', 'artist': 'Artist'}],
             'visible': True}}, 100.)
@@ -119,10 +119,10 @@ def test_slow_job_cannot_hold_the_frontend_fifo(file_backed_store, monkeypatch, 
         eventually(lambda: all(row['capture_id'] != captured['capture_id']
                                for row in store.choice_capture.file.rows()))
         if job == 'matching':
-            key = store.tracks.identity_key_for_video('older-song')
+            key = store.tracks.identity_key_for_video('new-live-song')
             assert store.history.last_plays_for([key])[key] == 100.
             start, = store.player_events.player_events_since(0, 'listen_start')
-            assert json.loads(start['payload'])['rating'] is None
+            assert json.loads(start['payload']).get('rating') is None
         elif job == 'evidence':
             assert store.rec_ledger.evidence().get('opportunity', opportunity)['options'] == [{'id': 'album-a'}]
         elif job == 'progress':
@@ -428,7 +428,8 @@ def test_observation_turn_reads_the_queue_folder_once(file_backed_store, monkeyp
 
 
 def test_choice_inbox_queries_skip_non_choice_payloads(file_backed_store, monkeypatch):
-    from yt_playlist.controllers.recommendation_jobs import PendingCommands
+    from types import SimpleNamespace
+    from yt_playlist.rec.worker_tasks import ServingTasks
     from yt_playlist.core import fao
 
     store = file_backed_store
@@ -446,9 +447,7 @@ def test_choice_inbox_queries_skip_non_choice_payloads(file_backed_store, monkey
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(fao, 'read', observed_read)
-    commands = PendingCommands(store, lambda: 100., None, None,
-        retention=None, prepare=None, full_due=None, rebuild=None,
-        bundles=None, projection=None, poll_tv=None, groups=None)
+    commands = ServingTasks(SimpleNamespace(store=store), None)
 
     assert store.choice_capture.opportunities() == set()
     assert not store.choice_capture.has_choice_captures()
@@ -489,3 +488,116 @@ def test_older_local_rating_replay_cannot_overwrite_newer_recording_rating(file_
     assert store.tracks.repository.device_rating('local-song') == 'LIKE'
 
 
+def test_coordinator_delivers_search_rating_attribution_after_mid_write_skip(file_backed_store, monkeypatch):
+    import time
+    from yt_playlist.rec import choice_evidence, search_choices
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist', duration_s=180)
+    store.tracks.upsert_track('confirmed-copy', 'Owned Song', 'Artist', duration_s=180)
+    original = store.tracks.recording_for_source('owned-song')
+    copy = store.tracks.recording_for_source('confirmed-copy')
+    offer = search_choices.choose(store, original, 'search-first', 90)
+    search_choices.choose(store, copy, 'search-second', 91)
+    store.tracks.associate_youtube_item('owned-song', copy, source='test-confirmed-match',
+                                        evidence={'same_recording': True}, now=95, same_recording=True)
+    assert not hasattr(store.choice_capture, 'wake')
+
+    mark = store.choice_capture.file.mark_frontend_applied
+    mid_write_entered, release_mid_write = Event(), Event()
+
+    def held_mark(row):
+        mid_write_entered.set()
+        assert release_mid_write.wait(5)
+        return mark(row)
+
+    monkeypatch.setattr(store.choice_capture.file, 'mark_frontend_applied', held_mark)
+    remote = FakeClient()
+    app = create_app(store, lambda: {account: remote}, now_fn=lambda: 100., background_work=False)
+    with TestClient(app, base_url='http://localhost') as http, ThreadPoolExecutor(max_workers=1) as pool:
+        pending_post = pool.submit(
+            http.post, f'/track/recording/{copy}/rating',
+            data={'status': 'LIKE', 'listening_choice': offer})
+        try:
+            assert mid_write_entered.wait(5)
+            # Let an ordinary rating-delivery tick inspect the unapplied capture
+            # while save() is still finishing; it must not enter a 5s error sleep.
+            assert app.state.ctx._deliver_ratings() is None
+        finally:
+            release_mid_write.set()
+        assert pending_post.result(5).json()['status'] == 'LIKE'
+        started = time.monotonic()
+        expected = dict(days=1, sessions=2, songs_played=0, finished=0, skipped=0, liked=1)
+        eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] == expected,
+                   timeout=3.0)
+        assert time.monotonic() - started < 3.0
+        eventually(lambda: remote.rated == [('owned-song', 'LIKE')], timeout=3.0)
+
+
+def test_search_rating_attribution_proceeds_during_provider_failure_cooldown(file_backed_store):
+    import time
+    from yt_playlist.rec import choice_evidence, search_choices
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    store.tracks.upsert_track('flaky-song', 'Flaky Song', 'Artist', duration_s=180)
+    store.tracks.upsert_track('searched-song', 'Searched Song', 'Artist', duration_s=180)
+    flaky_recording = store.tracks.recording_for_source('flaky-song')
+    searched_recording = store.tracks.recording_for_source('searched-song')
+    offer = search_choices.choose(store, searched_recording, 'search-cooldown', 90)
+
+    attempts = []
+
+    class FlakyProvider(FakeClient):
+        def rate_song(self, video, status):
+            attempts.append((video, status, time.monotonic()))
+            if video == 'flaky-song':
+                raise RuntimeError('Temporary YouTube failure')
+            return super().rate_song(video, status)
+
+    remote = FlakyProvider()
+    app = create_app(store, lambda: {account: remote}, now_fn=lambda: 100., background_work=False)
+    with TestClient(app, base_url='http://localhost') as http:
+        assert http.post(f'/track/recording/{flaky_recording}/rating', data={'status': 'LIKE'}).json()['ok']
+        eventually(lambda: len(attempts) == 1, timeout=3.0)
+
+        started = time.monotonic()
+        assert http.post(f'/track/recording/{searched_recording}/rating',
+                         data={'status': 'LIKE', 'listening_choice': offer}).json()['ok']
+        expected = dict(days=1, sessions=1, songs_played=0, finished=0, skipped=0, liked=1)
+        eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] == expected,
+                   timeout=2.5)
+        assert time.monotonic() - started < 2.5
+        eventually(lambda: remote.rated == [('searched-song', 'LIKE')], timeout=2.5)
+        # The failing item remained in its 5s cooldown instead of spamming retries every 0.5s.
+        assert [video for video, _, _ in attempts if video == 'flaky-song'] == ['flaky-song']
+
+
+def test_capture_hook_wakes_journals_without_wake_attribute_and_skips_empty_observation_run(
+        file_backed_store, monkeypatch):
+    from yt_playlist.composition import playback_feedback
+
+    store = file_backed_store
+    app = create_app(store, lambda: {}, now_fn=lambda: 100., background_work=False)
+    woken = []
+    monkeypatch.setattr(app.state.ctx.work.coordinator, 'wake', lambda key: woken.append(key) or True)
+
+    assert not hasattr(store.choice_capture, 'wake')
+    store.choice_capture.capture_record('recording_rating', 1, {'data': {'status': 'LIKE'}}, 100.0)
+    assert woken == []
+
+    store.choice_capture.capture_record('rating', 1, {'video_id': 'v1', 'status': 'LIKE'}, 101.0)
+    assert woken == ['frontend journal', 'observation journal']
+
+    store.choice_capture.capture_record('player', 1, {'videoId': 'v1', 'kind': 'ended'}, 102.0)
+    assert woken[-1] == 'observation journal'
+
+    # Empty observation queue returns None without invoking playback_feedback drain.
+    store.choice_capture.file.records.mkdir(parents=True, exist_ok=True)
+    for path in store.choice_capture.file.records.glob('*.json'):
+        path.unlink()
+    drain_calls = []
+    monkeypatch.setattr(playback_feedback, 'drain', lambda *a, **kw: drain_calls.append(True))
+    assert app.state.ctx._apply_observations() is None
+    assert drain_calls == []

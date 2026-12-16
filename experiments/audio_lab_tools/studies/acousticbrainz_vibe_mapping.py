@@ -16,7 +16,7 @@ from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
 from yt_playlist.rec import (audio_vibe_arc, audio_vibe_runtime, audio_vibe_specialists, home_vibe,
                              musical_profiles, vibe_recording_rules)
-from yt_playlist.repos import research_vibe_evidence as queries
+from ..support import research_vibe_evidence as queries
 
 from ..evaluation import mapped_vibe_metrics
 from ..support.external_experiment import ROOT, digest, save, stamp
@@ -90,7 +90,7 @@ def direct_scores(conn, recording, predictor):
 def capture(conn, predictor):
     population = queries.measured_mapping_population(conn)
     counts, excluded, examples = Counter(direct_recordings=len(population)), {}, []
-    for recording, mbid, artist_key, corroborated in population:
+    for recording, mbid, corroborated in population:
         linked = queries.linked_acousticbrainz_ids(conn, recording)
         if not linked:
             excluded[recording] = 'no_acousticbrainz_link'
@@ -103,8 +103,7 @@ def capture(conn, predictor):
         if not corroborated:
             excluded[recording] = 'no_matching_musicbrainz_observation'
             continue
-        artists = set(json.loads(artist_key or '[]'))
-        artists.update(queries.mapping_artist_ids(conn, recording))
+        artists = queries.mapping_artist_ids(conn, recording)
         if not artists:
             excluded[recording] = 'missing_artist_credit'
             continue

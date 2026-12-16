@@ -61,8 +61,6 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
             # A display-only player snapshot highlights the actual song. The
             # domain rotation above must complete before this snapshot exists.
             radio_ui.playing = {'video_id': song, 'paused': False, 'queue_entry': entry}
-            page.evaluate('window.playbackStatus.refresh()')
-            page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
             history.append(song)
             expect(rows).to_have_count(len(history), timeout=6000)
             assert rows.evaluate_all("rows => rows.map(row => row.dataset.vid)") == history
@@ -124,8 +122,7 @@ def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pendi
         assert centered
     expect(slots.first.locator(".radio-proposed-track")).to_have_count(0)
     if entry == 'hash':
-        with page.expect_response("**/radio/status", timeout=6000):
-            pass
+        api.push_live('radio')
         expect(session).to_be_visible()
         expect(launch).to_be_hidden()
 
@@ -152,7 +149,6 @@ def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pendi
 def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui_routes, live_app, store):
     store.settings.set_setting('radio_seed_offer', '{"tracks": [], "menu_id": null}')
     page.add_init_script("sessionStorage.removeItem('radio-view')")
-    page.clock.install()
     requests = []
 
     def seeds(route):
@@ -170,7 +166,7 @@ def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui_routes
     expect(page.get_by_role('button', name='Find starter songs', exact=True)).to_be_visible()
     expect(page.get_by_text('Starter songs aren’t available yet.')).to_have_count(0)
     with page.expect_response('**/radio/seeds'):
-        page.clock.fast_forward(6000)
+        radio_ui_routes.state = {'active': False}
     expect(page.locator('.radio-seed-start').first).to_be_visible(timeout=6000)
     expect(page.locator('.radio-seed-info').first).to_have_css('opacity', '1')
     expect(page.locator('.radio-seed-info strong').first).to_have_text(radio_ui_routes.tracks[0]['title'])
@@ -256,15 +252,20 @@ def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui_route
     });''')
     reported = []
 
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     def report(request):
         if request.url.endswith('/home/listening-response'):
-            data = request.post_data_json
-            if data['opportunity_id'] == menu and data['kind'] == 'visible':
-                reported.append(data['option_id'])
+            for data in _choice_items(request):
+                if data.get('opportunity_id') == menu and data.get('kind') == 'visible':
+                    reported.append(data['option_id'])
 
     page.on('request', report)
     with page.expect_response(lambda response: response.url.endswith('/home/listening-response')
-                              and response.request.post_data_json['option_id'] == 'radio1') as exposure:
+                              and any(item.get('option_id') == 'radio1'
+                                      for item in _choice_items(response.request))) as exposure:
         page.goto(f'{live_app}/?panel=directions')
         page.get_by_role('tab', name='On air', exact=True).click()
     assert exposure.value.status == 204
@@ -285,16 +286,19 @@ def test_radio_stream_exposure_reports_only_visible_options(page, radio_ui):
     reported = []
     page.add_style_tag(content='.radio-direction[data-slot="2"] .radio-direction-heading { display: none !important; }')
 
+    def _choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     def report(request):
-        body = request.post_data_json
-        if body['opportunity_id'] == menu and body['kind'] == 'visible':
-            reported.append(body['option_id'])
+        for body in _choice_items(request):
+            if body.get('opportunity_id') == menu and body.get('kind') == 'visible':
+                reported.append(body['option_id'])
 
     page.on('request', lambda request: report(request) if request.url.endswith('/home/listening-response') else None)
-    radio_ui.state = {**radio_ui.ready, 'menu_id': menu}
     with page.expect_request(lambda request: request.url.endswith('/home/listening-response')
-                             and request.post_data_json['option_id'] == 'direction1'):
-        page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
+                             and any(item.get('option_id') == 'direction1' for item in _choice_items(request))):
+        radio_ui.state = {**radio_ui.ready, 'menu_id': menu}
     hidden = page.locator('.radio-direction[data-slot="2"] .radio-direction-heading')
     expect(hidden).to_have_attribute('data-choice-opportunity', menu)
     expect(hidden).to_be_hidden()
@@ -430,8 +434,12 @@ def test_uncertain_launch_retains_pending_view_and_new_selection_requires_stop_r
 def test_rejected_launch_returns_keyboard_focus_to_picker(page, radio_ui):
     radio_ui.hold_seed = True
     first = page.locator('.radio-seed-start').first
+    expect(first).to_be_visible()
+    expect(first).to_be_enabled()
+    first.focus()
+    expect(first).to_be_focused()
     with page.expect_request('**/radio/seed'):
-        first.press('Enter')
+        page.keyboard.press('Enter')
     page.evaluate('''() => {
       const grid = document.querySelector('.radio-seeds');
       const reveal = grid._x_doShow;
@@ -501,9 +509,8 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
 
     # Later metadata refreshes retain the complete session while fetching its table.
     api.hold_playlist = True
-    api.state = {**api.ready, 'metadata_revision': 1}
     with page.expect_request("**/radio/playlist", timeout=6000):
-        page.evaluate("() => { Alpine.$data(document.querySelector('.radio-home')).sync(); }")
+        api.state = {**api.ready, 'metadata_revision': 1}
     expect(session).to_be_visible()
     expect(launch).to_be_hidden()
     api.hold_playlist = False
@@ -512,36 +519,16 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
 
 
 
-
-
-
-
-
-
-
-
-
-@pytest.mark.parametrize("failure", ["network"])
-def test_polling_failure_preserves_session_and_recovers_quietly(page, radio_ui, failure):
+def test_socket_loss_preserves_session_and_recovers_quietly(page, radio_ui):
     api = radio_ui
     api.state = api.ready
     expect(page.locator(".radio-session table")).to_be_visible(timeout=6000)
 
-    def unavailable(route):
-        if failure == "network":
-            route.abort()
-        elif failure == "http":
-            route.fulfill(status=503)
-        else:
-            route.fulfill(content_type="application/json", body="temporarily unavailable")
-
-    page.route("**/radio/status", unavailable)
-    page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
+    api.disconnect()
     expect(page.locator(".radio-session table")).to_be_visible()
     expect(page.locator(".radio-seeds")).to_be_hidden()
     expect(page.locator(".radio-home").get_by_role("alert")).to_be_hidden()
 
-    page.unroute("**/radio/status", unavailable)
     api.state = {"active": False}
     expect(page.locator(".radio-seeds")).to_be_visible(timeout=6000)
     expect(page.locator(".radio-home").get_by_role("alert")).to_be_hidden()

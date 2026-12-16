@@ -15,6 +15,8 @@ def record_acousticbrainz(store, entry, inputs, *, now=1000):
         if mbid is None:
             mbid = str(uuid5(NAMESPACE_URL, f'tuneconsole-test:{recording}'))
             store.conn.execute('UPDATE recordings SET mb_recording_id=? WHERE id=?', (mbid, recording))
+            from yt_playlist.repos import catalog_metadata
+            catalog_metadata.refresh_recordings(store.conn, (recording,))
             store.conn.execute('INSERT INTO recording_identifiers(recording_id,scheme,entity_type,value,source,status) '
                                "VALUES (?,'musicbrainz','recording',?,'musicbrainz','accepted')", (recording, mbid))
     store.enrichment_state.record_metadata_observations(entry, 'acousticbrainz', [

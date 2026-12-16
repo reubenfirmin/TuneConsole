@@ -507,3 +507,98 @@ test('identical exact requirement arriving during an in-flight write does not ca
   assert.equal(f.calls.length, 1, 'identical exact frame must not force a second write');
   assert.deepEqual(f.storage['playlist-requirements'], []);
 });
+
+test('settled playlist without remote mutation clears premature 8s radio refresh cooldown', async () => {
+  const {loadWorker} = require('./extension_worker.cjs');
+  const storage = {}, commands = [];
+  const event = () => ({addListener() {}});
+  let socket, clock = 10000;
+  let playlist = 'PL', nativeIds = ['keep'], remoteIds = ['keep', 'already'];
+  const watch = {videoId: 'keep', playlistId: 'PL'};
+  const app = {polymerController: {
+    getState: () => ({playerPage: {playerPageWatchNextResponse: {currentVideoEndpoint: {watchEndpoint: watch}}}}),
+    handleQueueUpdateCommand(cmd) {
+      commands.push(cmd);
+      nativeIds = [...remoteIds];
+    },
+  }};
+  const api = {getVideoData: () => ({video_id: 'keep'}), getPlaylistId: () => playlist};
+  const queue = {queue: {store: {store: {getState: () => ({queue: {selectedItemIndex: 0, items: nativeIds.map(
+    (videoId, index) => ({playlistPanelVideoRenderer: {videoId, navigationEndpoint: {watchEndpoint: {
+      videoId, playlistId: playlist, index}}}}))}})}}}};
+  const main = vm.createContext({
+    URL, URLSearchParams, AbortController, HTMLElement: class {},
+    Date: class extends Date { static now() { return clock; } },
+    window: {addEventListener() {}, performance: {getEntriesByType: () => []}},
+    location: {href: 'https://music.youtube.com/watch?v=keep&list=PL', origin: 'https://music.youtube.com'},
+    document: {addEventListener() {}, querySelectorAll: () => [], querySelector: selector => ({
+      'ytmusic-app': app, 'ytmusic-player-queue': queue, '#movie_player': api,
+      video: {paused: false, currentTime: 5, duration: 180},
+    }[selector] || null)},
+  });
+  class Socket {
+    static OPEN = 1; static CLOSED = 3;
+    constructor() {socket = this; this.readyState = Socket.OPEN;}
+    send() {}
+  }
+  const chrome = {
+    storage: {local: {
+      async get(key) {return {[key]: structuredClone(storage[key])};},
+      async set(values) {Object.assign(storage, structuredClone(values));},
+    }},
+    runtime: {onMessage: event(), onStartup: event(), onInstalled: event(),
+      getManifest: () => ({version: 'test'}), getURL: name => `https://extension.test/${name}`},
+    tabs: {
+      async query() {return [{id: 7, url: 'https://music.youtube.com/watch?v=keep&list=PL'}];},
+      async get(id) {return {id, url: 'https://music.youtube.com/watch?v=keep&list=PL'};},
+      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
+      onRemoved: event(), onUpdated: event(),
+    },
+    alarms: {create() {}, onAlarm: event()},
+    scripting: {async executeScript({files, args}) {
+      if (files) {
+        if (!main.window.__tcRadioSession) {
+          vm.runInContext(fs.readFileSync('extension/radio_session.js', 'utf8'), main);
+        }
+        return [];
+      }
+      return [{result: main.window.__tcRadioSession.update(args[0])}];
+    }},
+  };
+  // Pre-seed local ledger so ensure-playlist-items sees remote already matches (mutated === false -> onSettled).
+  storage['playlist-handles'] = [{
+    key: JSON.stringify(['account', 'PL']),
+    rows: [
+      {videoId: 'keep', setVideoId: 'sv-1', matchIds: ['keep']},
+      {videoId: 'already', setVideoId: 'sv-2', matchIds: ['already']},
+    ],
+  }];
+  // Simulate an earlier pre-sync refresh attempt when remote only had ['keep'], arming the 8000ms cooldown.
+  remoteIds = ['keep'];
+  const worker = loadWorker({chrome, WebSocket: Socket, URL, console, structuredClone,
+    Date: class extends Date { static now() { return clock; } },
+    setTimeout: () => 1, clearTimeout() {}, fetch: async () => ({ok: false})});
+  worker.requests.handle = async () => { throw Error('unexpected remote playlist write'); };
+
+  await socket.onmessage({data: JSON.stringify({type: 'radio-session', playlist: 'PL',
+    videoIds: ['keep', 'already'], refresh: true})});
+  assert.equal(commands.length, 1, 'initial premature refresh fires and arms 8s cooldown');
+  assert.deepEqual(nativeIds, ['keep']);
+
+  // 500ms later (well inside the 8000ms cooldown), remote already reflects ['keep', 'already']
+  // and ensure-playlist-items settles with mutated === false.
+  clock += 500;
+  remoteIds = ['keep', 'already'];
+  await socket.onmessage({data: JSON.stringify({type: 'ensure-playlist-items', playlist: 'PL', exact: true,
+    context: {client: {clientName: 'WEB_REMIX'}, user: {onBehalfOfUser: 'account'}},
+    items: [
+      {recordingId: 1, videoId: 'keep', videoIds: ['keep']},
+      {recordingId: 2, videoId: 'already', videoIds: ['already']},
+    ]})});
+  await worker.playlists.tick();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+
+  assert.equal(commands.length, 2, 'onSettled for unsynced active radio playlist must bypass 8s cooldown');
+  assert.deepEqual(nativeIds, ['keep', 'already']);
+});

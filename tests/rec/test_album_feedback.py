@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from tests.repos.test_album_aliases import OLD, ALIAS, release
-from yt_playlist.rec import album_choices, album_feedback, choice_evidence, scoring
+from yt_playlist.rec import album_choices, album_feedback, choice_evidence, taste_context
 from yt_playlist.repos import album_feedback_storage
 
 
@@ -135,19 +135,19 @@ def test_taste_and_preparation_use_alias_feedback_once_and_restore_after_clear(s
     store.rec_model.replace_rec_vectors([
         (key, np.array([1., 0.], dtype=np.float32).tobytes()) for key in keys] + [
         (key, np.array([0., 1.], dtype=np.float32).tobytes()) for key in other_keys])
-    before = scoring.playlist_taste(store)
+    before = taste_context.playlist_taste(store)
     assert len(before.titles) == 2
     album_choices.set_feedback(store, ALIAS, 'more', 100)
-    weighted = scoring.playlist_taste(store)
+    weighted = taste_context.playlist_taste(store)
     assert len(weighted.titles) == 2
     target = next(i for i, row in enumerate(weighted.sources) if row.get('browse') == OLD)
     assert weighted.sources[target]['feedback'] == 'more'
     assert weighted.weights[target] > before.weights[target]
     album_choices.set_feedback(store, ALIAS, 'reject', 101)
-    assert scoring.playlist_taste(store).titles == ['Other artist · Other artist']
+    assert taste_context.playlist_taste(store).titles == ['Other artist · Other artist']
     assert [item['browse_id'] for item in album_choices.prepare(store, 102, [])] == ['another']
     album_choices.set_feedback(store, OLD, 'clear', 103)
-    assert scoring.playlist_taste(store).weights == pytest.approx(before.weights)
+    assert taste_context.playlist_taste(store).weights == pytest.approx(before.weights)
 
 
 def test_choice_taste_checks_alias_feedback_without_rewriting_option_ids(store, monkeypatch):
@@ -160,10 +160,10 @@ def test_choice_taste_checks_alias_feedback_without_rewriting_option_ids(store, 
     monkeypatch.setattr(choice_learning, 'contexts', lambda *args: [interest])
     empty = PlaylistTaste([], np.zeros((0, 2)), np.zeros(0))
     album_choices.set_feedback(store, OLD, 'reject', 101)
-    assert not scoring._with_choices(store, empty, np.array([[1., 0.]]), {'track': 0})
+    assert not taste_context._with_choices(store, empty, np.array([[1., 0.]]), {'track': 0})
     album_choices.set_feedback(store, ALIAS, 'clear', 102)
-    accepted = scoring._with_choices(store, empty, np.array([[1., 0.]]), {'track': 0})
+    accepted = taste_context._with_choices(store, empty, np.array([[1., 0.]]), {'track': 0})
     assert accepted.sources[0]['id'] == ALIAS
     saved = PlaylistTaste(['Saved'], np.array([[1., 0.]]), np.ones(1), [None])
     saved.sources = [{'kind': 'album', 'browse': OLD}]
-    assert scoring._with_choices(store, saved, np.array([[1., 0.]]), {'track': 0}).titles == ['Saved']
+    assert taste_context._with_choices(store, saved, np.array([[1., 0.]]), {'track': 0}).titles == ['Saved']

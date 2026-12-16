@@ -6,12 +6,39 @@ interpolate to familiar music at Comfort and 85% unheard-unowned / 15% unplayed
 library at Discovery. A missing category lends its share to the available ones.
 """
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 from yt_playlist.rec.artist_variety import members
 
 KINDS = ('familiar', 'unplayed', 'new')
 WINDOW = 24
 ARTIST_GAP = 6
+_parallel = ContextVar('radio_parallel', default=None)
+
+
+@contextmanager
+def stream_comparison():
+    """Scope the other offers to this reader, including nested fallback picks.
+
+    Index by sequence length so peers never become listening history, change
+    the due rotation category or move a guide forward. Parallel readers can
+    be choosing an active refill and an alternative at the same time.
+    """
+    rows = {}
+    token = _parallel.set(rows)
+    try:
+        yield rows
+    finally:
+        _parallel.reset(token)
+
+
+def prefer_other_artists(tracks, history):
+    rows = _parallel.get()
+    peers = rows and rows.get(len(history))
+    if not peers:
+        return tracks
+    return spaced(tracks, peers) or tracks
 
 
 def artist_gap(track, history):

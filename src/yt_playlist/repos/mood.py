@@ -1,6 +1,4 @@
 """Mood event membership. Callers own the transaction and Store lock."""
-import json
-
 from yt_playlist.repos.catalog_keys import resolve_recording
 
 PLAYER_EVENT = 'recommendation_sound'
@@ -28,21 +26,25 @@ def _unique(seeds):
     return list(by_identity.values())
 
 
-def encode_seeds(conn, keys):
+def store_seeds(conn, event, keys):
     seeds = []
     for position, key in enumerate(keys):
         if not isinstance(key, str):
             raise ValueError('Mood seed must be a recording lookup key')
         recording_id, reason = resolve_seed(conn, key)
         seeds.append(_seed(position, recording_id, key, reason))
-    return json.dumps(_unique(seeds))
+    conn.executemany('INSERT INTO player_event_seeds(event_id,position,recording_id,unresolved_key,reason) '
+                     'VALUES (?,?,?,?,?)',
+                     ((event, seed['position'], seed['recording_id'], seed['unresolved_key'], seed['reason'])
+                      for seed in _unique(seeds)))
 
 
 def record(conn, keys, direction, now, *, cap=None, prune_before=None):
     event_id = conn.execute(
-        'INSERT INTO player_events(kind,at,feedback_direction,payload) VALUES (?,?,?,?)',
-        (PLAYER_EVENT, now, int(direction), encode_seeds(conn, keys)),
+        'INSERT INTO player_events(kind,at,feedback_direction) VALUES (?,?,?)',
+        (PLAYER_EVENT, now, int(direction)),
     ).lastrowid
+    store_seeds(conn, event_id, keys)
     if prune_before is not None:
         conn.execute('DELETE FROM player_events WHERE kind=? AND at<?', (PLAYER_EVENT, prune_before))
     if cap is not None:
@@ -57,14 +59,14 @@ def record(conn, keys, direction, now, *, cap=None, prune_before=None):
 def recent(conn, limit):
     events = {}
     for event, created_at, direction, key in conn.execute('''WITH recent AS (
-            SELECT id,at AS created_at,feedback_direction AS direction,payload AS seeds
+            SELECT id,at AS created_at,feedback_direction AS direction
             FROM player_events WHERE kind=? ORDER BY at DESC,id DESC LIMIT ?)
         SELECT e.id,e.created_at,e.direction,
-               coalesce(target.identity_key,r.identity_key,s.value->>'unresolved_key')
-        FROM recent e LEFT JOIN json_each(e.seeds) s
-        LEFT JOIN recordings r ON r.id=s.value->>'recording_id'
+               coalesce(target.identity_key,r.identity_key,s.unresolved_key)
+        FROM recent e LEFT JOIN player_event_seeds s ON s.event_id=e.id
+        LEFT JOIN recordings r ON r.id=s.recording_id
         LEFT JOIN recordings target ON target.id=r.redirect_recording_id
-        ORDER BY e.created_at DESC,e.id DESC,s.key''', (PLAYER_EVENT, limit)):
+        ORDER BY e.created_at DESC,e.id DESC,s.position''', (PLAYER_EVENT, limit)):
         _, _, keys = events.setdefault(event, (created_at, direction, []))
         if key is not None:
             keys.append(key)
@@ -72,17 +74,19 @@ def recent(conn, limit):
 
 
 def _replace(conn, field, previous, recording, key, reason):
-    events = conn.execute(
-        'SELECT e.id,e.payload FROM player_events e WHERE e.kind=? AND EXISTS('
-        'SELECT 1 FROM json_each(e.payload) s WHERE s.value->>?=?)',
-        (PLAYER_EVENT, field, previous),
-    ).fetchall()
-    for event, encoded in events:
-        seeds = json.loads(encoded)
+    events = conn.execute(f'SELECT DISTINCT event_id FROM player_event_seeds WHERE {field}=?',
+                          (previous,)).fetchall()
+    for event, in events:
+        seeds = [dict(row) for row in conn.execute(
+            'SELECT position,recording_id,unresolved_key,reason FROM player_event_seeds '
+            'WHERE event_id=? ORDER BY position', (event,))]
         changed = [_seed(seed['position'], recording, key, reason) if seed[field] == previous else seed
                    for seed in seeds]
         if changed != seeds:
-            conn.execute('UPDATE player_events SET payload=? WHERE id=?', (json.dumps(_unique(changed)), event))
+            conn.execute('DELETE FROM player_event_seeds WHERE event_id=?', (event,))
+            conn.executemany('INSERT INTO player_event_seeds VALUES (?,?,?,?,?)',
+                ((event, seed['position'], seed['recording_id'], seed['unresolved_key'], seed['reason'])
+                 for seed in _unique(changed)))
 
 
 def resolve_key(conn, key, recording, reason):

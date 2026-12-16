@@ -6,6 +6,7 @@ from yt_playlist.core import file_collection, vibe_manifest, vibe_publication
 from yt_playlist.repos import audio_vibe_metadata, sample_files
 from yt_playlist.core.vibe_confidence import confidence, fit_confidence
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS
 from yt_playlist.controllers.vibe_prediction import configured
 from yt_playlist.rec import audio_vibe_values, vibe_fit, vibe_presets
@@ -48,8 +49,9 @@ class VibePredictions:
         originals = {original for fits in resolved.values() for fit in fits.values()
                      if fit['source'] in ('artist_genre', 'artist', 'genre')
                      for original in fit['inputs'].values() if original is not None}
-        artists = {artist for track in tracks.values() if track for artist in json.loads(track['artist'] or '[]')}
+        artists = {artist for track in tracks.values() if track for artist in track['artist']}
         facts = self.repository.publication_facts(list(tracks), requests, originals, artists)
+        facts['prediction_artists'] = self.provenance.target_artists(facts['provenance_files'])
         axes = self.genres.feature_axes({track['genre'] for track in tracks.values() if track and track['genre']})
         plan = vibe_publication.prepare(tracks, resolved, touched, now, facts, axes)
         new_originals = {(rid, vibe) for _mid, rid, vibe, *_rest in plan.measurements}
@@ -70,18 +72,17 @@ class VibePredictions:
                            or (old_direct and new_direct and old['measurement_id'] !=
                                published_originals.get((rid, vibe), old['measurement_id']))
                            or old_direct and new_direct and track is not None
-                           and (old['artist_key'], old['subgenre_key']) != (track['artist'], track['genre']))
+                           and old['subgenre_key'] != track['genre'])
                 if not changed:
                     continue
                 if new_direct and track is not None:
                     plan.cohorts.add(f'@recording-artist:{rid}')
-                for artist_key in (old['artist_key'] if old_direct else None,
-                                   track['artist'] if new_direct and track is not None else None):
-                    for artist in json.loads(artist_key or '[]'):
-                        plan.cohorts.add(f'@joint-artist:{vibe}:{artist}')
+                # Credit replacements already queue former and current artists
+                # in their own transaction. Measurement changes use live credits
+                # at publication so completed calculations remain useful.
         records, plan.roots = self.provenance.describe(plan.provenance)
         if records:
-            identities = self.file_repository.reserve_provenance(records)
+            identities = finalize(self.file_repository.reserve_provenance, records)
             if len(identities) != len(records):
                 raise ValueError('Incomplete prediction provenance reservation')
             plan.file_records = [{**record, 'file_id': identity} for record, identity in zip(records, identities)]
@@ -89,7 +90,7 @@ class VibePredictions:
         return plan
 
     def maintain(self, now):
-        expired = self.repository.expire_provenance(now)
+        expired = finalize(self.repository.expire_provenance, now)
         retired = self.maintain_history(now)
         self.collect_provenance(now)
         self.models.collect(now)
@@ -105,7 +106,7 @@ class VibePredictions:
             with self.provenance.history() as after:
                 if after is None:
                     return 0
-                retired, following = self.repository.retire_history(now, after, limit)
+                retired, following = finalize(self.repository.retire_history, now, after, limit)
                 self.provenance.save_history(following)
                 return retired
         self._history_pending = False
@@ -117,7 +118,7 @@ class VibePredictions:
                 if after is None or after == seen_after:
                     return total
                 seen_after = after
-                retired, following = self.repository.retire_history(now, after, slice_limit)
+                retired, following = finalize(self.repository.retire_history, now, after, slice_limit)
                 self.provenance.save_history(following)
                 total += retired
             if following == 0:
@@ -139,14 +140,13 @@ class VibePredictions:
         if limit is not None:
             removed_ids = []
             with self.provenance.garbage(limit=limit) as candidates:
-                for path, content, identity, group in candidates:
-                    ready, owned = self.repository.provenance_owners(identity, group)
-                    if self.provenance.prune(path, content, file_id=identity, ready=ready, owned=owned,
-                                             before=cutoff) and identity is not None:
+                for path, content, identity in candidates:
+                    ready = self.repository.provenance_referenced(identity)
+                    if self.provenance.prune(path, content, ready=ready, before=cutoff):
                         removed_ids.append(identity)
                     examined += 1
             if removed_ids:
-                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
             return examined
         deadline = time.monotonic() + max_seconds
         self.pending_collection = False
@@ -155,20 +155,19 @@ class VibePredictions:
             removed_ids = []
             try:
                 with self.provenance.garbage(limit=slice_limit, state=state) as candidates:
-                    for path, content, identity, group in candidates:
+                    for path, content, identity in candidates:
                         check_cancellable_work()
-                        ready, owned = self.repository.provenance_owners(identity, group)
-                        if self.provenance.prune(path, content, file_id=identity, ready=ready, owned=owned,
-                                                 before=cutoff) and identity is not None:
+                        ready = self.repository.provenance_referenced(identity)
+                        if self.provenance.prune(path, content, ready=ready, before=cutoff):
                             removed_ids.append(identity)
                         examined += 1
             except WorkBudgetExceeded:
                 if removed_ids:
-                    self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                    finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
                 self.pending_collection = True
                 return examined
             if removed_ids:
-                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                finalize(self.repository.delete_unreferenced_provenance_receipts, removed_ids)
             if state['blocked']:
                 self.pending_collection = True
                 return examined
@@ -183,32 +182,21 @@ class VibePredictions:
         self.repository.assert_idle()
         for publication in plan.staged:
             publication.publish()
-        self.repository.publish_prepared(plan, cohorts=sorted(plan.cohorts))
+        finalize(self.repository.publish_prepared, plan, cohorts=sorted(plan.cohorts))
         if plan.deleted or plan.publications or plan.estimates or plan.deleted_estimates:
             self.refresh.publish_notification()
+
+    def target_artists(self, predictions):
+        return self.provenance.target_artists(self.repository.provenance_files(predictions))
 
     def pending(self):
         return self.repository.pending()
 
-    def labeled(self, limit=1):
-        return self.repository.labeled(limit)
-
-    def reprocess_labeled(self, limit):
-        keys = self.repository.labeled(limit)
-        if keys:
-            self.repository.queue_recordings(keys)
-        return bool(keys)
-
-    def retire_labels(self, limit):
-        measurements, predictions = self.repository.unused_labels(limit)
-        return self.repository.retire_labels(measurements, predictions, limit)
-
-    def label_cleanup_due(self):
-        return self.repository.label_cleanup_due()
-
+    @finalizer
     def fanout(self, limit=32):
         return self.repository.fanout(limit)
 
+    @finalizer
     def queue(self, keys):
         return self.repository.queue(keys)
 
@@ -221,6 +209,7 @@ class VibePredictions:
     def acousticbrainz_model(self):
         return self.repository.acousticbrainz_model()
 
+    @finalizer
     def install_acousticbrainz_model(self, previous, state, *, refresh):
         return self.repository.install_acousticbrainz_model(previous, state, refresh=refresh)
 
@@ -230,6 +219,7 @@ class VibePredictions:
     def acousticbrainz_estimate_page(self, cursor, limit):
         return self.repository.acousticbrainz_estimate_page(cursor, limit)
 
+    @finalizer
     def publish_acousticbrainz_page(self, updates, cursor, **guards):
         return self.repository.publish_acousticbrainz_page(updates, cursor, **guards)
 
@@ -269,7 +259,7 @@ class VibePredictions:
                     metadata = audio_vibe_metadata.assemble(source,
                         (self.metadata.source_values(reference) for reference in source['sources']))
                 artists = facts['artists']
-                result[key] = {'artist': json.dumps(artists, separators=(',', ':')) if 0 < len(artists) <= 16 else None,
+                result[key] = {'artist': artists if 0 < len(artists) <= 16 else [],
                     'samples': samples, 'metadata': metadata, 'recording': facts['recording'],
                     'needs_fresh_audio': bool(facts['runs']) and not samples}
         return result
@@ -283,26 +273,11 @@ class VibePredictions:
             check_stopping()
             facts = self.repository.input_facts([key], run_offset=facts['next_run_offset'])[key]
 
-    def groups(self, keys):
-        result = {}
-        for key in keys:
-            stats, inputs, after = {}, {}, (0, '')
-            while True:
-                check_stopping()
-                rows = self.repository.cohort_rows(key, after, 128)
-                vibe_publication.add_cohort(stats, inputs, [row[1:] for row in rows])
-                if len(rows) < 128:
-                    break
-                after = rows[-1][0], rows[-1][3]
-            result[key] = {'stats': stats, 'inputs': inputs}
-        return result
-
-    def joint_inputs(self, vibe, limit):
-        rows = self.repository.joint_training_rows(vibe, limit)
-        if len(rows) > limit:
-            raise WorkBudgetExceeded('Joint vibe original manifest exceeds bounded admission')
-        albums = self.repository.album_facts([row['recording_id'] for row in rows])
-        return vibe_manifest.training(rows, albums, limit=limit)
+    def joint_inputs(self, vibes, limit, artists):
+        groups = self.repository.joint_training_rows(vibes, limit, artists)
+        recordings = {row['recording_id'] for rows in groups.values() for row in rows}
+        albums = self.repository.album_facts(recordings)
+        return {vibe: vibe_manifest.training(rows, albums, limit=limit) for vibe, rows in groups.items()}
 
     def joint_albums(self, keys):
         identities, facts = self.repository.joint_album_facts(keys)
@@ -341,40 +316,17 @@ class VibePredictions:
                 boundaries={vibe: boundaries.get(vibe) for vibe in vibe_presets.PRESETS})
             for row in stats.values():
                 row['confidence_distribution'] = [0] * 10
-            for vibe, strength, variance in reader.confidence_rows():
-                value = confidence(strength, variance)
-                if value is not None and vibe in stats:
-                    stats[vibe]['confidence_distribution'][min(9, int(value * 10))] += 1
-        return [{
-            **row, 'key': vibe, 'label': preset['label'],
-            'distributions': [
-                {'label': label, 'style': style, **_score_distribution(row[f'{style}_distribution'])}
-                for label, style in (('Measured from audio', 'sample'), ('Estimated', 'predicted'),
-                                     ('Confidence', 'confidence'))
-            ],
-        } for vibe, preset in vibe_presets.PRESETS.items() if (row := stats.get(vibe)) is not None]
+            if hasattr(reader, 'confidence_histogram'):
+                for vibe, band, songs in reader.confidence_histogram():
+                    if vibe in stats and 0 <= band <= 9:
+                        stats[vibe]['confidence_distribution'][band] += songs
+            else:
+                for vibe, strength, variance in reader.confidence_rows():
+                    value = confidence(strength, variance)
+                    if value is not None and vibe in stats:
+                        stats[vibe]['confidence_distribution'][min(9, int(value * 10))] += 1
+        return [{**row, 'key': vibe, 'label': preset['label']}
+                for vibe, preset in vibe_presets.PRESETS.items() if (row := stats.get(vibe)) is not None]
 
     def ranked(self, vibe, limit=100):
         return self.repository.ranked(vibe, limit)
-
-
-def _score_distribution(counts, *, axis_range=(0, 100)):
-    peak = max(counts)
-    left, step = 48, 26
-    def point(index):
-        return {'x': left + index * step,
-                'y': 68 - round(counts[index] * 50 / peak) if peak else 68}
-
-    occupied = [index for index, count in enumerate(counts) if count]
-    if occupied:
-        start = max(0, occupied[0] - 1)
-        end = min(len(counts), occupied[-1] + 2)
-        points = ' '.join(f"{point(index)['x']},{point(index)['y']}" for index in range(start, end))
-    else:
-        points = ''
-    right = left + step * 9
-    return {'counts': counts, 'total': sum(counts), 'peak': peak, 'points': points,
-            'left': left, 'middle': left + step * 4.5, 'right': left + step * 9,
-            'axis_start': axis_range[0],
-            'axis_middle': (axis_range[0] + axis_range[1]) / 2, 'axis_end': axis_range[1],
-            'markers': [point(index) for index in occupied]}

@@ -13,7 +13,8 @@ from tests.store_fixture_support import (
 from yt_playlist.core import migrations
 from yt_playlist.repos import schema_inspection
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor, playlist_positions
+from yt_playlist.library import executor, playlist_commands
+from yt_playlist.controllers.youtube import playlist_positions
 from tests import sync_support as sync
 
 
@@ -110,7 +111,7 @@ def test_add_positions_multiple_alternates_despite_lag(store, return_handles):
     _, pid, client, chosen = seed(store)
     client.return_handles = return_handles
     client.hidden_reads = 1 if not return_handles else 100
-    result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    result = playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     if return_handles:
         # Handles do not make an incomplete playlist read safe for a move.
         assert result["position_pending"] == 1
@@ -137,7 +138,7 @@ def test_pending_move_survives_restart_and_sync_without_adding_again(tmp_path, c
         monkeypatch.setattr(store.tracks, 'upsert_track', partial(keep_known_track, store))
         client.return_handles = False
         client.hidden_reads = 100
-        result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+        result = playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
         assert result["position_pending"] == 1
         assert local(store, pid) == ["anchor", "alt1", "alt2", "next"]
         assert remote(client) == ["anchor", "next", "alt1", "alt2"]
@@ -179,7 +180,7 @@ def test_pending_move_survives_restart_and_sync_without_adding_again(tmp_path, c
 def test_failed_move_remains_pending_until_targeted_refresh(store):
     iid, pid, client, chosen = seed(store)
     client.fail_moves = True
-    result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    result = playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     assert result["position_pending"] == 1
     assert store.actions.get_actions()[0].status == "pending"
     client.fail_moves = False
@@ -195,7 +196,7 @@ def test_failed_move_remains_pending_until_targeted_refresh(store):
 def test_partial_read_cannot_complete_pending_move_or_replace_its_cached_order(store, monkeypatch, partial):
     iid, pid, client, chosen = seed(store)
     client.fail_moves = True
-    assert executor.add_tracks_to_playlist(store, pid, chosen, client, 100,
+    assert playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100,
                                            after_video_id="anchor")["position_pending"] == 1
     action, = store.actions.get_actions()
     client.fail_moves = False
@@ -224,7 +225,7 @@ def test_partial_read_cannot_complete_pending_move_or_replace_its_cached_order(s
 def test_missing_successor_handle_does_not_move_alternates_to_end(store):
     _, pid, client, chosen = seed(store)
     client._tracks["PL"][1].pop("setVideoId")
-    result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    result = playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     assert result["position_pending"] == 1
     assert client.edited == []
     assert store.actions.get_actions()[0].status == "pending"
@@ -232,7 +233,7 @@ def test_missing_successor_handle_does_not_move_alternates_to_end(store):
 
 def test_last_track_anchor_needs_no_move(store):
     _, pid, client, chosen = seed(store)
-    result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="next")
+    result = playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="next")
     assert result["position_pending"] == 0
     assert local(store, pid) == remote(client) == ["anchor", "next", "alt1", "alt2"]
     assert client.edited == []
@@ -242,15 +243,15 @@ def test_last_track_anchor_needs_no_move(store):
 def test_later_explicit_edit_cancels_pending_placement(store, edit):
     iid, pid, client, chosen = seed(store)
     client.fail_moves = True
-    executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     action = store.actions.get_actions()[0]
     assert action.status == "pending"
     client.fail_moves = False
     if edit == "remove":
-        executor.remove_track(store, pid, "alt1", client, 101)
+        playlist_commands.remove_track(store, pid, "alt1", client, 101)
         expected = ["anchor", "next", "alt2"]
     else:
-        executor.reorder_track(store, pid, "alt1", "anchor", client, 101)
+        playlist_commands.reorder_track(store, pid, "alt1", "anchor", client, 101)
         expected = ["alt1", "anchor", "next", "alt2"]
     sync.refresh_playlist(store, iid, client, "PL", "Mix", 102)
     assert local(store, pid) == remote(client) == expected
@@ -264,7 +265,7 @@ def test_merge_removal_then_undo_and_sync_never_resume_the_old_placement(
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     iid, pid, client, chosen = completed_placement_catalog
     client.fail_moves = True
-    executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     placement = store.actions.get_actions()[0]
     before_local = local(store, pid)
     before_remote = remote(client)
@@ -296,7 +297,7 @@ def test_undo_of_untracked_merge_cancels_placement_and_preserves_local_conflict(
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     iid, pid, client, chosen = seed(store)
     client.fail_moves = True
-    executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     placement = store.actions.get_actions()[0]
     before = remote(client)
     # An untracked remote edit leaves the pending local order distinct from
@@ -321,7 +322,7 @@ def test_undo_of_untracked_merge_cancels_placement_and_preserves_local_conflict(
 def test_cancelled_in_flight_retry_cannot_resurrect_local_membership(store, monkeypatch, failed):
     _, pid, client, chosen = seed(store)
     client.fail_moves = True
-    executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
+    playlist_commands.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     placement = store.actions.get_actions()[0]
     ids = store.tracks.track_ids_for_videos(["anchor", "next"])
 

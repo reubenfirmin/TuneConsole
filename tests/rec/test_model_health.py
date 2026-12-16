@@ -50,7 +50,7 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
     worker.work.command(lambda: list(worker._run_pending()))
     assert len(calls) == 1
     assert not model_health.view(store, 1000)['health_pending']
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     worker.trigger_health_refresh()
     assert not worker.jobs.has(Job.MODEL_HEALTH)
     store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
@@ -95,7 +95,7 @@ def test_worker_failure_retries_with_backoff(store, monkeypatch):
     monkeypatch.setattr(model_health, 'prepare', fail)
     worker.trigger_health_refresh()
     worker.work.command(lambda: list(worker._run_pending()))
-    assert worker.projections.failures['model_health'] == 1
+    assert worker.projections.retry['model_health'].failures == 1
     assert worker.health_refresh_failed
     failed_view = model_health.view(store, 1000, failed=worker.health_refresh_failed)
     assert failed_view['health_ready'] and failed_view['health_pending'] and failed_view['health_failed']

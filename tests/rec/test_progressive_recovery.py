@@ -3,7 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import numpy as np
@@ -237,7 +237,7 @@ def test_repair_captures_only_its_owner_counters_after_unrelated_key_churn(store
     assert preparation.repair(1000)
     assert len(store.prepared_content.pending(10)) == 6
     expected = frozenset({('recordings', ''), ('prepared_recording_inputs', 'group:repair'),
-                          ('settings', 'key:' + content_work.SEQUENCE)})
+                          ('content_refresh_queue', '')})
     assert progressive.REPAIR_INPUTS == expected
     assert captured and all(scope == expected for scope in captured)
 
@@ -266,13 +266,12 @@ def test_repair_fences_each_read_owner_and_ignores_independent_owners(store, mon
         if owner == 'recording_embedding_files':
             store.embeddings.replace('rec_vectors', [(subjects[0][1], vector)], {})
         else:
-            with store.conn:
+            with store.conn.atomic():
                 if owner == 'recordings':
                     store.conn.execute('UPDATE recordings SET bpm=bpm+1 WHERE id=?', (subjects[0][0],))
                 elif owner == 'redirect':
-                    store.conn.execute('UPDATE recordings SET redirect_recording_id=?,redirect_source=?, '
-                                       'redirect_evidence=? WHERE id=?',
-                                       (subjects[1][0], 'test', '{}', subjects[0][0]))
+                    from yt_playlist.repos.catalog_keys import redirect
+                    redirect(store.conn, subjects[0][0], subjects[1][0], 'test', '{}')
                 elif owner == 'prepared_recording_inputs':
                     prepared_inputs.upsert(store.conn, subjects[0][1],
                         {'library': None, 'discovered': None}, '0'*64, 1000, 1)
@@ -480,3 +479,39 @@ def test_audit_repairs_missing_inputs_for_previously_published_vectors(audit_lib
     assert after['discovered'] == generation['discovered']
     assert reopened.status()['basis']['reason'] == 'aged-evidence'
     assert progressive.maintenance_view(store)['state'] == 'ready'
+
+
+def test_capture_repairs_missing_inputs_when_queue_drains_and_defers_startup_vibe_sweep(audit_library):
+    from yt_playlist.rec import vibe_preparation
+    store = audit_library
+    catalog(store, 10)
+    assert store.prepared_content.has_pending()
+    with store.conn:
+        store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
+    p = progressive.Preparation(store, budget=replace(progressive.Budget(), batch=4))
+    # Existing backlog defers the startup '*' sweep rather than re-dirtying the catalog.
+    vibe_preparation.step(store, 4)
+    assert not store.conn.execute("SELECT 1 FROM rec_vibe_pending WHERE group_key='*'").fetchone()
+    assert not vibe_preparation.step(store, 4)
+    # Now drop prepared inputs and pending queue; capture() repairs missing inputs automatically.
+    with store.conn:
+        store.conn.execute('DELETE FROM prepared_recording_inputs')
+        content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
+    assert not store.prepared_content.has_pending()
+    reopened = progressive.Preparation(store, budget=replace(progressive.Budget(), batch=4))
+    for _ in range(16):
+        if not store.prepared_content.missing_unqueued(1) and not store.prepared_content.has_pending():
+            break
+        reopened.capture(2000)
+    assert not store.prepared_content.missing_unqueued(1)
+    assert store.prepared_content.progress()['prepared'] == 10
+    # A pre-existing '*' sweep does not re-enqueue keys already captured in this session.
+    with store.conn:
+        store.conn.execute("INSERT OR IGNORE INTO rec_vibe_pending(group_key) VALUES ('*')")
+    assert store.vibe_predictions.fanout(32)
+    assert not store.prepared_content.has_pending()
+    assert not store.conn.execute("SELECT 1 FROM rec_vibe_pending WHERE group_key='*'").fetchone()
+    # A newly requested '*' sweep clears the captured set and visits the catalog again.
+    store.vibe_predictions.queue(['*'])
+    assert store.vibe_predictions.fanout(32)
+    assert store.prepared_content.has_pending()

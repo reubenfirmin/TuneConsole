@@ -15,7 +15,7 @@ from yt_playlist.controllers.sync import LibrarySync
 from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library import ratings
-from yt_playlist.library.sync_outcomes import RETRY_BASE_S, sync_due
+from yt_playlist.library.sync_outcomes import RETRY_BASE_S, stamp_result, sync_due
 from yt_playlist.repos import sync_state
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
@@ -33,6 +33,18 @@ def disable_periodic_library_sync():
 @pytest.fixture(scope='session')
 def _pristine_current_schema(_pristine_empty_schema):
     return _pristine_empty_schema
+
+
+def test_persistent_failures_back_off_to_daily_and_success_resets_deadline():
+    previous = {}
+    now = 0
+    for delay in (300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400):
+        previous = stamp_result({'resources': {'album_tracks': {'status': 'failed'}}}, previous, now)
+        now += delay
+        assert previous['resources']['album_tracks']['retry_at'] == now
+    fixed = stamp_result({'resources': {'album_tracks': {'status': 'complete'}}}, previous, now)
+    assert fixed['resources']['album_tracks']['failures'] == 0
+    assert 'retry_at' not in fixed['resources']['album_tracks']
 
 
 class CountedClient(FakeClient):
@@ -496,7 +508,7 @@ def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypat
     ctx = app.state.ctx
     ctx.setup = None
     worker = SimpleNamespace(start_ticker=lambda: None,
-        trigger=synced.set, shutdown=lambda: None, join=lambda timeout: None)
+        trigger=synced.set, shutdown=lambda: None, finish_shutdown=lambda: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     monkeypatch.setattr(ctx.radio, "prepare", lambda: None)
     ctx.logger = logging.getLogger(__name__)

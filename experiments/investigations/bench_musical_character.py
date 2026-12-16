@@ -30,8 +30,8 @@ from yt_playlist.rec import (home_vibe, mix_tuning, mode_surfaces,
 from yt_playlist.rec.progressive import Preparation
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
-from yt_playlist.repos import research_benchmarks as storage
-from yt_playlist.repos.research_replay import musical_profiles as stored_profiles
+from . import research_benchmarks as storage
+from experiments.audio_lab_tools.replay.research_replay import musical_profiles as stored_profiles
 
 
 def _catalog(store):

@@ -53,7 +53,7 @@
     <thead><tr><th class="merge-col-toggle"></th><th class="merge-col-source">In</th><th class="num merge-col-position" title="Track number within each playlist">#</th><th>Song</th><th class="num merge-col-length">Length</th></tr></thead>
     <tbody>
       {% for t in rows %}
-      <tr class="{{ '' if t.included else 'rowdel' }}">
+      <tr class="{{ (('rowdel ' if not t.included else '') ~ ('alt-group-row ' if t.alt_group else '') ~ ('alt-group-first ' if t.alt_first else '') ~ ('alt-group-last' if t.alt_last else ''))|trim }}">
         <td><input type="checkbox" {{ 'checked' if t.included }} class="control-auto"
                    hx-post="{{ upd }}" hx-vals='{"field": "toggle", "value": "{{ t.tid }}"}' hx-target="#merge-body" hx-swap="innerHTML"></td>
         <td>{% for i in range(members|length) %}{% if t.present[i] %}<span class="ab ab-sm ab-{{ i % 8 }}">{{ members[i].letter }}</span>{% endif %}{% endfor %}</td>
@@ -62,9 +62,18 @@
               hx-post="{{ upd }}" hx-vals='{"field": "pick", "value": "{{ t.tid }}:{{ i }}"}' hx-target="#merge-body" hx-swap="innerHTML"
               title="{{ 'Place this track by ' ~ members[i].letter ~ '’s position (#' ~ t.pos[i] ~ ')' if t.present_count > 1 else '' }}">{{ t.pos[i] }}</button>{% endif %}{% endfor %}</td>
         <td>
-          {% if t.video_id %}<a class="tk-t" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="tk-t">{{ t.title }}</span>{% endif %}
-          <span class="muted">- {{ t.artist }}</span>
-          {% if t.available == 0 %}<span class="unavail" title="unavailable on YouTube Music">⚠</span>{% endif %}
+          <div class="merge-song-cell">
+            <span class="merge-song-main">
+              {% if t.video_id %}<a class="tk-t" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="tk-t">{{ t.title }}</span>{% endif %}
+              <span class="muted">- {{ t.artist }}</span>
+              {% if t.available == 0 %}<span class="unavail" title="unavailable on YouTube Music">⚠</span>{% endif %}
+            </span>
+            {% if t.alt_group %}
+            <button type="button" class="btn-ghost merge-only-btn{{ ' is-chosen' if t.alt_sole_included }}"
+                    hx-post="{{ upd }}" hx-vals='{"field": "only", "value": "{{ t.tid }}"}' hx-target="#merge-body" hx-swap="innerHTML"
+                    {{ 'disabled' if t.alt_sole_included }}>Only</button>
+            {% endif %}
+          </div>
         </td>
         <td class="num mono">{% if t.duration %}{{ t.duration // 60 }}:{{ '%02d'|format(t.duration % 60) }}{% endif %}</td>
       </tr>

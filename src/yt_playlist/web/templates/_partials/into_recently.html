@@ -51,7 +51,7 @@
 </article>
 {% endmacro %}
 <section class="into-stack" aria-label="Into recently"{% if preparing %}
-         hx-get="/home/into-recently" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+         hx-get="/home/into-recently" hx-trigger="every 3s [document.visibilityState === 'visible' && document.querySelector('.into-stack')?.offsetParent !== null]" hx-swap="outerHTML"{% endif %}>
 <div class="into-grid">
 {% if preparing and not cards %}
 <div class="into-wait" role="status" aria-label="Preparing your stories"><span></span><span></span><span></span></div>

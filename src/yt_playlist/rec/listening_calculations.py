@@ -5,6 +5,7 @@ from datetime import date as calendar_date, timedelta
 import hashlib
 import json
 import math
+import time
 
 from yt_playlist.rec.listening_dates import day, midnight, timezone_name
 
@@ -89,11 +90,10 @@ def calculate(facts, now):
     starts, contexts, previous = {}, {}, {}
     for batch in facts.player:
         for event in batch:
-            payload = document(event['payload'])
             identity = (event['account_id'], event['video_id'], event['playlist_ytm_id'])
             if event['kind'] == 'listen_start':
-                starts[(*identity, event['at'])] = payload
-                contexts[identity] = payload
+                starts[(*identity, event['at'])] = event
+                contexts[identity] = event
                 previous.pop(identity, None)
                 continue
             position = event['position']
@@ -110,7 +110,7 @@ def calculate(facts, now):
                 if (0 < elapsed <= 45 and 0 <= progress <= elapsed * 1.25 + 2
                         and not before['paused'] and not before['muted']):
                     key = videos.get(event['video_id'])
-                    format = format_of(event['playlist_ytm_id'], contexts.get(identity, {}).get('album', False))
+                    format = format_of(event['playlist_ytm_id'], contexts.get(identity, {}).get('is_album', False))
                     seconds = min(elapsed, progress)
                     # Split midnight intervals so date filters do not move time
                     # from the previous day into the next one.
@@ -120,9 +120,9 @@ def calculate(facts, now):
                     if tail < elapsed:
                         cell(date_of(before['at']), key, format)['seconds'] += seconds * (elapsed-tail) / elapsed
             previous[identity] = {'at': event['at'], 'position': position,
-                'paused': (payload['state'] == 'paused' if 'state' in payload else
+                'paused': (event['playback_state'] == 'paused' if event.get('playback_state') is not None else
                            False if event['kind'] == 'tick' else (before or {}).get('paused', False)),
-                'muted': payload.get('volume', 1) == 0 if event['kind'] == 'volume' else
+                'muted': event.get('volume') == 0 if event['kind'] == 'volume' else
                     (before or {}).get('muted', False)}
             if event['kind'] in ('ended', 'track_exit', 'bye'):
                 previous.pop(identity, None)
@@ -133,6 +133,7 @@ def calculate(facts, now):
     first_track, first_artist = {}, {}
     observations = []
     for batch in facts.observations:
+        time.sleep(0)
         for row in batch:
             if row['day'] > date_of(now):
                 continue
@@ -146,6 +147,7 @@ def calculate(facts, now):
     discovery_cohorts = {}
     subjects = defaultdict(lambda: {'days': set(), 'plays': 0, 'formats': set()})
     for batch in facts.plays:
+        time.sleep(0)
         for play in batch:
             key, date = play['identity_key'], date_of(play['played_at'])
             identity = (play['account_id'], play['video_id'], play['playlist_ytm_id'])
@@ -156,7 +158,7 @@ def calculate(facts, now):
                 # The same play may gain its initially missing playlist later.
                 # Its original account, video and clock still bind the snapshot.
                 start = starts.get((play['account_id'], play['video_id'], None, play['played_at']), {})
-            row = cell(date, key, format_of(play['playlist_ytm_id'], start.get('album', False)))
+            row = cell(date, key, format_of(play['playlist_ytm_id'], start.get('is_album', False)))
             row['plays'] += 1
             exact_days.add((key, date))
             if key not in discovered_tracks and date < first_track.get(key, '9999-12-31'):
@@ -174,7 +176,7 @@ def calculate(facts, now):
             subject = subjects[key]
             subject['days'].add(date)
             subject['plays'] += 1
-            subject['formats'].add(format_of(play['playlist_ytm_id'], start.get('album', False)))
+            subject['formats'].add(format_of(play['playlist_ytm_id'], start.get('is_album', False)))
             artist = metadata.get(key, {}).get('artist_id')
             if artist:
                 row['artist_plays'] += 1
@@ -184,7 +186,7 @@ def calculate(facts, now):
                         row['discovery_artists'] += 1
                 discovered_artists.add(artist)
                 first_artist[artist] = min(first_artist.get(artist, date), date)
-            rating = start.get('rating')
+            rating = start.get('rating_status')
             if rating in ('LIKE', 'DISLIKE', 'INDIFFERENT'):
                 row['rated'] += 1
                 row['liked'] += rating == 'LIKE'
@@ -199,6 +201,7 @@ def calculate(facts, now):
     # must not inflate the chart. The append-only event history stays intact.
     unrates = {}
     for batch in facts.rating_actions:
+        time.sleep(0)
         for row in batch:
             key = row['identity_key']
             if key not in metadata:

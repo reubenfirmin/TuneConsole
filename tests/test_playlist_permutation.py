@@ -2,7 +2,7 @@
 import pytest
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library.playlist_mutation import apply_playlist_permutation, restore_playlist_sequence
+from yt_playlist.controllers.youtube.playlist_mutation import apply_playlist_permutation, restore_playlist_sequence
 
 
 def _client(videos):

@@ -57,7 +57,7 @@ def test_health_joins_kpis_and_selection_without_loading_listening_models():
     ports.breadth.assert_not_called()
     ports.readings.liked_landscape.assert_not_called()
     ports.readings.eclecticism.assert_not_called()
-    ports.readings.selection.assert_called_once_with(100, limit=6)
+    ports.readings.selection.assert_called_once_with(100, limit=6, offset=0)
     ports.readings.vibe_training.assert_not_called()
     assert not ports.model.mock_calls
     ports.readings.transparency.assert_not_called()

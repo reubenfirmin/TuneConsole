@@ -7,6 +7,12 @@ import pytest
 from yt_playlist.core import fao, json_cache
 from yt_playlist.repos import home_outputs, recommendation_outputs as files
 from yt_playlist.core import recommendation_content as content
+from yt_playlist.core.recommendation_files import RecommendationFiles
+
+
+def write_part(root, encoded):
+    files = RecommendationFiles(root)
+    return files.publish_reserved(1, encoded, expected=files.describe(encoded))
 
 
 @pytest.mark.parametrize('surface,value', [
@@ -14,7 +20,7 @@ from yt_playlist.core import recommendation_content as content
     ('radio_output', {'nested': [1]}),
 ])
 def test_output_read_decodes_each_physical_read_once(tmp_path, monkeypatch, surface, value):
-    filename, digest, size = files.publish(tmp_path, files.encode(surface, '0', value))
+    filename, digest, size = write_part(tmp_path, files.encode(surface, '0', value))
     decode, decoded = content.decode, []
 
     def counted(*args, **kwargs):
@@ -33,7 +39,7 @@ def test_output_read_decodes_each_physical_read_once(tmp_path, monkeypatch, surf
 
 @pytest.mark.parametrize('surface,chunk', [('home_discovery', '0'), ('album_prepared', 'different')])
 def test_output_read_rejects_a_different_owner_after_a_valid_cached_read(tmp_path, surface, chunk):
-    filename, digest, size = files.publish(tmp_path, files.encode('album_prepared', '0', 'An album display'))
+    filename, digest, size = write_part(tmp_path, files.encode('album_prepared', '0', 'An album display'))
     assert files.read(filename, digest, size, surface='album_prepared', chunk_key='0') == 'An album display'
     with pytest.raises(ValueError, match='document or owner'):
         files.read(filename, digest, size, surface=surface, chunk_key=chunk)
@@ -41,7 +47,7 @@ def test_output_read_rejects_a_different_owner_after_a_valid_cached_read(tmp_pat
 
 def test_backup_read_keeps_validated_bytes_and_physical_age(tmp_path):
     encoded = files.encode('album_prepared', '0', 'An album display')
-    filename, digest, size = files.publish(tmp_path, encoded)
+    filename, digest, size = write_part(tmp_path, encoded)
     restored, age = content.read_encoded(filename, digest, size,
                                          surface='album_prepared', chunk_key='0', with_age=True)
     assert restored == encoded and age.logical_bytes == size
@@ -53,7 +59,7 @@ def test_backup_read_keeps_validated_bytes_and_physical_age(tmp_path):
 def test_preview_parts_skip_digests_and_a_missing_part_makes_the_preview_unavailable(tmp_path, monkeypatch):
     surface = 'adaptive_group_preview'
     encoded = files.encode(surface, '0', '{}')
-    filename, _, size = files.publish(tmp_path, encoded)
+    filename, _, size = write_part(tmp_path, encoded)
 
     def unexpected_hash(*args, **kwargs):
         pytest.fail('Serving the adaptive group preview must not hash its files')

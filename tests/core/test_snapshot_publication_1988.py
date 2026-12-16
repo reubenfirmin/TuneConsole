@@ -1,7 +1,7 @@
 """Captured-result publication is the normal iterative worker path (#1988)."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -73,7 +73,7 @@ def test_catalog_work_sweep_publishes_checkpoint_despite_unrelated_metadata_edit
     store.playlists.set_playlist_tracks(playlist, [early, later])
 
     initial = {'metadata_search': True, 'cursor': later_rid, 'retries': {str(early_rid): 200}}
-    with store.conn:
+    with store.conn.atomic():
         worker_settings.save(store.conn, catalog_grooming.WORK_STATE, json.dumps(initial))
 
     original = catalog_grooming.prepare_work_subject
@@ -91,12 +91,12 @@ def test_catalog_work_sweep_publishes_checkpoint_despite_unrelated_metadata_edit
     assert str(early_rid) in saved_state['retries']
 
     # A concurrent change to the concrete WORK_STATE destination itself is still rejected.
-    with store.conn:
+    with store.conn.atomic():
         worker_settings.save(store.conn, catalog_grooming.WORK_STATE, json.dumps(initial))
 
     def edit_checkpoint_mid_sweep(conn, now):
         result = original(conn, now)
-        with store.conn:
+        with store.conn.atomic():
             worker_settings.save(store.conn, catalog_grooming.WORK_STATE,
                                  json.dumps({**initial, 'cursor': later_rid + 1}))
         return result
@@ -180,8 +180,8 @@ def test_progressive_fit_publishes_across_intervening_evidence_but_rejects_compe
 
 
 def test_superseded_churn_table_lists_are_removed():
-    from yt_playlist.rec import mode_inputs, mode_inputs as mode_surfaces
+    from yt_playlist.rec import recording_ranking, mode_rules as mode_surfaces
 
     assert not hasattr(home_prepared, '_PREPARATION_CHURN_TABLES')
-    assert not hasattr(mode_inputs, 'RANKING_CHURN_TABLES')
+    assert not hasattr(recording_ranking, 'RANKING_CHURN_TABLES')
     assert not hasattr(mode_surfaces, 'RANKING_CHURN_TABLES')

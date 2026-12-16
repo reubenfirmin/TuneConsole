@@ -1,35 +1,81 @@
 """Current native descriptive evidence and compact source provenance."""
 from collections import OrderedDict
-import json
+from yt_playlist.repos import vibe_model_queries
+from yt_playlist.repos import acousticbrainz_projection, content_work, musical_source_queue
 
-from yt_playlist.core.native_metadata_policy import (FIELDS, MAX_OBSERVATIONS,
-                                     profile_value as _profile_value, result_hash as _result_hash,
-                                     fold_observations)
+from yt_playlist.core.native_metadata_policy import (
+    FIELDS,
+    MAX_OBSERVATIONS,
+    empty_tags_miss as _empty_tags_miss,
+    fold_observations,
+    hydrate_source_values as _hydrate_source_values,
+    legacy_result_hash as _legacy_result_hash,
+    profile_value as _profile_value,
+    result_hash as _result_hash,
+    source_key as _file_owner_key,
+)
 
-def retain_runtime_head(conn, key, head):
-    conn.execute('UPDATE rec_musical_sources SET accepted_run=?,accepted_at=?,accepted_hash=? WHERE source_key=?',
-                 (head['run_id'], head['accepted_at'], head['result_hash'], key))
+
+def retain_runtime_head(conn, source_id, head):
+    conn.execute(
+        'UPDATE rec_musical_sources SET accepted_run=?,accepted_at=?,accepted_hash=? WHERE id=?',
+        (head['run_id'], head['accepted_at'], head['result_hash'], source_id),
+    )
 
 
-def runtime_head(conn, key):
-    return conn.execute('SELECT accepted_run run_id,accepted_at,accepted_hash result_hash '
-                        'FROM rec_musical_sources WHERE source_key=? AND accepted_run IS NOT NULL', (key,)).fetchone()
+def runtime_head(conn, provider, scope, entity):
+    return conn.execute(
+        'SELECT accepted_run run_id,accepted_at,accepted_hash result_hash '
+        'FROM rec_musical_sources WHERE provider=? AND scope=? AND entity_id=? AND accepted_run IS NOT NULL',
+        (provider, scope, entity),
+    ).fetchone()
 
 
-def source_values(conn, source_key, max_bytes=256 * 1024, *, store=None):
+def _resolve_source_row(conn, source):
+    if isinstance(source, tuple) and len(source) == 3:
+        provider, scope, entity = source
+        row = conn.execute(
+            'SELECT id,provider,scope,entity_id,revision FROM rec_musical_sources '
+            'WHERE provider=? AND scope=? AND entity_id=?',
+            (provider, scope, entity),
+        ).fetchone()
+    elif isinstance(source, int) and not isinstance(source, bool):
+        row = conn.execute(
+            'SELECT id,provider,scope,entity_id,revision FROM rec_musical_sources WHERE id=?',
+            (source,),
+        ).fetchone()
+    else:
+        raise ValueError('Musical source lookup requires an integer ID or (provider, scope, entity_id)')
+    return row
+
+
+def source_values(conn, source, max_bytes=256 * 1024, *, store=None):
     from yt_playlist.repos import metadata_runtime_files as files
-    row = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source_key,)).fetchone()
+
+    row = _resolve_source_row(conn, source)
     if row is None:
         return {}
-    return files.read(conn, 'native', (source_key,), row[0], max_bytes=max_bytes)['observations']
+    file_key = _file_owner_key(row['provider'], row['scope'], row['entity_id'])
+    observations = files.read(conn, 'native', (file_key,), row['revision'], max_bytes=max_bytes)['observations']
+    return _hydrate_source_values(observations, row['scope'], row['entity_id'])
 
 
-def source_reference(conn, source_key, max_bytes=256 * 1024, *, store=None):
+def source_reference(conn, source, max_bytes=256 * 1024, *, store=None):
     """Capture exact immutable source references without opening delivery files."""
     from yt_playlist.repos import metadata_file_writes
-    row = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source_key,)).fetchone()
-    reference = metadata_file_writes.reference(conn, 'native', (source_key,), row[0], store=store) if row else None
-    return {'key': source_key, 'revision': row[0] if row else None, **({'file': reference} if reference else {})}
+
+    row = _resolve_source_row(conn, source)
+    if row is None:
+        file_key = _file_owner_key(*source) if isinstance(source, tuple) and len(source) == 3 else None
+        return {'source_id': source if isinstance(source, int) else None, 'key': file_key, 'revision': None}
+    file_key = _file_owner_key(row['provider'], row['scope'], row['entity_id'])
+    reference = metadata_file_writes.reference(conn, 'native', (file_key,), row['revision'], store=store)
+    return {
+        'source_id': row['id'],
+        'key': file_key,
+        'revision': row['revision'],
+        **({'file': reference} if reference else {}),
+    }
 
 
 def _record(conn, entry_id, provider, observations, *, run_id, now, recording_id):
@@ -57,17 +103,26 @@ def _record(conn, entry_id, provider, observations, *, run_id, now, recording_id
 def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording_id):
     from yt_playlist.repos import metadata_runtime_files as files
     from yt_playlist.repos import metadata_runtime as runtime
+
     runtime.reserve(conn)
+    links_changed = False
     for (scope, entity), values in grouped.items():
-        key = json.dumps([provider, scope, entity], separators=(',', ':'), ensure_ascii=False)
-        source = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (key,)).fetchone()
-        previous = files.read(conn, 'native', (key,), source[0]) if source else {}
+        file_key = _file_owner_key(provider, scope, entity)
+        source = conn.execute(
+            'SELECT id,revision FROM rec_musical_sources WHERE provider=? AND scope=? AND entity_id=?',
+            (provider, scope, entity),
+        ).fetchone()
+        if source is None and _empty_tags_miss(values):
+            continue
+        source_id = source['id'] if source else None
+        previous = files.read(conn, 'native', (file_key,), source['revision']) if source else {}
         normalized = {payload['field']: _profile_value(payload) for payload in values}
-        head = runtime_head(conn, key)
+        head = runtime_head(conn, provider, scope, entity)
         result_hash = _result_hash(values)
         replay = head is not None and head['run_id'] == run_id
         if replay:
-            changed_result = (head['result_hash'] != result_hash if head['result_hash'] is not None else
+            # XXX: legacy native profile_value hash fallback (#2628)
+            changed_result = (head['result_hash'] not in (result_hash, _legacy_result_hash(values)) if head['result_hash'] is not None else
                 any(previous.get('observations', {}).get(name) != value for name, value in normalized.items()))
             if changed_result:
                 raise ValueError('A native metadata run cannot change its result')
@@ -79,31 +134,60 @@ def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording
         current = retained['observations']
         changed = not source or current != previous.get('observations', {}) or retained['history'] != previous.get('history', [])
         if changed:
-            revision = source[0] + 1 if source else 1
+            revision = source['revision'] + 1 if source else 1
             # The selected revision is the durable provenance record. Fold
             # replaced values into it before older file revisions are collected.
             field_sources, history = retained['field_sources'], retained['history']
-            files.publish(conn, 'native', (key,), revision, {'observations': current, 'raw': values,
-                'field_sources': field_sources, 'history': history, 'entry_id': entry_id,
-                'recording_id': recording_id, 'provider': provider, 'run_id': run_id, 'at': now})
+            document = {'observations': current, 'field_sources': field_sources,
+                        'entry_id': entry_id, 'recording_id': recording_id,
+                        'provider': provider, 'run_id': run_id, 'at': now}
+            if history:
+                document['history'] = history
+            if retained['attributions']:
+                document['attributions'] = retained['attributions']
+            files.publish(conn, 'native', (file_key,), revision, document)
             if source:
-                conn.execute('UPDATE rec_musical_sources SET revision=? WHERE source_key=?', (revision, key))
+                # The new document contains the full history. A source can lose
+                # its last recording link before the recording sweep reaches it.
+                from yt_playlist.repos import metadata_file_writes
+                previous_file = metadata_file_writes.reference(conn, 'native', (file_key,), source['revision'])
+                conn.execute("UPDATE collection_file_writes SET selected=0 "
+                             "WHERE kind='runtime-metadata' AND file_address=?", (previous_file[0],))
+                conn.execute('UPDATE rec_musical_sources SET revision=? WHERE id=?', (revision, source_id))
             else:
-                conn.execute('INSERT INTO rec_musical_sources(source_key,provider,scope,entity_id,revision) VALUES (?,?,?,?,?)',
-                             (key, provider, scope, entity, revision))
-            if scope not in ('recording', 'artist', 'release'):
+                source_id = conn.execute(
+                    'INSERT INTO rec_musical_sources(provider,scope,entity_id,revision) VALUES (?,?,?,?)',
+                    (provider, scope, entity, revision),
+                ).lastrowid
+            if scope in ('recording', 'artist', 'release'):
+                musical_source_queue.enqueue(conn, source_id, restart=True)
+            else:
                 conn.execute('UPDATE rec_musical_sources SET pending_position=NULL,pending_cursor=NULL,'
-                             'last_queue_position=NULL WHERE source_key=?', (key,))
+                             'last_queue_position=NULL WHERE id=?', (source_id,))
         if not replay:
             # This current admission watermark is independent of immutable
             # model inputs. Identical values create neither files nor work.
-            retain_runtime_head(conn, key, {'run_id': run_id, 'accepted_at': now, 'result_hash': result_hash})
-        conn.execute('DELETE FROM rec_musical_links WHERE recording_id=? AND source_key<>? AND delivery_id<>? '
-            'AND EXISTS (SELECT 1 FROM rec_musical_sources s WHERE s.source_key=rec_musical_links.source_key '
-            'AND s.provider=? AND s.scope=?)', (recording_id, key, run_id, provider, scope))
-        conn.execute('INSERT INTO rec_musical_links(source_key,recording_id,delivery_id) VALUES (?,?,?) '
-            'ON CONFLICT(source_key,recording_id) DO UPDATE SET delivery_id=excluded.delivery_id '
-            'WHERE delivery_id<>excluded.delivery_id', (key, recording_id, run_id))
+            retain_runtime_head(conn, source_id, {'run_id': run_id, 'accepted_at': now, 'result_hash': result_hash})
+        links_changed |= replace_links(conn, recording_id, source_id, provider, scope, run_id)
+    if links_changed:
+        vibe_model_queries.evidence_changed(conn)
+        content_work.for_recording(conn, recording_id)
+
+
+def replace_links(conn, recording, source_id, provider, scope, run_id):
+    """Replace this delivery's provider/scope links; caller publishes once."""
+    existed = conn.execute('SELECT 1 FROM rec_musical_links WHERE source_id=? AND recording_id=?',
+                           (source_id, recording)).fetchone() is not None
+    removed = conn.execute('DELETE FROM rec_musical_links WHERE recording_id=? AND source_id<>? AND delivery_id<>? '
+        'AND EXISTS (SELECT 1 FROM rec_musical_sources s WHERE s.id=rec_musical_links.source_id '
+        'AND s.provider=? AND s.scope=?) RETURNING classifier_danceability',
+        (recording, source_id, run_id, provider, scope)).fetchall()
+    if any(row[0] is not None for row in removed):
+        acousticbrainz_projection.clear(conn, (recording,))
+    conn.execute('INSERT INTO rec_musical_links(source_id,recording_id,delivery_id) VALUES (?,?,?) '
+        'ON CONFLICT(source_id,recording_id) DO UPDATE SET delivery_id=excluded.delivery_id '
+        'WHERE delivery_id<>excluded.delivery_id', (source_id, recording, run_id))
+    return bool(removed or not existed)
 
 
 def record(conn, entry_id, provider, observations, *, run_id, now, recording_id):

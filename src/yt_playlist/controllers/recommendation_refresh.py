@@ -21,6 +21,9 @@ class RecommendationRefresh:
     def revision(self):
         return self.repository.revision()
 
+    def pending_count(self):
+        return self.repository.pending_count()
+
     @finalizer
     def enqueue(self):
         return self.repository.enqueue()

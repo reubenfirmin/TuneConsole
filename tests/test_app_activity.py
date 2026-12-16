@@ -177,7 +177,7 @@ def test_radio_preparation_starts_inside_lifespan_after_work_opens(store, monkey
     ctx = app.state.ctx
     assert not started.is_set() and not ctx.work.active
     worker = SimpleNamespace(start_ticker=lambda: None, trigger_mode_refresh=lambda: None,
-                             shutdown=lambda: None, join=lambda timeout: None)
+                             shutdown=lambda: None, finish_shutdown=lambda: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     try:
         with TestClient(app):
@@ -202,7 +202,7 @@ def test_shutdown_cannot_restart_workers_after_deferred_startup(store, monkeypat
         assert release.wait(5)
         calls.append('start')
     worker = SimpleNamespace(start_ticker=start, trigger_mode_refresh=lambda: None,
-                             shutdown=lambda: calls.append('stop'), join=lambda timeout: None)
+                             shutdown=lambda: calls.append('stop'), finish_shutdown=lambda: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     monkeypatch.setattr(ctx.radio, 'prepare', lambda: None)
     observed = []
@@ -269,5 +269,6 @@ def test_generated_playlist_gc_drains_before_restart(store, monkeypatch):
         assert not ctx.work.wait(0)
     finally:
         release.set()
-        worker.join(5)
+        assert worker.work.wait(5)
+        worker.finish_shutdown()
     assert ctx.work.wait(0)

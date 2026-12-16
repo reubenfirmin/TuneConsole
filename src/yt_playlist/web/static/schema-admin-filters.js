@@ -12,104 +12,85 @@ const ownership = {
         account_albums album_artists album_item_observations album_occurrence_sources
         album_provider_ids album_track_occurrences album_tracklists album_tracks saved_album_memberships
     `,
-    album_description_requests: '',
+    album_description_requests: 'paid_description_access',
     artists: `
         album_artists artist_aliases
-        artist_credit_observations artist_credit_replays
+        artist_credit_observations
         artist_credits artist_embedding_files artist_listening_summary
         artist_provider_ids
         artist_similarity_targets entry_artists recording_additional_artists
     `,
     audio_annotations: '',
-    choice_learning_publications: '',
     discovery_origins: `
         artists discovered_albums discovered_artists discovered_tracks
-        discovery_artist_sources
+        discovery_artist_sources discovery_impressions
         discovery_origin_tokens discovery_sources recordings
     `,
     genre_catalog: `
-        genre_alias genre_family
-    `,
-    home_display_publications: `
-        home_genre_requests
+        genre_alias genre_family genre_catalog_state genre_default_baseline
     `,
     measurements: `
         measurement_samples sample_attributes
     `,
     metadata_conflicts: `
-        collection_file_writes enrichment_provider_config enrichment_provider_state
-        enrichment_conflict item_field_sources metadata_runtime_state
+        collection_file_writes enrichment_provider_config enrichment_provider_outcomes
+        enrichment_provider_state enrichment_conflict item_field_sources
         recording_field_sources current_runtime_choices
     `,
     mix_choice_menus: `
-        choice_context_projections mix_choice_descriptors
+        mix_choice_descriptors mix_choice_descriptor_genres
     `,
     play_events: `
         artist_listening_summary eligible_listening_evidence listening_activity
         listening_daily_items
         listening_daily_snapshots listening_day_counts listening_days listening_evidence
         listening_observation_subjects listening_observations
-        listening_output_publications
         play_event_calendar play_event_sources play_event_subjects playback_feedback_receipts
         player_events recording_listening_artists recording_listening_summary
         spotify_history_listens takeout_imports trend_first_play
     `,
     playlist_scopes: `
-        playlist_overlap_decisions quarantined_playlists
+        playlist_overlap_decisions playlist_merge_dismissals playlist_merge_dismissal_members
+        quarantined_playlists
     `,
     playlists: `
         active_playlists playlist_items
         playlist_tracks
     `,
     predictions: `
-        acousticbrainz_vibe_estimates collection_file_writes
+        collection_file_writes
         served_vibe_fits
     `,
     radio_sessions: `
-        radio_queue_items radio_seed_output
+        radio_queue_items
     `,
-    rec_model_selection_runs: `
-        content_full_checkpoint model_selection_heads
-        rec_model_forecasts rec_model_previous_vectors
-    `,
+    rec_model_selection_runs: '',
     rec_served_impressions: `
-        rec_feedback rec_response_events
+        rec_feedback rec_response_events recommendation_exposure_counts
     `,
     recordings: `
-        catalog_tracks collection_file_writes item_recording_associations rec_musical_links
+        catalog_tracks collection_file_writes rec_musical_links
         musical_works recording_additional_artists recording_aliases
         recording_embedding_files recording_identifiers
         recording_vibes
     `,
-    recommendation_generations: `
+    recommendation_pools: `
         prepared_recording_inputs
-        rec_content_pending rec_vibe_pending
-        recommendation_build_pools
-        recommendation_candidates recommendation_generation_refs
-        recommendation_generation_surfaces recommendation_pools
-        recommendation_report_parts
-        recommendation_report_publications recommendation_surface_pools
-        resolved_recommendation_candidates
+        content_refresh_queue rec_vibe_pending
+        recommendation_candidates resolved_recommendation_candidates
     `,
     road_trip_recipes: '',
     schema_changes: '',
     settings: '',
-    spotify_import_jobs: 'spotify_transfer_receipts',
-    sync_cursors: 'collection_file_writes',
     taste_axes: `
-        recommendation_gradient_events taste_comparison_baselines taste_settings_checkpoints
         player_events
     `,
     taste_groups: `
         group_members recording_neighbor_edges
     `,
     track_sources: `
-        entry_artists item_ratings
+        entry_artists item_ratings track_source_artwork_releases
         collection_file_writes rec_musical_sources unresolved_items
-    `,
-    tv_launches: `
-        tv_append_intents tv_artist_artwork tv_artist_requests tv_continuation_items tv_continuation_receipts
-        tv_pool_items tv_preparation_state tv_visual_results
     `,
     vibe_definitions: '',
 };
@@ -122,11 +103,9 @@ export const entityDescriptions = new Map(Object.entries({
     album_description_requests: "Paid album description requests, saved results, and provider usage.",
     artists: "The musicians and bands TuneConsole knows about, with a common identity for names and listings from different music services.",
     audio_annotations: "Labels people assign to audio samples, such as how a song feels. These are saved alongside the computer's guesses so the two can be compared.",
-    choice_learning_publications: "What TuneConsole has learned from the choices people make when offered songs, mixes, or albums. These results help shape later suggestions.",
     discovery_origins: "Where Discovery found songs, albums and artists. The recording stores its exact Discovery YouTube video and eligibility when it joins or leaves your Collection.",
     genre_catalog: "The standard list of genre names TuneConsole uses to describe music, including how names fit into broader genre families.",
     group_members: "One current likeness group per recording, with a small cursor for incremental grooming.",
-    home_display_publications: "Saved versions of the suggestions shown on Home. TuneConsole can keep showing the last ready version while it prepares a new one.",
     measurements: "Scores measured from audio samples, such as how energetic a song sounds. The samples show where each score came from.",
     metadata_conflicts: "Open metadata disagreements and their chosen resolutions. Compact provider offers and provenance live in runtime metadata files.",
     mix_choice_menus: "A record of which mixes people were offered together, including the name and genres shown for each choice.",
@@ -139,17 +118,14 @@ export const entityDescriptions = new Map(Object.entries({
     rec_model_selection_runs: "Runs that compare different ways of making recommendations and record how each one performed.",
     rec_served_impressions: "Recommendations TuneConsole actually showed, including what was offered, where it appeared, and when.",
     recordings: "The songs TuneConsole recognizes as distinct recordings. Several YouTube videos can point to the same recording, while a live version or cover can have its own.",
-    recommendation_generations: "Batches of recommended songs and albums prepared together so the app can use a complete set of suggestions.",
+    recommendation_pools: "Current song rankings for Home, Fresh, Vibes and On Air.",
     recording_neighbor_edges: "Sparse weighted links between similar recordings, including weak links that help On Air cross group boundaries.",
     road_trip_recipes: "Saved Road Trip plans, including the choices that tell TuneConsole what kind of playlist to make.",
     schema_changes: "Which changes to the database structure have already run, so TuneConsole knows what still needs to happen after an upgrade.",
     settings: "Saved app preferences and other settings TuneConsole needs to remember between restarts.",
-    spotify_import_jobs: "Spotify imports and their progress, so TuneConsole can pick up where it left off.",
-    sync_cursors: "Library sync progress for the current attempt, each account, resource and playlist.",
     taste_axes: "The things TuneConsole can track a listening preference for, such as a specific genre or a broader genre family.",
     taste_groups: "Current likeness groups. Each recording has at most one group; sparse weighted recording connections guide ongoing grooming and On Air traversal.",
     track_sources: "The places a recording can be played: a YouTube video or a registered local audio file. Each source has its own availability; local files keep their folder, path, file revision and identification evidence here. Ratings and listening history belong to the recording.",
-    tv_launches: "Each time someone starts a TV session, including which account started it and whether the video lineup is ready.",
     vibe_definitions: "The named Vibes TuneConsole recognizes, such as Relax or Energize, and how each one is used.",
 }));
 

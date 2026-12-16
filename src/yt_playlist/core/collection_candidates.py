@@ -6,7 +6,7 @@ import time
 from . import fao, file_collection
 from .activity import check_cancellable_work
 from .collection_files import record_id
-from .action_backup_paths import record_id as backup_record_id
+from .file_paths import action_backup_record_id as backup_record_id
 
 
 class CollectionCandidates:
@@ -23,7 +23,8 @@ class CollectionCandidates:
             return False
         entries = list(islice(self.paths, limit))
         self.complete = len(entries) < limit
-        self.batch = [path for path in entries if path is not None and path.suffix == '.json']
+        self.batch = [path for path in entries if path is not None
+                      and (record_id(path) is not None or backup_record_id(path) is not None)]
         return True
 
     def collecting(self):
@@ -31,34 +32,24 @@ class CollectionCandidates:
 
     def remove(self, owned, *, now=None):
         removed = 0
-        removed_ids = []
         cutoff = (time.time() if now is None else now) - file_collection.ORPHAN_GRACE_SECONDS
         for path in self.batch:
             check_cancellable_work()
             if str(path) in owned:
                 continue
-            info = None
             identity = record_id(path)
-            is_record = identity is not None or backup_record_id(path) is not None
-            if is_record:
-                try:
-                    if path.stat().st_mtime > cutoff:
-                        continue
-                    info = fao.read(path).info
-                except FileNotFoundError:
-                    continue
-                if info.mtime_ns / 1e9 > cutoff:
-                    continue
+            info = file_collection.read_aged_info(path, cutoff)
+            if info is None:
+                continue
             try:
-                deleted = fao.delete(path, expected=info.identity if info else None, missing_ok=True)
+                deleted = fao.delete(path, expected=info.identity, missing_ok=True)
             except fao.FileChanged:
                 continue
             removed += deleted
             self.removed += deleted
             if deleted and identity is not None:
-                removed_ids.append(identity)
-        self.removed_ids = removed_ids
-        self.batch = None
+                # A resumed scan cannot rediscover a file that is already gone.
+                self.removed_ids.append(identity)
         return removed
 
     def close(self):

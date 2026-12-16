@@ -56,7 +56,7 @@ def test_directions_open_and_refresh_follow_new_membership_without_prepared_menu
 
 def test_current_group_cards_recheck_feedback_without_republishing_ranks(store):
     library(store)
-    published = store.recommendations.head('home')
+    published = store.recommendations.pool('home', 'all', 'wheelhouse')
 
     def offered():
         context = group_home.inputs(store, 1100)
@@ -76,18 +76,18 @@ def test_current_group_cards_recheck_feedback_without_republishing_ranks(store):
 
     seed_dislike(store, chosen, until=None, now=1100)
     assert chosen not in offered()
-    assert store.recommendations.head('home') == published
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == published
 
 
 @pytest.mark.parametrize('batched', [False, True])
 def test_current_group_cards_recheck_artist_credits_without_republishing_ranks(store, batched):
     library(store)
-    published = store.recommendations.head('home')
+    published = store.recommendations.pool('home', 'all', 'wheelhouse')
 
     def offered():
         with store.read_view(pinned=True) as reader:
             context = group_home.inputs(reader, 1100)
-            slots = [('home', published['id'], 'all', lane)
+            slots = [('home', 'all', lane)
                      for lane in ('wheelhouse', 'explore', 'comfort')]
             batch = reader.recommendations.mix_candidates(slots, ()) if batched else None
             cards = group_home.assemble(reader, 1100, 0, context, mix_candidates=batch)
@@ -111,7 +111,7 @@ def test_current_group_cards_recheck_artist_credits_without_republishing_ranks(s
     for card in after:
         current = store.artists.track_keys(keys=[track['key'] for track in card['tracks']])
         assert all(set(track['artist_ids']) == current[track['key']] for track in card['tracks'])
-    assert store.recommendations.head('home') == published
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == published
 
 
 def test_current_group_cards_use_live_genre_evidence_for_explicit_steering(store):

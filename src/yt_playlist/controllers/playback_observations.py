@@ -5,8 +5,14 @@ import json
 import math
 
 from yt_playlist.core.player_frames import PLAYBACK_KINDS, CURATION_KINDS, _curation_fields, _PAYLOAD_EXTRAS, _RATE_STATUS, _BODY_CAP
-from yt_playlist.util.curation import confirmed_rate
 from yt_playlist.util.matching import identity_key
+
+
+def confirmed_rate(msg):
+    """Confirmation contract for rating observations from the player bridge."""
+    status = msg.get("httpStatus")
+    return (msg.get("phase") == "settled" and msg.get("success") is True
+            and type(status) is int and 200 <= status < 300)
 
 
 def browser_listen_id(body):
@@ -97,6 +103,12 @@ def admit(kind, accounts, body, now):
     return Observation(kind, account, deepcopy(body), now) if account is not None else None
 
 
+def _text_body(raw):
+    if not isinstance(raw, str) or raw.startswith(('\x1f\x8b', '\x1f\ufffd')) or '\x00' in raw:
+        return ''
+    return raw[:_BODY_CAP]
+
+
 def player_projection(body):
     """Interpret an admitted frame without repositories or worker callbacks."""
     kind = (body.get('kind') or '').strip()
@@ -111,7 +123,7 @@ def player_projection(body):
     else:
         video, playlist, action = _curation_fields(kind, body)
         position = duration = None
-        payload = {'url': body.get('url'), 'body': (body.get('body') or '')[:_BODY_CAP], 'href': body.get('href')}
+        payload = {'url': body.get('url'), 'body': _text_body(body.get('body')), 'href': body.get('href')}
         if action:
             payload['action'] = action
         payload.update({key: body[key] for key in ('phase', 'success', 'httpStatus', 'error') if key in body})
@@ -140,7 +152,7 @@ class PlaybackObservations:
         self.command_state = command_state
         self.context_body = context_body
 
-    def observe(self, kind, body, now):
+    def observe(self, kind, body, now, *, selection=None):
         observation = admit(kind, self.accounts.get_accounts(), body, now)
         if observation is None:
             return False
@@ -149,6 +161,8 @@ class PlaybackObservations:
         # the worker, against the actual song in this observation.
         observation.body.pop('_album_choice', None)
         if kind == 'live':
+            if selection is not None:
+                observation.body['_album_choice'] = selection.album
             observation.body['_album_choice'] = self.album_context(
                 observation.body, now, account_id=observation.account_id)
         self.capture(kind, observation.account_id, observation.body, now)
@@ -168,7 +182,12 @@ class PlaybackObservations:
         if body.get('metadataVerified') is False:
             return self.tracks.identity_key_for_video(video) if body.get('videoVerified') is True and video else None
         if title:
-            return self.tracks.observe_track(video, title, artist, now=now) if video else identity_key(title, artist)
+            if video:
+                existing = self.tracks.identity_key_for_video(video)
+                if existing is not None:
+                    return existing
+                return self.tracks.observe_track(video, title, artist, now=now)
+            return identity_key(title, artist)
 
     def live_context(self, observation):
         """Read choice files on the worker before acquiring the SQL writer."""

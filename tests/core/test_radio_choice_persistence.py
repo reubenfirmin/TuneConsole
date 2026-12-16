@@ -11,7 +11,7 @@ from yt_playlist.web.radio_persistence import RadioPersistence
 def seed(store):
     source = store.tracks.upsert_track('choice-song', 'Choice song', 'Artist')
     rid = store.tracks.recording_for_source('choice-song')
-    local_id = store.playlists.create_device_playlist('Radio', [(source, rid, None, None, None)], generated=True)
+    local_id = store.playlists.create_device_playlist('Radio', [(source, rid, None)], generated=True)
     track = store.radio_catalog.details(['choice-song'])['choice-song']
     state = {'version': 2, 'episode_id': 'episode', 'identity': None, 'app_owned': True,
         'phase': 'playing', 'playlist': None, 'local_id': local_id, 'title': 'Radio',

@@ -5,13 +5,20 @@ records need no delimiter: each reference carries its exact byte offset, size an
 SHA-256. Keyed JSON owners can share batching without changing their encoding.
 FAO offsets address decompressed bytes; seeking still consumes decompression work.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import os
+import threading
 
 from . import fao
 
 MAX_ROWS = 128
 MAX_BYTES = 8 * 1024 * 1024
+_PACK_CACHE_LOCK = threading.Lock()
+_PACK_CACHE: OrderedDict[tuple, tuple[bytes, int]] = OrderedDict()
+_PACK_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_PACK_CACHE_MAX_ENTRIES = 16
 
 
 @dataclass(frozen=True)
@@ -121,3 +128,41 @@ class PackReader:
                 or hashlib.sha256(raw).hexdigest() != digest):
             raise fao.CorruptFile('File pack record does not match its digest or size')
         return raw
+
+
+def read_slice(path, offset, length, *, digest, max_bytes=MAX_BYTES):
+    """Read and verify one packed byte slice from a compressed container file."""
+    if (type(offset) is not int or offset < 0
+            or type(length) is not int or not 0 < length <= max_bytes
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(c not in '0123456789abcdef' for c in digest)):
+        raise ValueError('Invalid file pack record range or digest')
+    try:
+        st = os.stat(path)
+        cache_key = (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        cache_key = None
+    encoded = None
+    if cache_key is not None:
+        with _PACK_CACHE_LOCK:
+            hit = _PACK_CACHE.get(cache_key)
+            if hit is not None:
+                _PACK_CACHE.move_to_end(cache_key)
+                encoded = hit[0]
+    if encoded is None:
+        encoded = fao.read(path, max_bytes=MAX_BYTES).bytes
+        if cache_key is not None and len(encoded) <= _PACK_CACHE_MAX_BYTES:
+            with _PACK_CACHE_LOCK:
+                _PACK_CACHE[cache_key] = (encoded, len(encoded))
+                _PACK_CACHE.move_to_end(cache_key)
+                total = sum(item[1] for item in _PACK_CACHE.values())
+                while (_PACK_CACHE and (len(_PACK_CACHE) > _PACK_CACHE_MAX_ENTRIES
+                                        or total > _PACK_CACHE_MAX_BYTES)):
+                    _, (_, evicted_size) = _PACK_CACHE.popitem(last=False)
+                    total -= evicted_size
+    if offset + length > len(encoded):
+        raise fao.CorruptFile('Packed slice exceeds container size')
+    chunk = encoded[offset:offset + length]
+    if len(chunk) != length or hashlib.sha256(chunk).hexdigest() != digest:
+        raise fao.CorruptFile('Packed slice differs from its receipt')
+    return chunk

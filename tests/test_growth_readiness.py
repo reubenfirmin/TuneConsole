@@ -19,7 +19,8 @@ from yt_playlist.rec import (
     album_feedback, audio_vibe_specialists, home_prepared, home_vibe,
     musical_character, vibe_preparation, vibe_recording_rules, vibe_support,
 )
-from yt_playlist.library import onboarding_upgrade_readiness as growth_readiness
+from yt_playlist.composition import onboarding_inputs as growth_readiness
+from yt_playlist.core.migrations import onboarding_upgrade_readiness
 
 
 @contextmanager
@@ -50,7 +51,7 @@ def readiness_schema():
 @pytest.fixture
 def store(tmp_path, readiness_schema, monkeypatch, request):
     if 'measured_readiness_worker' in request.fixturenames:
-        import sqlite3
+        from yt_playlist.core import sqlite as sqlite3
 
         # This worker consumes fixed-schema SQL below controlled snapshot
         # coordination. Reuse compiled statements on its real private handles.
@@ -136,12 +137,12 @@ def test_small_interludes_need_a_useful_shelf_rather_than_a_cache_row():
                                       'rediscover_albums', 'rediscover_tracks')}
     collections['discovery_tracks'] = [{}]
     collections['rediscover_tracks'] = [{}]
-    assert not growth_readiness.discover(collections)
-    assert not growth_readiness.revisit(collections)
+    assert not onboarding_upgrade_readiness.discover(collections)
+    assert not onboarding_upgrade_readiness.revisit(collections)
     collections['discovery_tracks'] *= 10
     collections['rediscover_tracks'] *= 12
-    assert growth_readiness.discover(collections)
-    assert growth_readiness.revisit(collections)
+    assert onboarding_upgrade_readiness.discover(collections)
+    assert onboarding_upgrade_readiness.revisit(collections)
 
 
 def test_vibe_input_requires_supported_prediction_or_measurement():
@@ -280,10 +281,9 @@ def vibe_menus(completed_vibe_menus):
 @pytest.fixture
 def measured_readiness_worker(store, monkeypatch):
     from functools import lru_cache
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     from tests.genre_catalog_support import bound_catalog
-    from yt_playlist.repos import metadata_runtime
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
     from yt_playlist.rec import vibe_pools
 
@@ -301,12 +301,6 @@ def measured_readiness_worker(store, monkeypatch):
     # excluding per-row timing and handle admission below the worker contract.
     for operation in ('execute', 'executemany'):
         monkeypatch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
-    # This completed consumer schema never migrates or switches storage during
-    # the worker updates. Format admission has separate owners; observe this
-    # fixture's real format once instead of probing sqlite_schema per field.
-    for owner, name in ((metadata_runtime, 'active'),):
-        installed = getattr(owner, name)(store.conn)
-        monkeypatch.setattr(owner, name, lambda _conn, installed=installed: installed)
     # Start the first cyclic pass on the empty catalog within measured setup.
     vibe_preparation.step(store, batch=512)
     assert not vibe_preparation.due(store)
@@ -374,13 +368,11 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
     def publish():
         # This workflow has no genre controls. Keep taxonomy in the real
         # recording workers, but omit unused genre-specific menu copies.
-        previous = store.recommendations.head('home')
         with store.read_view() as reader, monkeypatch.context() as patch:
             patch.setattr(reader.genres, 'feature_axes', lambda _labels: {})
-            generation = publish_bundles(store, {'all': lanes, '_meta': {'comfort_pool': comfort_count}},
+            publish_bundles(store, {'all': lanes, '_meta': {'comfort_pool': comfort_count}},
                                         vibes=True, genre_reserves=False, retain_payload=False)
-        assert previous is None or generation != previous['id']
-        assert all(store.recommendations.head(surface)['id'] == generation
+        assert all(store.recommendations.available(surface)
                    for surface in ('home', *('vibe:' + preset for preset in home_vibe.PRESETS)))
 
     publish()
@@ -421,7 +413,7 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
             assert growth_readiness.vibes(reader, 1000) is expected
 
     def update_inputs(*, withdraw):
-        head = store.recommendations.head('home')['id']
+        head = store.recommendations.pool('home', 'all', 'wheelhouse')
         with store.conn:
             store.conn.execute('BEGIN IMMEDIATE')
             store.conn.executemany('UPDATE recording_identifiers SET status=? WHERE recording_id='
@@ -441,7 +433,7 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
                 pytest.fail('Normal profile/Vibe preparation did not drain')
         finally:
             worker.close()
-        assert store.recommendations.head('home')['id'] == head
+        assert store.recommendations.pool('home', 'all', 'wheelhouse') == head
 
     check(True)
     update_inputs(withdraw=False)
@@ -472,7 +464,6 @@ def test_missing_readiness_waits_for_worker_without_reading_profiles_or_ranked_p
         raise AssertionError('Missing readiness must wait for workers without reconstructing inputs')
 
     with monkeypatch.context() as guards:
-        guards.setattr(vibe_pools, 'prepare', unexpected)
         guards.setattr(vibe_pools, 'assemble', unexpected)
         guards.setattr(musical_character, 'load', unexpected)
         guards.setattr(profile_files, 'read', unexpected)
@@ -490,43 +481,14 @@ def test_oversized_optional_index_does_not_block_useful_menu_publication(
         store, monkeypatch, completed_vibe_menus):
     from yt_playlist.rec import home_vibe, vibe_pools, vibe_readiness_index
 
-    previous = store.recommendations.head('home')['id']
     monkeypatch.setattr(vibe_readiness_index, 'MAX_INDEX_BYTES', 1)
     publish_bundles(store, deepcopy(store._fixture_bundle_payload), vibes=True, genre_reserves=False)
-    assert store.recommendations.head('home')['id'] != previous
+    assert store.recommendations.available('home')
     assert all(len(vibe_pools.assemble(store, 1000, preset)) == 4 for preset in home_vibe.PRESETS)
     assert not growth_readiness.vibes(store, 1000)
 
 
-def test_summary_does_not_hide_a_changed_preset_or_incompatible_fit_policy(
-        store, monkeypatch, completed_vibe_menus):
-    original = store.recommendations.head('home')
-    selections = list(map(tuple, store.conn.execute(
-        'SELECT generation_id,surface FROM recommendation_generation_surfaces WHERE selected=1')))
-    vibes = store._fixture_bundle_payload['_vibes']
-    # Publish only the changed preset. The unchanged presets retain their
-    # actual original generation rather than being rebuilt and then rewound.
-    bundle = {'_meta': {'comfort_pool': 0}, '_vibes': {**vibes,
-        'pools': {'relax': {lane: list(tracks)
-                            for lane, tracks in vibes['pools']['relax'].items()}},
-        'genres': {}}}
-    plan = store.recommendations.prepare_bundle(bundle, None,
-        external_key='readiness-relax-replacement',
-        input_revision=None, created_at=1001)
-    with store.recommendations.build(plan) as build:
-        assert store.recommendations.stage(plan, build)
-        store.recommendations.publish(plan, build, 1001)
-    # Only this preset has moved on. Its new framing offers three lanes, while
-    # Home still owns the earlier four-lane summary.
-    with store.conn:
-        store.conn.execute("UPDATE recommendation_generation_surfaces SET selected=0 WHERE surface<>'vibe:relax' AND selected=1")
-        store.conn.executemany('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=? AND surface=?',
-                               [row for row in selections if row[1] != 'vibe:relax'])
-    assert not growth_readiness.vibes(store, 1000)
-    with store.conn:
-        store.conn.execute("UPDATE recommendation_generation_surfaces SET selected=0 WHERE surface='vibe:relax'")
-        store.conn.executemany('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=? AND surface=?',
-                               [row for row in selections if row[1] == 'vibe:relax'])
+def test_summary_rejects_incompatible_fit_policy(store, monkeypatch, completed_vibe_menus):
     assert growth_readiness.vibes(store, 1000)
     monkeypatch.setattr(musical_character, 'VERSION', 'incompatible-fit-policy')
     assert not growth_readiness.vibes(store, 1000)
@@ -573,8 +535,7 @@ def test_compact_gate_agrees_with_served_menus_for_genres_rotation_and_feedback(
         with measured(record_property, f'state_{state}_publication'):
             publish_bundles(store, publication, vibes=True, retain_vibe_readiness=summary,
                             retain_payload=False)
-        published = store.recommendations.output('home', 'ranking-evidence') or {}
-        assert ('vibe_readiness' in published) is summary
+        assert bool(store.recommendations.repository.vibe_index()) is summary
         # All three rotations read the same unchanged publication and catalog.
         # A new state opens a fresh planning cache after its writes commit.
         with store.read_view() as reader, reader.recommendations.planning_read():

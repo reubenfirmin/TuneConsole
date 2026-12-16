@@ -1,3 +1,4 @@
+{% from "charts/series.html" import learning_trend %}
 {% import "_partials/taste_learning_card.html" as lc %}
 {% import "_partials/taste_learning_event.html" as event_view %}
 {% import "_partials/taste_listening_effects.html" as listening_view %}
@@ -41,13 +42,7 @@
           {% elif source.key == 'like' %}likes with a recorded date
           {% else %}in this period{% endif %}</span>
         </div>
-        {% set peak = source.trend|max %}
-        <svg class="learning-trend" viewBox="0 0 300 100" preserveAspectRatio="none" role="img"
-             aria-label="{{ source.title }} influence from {{ '%g'|format(learning.horizon) }} days ago to today; {{ '%.3g'|format(source.trend[-1]) }} remains today">
-          <line x1="0" y1="92" x2="300" y2="92"/>
-          <polyline points="{% for value in source.trend %}{{ '%.2f'|format(300 * loop.index0 / (source.trend|length - 1)) }},{{ '%.2f'|format(92 - 78 * value / peak if peak else 92) }} {% endfor %}"/>
-        </svg>
-        <div class="learning-trend-axis"><span>{{ '%g'|format(learning.horizon) }} days ago</span><span>Today</span></div>
+        {{ learning_trend(source, learning.horizon) }}
         <p class="learning-half-life">Half the influence after {{ '%g'|format(source.half_days) }} {{ 'day' if source.half_days == 1 else 'days' }}</p>
         <div class="learning-context">{% if source.remaining is not none %}{{ '%.0f'|format(source.remaining * 100) }}% of original influence remains{% elif source.count %}No effect on recommendations{% else %}No activity in this period{% endif %}</div>
       </article>
@@ -55,20 +50,21 @@
     </div>
 
     {% if learning.events %}
-    <details class="learning-event-log" x-data="{source: 'all'}">
+    <details class="learning-event-log" x-data="{source: 'all', limit: 50}">
       <summary>Activity history</summary>
       {% if learning.activity|selectattr('count')|list|length > 1 %}
       <label class="learning-event-filter">Activity type
-        <select x-model="source">
+        <select x-model="source" @change="limit = 50">
           <option value="all">All activity</option>
           {% for item in learning.activity if item.count %}<option value="{{ item.key }}">{{ item.title }}</option>{% endfor %}
         </select>
       </label>
       {% endif %}
       <div class="learning-events">
-        {% for event in learning.events %}
+        {% set shown_events = learning.events[:150] %}
+        {% for event in shown_events %}
         {% set recordings = event['keys'] %}
-        <details x-show="source === 'all' || source === '{{ event.kind }}'">
+        <details x-show="(source === 'all' || source === '{{ event.kind }}') && {{ loop.index0 }} < limit">
           <summary>
             <span>{{ {'play': 'Play', 'like': 'Like', 'mood': 'More/less request', 'skip': 'Skip'}[event.kind] }}
             {% if recordings %} · {{ learning.tracks[recordings[0]].title }}{% endif %}{% if recordings|length > 1 %} + {{ recordings|length - 1 }} more{% endif %}</span>
@@ -84,6 +80,11 @@
           </div>
         </details>
         {% endfor %}
+        {% if shown_events|length > 50 %}
+        <p class="section-note" x-show="limit < {{ shown_events|length }}">
+          <button type="button" class="btn-ghost btn-sm" @click="limit += 50">Show more activity</button>
+        </p>
+        {% endif %}
       </div>
     </details>
     {% endif %}

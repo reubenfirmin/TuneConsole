@@ -11,11 +11,10 @@ from yt_playlist.util.duration import ago as _ago
 from yt_playlist.util.matching import normalize
 from yt_playlist.rec import artist_variety, embedding_vectors as vectors, mix_tuning, rec_params, vector_math
 from yt_playlist.rec.content_projection import ContentProjection, project_discoveries
-from yt_playlist.rec.scoring import (axis_adjusted_scores, center_known_weights, content_taste,
-                                     discovery_album_facet_weights, discovery_facet_weight,
-                                     discovery_facet_weight as _scoring_discovery_facet_weight,
-                                     personalized_track_components, playlist_taste,
-                                     score_with_traces)
+from yt_playlist.rec.scoring import personalized_track_components
+from yt_playlist.rec.score_weights import (axis_adjusted_scores, center_known_weights, discovery_album_facet_weights,
+                                           discovery_facet_weight, discovery_facet_weight as _scoring_discovery_facet_weight)
+from yt_playlist.rec.taste_context import content_taste, playlist_taste
 from yt_playlist.rec.surface_values import (ForYouItem, neighborhood_keys, wheelhouse_values,
     comfort_values, catalog_order, catalog_eligible, catalog_values, CATALOG_CONTENT_FRAC,
     _weighted_fair_queue, _rotation_reason, _interleave, _catalog_scores)
@@ -183,16 +182,16 @@ def taste_sample(store, now, limit=8, pool_factor=8) -> list[ForYouItem]:
             return taste_sample(reader, now, limit, pool_factor)
     from yt_playlist.library import personal_scores
     from yt_playlist.composition.surface_composition import queries
-    from yt_playlist.rec import scoring
+    from yt_playlist.rec import score_traces
 
     scored = personal_scores.collaborative(store, now)
     pool = queries(store).wheelhouse(now, limit=limit * pool_factor, include_traces=False, prepared=scored)
     selected = pool if len(pool) <= limit else [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
     if scored is not None and selected:
-        item_traces = scoring.traces_for_keys(store, scored, [item.key for item in selected])
+        item_traces = score_traces.traces_for_keys(store, scored, [item.key for item in selected])
         for item in selected:
             item.trace = item_traces.get(item.key)
-        scoring.attach_context_contributions(store, scored.taste, selected)
+        score_traces.attach_context_contributions(store, scored.taste, selected)
     return selected
 
 
@@ -208,7 +207,7 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
             return taste_comparison(reader, now, keys, limit)
     from yt_playlist.library import personal_scores
     from yt_playlist.composition.surface_composition import queries
-    from yt_playlist.rec import scoring
+    from yt_playlist.rec import score_traces
 
     scored = personal_scores.collaborative(store, now)
     if scored is None:
@@ -216,7 +215,7 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
     served = queries(store).wheelhouse(now, limit=limit, include_traces=False, prepared=scored)
     current = {item.key: (rank, item) for rank, item in enumerate(served, 1)}
     wanted = list(dict.fromkeys([*(keys or []), *current]))
-    traces = scoring.traces_for_keys(store, scored, [key for key in wanted if key in scored.index])
+    traces = score_traces.traces_for_keys(store, scored, [key for key in wanted if key in scored.index])
     meta = store.rec_query.tracks_by_keys([key for key in wanted if key in traces])
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
@@ -460,8 +459,8 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
     scope = str(playlist_id)
     suppressed = store.rec_model.suppressed_keys("suggest", now or 0, scope=scope)
     muted = store.rec_model.muted_artists()
-    artist_refs = store.artists.track_keys()
-    seed_artists = {a for key in members for a in artist_refs.get(key,())}
+    member_refs = store.artists.track_keys(keys=members)
+    seed_artists = {a for key in members for a in member_refs.get(key, ())}
     dao = store.rec_query
     member_genres = [g for g in dao.track_genres(members).values() if g]
     genre_axes = store.genres.feature_axes(member_genres)
@@ -474,11 +473,18 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
         youtube=(row for seed in sorted(seed_artists) for row in (youtube or {}).get(seed, ())))
     related = {neighbor.key: neighbor.score for neighbor in neighbors}
     sources = {neighbor.key: neighbor.sources for neighbor in neighbors}
+    cand_refs = (
+        store.artists.track_keys_for_artists(related.keys() | seed_artists)
+        if hasattr(store.artists, 'track_keys_for_artists') else None
+    )
     candidates = artist_model.artist_track_candidates(
         store, seed_artists, topn=limit * 8, include_out_of_corpus=True,
-        scores=related, artist_refs=artist_refs)
+        scores=related, artist_refs=cand_refs)
+    if cand_refs is None:
+        cand_refs = store.artists.track_keys(keys=[row['key'] for row in candidates])
+    artist_refs = {**member_refs, **cand_refs}
     for row in candidates:
-        row['artist_sources'] = {key: sources[key] for key in sorted(artist_refs.get(row['key'], ())) if key in sources}
+        row['artist_sources'] = {key: sources[key] for key in sorted(cand_refs.get(row['key'], ())) if key in sources}
     # Same-artist catalog tracks are relevant without asking the model to rediscover the seed itself.
     for c in dao.tracks_by_artists(seed_artists):
         c["artist_score"] = 1.0

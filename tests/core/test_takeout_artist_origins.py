@@ -1,6 +1,6 @@
 """An attribution-only upgrade preserves the existing Discovery source ledger."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -25,12 +25,14 @@ def test_existing_discovery_origins_upgrade_in_place(monkeypatch, predecessor):
         conn.execute("INSERT INTO takeout_imports(id,account_id,fingerprint,imported_at,unparsed_dates) "
                      "VALUES (21,1,'old-import',10,0)")
         conn.commit()
-        before = [tuple(r) for r in conn.execute('SELECT * FROM discovery_origins')]
+        surviving = ('id,kind,account_id,album_id,seed_video_id,genre_key,artist_id,'
+                     'import_key,legacy_source_key,resolution_status,resolution_reason')
+        before = [tuple(r) for r in conn.execute(f'SELECT {surviving} FROM discovery_origins')]
         root = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='discovery_origins'").fetchone()[0]
 
         migrate(conn)
         migrate(conn)
-        assert [tuple(r)[:-1] for r in conn.execute('SELECT * FROM discovery_origins')] == before
+        assert [tuple(r) for r in conn.execute(f'SELECT {surviving} FROM discovery_origins')] == before
         assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='discovery_origins'").fetchone()[0] == root
         assert tuple(conn.execute('SELECT * FROM discovery_artist_sources').fetchone()) == (1, 71, 9.5)
         assert conn.execute('SELECT takeout_import_id FROM discovery_origins WHERE id=71').fetchone()[0] is None

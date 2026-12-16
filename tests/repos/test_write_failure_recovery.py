@@ -5,8 +5,7 @@ Neither fault fills the filesystem or touches an installed library.
 """
 from contextlib import closing, nullcontext
 import errno
-import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -60,8 +59,9 @@ def test_actual_full_during_execute_releases_failed_unit(writes, kind):
     try:
         with pytest.raises(sqlite3.OperationalError) as caught:
             if kind == 'event':
-                store.player_events.record_player_event(account, 'state', 'failed-event', 10, 180,
-                    None, json.dumps({'probe': 'x' * 1048576}), 100)
+                # Event documents live in files; fill SQLite through a retained scalar.
+                store.player_events.record_player_event(account, 'state', 'x' * 1048576, 10, 180,
+                    None, None, 100)
             else:
                 write(kind, 'x' * 1048576)
         assert caught.value.sqlite_errorcode == sqlite3.SQLITE_FULL

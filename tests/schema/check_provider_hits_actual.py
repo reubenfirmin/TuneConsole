@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from random import Random
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -22,7 +22,7 @@ from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.controllers.enrichment_reports import EnrichmentReports
 from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.provider_queries import recording_mbid
-from yt_playlist.repos import catalog_query
+from yt_playlist.repos import catalog_query, worker_settings
 from yt_playlist.repos.enrichment_reports import EnrichmentReportsRepo
 
 
@@ -46,8 +46,8 @@ def test_capture_provider_hits():
                     conn, kind, owner, revision, missing=options.get('missing', False)))
             report['chart'] = controller.provider_outcomes()
             report['unsaved_summary_count'] = len(prepared)
-            summarized = {(recording, provider): json.loads(outcomes)
-                          for outcomes, recording, provider, at in prepared}
+            summarized = {(recording, provider): [(at, found, genre)]
+                          for recording, provider, at, found, genre in prepared}
             report['configuration'] = facts['configuration']
             report['scope'] = 'catalog_query.LIBRARY_RECORDINGS_SQL'
             tracks = {}
@@ -56,9 +56,14 @@ def test_capture_provider_hits():
             details = {row['id']: dict(row) for row in conn.execute(
                 'SELECT r.id,r.effective_title title,r.effective_artist artist,'
                 'r.effective_mb_recording_id mb_recording_id FROM recordings r')}
+            run_rows = {}
+            for rec_id, run_id, completed_at, is_refresh in conn.execute(
+                    'SELECT recording_id,run_id,completed_at,is_refresh '
+                    'FROM recording_enrichment_runs ORDER BY recording_id,position'):
+                run_rows.setdefault(rec_id, []).append((run_id, completed_at, is_refresh))
             windows = {}
-            for recording, track in tracks.items():
-                history = json.loads(track['enrichment_run_history'])
+            for recording in tracks:
+                history = run_rows.get(recording, [])
                 if not history or history[-1][0] != facts['run_id'] or history[-1][2] != 1:
                     continue
                 current = [index for index, event in enumerate(history)
@@ -69,6 +74,12 @@ def test_capture_provider_hits():
             for provider in ('wikidata', 'discogs'):
                 counts, statuses, fields, examples = Counter(), Counter(), Counter(), []
                 misses, field_examples = [], {}
+                outcomes_by_rec = {}
+                for rec_id, completed_at, found, offered_genre in conn.execute(
+                        'SELECT recording_id,completed_at,found,offered_genre '
+                        'FROM enrichment_provider_outcomes WHERE provider=? ORDER BY recording_id,position',
+                        (provider,)):
+                    outcomes_by_rec.setdefault(rec_id, []).append((completed_at, bool(found), offered_genre))
                 states = [dict(row) for row in conn.execute(
                     f'WITH scope AS ({catalog_query.LIBRARY_RECORDINGS_SQL}) '
                     'SELECT s.*,p.metadata_provider_id provider_id FROM scope '
@@ -80,7 +91,7 @@ def test_capture_provider_hits():
                     recording = state['recording_id']
                     known = bool(recording_mbid(tracks[recording].get('mb_recording_id')))
                     counts['with_mbid' if known else 'without_mbid'] += 1
-                    outcomes = json.loads(state['outcomes']) or summarized.get((recording, provider), [])
+                    outcomes = outcomes_by_rec.get(recording) or summarized.get((recording, provider), [])
                     window = windows.get(recording)
                     current = [value for value in outcomes if window and window[0] < value[0] <= window[1]]
                     if current:
@@ -108,8 +119,9 @@ def test_capture_provider_hits():
                         examples.append(details[recording] | {'answer': data,
                             'selected_genre': tracks[recording]['genre'],
                             'selected_genre_provider': facts['sources'].get((recording, None, 'genre'))})
+                from yt_playlist.core.native_metadata_policy import source_key as native_source_key
                 native = [dict(row) for row in conn.execute(
-                    'SELECT s.* FROM rec_musical_sources s WHERE s.provider=? ORDER BY s.source_key',
+                    'SELECT s.* FROM rec_musical_sources s WHERE s.provider=? ORDER BY s.scope,s.entity_id',
                     (provider,))]
                 scopes, native_examples = Counter(), []
                 for source in native:
@@ -117,24 +129,25 @@ def test_capture_provider_hits():
                     if source['accepted_run'] == facts['run_id']:
                         scopes['current_run_' + source['scope']] += 1
                     if source['scope'] == 'recording' or len(native_examples) < 4:
-                        data = metadata_runtime_files.read(conn, 'native', (source['source_key'],),
+                        file_key = native_source_key(source['provider'], source['scope'], source['entity_id'])
+                        data = metadata_runtime_files.read(conn, 'native', (file_key,),
                                                           source['revision'], missing=True)
                         linked = [dict(row) for row in conn.execute(
                             'SELECT r.id,r.effective_title title,r.effective_artist artist,'
                             'r.effective_mb_recording_id mb_recording_id FROM rec_musical_links l '
-                            'JOIN recordings r ON r.id=l.recording_id WHERE l.source_key=?',
-                            (source['source_key'],))]
+                            'JOIN recordings r ON r.id=l.recording_id WHERE l.source_id=?',
+                            (source['id'],))]
                         native_examples.append({key: source[key] for key in (
-                            'source_key', 'scope', 'entity_id', 'revision', 'accepted_run', 'accepted_at')}
+                            'id', 'scope', 'entity_id', 'revision', 'accepted_run', 'accepted_at')}
                             | {'data': data, 'linked': linked})
                 owners = Counter()
                 provider_id = next(state['provider_id'] for state in states)
-                for row in conn.execute(
+                for field, count in conn.execute(
                         f'WITH scope AS ({catalog_query.LIBRARY_RECORDINGS_SQL}) '
-                        'SELECT r.metadata_selections FROM scope JOIN recordings r ON r.id=scope.recording_id'):
-                    for field, lineage in json.loads(row[0]).items():
-                        if lineage[4] == provider_id:
-                            owners[field] += 1
+                        'SELECT s.field,count(*) FROM scope '
+                        'JOIN field_metadata_selections s ON s.recording_id=scope.recording_id '
+                        'WHERE s.runtime_provider_id=? GROUP BY s.field', (provider_id,)):
+                    owners[field] += count
                 report['providers'][provider] = {
                     'states': dict(statuses), 'counts': dict(counts), 'fields': dict(fields),
                     'examples': examples, 'field_examples': field_examples,
@@ -222,11 +235,16 @@ def test_capture_musicbrainz_identification():
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
         conn.execute('BEGIN')
-        active = conn.execute("SELECT value FROM settings WHERE key='enrich_active_run_id'").fetchone()[0]
+        active = worker_settings.read(conn, 'enrich_active_run_id')
+        run_rows = {}
+        for rec_id, run_id, completed_at, is_refresh in conn.execute(
+                'SELECT recording_id,run_id,completed_at,is_refresh '
+                'FROM recording_enrichment_runs ORDER BY recording_id,position'):
+            run_rows.setdefault(rec_id, []).append((run_id, completed_at, is_refresh))
         rows = [dict(row) for row in conn.execute(
             f'WITH scope AS ({catalog_query.LIBRARY_RECORDINGS_SQL}) '
             'SELECT r.id,r.effective_title title,r.effective_artist artist,'
-            'r.effective_mb_recording_id mbid,r.enrichment_run_history,'
+            'r.effective_mb_recording_id mbid,'
             's.status,s.at,s.outcomes,p.metadata_provider_id provider_id FROM scope '
             'JOIN recordings r ON r.id=scope.recording_id '
             "LEFT JOIN enrichment_provider_state s ON s.recording_id=r.id AND s.provider='musicbrainz' "
@@ -244,7 +262,7 @@ def test_capture_musicbrainz_identification():
             if not outcomes and row['status'] in ('found', 'no_match'):
                 outcomes = [[row['at'], row['status'] == 'found',
                              answer.get('fields', {}).get('genre') if answer else None]]
-            history = json.loads(row['enrichment_run_history'])
+            history = run_rows.get(row['id'], [])
             if not history or history[-1][0] != active or history[-1][2] != 1:
                 continue
             indices = [i for i, event in enumerate(history) if event[0] == active and event[2] == 1]

@@ -34,10 +34,23 @@ class AlbumNotes:
             queued[browse] = value
         return dict(list(queued.items())[-self.REQUEST_LIMIT:])
 
+    def outputs_for(self, browses):
+        return self.repository.outputs_for(browses)
+
+    def _notes_cache(self, albums):
+        outputs_for = getattr(self.repository, 'outputs_for', None)
+        if callable(outputs_for):
+            browses = [album['browse_id'] for album in albums if album.get('browse_id')]
+            scoped = outputs_for(browses)
+            if isinstance(scoped, dict):
+                return scoped
+        return self.proposals.get_proposals('album_notes') or {}
+
     def request(self, albums, now, *, current_only=False, visible=False):
         if self.paused():
             return
-        cache = self.proposals.get_proposals('album_notes') or {}
+        albums = tuple(albums)
+        cache = self._notes_cache(albums)
         finite(now)
         return self._request(albums, cache, now, current_only=current_only, visible=visible)
 
@@ -56,7 +69,8 @@ class AlbumNotes:
         """Navigation records demand; only the coordinator mutates requests."""
         if self.paused():
             return set()
-        cache = self.proposals.get_proposals('album_notes') or {}
+        albums = tuple(albums)
+        cache = self._notes_cache(albums)
         needed = self._demand(albums, cache, {}, now, False, visible)
         if needed:
             capture.record('album_notes', {'albums': list(needed.values()), 'visible': visible}, now)

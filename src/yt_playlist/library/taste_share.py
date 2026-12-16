@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from yt_playlist.rec import artist_model, embedding_vectors, group_learning, rec_params, scoring
+from yt_playlist.rec import artist_model, embedding_vectors, group_learning, rec_params, score_weights, taste_context
 from yt_playlist.rec.taste_context import PlaylistTaste
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.repos import taste_share as taste_share_rows
@@ -73,7 +73,7 @@ def _axis_multipliers(reader, keys, now):
                          ('facet_gain', 'facet_mult_min', 'facet_mult_max')),
         'genre_axes': reader.genres.feature_axes(genres.values()),
     }
-    return scoring._compute_axis_weights(inputs)
+    return score_weights._compute_axis_weights(inputs)
 
 
 def _album_tracks(reader, album, by_video):
@@ -93,7 +93,7 @@ def build_profile(store, now):
     with store.read_view(seconds=120) as reader:
         playlists, liked = [], []
         for playlist in reader.playlists.get_playlists():
-            mirror = reader.playlists.repository.mirror_state(playlist.id)
+            mirror = reader.youtube.mirror_state(playlist.id)
             exact_videos = ({entry['id']: entry['exact_video'] for entry in mirror['entries']
                              if entry['exact_video']} if mirror else {})
             tracks = _ordered_tracks(taste_share_rows.playlist_tracks(reader.conn, playlist.id), exact_videos)
@@ -141,8 +141,8 @@ def build_profile(store, now):
         content = embedding_vectors.content_space(reader, True)
         artist_cooccurrence = artist_model.load_artist_vectors(reader)
         artist_content = artist_model.load_artist_content_vectors(reader)
-        interests = scoring.playlist_taste(reader, now=now)
-        content_interests = scoring.content_taste(reader, now=now)
+        interests = taste_context.playlist_taste(reader, now=now)
+        content_interests = taste_context.content_taste(reader, now=now)
         weights = reader.rec_model.baseline_weights(now=now,
             revert_halflife_d=rec_params.get_param(reader, 'weight_revert_halflife_d'))
         return {
@@ -308,6 +308,8 @@ class GuestProfile:
     _rank_signature: tuple | None = field(default=None, repr=False)
     _ranked: list = field(default_factory=list, repr=False)
     _vector_indices: dict = field(default_factory=dict, repr=False)
+    _artwork_cache: dict | None = field(default=None, repr=False)
+    _collections_cache: list | None = field(default=None, repr=False)
 
     def catalog(self):
         return {song['key']: song for song in self.document['catalog']}
@@ -322,6 +324,8 @@ class GuestProfile:
         keys = [key for key, song in catalog.items() if key not in blocked and
                 (song.get('artist') or '').casefold() not in muted]
         if not keys:
+            self._ranked = []
+            self._rank_signature = signature
             return []
         scores = np.full(len(keys), np.nan, dtype=np.float64)
         for name in ('cooccurrence', 'content'):
@@ -347,7 +351,7 @@ class GuestProfile:
             scores[valid] = ranked
         scores = np.nan_to_num(scores)
         if self.document['taste']['axis_multipliers']:
-            adjusted = scoring.axis_adjusted_scores(dict(zip(keys, scores)),
+            adjusted = score_weights.axis_adjusted_scores(dict(zip(keys, scores)),
                 self.document['taste']['axis_multipliers'],
                 cap=self.document['taste']['axis_weight_cap'])
             scores = np.asarray([adjusted[key] for key in keys])

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.library import listening_effect_inputs
-from yt_playlist.rec import embedding_vectors, group_viz, listening_effects, rec_params, scoring
+from yt_playlist.rec import embedding_vectors, group_viz, listening_effects, rec_params, scoring, score_weights, taste_context
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from tests.taste_support import _client
@@ -53,7 +53,7 @@ def _listening(store, *, grouped):
     keys = [f'song {index}|artist {index}' for index in range(8)]
     for index, key in enumerate(keys):
         seed_catalog_track(store, key, f'Song {index}', f'Artist {index}', video_id=f'song-{index}',
-                           thumbnail='/static/nag/intro.png')
+                           thumbnail='/static/nag/intro.webp')
     if grouped:
         publish_keyed(store, [('House', keys[:4], .2), ('Jazz', keys[4:], .8)])
     vectors = [(key, np.array([1., index / 8], dtype=np.float32).tobytes())
@@ -80,10 +80,10 @@ def test_song_effects_work_without_group_or_genre_coverage_and_match_the_product
     assert result['session']['rankings'][0]['deduplicated']
     assert not result['session']['rankings'][0]['adjusted']
     model_keys, matrix, index = embedding_vectors.load_vectors(store)
-    taste = scoring.playlist_taste(store, now=now)
+    taste = taste_context.playlist_taste(store, now=now)
     components = scoring.personalized_track_components(store, taste, matrix, index, now)
-    scored = scoring._apply_axis_weights(store, dict(zip(model_keys, components['combined'])), now)
-    without = scoring._apply_axis_weights(store, dict(zip(model_keys, components['combined'] - components['now'])), now)
+    scored = score_weights._apply_axis_weights(store, dict(zip(model_keys, components['combined'])), now)
+    without = score_weights._apply_axis_weights(store, dict(zip(model_keys, components['combined'] - components['now'])), now)
     for row in ranking['up'] + ranking['down']:
         assert row['after'] == 1 + sum(value > scored[row['key']] for value in scored.values())
         assert row['before'] == 1 + sum(value > without[row['key']] for value in without.values())
@@ -128,7 +128,7 @@ def test_rendered_cards_show_music_comparisons_and_plain_reasons(store):
     assert html.count('<h5>Moving down</h5>') == 1
     assert 'Listening patterns raises this song' in html
     assert 'Listening details' in initial.text
-    assert '/static/nag/intro.png' in html
+    assert '/static/nag/intro.webp' in html
     assert 'Song ' in html
     assert 'eligible tracks' not in html and 'help choose music groups' not in html
 

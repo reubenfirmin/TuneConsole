@@ -1,9 +1,10 @@
 """Build the compact readiness index without importing its serving readers."""
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.rec import home_vibe, musical_character
-from yt_playlist.rec.vibe_pool_contract import POOL_LIMIT
 from yt_playlist.rec.vibe_support import supported
 
+POOL_LIMIT = 192
+GENRE_RESERVE = 48
 VERSION = 2
 # Leave room for the publication's other ranking evidence in its 1 MiB output.
 MAX_INDEX_BYTES = 768 * 1024

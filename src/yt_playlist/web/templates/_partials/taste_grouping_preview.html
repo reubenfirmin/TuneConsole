@@ -1,3 +1,4 @@
+{% import "charts/bars.html" as bars %}
 {% from "_macros.html" import sort_indicator %}
 {% import "_partials/taste_viz.html" as tv with context %}
 {% macro metric(label, count) %}
@@ -42,7 +43,7 @@
           {% endif %}
         </td>
         <td><div class="taste-group-tracks">
-          <span class="taste-share-track" aria-hidden="true"><i style="width:{{ 100 * group.size / largest }}%"></i></span>
+          {{ bars.ranked_bar(group.size, largest) }}
           <span class="mono">{{ '{:,}'.format(group.size) }}</span>
         </div></td>
       </tr>

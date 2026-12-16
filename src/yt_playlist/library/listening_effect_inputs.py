@@ -1,6 +1,6 @@
 """Capture existing scorer inputs for the Now / Today explanation."""
 from yt_playlist.composition import listening_composition
-from yt_playlist.rec import embedding_vectors, group_learning, group_viz, listening_effects, rec_params, scoring
+from yt_playlist.rec import embedding_vectors, group_learning, group_viz, listening_effects, rec_params, scoring, score_weights, taste_context
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.repos import live_group_queries
 
@@ -18,7 +18,7 @@ def read(store, now, head, *, include_effects=True):
         current, today = group_viz.group_readings(store, now, head)
         source, shares, gain = group_viz.group_prior_source(store, current[0], today[0])
         mixes = listening_effects.mix_effects(head, group_learning.current_state(store, head, now),
-            scoring.group_preferences(store, head, now, prior=({}, 0.)), source, shares, gain)
+            score_weights.group_preferences(store, head, now, prior=({}, 0.)), source, shares, gain)
         # Representatives can move after a definition was written. Show current
         # members only, using the same central Library scope as serving.
         representatives = {key for effect in mixes.values() for row in effect['rows'] for key in row['keys']}
@@ -35,9 +35,9 @@ def read(store, now, head, *, include_effects=True):
         content_generation = store.rec_model.content_generation()
         for label, space, taste_for, options in (
             ('Listening patterns', embedding_vectors.load_vectors(store),
-             lambda: scoring.playlist_taste(store, now=now), {}),
+             lambda: taste_context.playlist_taste(store, now=now), {}),
             ('Musical sound', embedding_vectors.load_content_vectors(store, snapshot=content_generation),
-             lambda: scoring.content_taste(store, snapshot=content_generation, now=now),
+             lambda: taste_context.content_taste(store, snapshot=content_generation, now=now),
              {'content_only': True, 'content_listening': True, 'content_snapshot': content_generation}),
         ):
             keys, matrix, index = space
@@ -53,7 +53,7 @@ def read(store, now, head, *, include_effects=True):
             if not taste:
                 continue
             components = scoring.personalized_track_components(store, taste, matrix, index, now, **options)
-            weights = scoring._axis_weights_for(store, keys, now=now)
+            weights = score_weights._axis_weights_for(store, keys, now=now)
             effects = listening_effects.rank_effects(keys, components, weights, allowed,
                 cap=rec_params.get_param(store, 'axis_weight_cap'))
             for window in ranking:

@@ -4,7 +4,9 @@ import json
 from uuid import uuid4
 
 from yt_playlist.core import collection_recovery
+from yt_playlist.repos import collection_documents
 from yt_playlist.repos.playlist_recipe_state import REFERENCE
+from yt_playlist.repos import action_work, collection_recovery_epoch
 
 
 KIND = 'tv_launch'
@@ -72,9 +74,11 @@ def save(conn, state, row=None):
             "coalesce((SELECT max(seq) FROM sqlite_sequence WHERE name IN ('actions','collection_file_writes')),0))+1").fetchone()[0]
     else:
         identity = row['id']
+        action_work.status(conn, identity, status)
     document = dict(params=json.dumps(state), plan=None, undo=None)
-    reference = collection_recovery.publish(conn, 'action', identity, document)
+    reference = collection_documents.publish(conn, 'action', identity, document)
     revision = uuid4().hex
+    before = collection_recovery_epoch.references(conn, 'actions', 'id=?', (identity,))
     if row is None:
         key = PREFIX + state['request_id']
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -84,6 +88,8 @@ def save(conn, state, row=None):
     else:
         conn.execute('UPDATE actions SET status=?,revision=?,recovery_filename=?,recovery_digest=?,recovery_bytes=? '
                      'WHERE id=?', (status, revision, *reference, identity))
+    if before != collection_recovery_epoch.references(conn, 'actions', 'id=?', (identity,)):
+        collection_recovery_epoch.changed(conn)
 
 
 @collection_recovery.pinned_read

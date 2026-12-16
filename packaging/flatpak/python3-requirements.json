@@ -10,7 +10,7 @@
       ],
       "buildsystem": "simple",
       "build-commands": [
-        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==48.0.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
+        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==48.0.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sqlean-py==3.55.0 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
       ],
       "sources": [
         {
@@ -249,6 +249,12 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/a4/1c/c39a662766251ea9ca80bf9bb7fe117e4583535c27917eab8fe4ee8e69c4/sqlean_py-3.55.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+          "sha256": "7cadd17f54e6a56c31c2d3ca2ab97824ec36642b0bbc8f9150241185a1d7a033",
+          "dest-filename": "sqlean_py-3.55.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl",
           "sha256": "c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f",
           "dest-filename": "sse_starlette-3.7.1-py3-none-any.whl"
@@ -328,7 +334,7 @@
       ],
       "buildsystem": "simple",
       "build-commands": [
-        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==48.0.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
+        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==48.0.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sqlean-py==3.55.0 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
       ],
       "sources": [
         {
@@ -564,6 +570,12 @@
           "url": "https://files.pythonhosted.org/packages/e6/5f/4634e9d35c68496e4e34cb6946eafab044458e6cedab42b40b6588e475b6/scipy-1.18.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
           "sha256": "d416b16cccfd70fbf62400e84d0bb2f4e6af519a45557f1692c749b37f14b315",
           "dest-filename": "scipy-1.18.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/53/5c/8bdafc7754b7ccdeeb60aea958ec607bde2ae671e24f5f28d186e2b36790/sqlean_py-3.55.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+          "sha256": "dabe3b30a703cefd9cd678b7bba86c22bfbad4957ab015e5355d215368131450",
+          "dest-filename": "sqlean_py-3.55.0-cp313-cp313-manylinux_2_28_aarch64.whl"
         },
         {
           "type": "file",

@@ -1,11 +1,10 @@
-"""Home publication prepares domain references and files before SQL writes."""
+"""Home publication prepares files before SQL writes."""
 from contextlib import nullcontext
 from unittest.mock import Mock, create_autospec
 
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.group_evidence import GroupEvidence
 from yt_playlist.controllers.home_outputs import HomeOutputs
 from yt_playlist.repos import home_outputs
 from yt_playlist.core.recommendation_files import RecommendationFiles
@@ -20,28 +19,23 @@ def home():
     repository.unchanged.return_value = False
     repository.document.return_value = None
     repository.reserve_file.return_value = 41
-    references = create_autospec(GroupEvidence, instance=True, spec_set=True)
-    references.prepare_references.return_value = ('prepared', 'album_prepared', (), ())
     files = create_autospec(RecommendationFiles, instance=True, spec_set=True)
     files.retained.side_effect = nullcontext
     files.describe.return_value = ('digest', 123)
     files.publish_reserved.return_value = ('file', 'digest', 123)
-    return HomeOutputs(repository, references, files, Mock())
+    return HomeOutputs(repository, files, Mock())
 
 
-def test_publication_resolves_references_and_writes_files_before_sql(home):
+def test_publication_writes_files_before_sql(home):
     order = []
-    roots = ('prepared', 'album_prepared', (), ())
-    home.references.prepare_references.side_effect = lambda *args: (order.append('references') or roots)
     home.repository.reserve_file.side_effect = lambda *args: (order.append('reserve') or 41)
     home.files.publish_reserved.side_effect = lambda *args, **kwargs: (order.append('file') or ('file', 'digest', 123))
     home.repository.publish.side_effect = lambda *args, **kwargs: order.append('sql')
     home.put('album_prepared', '{"context":{"artifact":"retained"}}', 10, input_revision=42)
-    assert order == ['references', 'reserve', 'file', 'sql']
-    prepared, filenames, supplied_roots = home.repository.publish.call_args.args
+    assert order == ['reserve', 'file', 'sql']
+    prepared, filenames = home.repository.publish.call_args.args
     assert prepared.value == {'context': {'artifact': 'retained'}}
     assert filenames == (('album_prepared', '0', 'file', 'digest', 123),)
-    assert supplied_roots == roots
     assert home.repository.publish.call_args.kwargs == {'input_revision': 42, 'file_ids': (41,)}
     home.files.publish_reserved.assert_called_once_with(41, prepared.parts[0], expected=('digest', 123))
     order.clear()
@@ -53,15 +47,6 @@ def test_publication_resolves_references_and_writes_files_before_sql(home):
     home.repository.publish.assert_called_once()
 
 
-def test_missing_context_is_rejected_before_file_or_sql_writes(home):
-    home.references.prepare_references.side_effect = ValueError('missing context')
-    with pytest.raises(ValueError, match='missing context'):
-        home.put('album_prepared', '{"context":{"artifact":"gone"}}', 10)
-    home.files.publish_reserved.assert_not_called()
-    home.repository.reserve_file.assert_not_called()
-    home.repository.publish.assert_not_called()
-
-
 def test_file_failure_preserves_the_sql_head(home):
     home.files.publish_reserved.side_effect = OSError('write failed')
     with pytest.raises(OSError):
@@ -70,7 +55,7 @@ def test_file_failure_preserves_the_sql_head(home):
 
 
 def test_disposable_cache_reserves_a_file_without_replacing_the_sql_head(home):
-    publication = home.prepare('home_discovery', '{"title":"Ready"}', 10, cache=True)
+    publication = home.prepare('home_discovery', '{"title":"Ready"}', 10)
     assert publication.filenames == (('home_discovery', '0', 'file', 'digest', 123),)
     assert publication.file_ids == (41,)
     home.repository.reserve_file.assert_called_once_with('home_discovery', '0', ('digest', 123))
@@ -88,7 +73,6 @@ def test_healthy_identical_guarded_preparation_reuses_files_without_new_reservat
     assert prepared.file_ids == () and prepared.filenames == ()
     home.repository.reserve_file.assert_not_called()
     home.files.publish_reserved.assert_not_called()
-    home.references.prepare_references.assert_not_called()
 
 
 @pytest.mark.parametrize('surface,now', [('home_discovery', 10), ('album_prepared', 11)])
@@ -96,7 +80,6 @@ def test_prepared_surface_and_time_must_match_before_any_work(home, surface, now
     prepared = home_outputs.prepare('album_prepared', '{}', 10)
     with pytest.raises(ValueError, match='does not match'):
         home.prepare(surface, prepared, now)
-    home.references.prepare_references.assert_not_called()
     home.files.publish_reserved.assert_not_called()
 
 

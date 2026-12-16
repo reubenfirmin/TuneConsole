@@ -175,10 +175,11 @@ def test_native_recent_history_keeps_subject_probes_within_serving_work(store, e
             generated, radio = index % 4 == 0, index % 3 == 0
             stamp = noon + 1000 + index
             store.conn.execute('INSERT INTO play_events(id,account_id,raw_identity_key,recording_id,'
-                'unresolved_subject_key,played_at,playlist_ytm_id,is_generated,day,sources) '
-                "VALUES (?,?,?,?,?,?,?,?,?,json_array('live'))",
+                'unresolved_subject_key,played_at,playlist_ytm_id,is_generated,day) '
+                'VALUES (?,?,?,?,?,?,?,?,?)',
                 (index + 1, accounts[0], key, recording, unresolved, stamp,
                  'PLRADIO' if radio else None, int(generated), day.isoformat()))
+            store.conn.execute("INSERT INTO play_event_sources(event_id,source) VALUES (?,'live')", (index + 1,))
             observations = [(accounts[0], day, 'ytm_history'),
                             (accounts[0], day - datetime.timedelta(days=1), 'independent')]
             if index % 5 == 0:

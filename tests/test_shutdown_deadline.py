@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import Activity
-from yt_playlist.web.app_shutdown import drain_application
+from yt_playlist.web.app_lifecycle import drain_application
 
 
 @pytest.mark.parametrize('expire', [False, True])
@@ -24,7 +24,9 @@ def test_shutdown_budget_covers_first_queued_maintenance_turn(expire):
     async def close():
         pass
 
-    worker = SimpleNamespace(shutdown=lambda: None, join=lambda timeout: True)
+    finished = []
+    worker = SimpleNamespace(shutdown=lambda: None,
+        finish_shutdown=lambda: finished.append((maintenance.is_set(), work.active, work.coordinator.join(0))))
     ctx = SimpleNamespace(work=work, pending_restart=SimpleNamespace(close=close),
         radio=SimpleNamespace(stop_workers=maintenance.set), rec_worker=worker,
         enrich_worker=worker, updater=None)
@@ -36,12 +38,14 @@ def test_shutdown_budget_covers_first_queued_maintenance_turn(expire):
             with pytest.raises(RuntimeError, match='shutdown timed out'):
                 await asyncio.wait_for(task, .5)
             assert not maintenance.is_set() and not pending.done()
+            assert not finished
         else:
             await asyncio.sleep(.01)
             assert not task.done()
             release.set()
             await task
             assert maintenance.is_set()
+            assert finished == [(True, (), True)]
 
     try:
         asyncio.run(check())
@@ -60,7 +64,7 @@ def test_drain_application_handles_already_stopping_coordinator():
     async def close():
         pass
 
-    worker = SimpleNamespace(shutdown=lambda: None, join=lambda timeout: True)
+    worker = SimpleNamespace(shutdown=lambda: None, finish_shutdown=lambda: None)
     ctx = SimpleNamespace(work=work, pending_restart=SimpleNamespace(close=close),
         radio=SimpleNamespace(stop_workers=maintenance.set), rec_worker=worker,
         enrich_worker=worker, updater=None)

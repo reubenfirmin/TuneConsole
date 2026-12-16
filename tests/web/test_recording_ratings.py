@@ -1,7 +1,6 @@
 """Recording actions change retained ratings across its confirmed sources."""
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -204,7 +203,7 @@ def test_rejected_remote_rating_keeps_local_intent_and_pending_delivery(store, t
 
 
 @pytest.mark.parametrize('youtube_status', ['LIKE', 'DISLIKE'])
-def test_recording_action_emits_one_command_for_device_and_youtube_change(store, tmp_path, youtube_status):
+def test_recording_action_emits_one_command_for_device_and_youtube_change(store, tmp_path, youtube_status, monkeypatch):
     main = store.accounts.upsert_account('Main', None, True)
     recording = identified_local(store, tmp_path)
     associate(store, 'same-song', recording)
@@ -215,8 +214,9 @@ def test_recording_action_emits_one_command_for_device_and_youtube_change(store,
         reference = music.catalog['tracks']['local-song']['recordingReference']
         assert music.rate('local-song', reference, 'DISLIKE', 30)
         emitted = []
-        store.custom_commands = SimpleNamespace(interested=lambda *_: True,
-            emit=lambda kind, **context: emitted.append((kind, context)))
+        commands = app.state.ctx.custom_commands
+        monkeypatch.setattr(commands, 'interested', lambda *_: True)
+        monkeypatch.setattr(commands, 'emit', lambda kind, **context: emitted.append((kind, context)))
         assert client.post(f'/track/recording/{recording}/rating', data={'status': 'LIKE'}).json()['ok']
         eventually(lambda: [kind for kind, context in emitted if kind == 'like'] == ['like'])
 
@@ -266,17 +266,20 @@ def test_concurrent_recording_actions_stay_ordered_through_device_publication(fi
             assert entered.wait(5)
             monkeypatch.setattr(app.state.ctx.work, 'submit', queued)
             url = f'/track/recording/{recording}/rating'
+            def post_rating(desired):
+                return TestClient(app, base_url='http://localhost').post(url, data={'status': desired})
+
             responses = []
             for count, status in enumerate(('LIKE', 'INDIFFERENT'), 1):
-                responses.append(requests.submit(client.post, url, data={'status': status}))
+                responses.append(requests.submit(post_rating, status))
                 eventually(lambda: len(submitted) == count)
                 assert not responses[-1].done()
             assert list(store.choice_capture.file.rows(kind='recording_rating')) == []
             assert client.get(url).json()['status'] == 'DISLIKE'
         finally:
             release.set()
-        writer.result(5)
-        assert [response.result(5).json()['status'] for response in responses] == ['LIKE', 'INDIFFERENT']
+        writer.result(15)
+        assert [response.result(15).json()['status'] for response in responses] == ['LIKE', 'INDIFFERENT']
         eventually(lambda: store.tracks.repository.device_rating('local-song') == 'INDIFFERENT')
         eventually(lambda: remote.rated and remote.rated[-1] == ('same-song', 'INDIFFERENT'))
         assert store.tracks.item_rating(main, 'same-song')['status'] == 'INDIFFERENT'

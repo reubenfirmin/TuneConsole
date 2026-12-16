@@ -412,7 +412,37 @@ def validate(conn):
     lingering = [name for name in DROPPED_TRIGGERS if name in present]
     if lingering:
         raise MigrationError('Consolidated trigger still installed: ' + lingering[0])
+    removed = set()
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_catalog_refresh_triggers',)).fetchone():
+        from .remove_catalog_refresh_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_recovery_reference_triggers',)).fetchone():
+        from .remove_recovery_reference_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_recovery_operation_triggers',)).fetchone():
+        from .remove_recovery_operation_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_artist_credit_triggers',)).fetchone():
+        from .remove_artist_credit_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?',
+                    ('remove_recommendation_input_triggers',)).fetchone():
+        from .remove_recommendation_input_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?',
+                    ('remove_playlist_and_playback_refresh_triggers',)).fetchone():
+        from .remove_playlist_and_playback_refresh_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_feedback_write_triggers',)).fetchone():
+        from .remove_feedback_write_triggers import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_domain_integrity_guards',)).fetchone():
+        from .remove_domain_integrity_guards import NAMES
+        removed.update(NAMES)
+    if conn.execute('SELECT 1 FROM schema_changes WHERE name=?', ('remove_remaining_schema_triggers',)).fetchone():
+        from .remove_remaining_schema_triggers import NAMES
+        removed.update(NAMES)
     missing = [name for name in (*CONSOLIDATED_TRIGGERS, *PAIRED_REC_CAPTURE_TRIGGERS, 'rec_capture_album_publication')
-               if name not in present]
+               if name not in present and name not in removed]
     if missing:
         raise MigrationError('Consolidated trigger is missing: ' + missing[0])

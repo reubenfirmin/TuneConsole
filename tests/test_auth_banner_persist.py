@@ -1,6 +1,6 @@
 """The re-auth banner state must survive a server restart: it is persisted to the store and reseeded
 when a fresh Ctx is built (e.g. uvicorn --reload re-spawning the worker)."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

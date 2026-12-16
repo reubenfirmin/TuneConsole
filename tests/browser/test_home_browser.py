@@ -1,4 +1,5 @@
 import pytest
+from tests.recommendation_support import current_lists
 from tests.test_mode_cards_route import prepare_home as prepare_current_home
 from tests.home_fixture_support import browser_store as store, returning_listener
 from tests.prepared_fixture_support import prepared_template
@@ -45,6 +46,7 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
     store.settings.set_setting('last_sync_at', '2')
     with page.expect_response(lambda response: response.request.headers.get('x-home-refresh') == 'sync'):
         active_job.append(91)
+        page.evaluate("window.dispatchEvent(new CustomEvent('sync-status', {detail: {job_id: 91}}))")
 
     expect(page.get_by_role('tab', name='Mix tapes')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('region', name='Made for your library')).to_be_visible()
@@ -64,7 +66,7 @@ def genre_home_template(_pristine_current_schema):
     def seed(source):
         seed_genres(source)
         prepare_home(source, 1)
-        return source.recommendations.heads()
+        return current_lists(source)
 
     with prepared_template(_pristine_current_schema, seed) as template:
         yield template
@@ -96,7 +98,7 @@ def test_expired_pool_stops_polling_and_refreshes_mixes(
     from playwright.sync_api import expect
 
     live_app = prepared_genre_app
-    assert store.recommendations.heads() == genre_home_template.result
+    assert current_lists(store) == genre_home_template.result
     assert genre_home_template.result
     for owner in (genre_home_template.source, store):
         assert all(owner.rec_proposals.get_proposals(surface) is None
@@ -130,7 +132,7 @@ def test_expired_pool_stops_polling_and_refreshes_mixes(
     expect(page.locator("#home-mode-cards > .gen-card")).to_have_count(4)
     assert page.locator('#home-mode-cards [data-tracks]').evaluate_all(
         'cards => cards.map(card => JSON.parse(card.dataset.tracks).length)') == [12] * 4
-    assert store.recommendations.heads() == genre_home_template.result
+    assert current_lists(store) == genre_home_template.result
     assert all(store.rec_proposals.get_proposals(surface) is None
                for surface in ('home_prepared', 'home_tuned', 'home_choice'))
     # Wait longer than the old polling interval to check HTMX removed its timer.

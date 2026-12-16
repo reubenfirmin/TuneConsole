@@ -81,6 +81,32 @@ def _rank_scores(cands, value_of):
     return cands
 
 
+def artist_genre_years_from_songs(songs):
+    """Derive per-artist fallback genre/year from already-loaded library songs."""
+    by_artist = {}
+    seen = set()
+    for song in songs:
+        artist = song.get('artist') or ''
+        genre = song.get('genre') or ''
+        year = song.get('year')
+        if not artist or not (genre or year is not None):
+            continue
+        key = (song.get('recording_id', song.get('key')), artist, genre, year)
+        if key in seen:
+            continue
+        seen.add(key)
+        by_artist.setdefault(artist, []).append((genre, year))
+    result = {}
+    for artist, rows in by_artist.items():
+        genres = Counter(g for g, _ in rows if g)
+        years = [y for _, y in rows if isinstance(y, int)]
+        result[artist] = {
+            'genre': genres.most_common(1)[0][0] if genres else '',
+            'year': min(years) if years else None,
+        }
+    return result
+
+
 def own_candidates(store, now, state=None):
     """Detach eligible rows; the transition resolves their current families in one batch."""
     songs = store.rec_query.library_songs()
@@ -90,7 +116,7 @@ def own_candidates(store, now, state=None):
     if blocked:
         hard |= store.rec_query.keys_in_genre_selection(blocked)
     muted = store.rec_model.muted_artists()
-    by_artist = store.rec_query.artist_genre_years()
+    by_artist = artist_genre_years_from_songs(songs)
     learned = (state or {}).get("own_facts") or {}
     return own_rows(songs, plays, hard, muted, by_artist, learned)
 
@@ -155,24 +181,32 @@ def track_facts(store, title, artist):
 def artist_genre(store, artist):
     if not artist:
         return None
+    lookup_name = artist
     if artist.startswith(YOUTUBE_ARTIST_PREFIX):
         choice = parse_youtube_artist_choice(artist)
-        identity = store.artists.provider_identity(choice[0]) if choice else None
-        if identity is None:
+        if not choice:
             return None
-        artist = token(identity)
-    if artist.startswith('@artist:'):
+        lookup_name = choice[1]
+        identity = store.artists.provider_identity(choice[0])
+        artist = token(identity) if identity is not None else None
+    if artist and artist.startswith('@artist:'):
         counts = Counter(row['genre'] for row in store.rec_query.tracks_by_artists([artist]) if row['genre'])
-        return counts.most_common(1)[0][0] if counts else None
+        if counts:
+            return counts.most_common(1)[0][0]
+        if lookup_name == artist:
+            row = store.artists.get_artist(artist)
+            lookup_name = row['name'] if row else None
+    if not lookup_name:
+        return None
     key = lastfm.api_key(store)
     if not key:
         return None  # Missing credentials must never poison a later configured lookup.
     matcher = genres.snapshot(store)
     vocabulary = sha256(json.dumps([dict(matcher.canon), dict(matcher.keys)], sort_keys=True).encode()).digest()
-    cache_key = (artist.casefold(), _credential_version(key), vocabulary)
+    cache_key = (lookup_name.casefold(), _credential_version(key), vocabulary)
     with lastfm.access(store):
         return _metadata_cached(_ARTIST_GENRE_CACHE, cache_key,
-                                lambda: (lastfm.artist_genre(artist, key, matcher=matcher), True))
+                                lambda: (lastfm.artist_genre(lookup_name, key, matcher=matcher), True))
 
 
 def _credential_version(key):
@@ -239,6 +273,10 @@ def _page_songs(page, fallback_name, limit=ARTIST_SONGS_LIMIT, *, browse_id=None
         artist = credit.get("name") or fallback_name
         channel = credit.get("id") or credit.get("browseId")
         if browse_id and any((c.get('id') or c.get('browseId')) == browse_id for c in credits):
+            channel = browse_id
+        elif browse_id and any(not (c.get('id') or c.get('browseId'))
+                               and (c.get('name') or '').strip().casefold() == fallback_name.casefold()
+                               for c in credits):
             channel = browse_id
         if not channel and artist.casefold() == fallback_name.casefold():
             channel = browse_id

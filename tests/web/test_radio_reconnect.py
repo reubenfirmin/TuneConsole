@@ -10,6 +10,7 @@ from tests.radio_session_support import (
     uncontended_poc as poc, completed_radio_schema, completed_radio_store,
     play, wait_for_preparation,
 )
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN, build
 
@@ -198,5 +199,6 @@ def test_presence_updates_card_without_preparing_or_rotating_queue(poc, monkeypa
         ws.send_json({'type': 'now-heartbeat', 'title': 'Later actual song', 'videoId': 'v4'})
         _wait(lambda: (bridge.now_playing or {}).get('video_id') == 'v4')
 
+    playback_feedback.drain(controller.ctx.store)
     assert controller.active and not session.stopped_by_user
     assert (session.position, session.heard, controller.recordings.entries(session), frames) == before

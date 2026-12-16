@@ -123,7 +123,8 @@ def publish(conn, publication):
     times = {(surface, key): at for surface, key, at in publication.output_times}
     for surface, key, encoded in publication.outputs:
         check_cancellable_work()
-        durable.append((surface, key, *files.publish(files.directory(conn), encoded), times[surface, key]))
+        reference = files.publish(conn, 'listening_output_files', surface, key, encoded)
+        durable.append((surface, key, *reference, times[surface, key]))
     return register(conn, publication, durable, keep_previous=True)
 
 
@@ -145,7 +146,7 @@ def register(conn, publication, durable, *, keep_previous):
         'timezone': publication.timezone, 'built_at': publication.built_at, 'input_revision': publication.input_revision,
         'revision_reason': 'legacy_not_recorded' if publication.input_revision is None else None,
         'output_count': len(durable), 'chunk_count': len(publication.memberships),
-        'files': json.loads(publication_files.manifest(conn, 'listening_output_files', descriptors)),
+        'files': publication_files.numbered_parts(identity, descriptors),
     })
     return identity
 
@@ -157,11 +158,14 @@ def reference(conn, surface, key):
 
 def current_references(conn):
     """Return {(surface, key): (filename, digest, size)} for the current listening display."""
-    rows = conn.execute(
-        "SELECT f.value->>1, f.value->>2, f.value->>3, f.value->>4, f.value->>5 "
-        f"FROM {publication_files.MANIFESTS} p, json_each(p.value, '$.files') f "
-        "WHERE p.key=? AND f.type='array'", (CURRENT,)).fetchall()
-    return {(row[0], row[1]): (row[2], row[3], int(row[4])) for row in rows}
+    doc = publication_files.document(conn, CURRENT)
+    if not doc:
+        return {}
+    return {
+        (row[1], row[2]): (row[3], row[4], int(row[5]))
+        for row in (doc.get('files') or ())
+        if isinstance(row, list) and len(row) >= 6
+    }
 
 
 def _file(conn, surface):

@@ -5,21 +5,54 @@ import re
 from time import monotonic
 from urllib.error import HTTPError
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import account_access, catalog_client
+from yt_playlist.core import recording_matching
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.worker_coordinator import checkpoint
 from yt_playlist.providers import musicbrainz
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.util.matching import normalize
 from yt_playlist.util.song_versions import song_title
-from yt_playlist.repos.catalog_grooming import SONG_SOURCE_FIELDS, WORK_REVISIT_SECONDS
+from yt_playlist.repos.catalog_grooming import SONG_SOURCE_FIELDS, WORK_REVISIT_SECONDS, _mix_context
 from yt_playlist.repos.metadata_observations import MetadataObservation, SubjectChanged
 
 
 logger = logging.getLogger(__name__)
 CREDIT_TURN_SECONDS = 5
+DUPLICATE_DEDUPE_REVISIT_SECONDS = 3600
+DUPLICATE_DEDUPE_TURN_SECONDS = 3
+DUPLICATE_DEDUPE_MAX_MERGES = 25
+MBID_DEDUPE_REVISIT_SECONDS = 3600
+_MBID_DEDUPE_IDLE = WeakKeyDictionary()
+
+
+def _store_epoch(store):
+    read_view = getattr(store, 'read_view', None)
+    if callable(read_view):
+        with read_view() as reader:
+            db_epoch = getattr(reader, 'db_epoch', None)
+            return db_epoch() if callable(db_epoch) else None
+    db_epoch = getattr(store, 'db_epoch', None)
+    return db_epoch() if callable(db_epoch) else None
+
+
+def _get_mbid_idle(store):
+    try:
+        return _MBID_DEDUPE_IDLE.get(store)
+    except TypeError:
+        return None
+
+
+def _set_mbid_idle(store, value):
+    try:
+        if value is None:
+            _MBID_DEDUPE_IDLE.pop(store, None)
+        else:
+            _MBID_DEDUPE_IDLE[store] = value
+    except TypeError:
+        pass
 
 
 class _IncompleteYouTubeLookup(Exception):
@@ -31,7 +64,7 @@ class _DisconnectedYouTube(Exception):
 
 
 def run_one(store, now, *, clients=None):
-    from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming
+    from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming, spotify_source_resolution
 
     unavailable = None
     worked = False
@@ -54,14 +87,292 @@ def run_one(store, now, *, clients=None):
             worked = catalog_artist_grooming.run_one(store, now, connected) or worked
         except (IntegrationUnavailable, HTTPError) as error:
             unavailable = unavailable or error
+        try:
+            worked = spotify_source_resolution.run_one(store, now, connected) or worked
+        except (IntegrationUnavailable, HTTPError) as error:
+            unavailable = unavailable or error
+    worked = _run_mbid_dedupe_one(store, now) or worked
+    worked = _run_duplicate_recording_dedupe_one(store, now) or worked
     if unavailable is not None and not worked:
         raise unavailable
     return worked
 
 
+def _target_rank(rec):
+    sources = rec['sources']
+    has_local = any(s['source_type'] == 'local' for s in sources)
+    has_playable_atv = any(
+        s['source_type'] == 'youtube' and s['video_type'] == 'MUSIC_VIDEO_TYPE_ATV' and s['available'] != 0
+        for s in sources
+    )
+    has_playable_yt = any(
+        s['source_type'] == 'youtube' and bool(s['video_id']) and s['available'] != 0
+        for s in sources
+    )
+    return (
+        not has_local,
+        not has_playable_atv,
+        not has_playable_yt,
+        not bool(rec['mbids']),
+        rec['first_enriched_at'] is None,
+        -rec['plays'],
+        rec['recording_id'],
+    )
+
+
+def _source_descriptor(rec, src):
+    return {
+        'title': rec['title'],
+        'artist': rec['artist'],
+        'orig_title': src['orig_title'],
+        'orig_artist': src['orig_artist'],
+        'album': src['album'],
+        'duration_s': src['duration_s'],
+        'credits': src['credits'],
+        'performer_ids': src['performer_ids'],
+        'performer_profiles': src.get('performer_profiles', ()),
+    }
+
+
+_BENIGN_ORIG_TAG_RE = re.compile(
+    r'\s*[\[(]\s*(?:(?:official\s+)?(?:audio|video|music video|lyric(?:s|\s+video)?)|hd|hq|4k|8k|remaster(?:ed)?(?:\s+\d{4})?|original\s+(?:album\s+)?(?:mix|version)|album\s+version)\s*[\])]',
+    re.I,
+)
+_EXPLICIT_VERSION_QUALIFIER_RE = re.compile(
+    r'\b(?:mixed|unmixed|mix\s+cut|remix|mix|edit|live|acoustic|instrumental|demo|alternate|dub|vip|karaoke|cover|version|extended|club|rework|bootleg|sped\s+up|slowed)\b',
+    re.I,
+)
+
+
+def _has_explicit_version_qualifier(orig_title):
+    cleaned = _BENIGN_ORIG_TAG_RE.sub('', str(orig_title or ''))
+    cleaned = re.sub(r'\b(?:\d{4}\s*[-–]?\s*)?remaster(?:ed)?(?:\s+\d{4})?\b', '', cleaned, flags=re.I)
+    cleaned = re.sub(r'\boriginal\s+(?:\d{4}\s+)?(?:album\s+)?(?:mix|version)\b|\balbum version\b', '', cleaned, flags=re.I)
+    cleaned = re.sub(r'\s*(?:[-–—]\s*|[\[(]\s*)original\s*[\])]?$', '', cleaned, flags=re.I)
+    for match in re.finditer(r'[\[(]([^()\[\]]+)[\])]', cleaned):
+        if _EXPLICIT_VERSION_QUALIFIER_RE.search(match.group(1)):
+            return True
+    parts = re.split(r'\s+[-–—]\s+', cleaned)
+    if len(parts) > 1 and _EXPLICIT_VERSION_QUALIFIER_RE.search(parts[-1]):
+        return True
+    return False
+
+
+def _orig_titles_compatible(t_desc, c_desc, t_orig, c_orig, matched_title_keys):
+    o_left = recording_matching.title_keys({**t_desc, 'title': t_orig})
+    o_right = recording_matching.title_keys({**c_desc, 'title': c_orig})
+    if o_left & o_right:
+        return True
+    if _has_explicit_version_qualifier(t_orig) or _has_explicit_version_qualifier(c_orig):
+        return False
+    base_keys = {key for key, _ in matched_title_keys if key}
+    if not base_keys:
+        return False
+    left_norm = f' {recording_matching.text_key(t_orig)} '
+    right_norm = f' {recording_matching.text_key(c_orig)} '
+    return any(f' {base} ' in left_norm and f' {base} ' in right_norm for base in base_keys)
+
+
+def _sources_strictly_agree(target_rec, target_src, cand_rec, cand_src, *, aliases):
+    if target_rec['mbids'] and cand_rec['mbids'] and target_rec['mbids'] != cand_rec['mbids']:
+        return False
+    if (
+        target_src['video_type'] == 'MUSIC_VIDEO_TYPE_ATV'
+        and cand_src['video_type'] == 'MUSIC_VIDEO_TYPE_ATV'
+        and target_src['artist_browse_id']
+        and cand_src['artist_browse_id']
+        and target_src['artist_browse_id'] != cand_src['artist_browse_id']
+    ):
+        return False
+    t_desc = _source_descriptor(target_rec, target_src)
+    c_desc = _source_descriptor(cand_rec, cand_src)
+    d1, d2 = recording_matching.duration(t_desc), recording_matching.duration(c_desc)
+    if d1 is None or d2 is None or not recording_matching.recording_duration_matches(d1, d2):
+        return False
+    matched_titles = recording_matching.title_keys(t_desc) & recording_matching.title_keys(c_desc)
+    if not matched_titles:
+        return False
+    if target_src['orig_title'] and cand_src['orig_title']:
+        if not _orig_titles_compatible(t_desc, c_desc, target_src['orig_title'], cand_src['orig_title'], matched_titles):
+            return False
+    if recording_matching.performer_comparison(t_desc, c_desc, aliases=aliases, supported=True) != 'matched':
+        return False
+    m1 = target_src['mix_context'] or _mix_context({
+        'orig_title': target_src['orig_title'],
+        'album': target_src['album'],
+    })
+    m2 = cand_src['mix_context'] or _mix_context({
+        'orig_title': cand_src['orig_title'],
+        'album': cand_src['album'],
+    })
+    if (m1 is not None and m2 is not None and m1 != m2) or (m1 == 'mixed') != (m2 == 'mixed'):
+        return False
+    return True
+
+
+def _unresolved_sources_compatible(target, cand):
+    target_durations = [
+        d for s in target['sources'] if (d := recording_matching.duration(s)) is not None
+    ]
+    for u_src in cand['sources']:
+        if u_src['source_type'] != 'unresolved':
+            continue
+        u_dur = recording_matching.duration(u_src)
+        if u_dur is not None and target_durations:
+            if not any(recording_matching.recording_duration_matches(d, u_dur) for d in target_durations):
+                return False
+        if u_src.get('orig_title') and _has_explicit_version_qualifier(u_src['orig_title']):
+            u_keys = recording_matching.title_keys({**_source_descriptor(cand, u_src), 'title': u_src['orig_title']})
+            if not any(
+                recording_matching.title_keys({**_source_descriptor(target, t_src), 'title': t_src['orig_title'] or target['title']}) & u_keys
+                for t_src in target['sources']
+            ):
+                return False
+    return True
+
+
+def _consolidate_bucket_pair(store, snapshot, aliases, now):
+    recordings = snapshot['recordings']
+    excluded = snapshot['excluded_recordings']
+    unlinked_videos = snapshot.get('unlinked_videos', set())
+    unlinked_recordings = snapshot.get('unlinked_recordings', set())
+    for bucket in snapshot['buckets']:
+        eligible = [
+            recordings[rid]
+            for rid in bucket['recording_ids']
+            if rid in recordings and rid not in excluded and recordings[rid]['sources']
+        ]
+        if len(eligible) < 2:
+            continue
+        eligible.sort(key=_target_rank)
+        for idx, target in enumerate(eligible):
+            for cand in eligible[idx + 1:]:
+                cand_sources = cand['sources']
+                yt_sources = [s for s in cand_sources if s['source_type'] == 'youtube' and s['video_id']]
+                other_sources = [s for s in cand_sources if not (s['source_type'] == 'youtube' and s['video_id'])]
+                if not yt_sources or any(s['source_type'] != 'unresolved' or s.get('in_playlist') for s in other_sources):
+                    continue
+                if (
+                    (target['recording_id'], cand['recording_id']) in unlinked_recordings
+                    or (cand['recording_id'], target['recording_id']) in unlinked_recordings
+                    or any((target['recording_id'], c_src['video_id']) in unlinked_videos for c_src in yt_sources)
+                ):
+                    continue
+                if not all(
+                    any(_sources_strictly_agree(target, t_src, cand, c_src, aliases=aliases)
+                        for t_src in target['sources'])
+                    for c_src in yt_sources
+                ):
+                    continue
+                if other_sources and not _unresolved_sources_compatible(target, cand):
+                    continue
+                evidence = {
+                    'matched_recording_id': target['recording_id'],
+                    'title': target['title'],
+                    'artist': target['artist'],
+                }
+                for c_src in yt_sources:
+                    store.tracks.associate_youtube_item(
+                        c_src['video_id'],
+                        target['recording_id'],
+                        source='catalog_duplicate_dedupe',
+                        evidence=evidence,
+                        now=now,
+                        same_recording=True,
+                    )
+                if other_sources:
+                    store.tracks.merge_unresolved_recording(
+                        cand['recording_id'],
+                        target['recording_id'],
+                        source='catalog_duplicate_dedupe',
+                        evidence={**evidence, 'previous_recording_id': cand['recording_id']},
+                        now=now,
+                    )
+                return True
+    return False
+
+
+def _run_duplicate_recording_dedupe_one(store, now):
+    state = store.tracks.repository.duplicate_dedupe_state()
+    if now < (state.get('next_at') or 0):
+        return False
+    cursor = state.get('cursor') or 0
+    aliases = store.tracks.artist_aliases()
+    deadline = monotonic() + DUPLICATE_DEDUPE_TURN_SECONDS
+    worked = False
+    merges = 0
+    while monotonic() < deadline and merges < DUPLICATE_DEDUPE_MAX_MERGES:
+        check_stopping()
+        checkpoint()
+        snapshot = store.tracks.repository.duplicate_recording_candidates(after_id=cursor)
+        buckets = snapshot['buckets']
+        if not buckets:
+            store.tracks.save_duplicate_dedupe_state({'cursor': 0, 'next_at': now + DUPLICATE_DEDUPE_REVISIT_SECONDS})
+            return worked
+        if _consolidate_bucket_pair(store, snapshot, aliases, now):
+            worked = True
+            merges += 1
+            continue
+        if snapshot['has_more']:
+            cursor = buckets[-1]['max_id']
+            store.tracks.save_duplicate_dedupe_state({'cursor': cursor, 'next_at': 0})
+            continue
+        store.tracks.save_duplicate_dedupe_state({'cursor': 0, 'next_at': now + DUPLICATE_DEDUPE_REVISIT_SECONDS})
+        return worked
+    store.tracks.save_duplicate_dedupe_state({'cursor': cursor, 'next_at': 0})
+    return worked
+
+
+def _run_mbid_dedupe_one(store, now):
+    cached = _get_mbid_idle(store)
+    epoch = _store_epoch(store)
+    if cached is not None and now < cached['next_at'] and epoch is not None and cached['epoch'] == epoch:
+        return False
+    rows = store.tracks.repository.duplicate_mbid_candidates()
+    rows_sig = tuple(
+        (r['recording_id'], r['id'], r['mb_recording_id'], r['title'], r['artist'],
+         r['source_type'], r['video_id'], r['available'])
+        for r in rows
+    )
+    if not rows:
+        _set_mbid_idle(store, {'epoch': epoch, 'sig': (), 'next_at': now + MBID_DEDUPE_REVISIT_SECONDS})
+        return False
+    if cached is not None and now < cached['next_at'] and cached['sig'] == rows_sig:
+        cached['epoch'] = epoch
+        return False
+    aliases = store.tracks.artist_aliases()
+    by_mbid = {}
+    for row in rows:
+        by_mbid.setdefault(row['mb_recording_id'], []).append(row)
+    for mbid, group in by_mbid.items():
+        if len({row['recording_id'] for row in group}) < 2:
+            continue
+        def rank(row):
+            playable = row['source_type'] == 'youtube' and bool(row['video_id']) and row['available'] != 0
+            return (not playable, row['source_type'] == 'unresolved', row['recording_id'], row['id'])
+        target = min(group, key=rank)
+        for row in group:
+            if row['recording_id'] == target['recording_id']:
+                continue
+            if row['source_type'] != 'youtube' or not row['video_id']:
+                continue
+            if not recording_matching.agrees(target, row, aliases=aliases):
+                continue
+            store.tracks.associate_youtube_item(
+                row['video_id'], target['recording_id'],
+                source='mb_recording_dedupe',
+                evidence={'mb_recording_id': mbid},
+                now=now, same_recording=True,
+            )
+            _set_mbid_idle(store, None)
+            return True
+    _set_mbid_idle(store, {'epoch': epoch, 'sig': rows_sig, 'next_at': now + MBID_DEDUPE_REVISIT_SECONDS})
+    return False
+
+
 def _run_credits_turn(store, now, connected):
     """Capture YouTube songwriter credits independently of MusicBrainz availability."""
-    youtube = YouTubeMusicAccess.for_client(catalog_client(connected))
+    youtube = account_access(catalog_client(connected))
     if youtube is None:
         return False
     deadline = monotonic() + CREDIT_TURN_SECONDS
@@ -152,7 +463,9 @@ def _run_work_one(store, now, *, clients=None):
     except (_IncompleteYouTubeLookup, IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         pending = pending or error
     if pending is not None:
-        if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage:
+        # Writer lookup uses both providers. Only MusicBrainz being down blocks later work searches.
+        if (candidate is None and isinstance(pending, IntegrationUnavailable)
+                and pending.outage and pending.provider == 'musicbrainz'):
             raise pending
         if isinstance(pending, IntegrationUnavailable) and pending.deferred:
             logger.debug('Composition lookup deferred for recording %s: %s: %s',
@@ -206,6 +519,18 @@ def _album_work(store, subject, now):
                  for row in payload.get('relations') or ()):
             contrary = True
 
+    def consider_unambiguous(payload, source, found):
+        nonlocal contrary
+        if musicbrainz.unambiguous_work_source(payload, [source]) is None:
+            return
+        reference = payload.get('id')
+        candidate = musicbrainz.unambiguous_work_candidate(reference, payload, [source])
+        if candidate is not None:
+            found[reference] = candidate
+        elif any(row.get('type-id') == musicbrainz.PERFORMANCE_RELATION
+                 for row in payload.get('relations') or ()):
+            contrary = True
+
     try:
         for source in sources:
             found = {}
@@ -219,18 +544,58 @@ def _album_work(store, subject, now):
                     for reference in sorted(leads):
                         consider(fetch(reference), source, found)
             if not found:
+                search_completed = False
                 try:
-                    results = musicbrainz.recording_candidates(source['orig_title'], source['orig_artist'],
-                        album=source['album'], duration_s=source['duration_s'], store=store)
+                    raw_results = musicbrainz.recording_candidates(
+                        source['orig_title'], source['orig_artist'],
+                        album=source['album'], duration_s=source['duration_s'],
+                        broaden=True, store=store)
+                    search_completed = True
                 except (HTTPError, IntegrationUnavailable) as error:
                     pending = pending or error
-                    results = []
-                results = {row['id']: row for row in results
-                           if musicbrainz.album_recording_source(row, [source]) is not None}
+                    raw_results = []
+                results = {row['id']: row for row in raw_results
+                           if isinstance(row, dict) and row.get('id')
+                           and musicbrainz.album_recording_source(row, [source]) is not None}
                 if len(results) > 4:
                     return None, None, pending
                 for reference in sorted(results):
                     consider(fetch(reference), source, found)
+                if not found and not contrary and search_completed:
+                    broad_rows = {row['id']: row for row in raw_results
+                                  if isinstance(row, dict) and row.get('id')
+                                  and musicbrainz.unambiguous_work_source(row, [source]) is not None}
+                    if broad_rows:
+                        for payload in retained.values():
+                            consider_unambiguous(payload, source, found)
+                        base_key = musicbrainz.composition_title_key(source['orig_title'])
+
+                        def rank_broad(reference):
+                            row = broad_rows[reference]
+                            length = row.get('length')
+                            delta = (abs(length / 1000 - source['duration_s'])
+                                     if type(length) is int and length > 0 else float('inf'))
+                            try:
+                                score = int(row.get('score') or 0)
+                            except (TypeError, ValueError):
+                                score = 0
+                            return (
+                                not musicbrainz.matches_recording(row, source['orig_title'], source['orig_artist']),
+                                not musicbrainz.release_matches(row, source['album']),
+                                musicbrainz.recording_title(row.get('title')) != base_key,
+                                delta,
+                                -score,
+                                reference,
+                            )
+
+                        ranked_refs = sorted(broad_rows, key=rank_broad)[:6]
+                        for item in subject['references']:
+                            if (source in item['sources']
+                                    and item['reference'] not in ranked_refs
+                                    and len(ranked_refs) < 6):
+                                ranked_refs.append(item['reference'])
+                        for reference in ranked_refs:
+                            consider_unambiguous(fetch(reference), source, found)
             complete &= bool(found)
             candidates.extend(found.values())
             references.update(found)
@@ -409,7 +774,7 @@ def _writer_work(store, sources, *, clients, now):
             if clients is None:
                 return None
             if not youtube_resolved:
-                youtube = YouTubeMusicAccess.for_client(catalog_client(clients()))
+                youtube = account_access(catalog_client(clients()))
                 youtube_resolved = True
             if youtube is None:
                 raise _DisconnectedYouTube()

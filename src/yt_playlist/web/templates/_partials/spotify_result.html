@@ -1,6 +1,6 @@
 <div class="notice success">
   <strong>Spotify import complete.</strong>
-  <span>{{ report.matched }} plays matched your library; {{ report.unmatched }} were not in your library.</span>
+  <span>{{ report.matched }} plays matched{% if report.pending_youtube %}; {{ report.pending_youtube }} matching to YouTube in the background{% endif %}.</span>
   <span>{{ report.plays_added }} new track-days and {{ report.events_added }} timestamped plays were added.</span>
   {% if report.invalid %}<span>Ignored {{ report.invalid }} non-music or unreadable entries.</span>{% endif %}
   {% if report.duplicates %}<span>Merged {{ report.duplicates }} duplicate entries, including

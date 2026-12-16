@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from tests.library_image.schema_coordinates import read_schema
-from yt_playlist.repos import research_metadata
+from experiments.audio_lab_tools.support import research_metadata
 from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
 

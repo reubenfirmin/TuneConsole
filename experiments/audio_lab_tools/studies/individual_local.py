@@ -10,7 +10,7 @@ import sys
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.repos.research_audio import sample_filenames
+from ..replay.research_audio import sample_filenames
 from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 from ..support.external_experiment import LAB, digest, save, stamp

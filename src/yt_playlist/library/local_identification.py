@@ -1,12 +1,8 @@
 """Verify recording identity from local audio fingerprints."""
 
-import os
 from math import isfinite
-from pathlib import Path
 import re
-import shutil
 import subprocess
-import sys
 import time
 import unicodedata
 from urllib.error import HTTPError
@@ -16,66 +12,16 @@ from rapidfuzz.distance import Levenshtein
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.providers import acoustid, coverart, musicbrainz
 from yt_playlist.library import local_filename_formats
-from yt_playlist.library.local_audio_files import LOOKUP_RETRY_SECONDS
+from yt_playlist.library.local_audio_files import LOOKUP_RETRY_SECONDS, audio_tool
 from yt_playlist.util.matching import recording_title
 from yt_playlist.util.recording_names import described, full_title, title_parts
 
 
-RECORDING_TAGS = frozenset({
-    'musicbrainz_trackid', 'musicbrainz_recordingid', 'musicbrainz track id', 'ufid:http://musicbrainz.org',
-})
 MATCHER_VERSION = 'acoustid-musicbrainz-v1'
 FILENAME_MATCHER_VERSION = 'acoustid-filename-musicbrainz-v6'
 MATCHING_VERSION = 2
 REVIEW_CANDIDATES = 12
 REVIEW_METADATA_VERSION = 2
-
-
-def audio_tool(name):
-    if sys.platform == 'darwin' and getattr(sys, 'frozen', False):
-        bundled = Path(sys._MEIPASS) / 'audio-tools' / name
-        return str(bundled) if os.access(bundled, os.X_OK) else None
-    return shutil.which(name)
-
-
-def recording_tag(tags):
-    values = {musicbrainz.recording_id_from_reference(tags[key]) for key in RECORDING_TAGS if tags.get(key)}
-    return next(iter(values)) if len(values) == 1 else None
-
-
-def _id3_size(data):
-    # ID3v2 tag sizes and v2.4 frame sizes use seven bits per byte.
-    if any(byte >= 128 for byte in data):
-        return 0
-    size = 0
-    for byte in data:
-        size = (size << 7) | byte
-    return size
-
-
-def id3_recording_tag(file):
-    """Read Picard's MusicBrainz UFID frame, which ffprobe omits."""
-    file.seek(0)
-    header = file.read(10)
-    if (len(header) != 10 or header[:3] != b'ID3' or header[3] not in (3, 4)
-            or header[5] & 0xc0):
-        return None
-    end = 10 + min(_id3_size(header[6:]), 16 * 1024 * 1024)
-    owner = b'http://musicbrainz.org\x00'
-    while file.tell() + 10 <= end:
-        frame = file.read(10)
-        if len(frame) != 10 or frame[0] == 0:
-            break
-        size = _id3_size(frame[4:8]) if header[3] == 4 else int.from_bytes(frame[4:8], 'big')
-        if size <= 0 or file.tell() + size > end:
-            break
-        if frame[:4] == b'UFID' and frame[9] == 0 and size == len(owner) + 36:
-            payload = file.read(size)
-            if payload.startswith(owner):
-                return payload[len(owner):].decode('ascii', errors='replace')
-        else:
-            file.seek(size, 1)
-    return None
 
 
 def _artist(recording):

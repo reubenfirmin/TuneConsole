@@ -1,5 +1,5 @@
 import datetime as dt
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -145,7 +145,7 @@ def test_generated_sync_shadow_is_account_scoped_and_independent_evidence_surviv
 
 def test_playlist_counts_and_taste_weights_ignore_confirmed_alternate_video(listening_store):
     import numpy as np
-    from yt_playlist.rec.scoring import _playlist_centroids
+    from yt_playlist.rec.taste_context import _playlist_centroids
 
     s = listening_store
     a = s.tracks.upsert_track('a','Song','Artist',None,200)

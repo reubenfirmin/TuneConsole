@@ -1,6 +1,6 @@
 """Regression tests for #2233: SQL query plans, migration 290 indexes, #1363 scope, N+1 batching, and rec/ CPU hotspots."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -109,7 +109,7 @@ def test_rewritten_sql_plans_avoid_full_table_scans(store):
         'SELECT w.mkey,w.rev,c.file_address,c.content_digest,c.byte_size '
         'FROM wanted w CROSS JOIN collection_file_writes c '
         "WHERE c.kind='runtime-metadata' AND c.selected=1 "
-        'AND c.metadata_owner_key=w.mkey AND c.owner_id->>0=? AND c.owner_id->>2=w.rev',
+        'AND c.metadata_owner_key=w.mkey AND c.receipt_subkind=? AND c.owner_revision=w.rev',
         ('k1', '1', 'k2', '2', 'conflicts'),
     )
     assert any('ix_collection_selected_metadata' in line for line in plan), plan
@@ -160,12 +160,10 @@ def test_batch_writes_and_batched_repo_helpers_preserve_behavior(store):
     # Create Liked Music playlist
     lm_id = store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, 'h0', 100.0)
 
-    # Batch 10 track upserts inside batch_writes()
-    with store.tracks.batch_writes():
-        entries = [
-            store.tracks.upsert_track(f'vid_b_{i}', f'Batch Song {i}', f'Batch Artist {i}', library=True)
-            for i in range(10)
-        ]
+    entries = store.tracks.upsert_tracks_batch([
+        dict(video_id=f'vid_b_{i}', title=f'Batch Song {i}', artist=f'Batch Artist {i}', library=True)
+        for i in range(10)
+    ])
     assert len(entries) == 10
 
     # track_ids_for_videos batched lookup

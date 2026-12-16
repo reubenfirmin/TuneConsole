@@ -141,7 +141,8 @@ def candidate_observations(library, acoustic, artifact, method):
 
 
 def consumer_adapter(original, library, metadata, observations):
-    from yt_playlist.rec import home_vibe, musical_profiles, vibe_prediction
+    from yt_playlist.rec import home_vibe, musical_profiles
+    from . import vibe_prediction
     ids = {row['identity_key']: row['id'] for row in library['recordings']}
     statistics = cohorts(metadata, observations)
     calls = {'pages': 0, 'recording_reads': 0, 'adapted_reads': 0, 'missing_frozen_identity_reads': 0,

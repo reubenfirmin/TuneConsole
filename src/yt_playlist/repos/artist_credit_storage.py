@@ -6,11 +6,13 @@ their original IDs and times; identical text alone never proves redundancy.
 """
 from dataclasses import replace
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.artist_credits import Credit, Member, bind_credit, normalize_credit
 from yt_playlist.repos.artist_keys import canonical_id
+from yt_playlist.repos import content_work, recording_metadata, vibe_model_queries
+from yt_playlist.repos.recommendation_invalidation import queue_refresh
 
 def prepare(conn, display_credit, structured, source, *, artist_ids=None):
     credit = normalize_credit(display_credit, structured, source)
@@ -26,24 +28,59 @@ def prepare(conn, display_credit, structured, source, *, artist_ids=None):
 
 
 def read(conn, credit_id):
-    row = conn.execute('SELECT display_credit,members_json FROM artist_credits WHERE id=?', (credit_id,)).fetchone()
+    row = conn.execute('SELECT display_credit FROM artist_credits WHERE id=?', (credit_id,)).fetchone()
     if row is None:
         raise ValueError('Unknown artist credit')
-    return Credit(row[0], tuple(Member(*value) for value in json.loads(row[1])))
+    members = tuple(
+        Member(artist_id, name, provider, raw_id, raw_browse_id, role, presence)
+        for artist_id, name, provider, raw_id, raw_browse_id, role, presence in conn.execute(
+            'SELECT artist_id,name,provider,raw_id,raw_browse_id,role,presence '
+            'FROM artist_credit_members WHERE credit_id=? ORDER BY position',
+            (credit_id,),
+        )
+    )
+    return Credit(row[0], members)
 
 
 def intern(conn, credit):
     if not conn.in_transaction:
         raise RuntimeError('Artist credit admission requires an outer transaction')
     digest = credit.digest()
+    owners = {member.artist_id for member in credit.members if member.artist_id is not None}
+    if owners:
+        present = {row[0] for row in conn.execute('SELECT id FROM artists WHERE id IN ('
+                   + ','.join('?' for _ in owners) + ')', tuple(owners))}
+        if present != owners:
+            raise sqlite3.IntegrityError('Artist credit contains an unknown artist identity')
     row = conn.execute('SELECT id FROM artist_credits WHERE content_digest=?', (digest,)).fetchone()
     if row:
         if read(conn, row[0]) != credit:
             raise sqlite3.IntegrityError('Artist credit digest collision or incomplete content')
         return row[0]
-    members = json.dumps(credit.document()[2], ensure_ascii=False, separators=(',', ':'))
-    return conn.execute('INSERT INTO artist_credits(display_credit,content_digest,members_json) VALUES (?,?,?)',
-                        (credit.display_credit, digest, members)).lastrowid
+    credit_id = conn.execute(
+        'INSERT INTO artist_credits(display_credit,content_digest) VALUES (?,?)',
+        (credit.display_credit, digest),
+    ).lastrowid
+    conn.executemany(
+        'INSERT INTO artist_credit_members('
+        'credit_id,position,artist_id,name,provider,raw_id,raw_browse_id,role,presence'
+        ') VALUES (?,?,?,?,?,?,?,?,?)',
+        [
+            (
+                credit_id,
+                position,
+                member.artist_id,
+                member.credit_text,
+                member.provider,
+                member.raw_id,
+                member.raw_browse_id,
+                member.role,
+                member.presence,
+            )
+            for position, member in enumerate(credit.members)
+        ],
+    )
+    return credit_id
 
 
 def _clock(now):
@@ -70,7 +107,7 @@ def capture(conn, entry_id, credit_id, source, now, *, delivery_key=None, kind='
         raise ValueError('Invalid artist credit source delivery')
     old = None
     if delivery_key is not None:
-        old = conn.execute('SELECT id,credit_id,retired FROM artist_credit_observations '
+        old = conn.execute('SELECT id,credit_id,retired,capture_kind FROM artist_credit_observations '
             'WHERE entry_id=? AND source=? AND delivery_key=?', (entry_id, source, delivery_key)).fetchone()
         if old:
             if old['credit_id'] != credit_id and not _same_delivered_credit(conn, old['credit_id'], credit_id):
@@ -78,10 +115,12 @@ def capture(conn, entry_id, credit_id, source, now, *, delivery_key=None, kind='
             if old['retired']:
                 return old['id'], False
     if delivery_key is None:
-        head = conn.execute('SELECT id,credit_id FROM artist_credit_observations '
+        head = conn.execute('SELECT id,credit_id,capture_kind FROM artist_credit_observations '
                             'WHERE entry_id=? AND source=? AND is_capture_head=1', (entry_id, source)).fetchone()
         old = head if head and head['credit_id'] == credit_id else None
     if old:
+        if old['capture_kind'] in ('legacy_capture', 'selection_snapshot'):
+            raise ValueError('Historical artist captures cannot advance processing history')
         selected = conn.execute('UPDATE artist_credit_observations SET '
             'first_seen=CASE WHEN first_seen IS NULL THEN ? ELSE min(first_seen,?) END,'
             'last_seen=CASE WHEN last_seen IS NULL THEN ? ELSE max(last_seen,?) END,'
@@ -111,9 +150,10 @@ def select(conn, entry_id, observation_id):
     if any(m.artist_id is None for m in credit.members):
         raise ValueError('Selected artist credit contains unresolved historical identities')
     desired = [(i, m.artist_id, m.credit_text, row['source']) for i, m in enumerate(credit.members)]
-    update_projection(conn, entry_id, desired)
+    change = update_projection(conn, entry_id, desired)
     if not row['is_selected']:
         _select_observation(conn, entry_id, observation_id)
+    return change
 
 
 def _select_observation(conn, entry_id, observation_id):
@@ -126,21 +166,46 @@ def _select_observation(conn, entry_id, observation_id):
 
 
 def update_projection(conn, entry_id, desired):
-    """Write only changed ordered membership; unchanged ingest fires no artist triggers."""
+    """Return (recording, membership changed, recommendation changed), or None."""
+    if not conn.in_transaction:
+        raise RuntimeError('Artist credit projection requires an outer transaction')
     existing = {row['position']: tuple(row) for row in conn.execute(
         'SELECT position,artist_id,credit,source FROM entry_artists WHERE entry_id=? ORDER BY position', (entry_id,))}
-    for value in desired:
-        if existing.get(value[0]) != value:
-            conn.execute('INSERT INTO entry_artists(entry_id,position,artist_id,credit,source) VALUES (?,?,?,?,?) '
-                'ON CONFLICT(entry_id,position) DO UPDATE SET artist_id=excluded.artist_id,'
-                'credit=excluded.credit,source=excluded.source', (entry_id, *value))
-    if any(position >= len(desired) for position in existing):
+    changed = [value for value in desired if existing.get(value[0]) != value]
+    removed = any(position >= len(desired) for position in existing)
+    if not changed and not removed:
+        return None
+    membership = removed or any(existing.get(v[0], (None, None))[1] != v[1] for v in changed)
+    recommendation = removed or any(existing.get(v[0], ())[1:3] != v[1:3] for v in changed)
+    for value in changed:
+        conn.execute('INSERT INTO entry_artists(entry_id,position,artist_id,credit,source) VALUES (?,?,?,?,?) '
+            'ON CONFLICT(entry_id,position) DO UPDATE SET artist_id=excluded.artist_id,'
+            'credit=excluded.credit,source=excluded.source', (entry_id, *value))
+    if removed:
         conn.execute('DELETE FROM entry_artists WHERE entry_id=? AND position>=?', (entry_id, len(desired)))
+    recording, = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry_id,)).fetchone()
+    return recording, membership, recommendation
+
+
+def publish(conn, changes, *, notify=True):
+    """Finish complete credit replacements in their owner's transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError('Artist credit publication requires an outer transaction')
+    changes = [change for change in changes if change is not None]
+    recordings = {recording for recording, membership, _ in changes if membership}
+    before = vibe_model_queries.recording_artists(conn, recordings, projected=True)
+    recording_metadata.refresh_credits(conn, recordings)
+    vibe_model_queries.credit_changes(conn, before, vibe_model_queries.recording_artists(conn, recordings))
+    for recording in dict.fromkeys(recording for recording, _, _ in changes):
+        content_work.for_recording(conn, recording)
+    if notify and any(recommendation for _, _, recommendation in changes):
+        queue_refresh(conn)
 
 
 def reconcile_current(conn, previous, target, source, now):
     """Rebind current projections while retaining immutable retired identities."""
     after = None
+    changes = []
     while True:
         rows = conn.execute('SELECT DISTINCT entry_id FROM entry_artists '
             'WHERE artist_id=?' + (' AND entry_id>?' if after is not None else '') +
@@ -163,6 +228,8 @@ def reconcile_current(conn, previous, target, source, now):
             # current-source label into the reconciliation mechanism's label.
             current = conn.execute('SELECT position,artist_id,credit,source FROM entry_artists '
                                    'WHERE entry_id=? ORDER BY position', (entry,)).fetchall()
-            update_projection(conn, entry, [(p, target if a == previous else a, c, s) for p, a, c, s in current])
+            changes.append(update_projection(conn, entry, [(p, target if a == previous else a, c, s)
+                                                          for p, a, c, s in current]))
             _select_observation(conn, entry, observation)
         after = rows[-1][0]
+    return changes

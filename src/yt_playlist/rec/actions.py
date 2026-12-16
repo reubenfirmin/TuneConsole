@@ -83,14 +83,6 @@ def refresh_cleanup(store, now=None, *, summary=None) -> dict | None:
     return payload
 
 
-def cleanup_page(store, now):
-    """Analyze cleanup and keep the home card's cached summary honest in one call."""
-    result = analysis.analyze_cleanup(prepare_cleanup(store))
-    if not getattr(store, 'activity_paused', False):
-        refresh_cleanup(store, now, summary=result.summary())
-    return result
-
-
 def mute_other_overlaps(store, a, b, now):
     """Keep the a-b pair visible, but mute every other overlap involving either side."""
     store.overlaps.keep_overlap_pair(a, b, now)
@@ -111,7 +103,7 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "You are signed out of YouTube Music. Open music.youtube.com and sign in; the extension "
             "picks the session back up and sync resumes.",
             "Open YouTube Music", "https://music.youtube.com", key=f"auth:{label}",
-            thumbnail="/static/nag/identities.png",
+            thumbnail="/static/nag/identities.webp",
             note="Signed out - sync is paused", badge="!"))
 
     # Read the cached summary the rec worker / cleanup page materialize. Never scan on home load.
@@ -122,7 +114,7 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "cleanup", "low", "Playlist cleanups",
             f"{n} playlist(s) look like duplicates, overlaps, or clutter - review and tidy them up "
             "on the cleanup page.",
-            "Review", "/cleanup", thumbnail="/static/nag/spotify-import.png",
+            "Review", "/cleanup", thumbnail="/static/nag/spotify-import.webp",
             thumbnails=cleanup.get("thumbnails", []), key="cleanup:all",
             note="Duplicates, overlaps & clutter to review", badge=str(n)))
 
@@ -139,7 +131,7 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             'playlist_delete', 'med', f"Delete “{entry.get('title') or 'playlist'}” from YouTube",
             'This playlist is still on YouTube. Retry its deletion.',
             'Retry deletion', f'/actions/{action.id}/retry-deletion',
-            thumbnail='/static/nag/spotify-import.png',
+            thumbnail='/static/nag/spotify-import.webp',
             key=f'playlist_delete:{action.id}', note='YouTube deletion did not complete',
             cta_post=True))
 

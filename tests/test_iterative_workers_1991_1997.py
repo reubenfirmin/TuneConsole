@@ -47,9 +47,9 @@ def test_summary_input_deferral_does_not_increment_failures_or_backoff_1997(stor
     # Three consecutive deferrals (result=None) keep failures at 0 and retry quickly (2s, not 2/4/8s).
     for _ in range(3):
         assert projections.run('trends') is None
-        assert projections.failures.get('trends', 0) == 0
+        assert projections.retry['trends'].failures == 0
         assert not projections.failed('trends')
-        assert projections.retry_at['trends'] == clock[0] + 2
+        assert projections.retry['trends'].retry_at == clock[0] + 2
         clock[0] += 2
 
     # Next pass succeeds and records completion cleanly.
@@ -60,14 +60,14 @@ def test_summary_input_deferral_does_not_increment_failures_or_backoff_1997(stor
     # Genuine exceptions still increment failures and enter exponential backoff.
     outcomes.extend([RuntimeError('db busy'), RuntimeError('db busy')])
     assert projections.run('trends') is None
-    assert projections.failures['trends'] == 1
+    assert projections.retry['trends'].failures == 1
     assert projections.failed('trends')
-    assert projections.retry_at['trends'] == clock[0] + 2
+    assert projections.retry['trends'].retry_at == clock[0] + 2
 
     clock[0] += 2
     assert projections.run('trends') is None
-    assert projections.failures['trends'] == 2
-    assert projections.retry_at['trends'] == clock[0] + 4
+    assert projections.retry['trends'].failures == 2
+    assert projections.retry['trends'].retry_at == clock[0] + 4
 
 
 # --- #1993: Listening analytics, Trends/Recap, and Model Health publication ---
@@ -422,13 +422,11 @@ def test_permanent_taste_replay_preserves_progress_across_enrichment_and_group_g
     work1 = store.rec_proposals.get_proposals(PERMANENT_WORK)
     assert work1['after'][0] == start + DAY
 
-    # Simulate ongoing grooming between pages: metadata enrichment (content counter),
-    # unrelated playlist write (evidence counter), and a live taste group change (group digest).
+    # Actually publish unrelated metadata between pages.
     store.tracks.upsert_track('v4', 'Enriched Track', 'Other Artist', 'Alb', 200, 1)
     store.playlists.upsert_playlist(account, 'PL_CHURN', 'Playlist Churn', 1, 'h', cutoff)
-    with store.conn:
-        store.conn.execute("UPDATE settings SET value=CAST(CAST(value AS INTEGER)+5 AS TEXT) "
-                           "WHERE key='content_input_revision'")
+    pending = store.prepared_content.pending()
+    assert store.prepared_content.publish_capture(store.prepared_content.capture(pending), cutoff) > 0
 
     # Page 2 advances ratings_after past the day-1 like (NOT resetting after back to -1!).
     assert permanent_taste.prepare(store, cutoff, page_size=1) is True
@@ -441,15 +439,14 @@ def test_permanent_taste_replay_preserves_progress_across_enrichment_and_group_g
     work3 = store.rec_proposals.get_proposals(PERMANENT_WORK)
     assert work3['after'][0] == start + 2 * DAY
 
-    # Remaining pages finish and publish the completed replay, then signal refinement is pending.
+    # Unrelated enrichment alone does not schedule a second historical replay.
     finished = False
     for _ in range(10):
         more = permanent_taste.prepare(store, cutoff, page_size=1)
         pub = store.rec_proposals.get_proposals(PERMANENT_SURFACE) or {}
         if pub and not pub.get('partial') and pub.get('through') == cutoff:
             finished = True
-            # Because content changed mid-replay, prepare() returns True for follow-up refinement.
-            assert more is True
+            assert more is False
             break
     assert finished
     assert store.rec_proposals.get_proposals(PERMANENT_SURFACE)['facets']['artist:Artist One']['days'] == 3

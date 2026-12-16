@@ -1,5 +1,7 @@
 """Transport-neutral enrichment queries and commands shared by resources."""
-from yt_playlist.providers import waterfall
+import time
+
+from yt_playlist.providers import enrichment, waterfall
 from yt_playlist.core import enrichment_conflict_policy as policy
 from yt_playlist.core import enrichment_selection_policy as selections
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
@@ -8,6 +10,72 @@ from yt_playlist.core.metadata_values import scope
 from yt_playlist.core.metadata_file_contract import describe
 from yt_playlist.repos.metadata_observations import SubjectChanged
 from yt_playlist.util import genre_catalog
+
+
+def record_progress(logger, job, event):
+    job.events.append(event)
+    if event.get("warning") or event.get("deferred") or event.get("type") == "err":
+        logger.warning("Enrichment job %s: %s", job.id, event.get("text"))
+
+
+def start_or_rejoin_enrichment(jobs, store, logger, start_worker, *, playlist_id=None, album_browse=None,
+                              album_entries=None):
+    """A complete Enrichment command for a playlist or album target: reserve or
+    rejoin its deduplicated job, then run the waterfall over its tracks.
+
+    Owns job creation/dedup itself (via `jobs.create_or_rejoin_playlist`/
+    `create_or_rejoin_album`) rather than leaving it to the caller. Exactly one
+    of `playlist_id`/`album_browse` is given; `jobs`/`store`/`logger`/
+    `start_worker` are explicit capabilities, never a whole `ctx`.
+    """
+    if (playlist_id is None) == (album_browse is None):
+        raise ValueError("Give exactly one of playlist_id or album_browse")
+    if album_browse is not None and album_entries is None:
+        raise ValueError("Album enrichment requires its displayed entries")
+    if playlist_id is not None:
+        job, created = jobs.create_or_rejoin_playlist(playlist_id)
+        load_tracks = lambda: store.tracks.tracks_for_waterfall(playlist_id)
+    else:
+        job, created = jobs.create_or_rejoin_album(album_browse)
+        def load_tracks():
+            return store.tracks.entries_for_waterfall(album_entries(album_browse))
+    return start_enrichment_job(store, logger, start_worker, job, created, load_tracks)
+
+
+def start_enrichment_job(store, logger, start_worker, job, created, load_tracks, *, on_progress=None):
+    """Admit the waterfall over `load_tracks()` to the coordinator, recording progress/errors/
+    completion on `job`, if `job` was freshly created (not rejoined). Shared by playlist, album
+    and single-track enrichment starts; `start_or_rejoin_enrichment` is the complete command for
+    the playlist/album case, which also owns job creation/dedup. A single-track lookup has no
+    dedup to speak of, so it still creates its own job and calls this directly. `load_tracks` is a
+    zero-arg callable so a rejoin (not created) never queries for a track list nothing will use."""
+    if not created:
+        return job
+    progress = on_progress or (lambda event: record_progress(logger, job, event))
+
+    def run():
+        try:
+            waterfall.run_waterfall(store, load_tracks(), enrichment.load_config(store), progress)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Enrichment job %s failed", job.id)
+            detail = str(e) or type(e).__name__
+            job.error = detail
+            job.events.append({"type": "err", "text": f"enrichment failed: {detail}"})
+        finally:
+            job.done = True
+
+        return job
+
+    try:
+        # This capability must be Activity.start_worker, never a thread factory.
+        # Provider and track boundaries hand urgent commands back to that same
+        # coordinator; a requested lookup does not acquire a private writer.
+        start_worker(run)
+    except BaseException as exc:
+        job.error = str(exc) or type(exc).__name__
+        job.done = True
+        raise
+    return job
 
 
 def worker_state(*, enabled, activity, busy, retries, remaining):
@@ -56,23 +124,71 @@ class EnrichmentCommands:
 
     def query(self):
         now = self.now()
-        scopes = self.reports.scope_coverage()
-        coverage = scopes['all']
-        queue = self.reports.queue_stats()
-        timeline = self.reports.processed_timeline()
-        activity = self.worker.activity if self.worker else {}
-        retry = self.state.enrichment_retry_status()
-        enabled = self.settings.get_setting('enrich_worker_enabled', '1') == '1'
-        active_run_id = self.settings.get_setting('enrich_active_run_id')
-        return dict(cov=coverage, library_cov=scopes['library'], discovery_cov=scopes['discovery'],
-                    queue=queue, enabled=enabled,
-                    state=worker_state(enabled=enabled, activity=activity,
-                        busy=bool(self.worker and self.worker.busy), retries=retry['count'], remaining=queue['total']),
-                    timeline=timeline, runs=self.reports.run_timelines(),
-                    active_run_id=active_run_id,
-                    run_coverage=self.reports.current_run_coverage(active_run_id) if active_run_id else None,
-                    recent_enriched=self.reports.recent_enrichment_count(now),
-                    conflicts=self.reports.outstanding_conflicts())
+        activity = dict(self.worker.activity) if self.worker and self.worker.activity else {}
+        busy = bool(self.worker and self.worker.busy)
+        store = (
+            getattr(self.reports, '_store', None)
+            or getattr(getattr(self.reports, 'repository', None), '_store', None)
+            or getattr(self.settings, '_store', None)
+            or getattr(getattr(self.settings, 'repository', None), '_store', None)
+        )
+        read_view = getattr(store, 'read_view', None)
+
+        def _load_aggregates():
+            active_run_id = self.settings.get_setting('enrich_active_run_id')
+            if hasattr(self.reports, 'stats_snapshot'):
+                snap = self.reports.stats_snapshot(now - 60, now, active_run_id)
+                scopes = snap['scopes']
+                queue = snap['queue']
+                run_coverage = snap['run_coverage']
+                recent_enriched = snap['recent_enriched']
+                conflicts = snap['conflicts']
+            else:
+                scopes = self.reports.scope_coverage()
+                queue = self.reports.queue_stats()
+                run_coverage = self.reports.current_run_coverage(active_run_id) if active_run_id else None
+                recent_enriched = self.reports.recent_enrichment_count(now)
+                conflicts = self.reports.outstanding_conflicts()
+            return dict(
+                cov=scopes['all'], library_cov=scopes['library'], discovery_cov=scopes['discovery'],
+                queue=queue, timeline=self.reports.processed_timeline(),
+                runs=self.reports.run_timelines(), active_run_id=active_run_id,
+                run_coverage=run_coverage, recent_enriched=recent_enriched, conflicts=conflicts,
+            )
+
+        def _with_live(aggregates):
+            retry = self.state.enrichment_retry_status()
+            enabled = self.settings.get_setting('enrich_worker_enabled', '1') == '1'
+            return {
+                **aggregates,
+                'enabled': enabled,
+                'state': worker_state(
+                    enabled=enabled, activity=activity, busy=busy,
+                    retries=retry['count'], remaining=aggregates['queue']['total'],
+                ),
+            }
+
+        if callable(read_view):
+            with read_view() as reader:
+                epoch = reader.db_epoch() if hasattr(reader, 'db_epoch') else None
+                mono = time.monotonic()
+                if busy:
+                    cached = getattr(self, '_active_stats_cache', None)
+                    if cached is not None and cached[0] == id(store) and mono - cached[1] < 5.0:
+                        return _with_live(cached[2])
+                    aggregates = _load_aggregates()
+                    self._active_stats_cache = (id(store), mono, aggregates)
+                    return _with_live(aggregates)
+                cache_key = (id(store), epoch, int(now // 15)) if epoch is not None else None
+                cached = getattr(self, '_query_cache', None)
+                if cache_key is not None and cached is not None and cached[0] == cache_key:
+                    return _with_live(cached[1])
+                aggregates = _load_aggregates()
+                if cache_key is not None:
+                    self._query_cache = (cache_key, aggregates)
+                return _with_live(aggregates)
+
+        return _with_live(_load_aggregates())
 
     def detail(self, view, page):
         total = (self.reports.queue_remaining() if view == 'queue' else
@@ -105,7 +221,7 @@ class EnrichmentCommands:
             return None
         job = self.jobs.create()
         job.source = 'genre-lookup'
-        return waterfall.start_enrichment_job(store, self.logger, self.start_worker,
+        return start_enrichment_job(store, self.logger, self.start_worker,
                                               job, True, lambda: [track])
 
 
@@ -185,18 +301,6 @@ class Enrichment:
         if select:
             self.apply_provider_fields(facts['entry_id'], provider, fields, providers=providers, now=at)
         return None
-
-    @finalizer
-    def replace_catalog_hints(self, track_id, fields):
-        facts = self.repository.hint_inputs(track_id, fields)
-        if facts is None:
-            return
-        for field, value in fields.items():
-            if field not in facts['fields'] or value is None:
-                continue
-            previous = facts['fields'][field]
-            if selections.replaces_hint(facts['layout'], previous['source'], previous['current'], previous['hints']):
-                self.choices.select(facts['entry_id'], field, value, 'catalog_hint_replacement')
 
     @finalizer
     def upsert_conflict(self, track_id, field, candidates, now=None, *, refreshed_providers=None):

@@ -174,7 +174,7 @@ def test_now_playing_rating_waits_for_its_account_without_falling_back(store, li
     assert store.tracks.item_rating(main, "v1")['status'] == 'LIKE'
     main_client = FakeClient()
     clients[main] = main_client
-    c.app.state.ctx._schedule_journal('rating delivery', c.app.state.ctx._deliver_ratings)
+    c.app.state.ctx.background_jobs.wake('rating delivery')
     eventually(lambda: main_client.rated == [('v1', 'LIKE')])
     assert remote.rated == []
 
@@ -202,6 +202,6 @@ def test_failed_provider_delivery_preserves_the_saved_clear_and_retries(store, m
     assert store.playlists.get_playlist_tracks_with_meta(lm.id) == []
     assert store.playback_feedback.pending() == 1
     monkeypatch.setattr(client, 'rate_song', original)
-    c.app.state.ctx._schedule_journal('rating delivery', c.app.state.ctx._deliver_ratings)
+    c.app.state.ctx.background_jobs.wake('rating delivery')
     eventually(lambda: client.rated[-1] == ('v1', 'INDIFFERENT'))
     eventually(lambda: store.playback_feedback.pending() == 0)

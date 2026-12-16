@@ -338,6 +338,12 @@ class DeezerIAO(BaseIAO):
                     track, details = self._lookup_once(
                         fallback_title, fallback_artist, query_title, artist,
                         duration=duration, isrc=isrc, allow_stripped_feat=True)
+                if track is None and ' & ' in fallback_artist:
+                    lead_artist = fallback_artist.split(' & ', 1)[0].strip()
+                    if lead_artist:
+                        track, details = self._lookup_once(
+                            fallback_title, lead_artist, query_title, artist,
+                            duration=duration, isrc=isrc, allow_stripped_feat=True)
         except (WorkClosing, WorkBudgetExceeded):
             raise
         except Exception as error:

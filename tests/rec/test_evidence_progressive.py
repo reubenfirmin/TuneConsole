@@ -14,7 +14,8 @@ from tests.store_fixture_support import _file_consumer_store, native_sql_calls, 
 from yt_playlist.core import fao
 from yt_playlist.composition import playback_feedback
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
-from yt_playlist.core.evidence_ledger import EvidenceLedger
+from tests.rec.evidence_files import EvidenceLedger
+from yt_playlist.core.evidence_paths import maintenance_path
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, choice_retention
 from yt_playlist.rec.worker_queue import Job
@@ -60,7 +61,7 @@ def test_ledger_inventory_commits_prefixes_across_restarts_and_continuing_arriva
             with work_budget(60):
                 result = ledger.maintain(0, orphan_before=10)
         except WorkBudgetExceeded:
-            cache = json.loads(read(tmp_path / '.retention-inventory'))
+            cache = json.loads(read(maintenance_path(tmp_path, 1, 'inventory')))
             saved.append(len(cache['entries']))
             assert len(list(tmp_path.glob('artifact/*/*.json'))) == 23
             if turn == 0:

@@ -3,10 +3,13 @@ from yt_playlist.rec.suggestion_policy import feedback_axis, feedback_change, mo
 
 
 class Suggestions:
-    def __init__(self, playlists, query, discovery, model, *, complete, neighbors, record):
+    def __init__(self, playlists, query, discovery, model, *, complete, neighbors, record,
+                 membership=None, memberships=None):
         self.playlists, self.query, self.discovery, self.model = playlists, query, discovery, model
         self.complete, self.neighbors = complete, neighbors
         self.record = record
+        self.membership = membership
+        self.memberships = memberships
 
     def completion(self, playlist_id, now):
         if self.playlists.get_playlist(playlist_id) is None:
@@ -26,7 +29,24 @@ class Suggestions:
         scores = dict(neighbors)
         self.record('similar', [{**item, 'key': k, 'score': scores[k]} for k, item in items], now, lane='similar',
             ranker='blended-neighbors', provenance={'seed': key})
-        return {'items': [item for _, item in items],
+        rendered = [dict(item) for _, item in items]
+        if playlist_id is None and (self.memberships is not None or self.membership is not None):
+            vids = [item.get('video_id') for item in rendered if item.get('video_id')]
+            states = self.memberships(vids) if (self.memberships is not None and vids) else {}
+            for item in rendered:
+                vid = item.get('video_id')
+                if not vid:
+                    continue
+                state = states[vid] if vid in states else (
+                    self.membership(vid) if self.membership is not None else {'owned': False, 'retained': False})
+                owned = bool(state['owned'])
+                retained = bool(state['retained'])
+                query = ' '.join(part for part in (item.get('title'), item.get('artist')) if part).strip()[:80]
+                if len(query) < 2:
+                    query = vid
+                item.update(owned=owned, retained=retained, can_add=True,
+                            can_remove=owned and not retained, query=query)
+        return {'items': rendered,
                 'seed': meta.get(key, {}), 'have_model': self.model.rec_vectors_count() > 0,
                 'pid': playlist_id, 'seed_vid': video}
 

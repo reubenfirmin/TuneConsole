@@ -1,10 +1,17 @@
 """The saved Radio offer has a dedicated file owner."""
 import json
 
-from yt_playlist.repos import recommendation_outputs as files
+from yt_playlist.repos import recommendation_output_records, recommendation_outputs as files
 from yt_playlist.core.file_collection import retained_reader
-from yt_playlist.repos import worker_settings
-from yt_playlist.repos import radio_reads
+
+
+def _selection_run_exists(conn, run):
+    return conn.execute('SELECT 1 FROM rec_model_selection_runs WHERE id=?', (run,)).fetchone() is not None
+
+
+def _seed_source_id(conn, video):
+    row = conn.execute('SELECT id FROM track_sources WHERE video_id=? ORDER BY id LIMIT 1', (video,)).fetchone()
+    return row[0] if row is not None else None
 
 KEYS = frozenset({'radio_seed_offer'})
 OWNERS = {surface: owner for owner, (_, surface) in files.SAVED_OUTPUTS.items()}
@@ -52,7 +59,7 @@ def put(conn, values):
         raise ValueError('Unknown saved recommendation owner')
     prepared = {key: prepare_record(key, raw) if raw else None for key, raw in values.items()}
     with retained_reader(files.directory(conn)):
-        durable = {key: files.publish(files.directory(conn), output['encoded'])
+        durable = {key: files.publish(conn, OWNERS[key], key, '', output['encoded'])
                    for key, output in prepared.items() if output is not None}
         register(conn, prepared, durable)
 
@@ -60,27 +67,27 @@ def put(conn, values):
 def register(conn, prepared, durable):
     """Replace the current saved file references and their captured metadata."""
     for key, output in prepared.items():
-        setting = files.SAVED_OUTPUTS[OWNERS[key]][0]
+        owner = OWNERS[key]
         if output is None:
-            worker_settings.save(conn, setting, None)
+            recommendation_output_records.save_reference(conn, owner, None)
             continue
         value = output['value']
         filename, digest, size = durable[key]
         document = dict(filename=filename, content_digest=digest, byte_size=size)
         menu = value.get('menu_id')
         run = (value.get('comparison') or {}).get('run_id')
-        known = run is not None and radio_reads.selection_run_exists(conn, run)
+        known = run is not None and _selection_run_exists(conn, run)
         subjects = []
         for position, track in enumerate(value.get('tracks', [])):
             video = track.get('video_id')
-            source_id = radio_reads.seed_source_id(conn, video) if video else None
+            source_id = _seed_source_id(conn, video) if video else None
             subjects.append(dict(position=position, video_id=video, entry_id=source_id,
                                  recording_id=track.get('recording_id'),
                                  resolution_reason=None if source_id is not None else 'missing_entry'))
         document.update(menu_id=menu, comparison_run_id=run, run_ref=run if known else None,
                         run_resolution=None if run is None or known else 'missing_run',
                         seed_subjects=subjects)
-        worker_settings.save(conn, setting, json.dumps(document, allow_nan=False))
+        recommendation_output_records.save_reference(conn, owner, document)
 
 
 def reference(conn, key):

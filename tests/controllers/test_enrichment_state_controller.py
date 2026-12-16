@@ -190,7 +190,7 @@ def test_older_or_replayed_runtime_attempt_cannot_write_state_or_finish_a_newer_
     state.files.read.return_value = {'run_id': previous_run, 'fields': {}}
     captured = Capture(7, 8, 'video', 'a', canonical({'genre': 'Jazz'}), run, captured_at)
     state.record_enrichment_attempt('key', 'a', captured.fields, run_id=run, delivery_id=captured, now=now)
-    state.files.publish.assert_not_called()
+    state.files.write_reserved.assert_not_called()
     state.repository.store_attempt.assert_not_called()
     state.repository.completion_inputs.assert_not_called()
 
@@ -200,7 +200,7 @@ def test_completion_requires_the_whole_captured_result(attempt_state):
     captured = Capture(7, 8, 'video', 'a', canonical({'genre': 'Jazz', 'bpm': 120}), 'run', 10)
     with pytest.raises(ValueError, match='whole captured result'):
         state.record_enrichment_attempt('key', 'a', {'genre': 'Jazz'}, delivery_id=captured, run_id='run', now=20)
-    state.files.publish.assert_not_called()
+    state.files.write_reserved.assert_not_called()
     state.repository.store_attempt.assert_not_called()
 
 
@@ -291,12 +291,14 @@ def test_retry_report_composes_detached_rows_without_a_writer_or_provider_files(
 
 @pytest.fixture
 def expiry_state(state):
-    state.repository.expiry_state.return_value = {'gc_shard': 4, 'gc_cursor': 20, 'gc_after': 0}
+    state.repository.expiry_state.return_value = {'gc_cursor': 20, 'gc_after': 0}
     state.repository.expiry_guard.side_effect = nullcontext
     state.repository.expiry_page.return_value = []
     state.files.collecting.side_effect = lambda: nullcontext(True)
-    state.repository.collect_orphan_alternatives.return_value = 2, 7
-    state.files.prune_revisions.return_value = 1
+    state.repository.unselected_metadata_receipts.return_value = [9, 10]
+    state.files.delete_expired_or_missing_reserved.return_value = 2, [9, 10]
+    state.repository.retire_file_revisions.return_value = [11]
+    state.files.delete_reserved.return_value = 1
     return state
 
 
@@ -311,7 +313,7 @@ def test_an_active_reader_defers_collection_without_taking_a_database_writer(exp
     state = expiry_state
     state.files.collecting.side_effect = lambda: nullcontext(False)
     assert state.expire_provider_alternatives(100) == 0
-    state.repository.collect_orphan_alternatives.assert_not_called()
+    state.repository.unselected_metadata_receipts.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -319,7 +321,7 @@ def test_alternative_collection_keeps_advancing_while_the_recording_scan_is_defe
     state = expiry_state
     state.repository.expiry_state.return_value['gc_after'] = 101
     assert state.expire_provider_alternatives(100) == 2
-    state.repository.store_expiry_shard.assert_called_once_with(7)
+    state.repository.delete_metadata_receipts.assert_called_once_with([9, 10])
     state.repository.expiry_page.assert_not_called()
     state.repository.store_expiry_cursor.assert_not_called()
 
@@ -335,11 +337,11 @@ def test_collection_keeps_all_candidate_values_and_current_native_revisions(expi
     state, now = expiry_state, 8 * 86400 + 100
     state.repository.expiry_page.return_value = [{'recording_id': 21,
         'conflicts': [{'id': 12, 'revision': 3, 'updated_at': now}],
-        'sources': [{'source_key': 'native-key', 'revision': 5}]}]
+        'sources': [{'file_key': 'native-key', 'revision': 5}]}]
     assert state.expire_provider_alternatives(now) == 4
     state.files.read.assert_not_called()
     state.files.write_reserved.assert_not_called()
-    assert state.files.prune_revisions.call_args_list == [
+    assert state.repository.retire_file_revisions.call_args_list == [
         call('conflicts', (12,), (3,)), call('native', ('native-key',), (5,))]
     state.repository.store_expiry_cursor.assert_called_once_with(21, 0)
     state.repository.store_attempt.assert_not_called()
@@ -350,10 +352,11 @@ def test_failed_revision_collection_preserves_the_previous_conflict_head(expiry_
     state = expiry_state
     state.repository.expiry_page.return_value = [{'recording_id': 21, 'sources': [],
         'conflicts': [{'id': 12, 'revision': 3, 'updated_at': 0}]}]
-    state.files.prune_revisions.side_effect = OSError('full')
+    state.files.delete_reserved.side_effect = OSError('full')
     with pytest.raises(OSError, match='full'):
         state.expire_provider_alternatives(8 * 86400)
-    state.files.prune_revisions.assert_called_once_with('conflicts', (12,), (3,))
+    state.repository.retire_file_revisions.assert_called_once_with('conflicts', (12,), (3,))
+    state.files.delete_reserved.assert_called_once_with([11])
     state.repository.store_expiry_cursor.assert_not_called()
 
 
@@ -373,7 +376,7 @@ def test_native_result_checks_the_original_subject_before_publishing(native_stat
     state = native_state
     with pytest.raises(SubjectChanged):
         state.record_metadata_observations(7, 'a', [native_observation()], run_id='run', now=10, expected_recording_id=9)
-    state.files.publish.assert_not_called()
+    state.files.write_reserved.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -381,7 +384,7 @@ def test_native_result_validates_the_entire_batch_before_any_delivery_or_source(
     state = native_state
     with pytest.raises(ValueError, match='unit must be bounded text'):
         state.record_metadata_observations(7, 'a', [native_observation(), native_observation(unit=True)], run_id='run', now=10)
-    state.files.publish.assert_not_called()
+    state.files.write_reserved.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -407,9 +410,9 @@ def test_native_result_distinguishes_identical_new_deliveries_older_results_and_
             state.record_metadata_observations(7, 'a', [native_observation(value)], run_id=run, now=at)
     else:
         state.record_metadata_observations(7, 'a', [native_observation(value)], run_id=run, now=at)
-    state.files.publish.assert_not_called()
+    state.files.write_reserved.assert_not_called()
     if outcome == 'freshness':
-        update = state.repository.store_native_source.call_args.args[5]
+        update = state.repository.store_native_source.call_args.args[4]
         assert update['revision'] is None
         assert update['head']['accepted_at'] == 30
     else:
@@ -426,7 +429,8 @@ def test_invalid_observation_page_never_reaches_sql_or_files(state, after_id, li
 
 def test_runtime_observation_pages_resume_inside_a_source_in_sorted_field_order(state):
     state.repository.observation_inputs.return_value = {'rows': [
-        {'cursor': 2, 'source_key': '["a","recording","8"]', 'revision': 3, 'provider': 'a'}]}
+        {'cursor': 2, 'file_key': '["a","recording","8"]', 'provider': 'a',
+         'scope': 'recording', 'entity_id': '8', 'revision': 3}]}
     state.files.read.return_value = {'run_id': 'run', 'entry_id': 7, 'recording_id': 8, 'at': 10,
         'observations': {'mood_party': {'value': .2, 'provenance': {}},
                          'bpm': {'value': 120, 'provenance': {}}}}

@@ -5,7 +5,7 @@ recommendation-retirement and album-feedback-outbox integration owners.
 """
 from contextlib import contextmanager
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 

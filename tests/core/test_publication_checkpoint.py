@@ -1,6 +1,6 @@
-"""Every maintenance publication checkpoints outside the serving lock after atomic commit."""
+"""Maintenance checkpoints respect SQLite's threshold outside the serving lock."""
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +22,45 @@ def database(file_backed_store):
     return file_backed_store
 
 
+@pytest.mark.parametrize('ordered', [False, True])
+def test_checkpoint_counts_current_pages_after_wal_reuse(database, monkeypatch, ordered):
+    store = database
+    store.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    wal = store._db_path.with_name(store._db_path.name + '-wal')
+    checkpoints = []
+    passive = db_checkpoint.passive_wal_checkpoint
+
+    def observe(conn):
+        assert not store._lock.held_by_current_thread
+        result = passive(conn)
+        checkpoints.append(result)
+        return result
+
+    monkeypatch.setattr(db_checkpoint, 'passive_wal_checkpoint', observe)
+
+    def write(value):
+        with store.read_snapshot() as snapshot:
+            if ordered:
+                assert snapshot.publish_ordered(lambda: store.settings.set_setting('model', value))
+            else:
+                assert snapshot.publish(lambda: publish_setting(store, 'model', value))
+
+    for index in range(40):
+        write(str(index))
+        if index == 0:
+            assert not checkpoints
+        if checkpoints:
+            break
+    assert len(checkpoints) == 1
+    busy, pages, copied = checkpoints[0]
+    assert not busy and pages == copied >= 17
+    size = wal.stat().st_size
+    write('next')
+    assert wal.stat().st_size == size
+    assert len(checkpoints) == 1
+    assert store.settings.get_setting('model') == 'next'
+
+
 @pytest.mark.parametrize('failure', [None, 'rollback', 'cancel', 'stale'])
 def test_checkpoint_observes_finished_transaction_without_holding_serving_lock(database, monkeypatch, failure):
     store = database
@@ -37,7 +76,8 @@ def test_checkpoint_observes_finished_transaction_without_holding_serving_lock(d
         finally:
             store._lock.release()
 
-    def checkpoint(path):
+    def checkpoint(path, pages, *, timings):
+        assert pages == 17
         assert path == store._db_path
         assert not store.conn.in_transaction
         assert store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 17
@@ -72,6 +112,7 @@ def test_checkpoint_observes_finished_transaction_without_holding_serving_lock(d
 
 def test_checkpoint_error_does_not_report_a_committed_model_as_failed(database, monkeypatch):
     store = database
+    store.conn.execute('PRAGMA wal_autocheckpoint=1')
     attempted = []
     with store.read_snapshot() as snapshot:
         def unavailable(*args, **kwargs):
@@ -87,7 +128,7 @@ def test_checkpoint_error_does_not_report_a_committed_model_as_failed(database, 
     assert len(attempted) == 1
     assert attempted[0][0] == (store._db_path.as_uri() + '?mode=rw',)
     assert store.settings.get_setting('model') == 'new'
-    assert store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 17
+    assert store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 1
 
 
 def test_explicit_inline_publication_keeps_existing_checkpoint_policy(database, monkeypatch):
@@ -98,13 +139,12 @@ def test_explicit_inline_publication_keeps_existing_checkpoint_policy(database, 
     assert database.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 17
 
 
-@pytest.mark.parametrize('projection', ['trends', 'bundles'])
-def test_projection_outputs_and_settings_are_committed_before_checkpoint(database, monkeypatch, projection):
-    surface = 'trend_rollups' if projection == 'trends' else 'mode_bundles'
+def test_projection_outputs_and_settings_are_committed_before_checkpoint(database, monkeypatch):
     observed = []
-    expected = {'generation': '2'} if projection == 'trends' else 'projection-generation'
+    expected = {'generation': '2'}
 
-    def checkpoint(path):
+    def checkpoint(path, pages, *, timings):
+        assert pages == 17
         assert path == database._db_path
         assert not database.conn.in_transaction
         # A foreground reader sees matching output and metadata before checkpoint work.
@@ -113,8 +153,7 @@ def test_projection_outputs_and_settings_are_committed_before_checkpoint(databas
                 return 'serving lock held'
             try:
                 with database.read_snapshot() as snapshot:
-                    output = (snapshot.store.rec_proposals.get_proposals(surface) if projection == 'trends'
-                              else snapshot.store.recommendations.head('home')['external_key'])
+                    output = snapshot.store.rec_proposals.get_proposals('trend_rollups')
                     return (output,
                             snapshot.store.settings.get_setting('projection-version'))
             finally:
@@ -124,23 +163,9 @@ def test_projection_outputs_and_settings_are_committed_before_checkpoint(databas
 
     monkeypatch.setattr(db_snapshot, 'checkpoint_wal', checkpoint)
     with database.read_snapshot() as snapshot:
-        if projection == 'trends':
-            prepared = build = None
-        else:
-            prepared = snapshot.store.recommendations.prepare_bundle({'all': {}}, [],
-                external_key=expected, input_revision=0, created_at=2.)
-            snapshot.release_reader()
-            with database.recommendations.build(prepared) as build:
-                database.recommendations.stage(prepared, build)
-        # Staging also checkpoints; only the ordered head/settings publication below is under
-        # test, so discard observations from hidden preparation.
-        observed.clear()
         def publish():
             assert database.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 0
-            if projection == 'trends':
-                database.trends.publish_rollup('{"generation":"2"}', 2.)
-            else:
-                database.recommendations.publish(prepared, build, 2.)
+            database.trends.publish_rollup('{"generation":"2"}', 2.)
             database.settings.set_setting('projection-version', '2')
         assert snapshot.publish_ordered(publish)
     assert observed == [(expected, '2')]

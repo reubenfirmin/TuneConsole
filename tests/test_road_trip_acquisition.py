@@ -280,15 +280,17 @@ def test_passenger_sliders_keep_each_seeds_genre_and_repair_old_assignments(stor
         state["axes"]["theirs"].append({"key": "genre:" + genre, "kind": "genre",
                                         "name": genre, "share": .25})
     for axis in state["axes"]["theirs"]:
-        axis.update(artists=seeds, target=.25)
-        state["targets"]["theirs"][axis["key"]] = .25
+        if axis["kind"] == "genre":
+            axis.update(artists=seeds, target=.25)
+            state["targets"]["theirs"][axis["key"]] = .25
     state["picked"] = [{k: c[k] for k in ROW_FIELDS} for c in state["pool"]]
     state["picks"] = [c["video_id"] for c in state["picked"]]
 
     road_trip.normalized(state, store if with_store else None, 1000)
 
-    assert {a["name"]: a["artists"] for a in state["axes"]["theirs"]} == expected
-    assert sum(a["balance_pct"] for a in state["axes"]["theirs"]) == 100
+    genre_axes = [a for a in state["axes"]["theirs"] if a["kind"] == "genre"]
+    assert {a["name"]: a["artists"] for a in genre_axes} == expected
+    assert sum(a["balance_pct"] for a in genre_axes) == 100
     assert set(state["targets"]["theirs"]) == {"genre:" + g for g in expected}
     assert {c["artist"] for c in state["pool"]} == set(catalog)
     assert all(c["cluster_genre"] == catalog[c["artist"]][0] for c in state["pool"])
@@ -320,7 +322,7 @@ def test_an_explicit_passenger_genre_keeps_its_origin_when_widened(store, monkey
     monkeypatch.setattr(candidates, "other_input_songs", songs)
     road_trip.add_other_input(state, store, FakeClient(), {"kind": "genre", "name": "post-rock"})
     road_trip.finish_draft(state, store, 1000)
-    assert state["axes"]["theirs"][0]["artists"] == []
+    assert next(a for a in state["axes"]["theirs"] if a["kind"] == "genre")["artists"] == []
 
     road_trip.set_share(state, "theirs", "genre:Post-Punk", 1, store, 1000)
     while state["pending"]:
@@ -384,3 +386,168 @@ def test_artist_input_cap_scales_with_demand(monkeypatch):
 
     assert len(batch.rows) == 20
     assert {row['artist'] for row in batch.rows} == {'ArtistA'}
+
+
+def test_broad_genre_coexists_independently_with_artist_genre(store, monkeypatch):
+    catalog = {
+        "John Digweed": ("Electronic", ["Sasha"]),
+        "Sasha": ("Electronic", []),
+        "Aphex Twin": ("Electronic", []),
+    }
+
+    def page(client, name):
+        return {"songs": {"results": [{"videoId": f"art-{name}-{i}", "title": f"{name} {i}",
+                 "artists": [{"name": name}], "duration_seconds": 300} for i in range(4)]},
+                "related": {"results": [{"title": n} for n in catalog[name][1]]}}, name
+
+    monkeypatch.setattr(candidates, "_artist_page", page)
+    monkeypatch.setattr(candidates, "_facts", lambda title, artist: {
+        "popularity": 500, "year": 2000, "genre": "Electronic", "duration": 300})
+    monkeypatch.setattr(candidates, "artist_genre", lambda store, artist: catalog[artist][0])
+    broad_calls = []
+
+    def genre_songs(client, kind, name, cap, store=None, decade=None, **options):
+        if kind == "artist":
+            return [{"video_id": f"rel-{name}-{i}", "title": f"Rel {i}", "artist": name,
+                     "album": "", "thumbnail": None, "duration": 300, "genre": "Electronic"} for i in range(4)], []
+        broad_calls.append(name)
+        return [{"video_id": f"broad-{name}-{i}", "title": f"Broad {i}", "artist": "Aphex Twin",
+                 "album": "", "thumbnail": None, "duration": 300, "genre": "Electronic"} for i in range(6)], []
+
+    monkeypatch.setattr(candidates, "other_input_songs", genre_songs)
+
+    recipe = _recipe(own_pct=0, target_minutes=40, artists=["John Digweed"], genres=["Electronic"])
+    recipe["broad_genres"] = ["Electronic"]
+    state = complete_draft(store, FakeClient(), recipe, 1000, seed=7)
+
+    assert broad_calls == ["Electronic"]
+    genre_axes = [a for a in state["axes"]["theirs"] if a["kind"] == "genre"]
+    artist_derived = next(a for a in genre_axes if a["key"] == "genre:Electronic")
+    broad_axis = next(a for a in genre_axes if a["key"] == "genre:broad:Electronic")
+    assert artist_derived["artists"] == ["John Digweed"] and not artist_derived.get("broad")
+    assert broad_axis["artists"] == [] and broad_axis["broad"] is True
+
+    road_trip.normalized(state, store, 1000)
+    assert any(a["key"] == "genre:broad:Electronic" for a in state["axes"]["theirs"])
+
+    road_trip.set_share(state, "theirs", "genre:broad:Electronic", 0.25, store, 1000)
+    broad_picks = [c for c in state["picked"] if c.get("broad_genre") == "Electronic"]
+    narrow_picks = [c for c in state["picked"] if c["source"] == "theirs" and not c.get("broad_genre")]
+    assert len(broad_picks) == 2 and len(narrow_picks) == 6
+
+    # Removing the broad genre keeps John Digweed's narrow cluster intact.
+    without_broad = _recipe(own_pct=0, target_minutes=40, artists=["John Digweed"], genres=["Electronic"])
+    road_trip.apply_recipe(state, store, 1000, without_broad)
+    assert all(not c.get("broad_genre") for c in state["pool"])
+    assert any(c["artist"] in ("John Digweed", "Sasha") for c in state["pool"])
+    assert [a["key"] for a in state["axes"]["theirs"] if a["kind"] == "genre"] == ["genre:Electronic"]
+
+
+def test_neighborhood_repair_preserves_direct_seed_tracks_across_families():
+    from yt_playlist.rec.road_trip_neighborhoods import ArtistNeighborhoods
+
+    refs = {"@artist:2": {"name": "John Digweed", "browse_id": "UCDigweed"}}
+    contexts = {"@artist:2": {"genre": "Electronic", "family": "Electronic", "year": 2000, "related": []}}
+    neighborhoods = ArtistNeighborhoods(["@artist:2"], ["Electronic"], contexts, refs)
+    cross_family = {
+        "video_id": "d-1", "title": "Cross Track", "artist": "John Digweed",
+        "artist_browse_id": "UCDigweed", "source": "theirs",
+        "genre": "Ambient", "family": "Ambient", "input": "@artist:2",
+    }
+
+    repaired = neighborhoods.repair([cross_family])
+    assert [c["video_id"] for c in repaired.pool] == ["d-1"]
+    assert repaired.removed_inputs == set()
+
+
+def test_tilting_artist_without_passenger_pool_tracks_queues_one_shot_widening(store):
+    digweed_id = store.artists.ensure_artist("John Digweed", provider="youtube", provider_id="UCDigweed")
+    digweed_key = f"@artist:{digweed_id}"
+    recipe = _recipe(own_pct=0, target_minutes=30, artists=[digweed_key], genres=["Electronic"])
+    recipe["artist_refs"] = {digweed_key: {"name": "John Digweed", "browse_id": "UCDigweed"}}
+    state = road_trip.start_draft(store, recipe, 1000.0, seed=5)
+    state["pool"] = [
+        {**candidates._candidate(f"e-{i}", f"Elec {i}", f"Other {i}", "", None, 300, "theirs", "Electronic", 2020),
+         "input": "Electronic", "score": 1.0}
+        for i in range(6)
+    ]
+    state["pending"] = []
+    state["building"] = False
+
+    road_trip.set_share(state, "theirs", f"artist:{digweed_key}", 0.76, store, 1000.0)
+    assert len(state["pending"]) == 1
+    queued = state["pending"][0]
+    assert queued["widen_key"] == f"artist:{digweed_key}"
+    assert queued["browse_id"] == "UCDigweed"
+    assert state["building"] is True
+
+    state.setdefault("done_widening", []).append(state["pending"].pop(0)["widen_key"])
+    state["building"] = False
+    road_trip.set_share(state, "theirs", f"artist:{digweed_key}", 0.80, store, 1000.0)
+    assert state["pending"] == []
+
+
+def test_page_songs_retains_browse_id_on_unlinked_collaboration_credit():
+    page = {"songs": {"results": [{
+        "videoId": "v-collab",
+        "title": "Collaboration",
+        "artists": [{"name": "Nick Muir", "id": "UCNick"}, {"name": "John Digweed"}],
+        "duration_seconds": 300,
+    }]}}
+    rows = candidates._page_songs(page, "John Digweed", browse_id="UCDigweed")
+    assert len(rows) == 1
+    assert rows[0]["artist_browse_id"] == "UCDigweed"
+
+
+def test_build_progress_isolates_seeds_related_and_widening_denominators(monkeypatch, store):
+    _library(monkeypatch, store, [("k0", "m0", "Mine 0", "Mine Artist", 5, False)])
+    pages = {
+        "UCseed0000": {
+            "songs": {"results": [
+                {"videoId": "v-seed", "title": "Seed Song", "artists": [{"name": "Seed"}], "duration_seconds": 240}
+            ]},
+            "related": {"results": [
+                {"title": "Peer One", "browseId": "UCpeer0000"},
+                {"title": "Peer Two", "browseId": "UCpeer1111"},
+            ]},
+        },
+        "UCpeer0000": {"songs": {"results": [
+            {"videoId": "v-p1", "title": "Peer 1", "artists": [{"name": "Peer One"}], "duration_seconds": 240}
+        ]}},
+        "UCpeer1111": {"songs": {"results": [
+            {"videoId": "v-p2", "title": "Peer 2", "artists": [{"name": "Peer Two"}], "duration_seconds": 240}
+        ]}},
+    }
+
+    class Client(FakeClient):
+        def search(self, query, filter="songs"):
+            if filter == "artists":
+                return [{"browseId": "UCseed0000", "artist": "Seed"}]
+            return [{"videoId": f"v-{query}", "title": query, "artists": [{"name": "Other"}], "duration_seconds": 240}]
+
+    client = Client(artists=pages)
+    recipe = _recipe(own_pct=0, artists=["Seed"], genres=["Electronic"])
+    state = road_trip.start_draft(store, recipe, 1000, seed=1)
+    assert state["build_progress"] == {"stage": "seeds", "done": 0, "total": 2}
+
+    # Processing the seed artist queues two related artists without shifting the 2-seed denominator.
+    state = road_trip.add_other_input(state, store, client, state["pending"].pop(0))
+    assert state["build_progress"] == {"stage": "seeds", "done": 1, "total": 2}
+
+    # Finishing the second seed transitions cleanly to the 2 related artists.
+    state = road_trip.add_other_input(state, store, client, state["pending"].pop(0))
+    assert state["build_progress"] == {"stage": "related", "done": 0, "total": 2}
+
+    state = road_trip.add_other_input(state, store, client, state["pending"].pop(0))
+    assert state["build_progress"] == {"stage": "related", "done": 1, "total": 2}
+
+    state = road_trip.add_other_input(state, store, client, state["pending"].pop(0))
+    assert state["build_progress"] == {"stage": "related", "done": 2, "total": 2}
+
+    state = road_trip.finish_draft(state, store, 1000)
+    assert state["build_progress"] is None
+
+    # Widening later starts its own clean 0 / 1 stage without inheriting prior done counts.
+    state = road_trip.set_share(state, "theirs", "era:2000", 1.0, store, 1000)
+    assert state["building"] is True
+    assert state["build_progress"] == {"stage": "widen", "done": 0, "total": 1}

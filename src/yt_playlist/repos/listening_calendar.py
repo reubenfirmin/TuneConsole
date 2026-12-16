@@ -1,7 +1,8 @@
 """Bounded calendar evidence queries and prepared day updates."""
 from yt_playlist.repos import listening_calendar_storage as listening_calendar
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
-from yt_playlist.core.sql import in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.repos import recording_library, recommendation_invalidation
 
 
 class ListeningCalendarRepo(Repo):
@@ -28,4 +29,13 @@ class ListeningCalendarRepo(Repo):
     @synchronized
     def store_days(self, updates):
         with self.conn.atomic(join=True):
+            updates = list(updates)
+            subjects = []
+            for page in chunked([row[1] for row in updates]):
+                subjects.extend(self.conn.execute(
+                    'SELECT recording_id,unresolved_subject_key FROM listening_observations '
+                    f'WHERE id IN ({in_placeholders(page)})', page).fetchall())
             self.conn.executemany('UPDATE main.listening_observations SET day=? WHERE id=?', updates)
+            recording_library.refresh_listening(self.conn, subjects)
+            if updates:
+                recommendation_invalidation.queue_refresh(self.conn)

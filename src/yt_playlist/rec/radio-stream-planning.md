@@ -54,12 +54,39 @@ alternative's deadline to the stream that stopped playing. All inactive bars use
 the same five-change scale, so their lengths compare changes remaining rather
 than percentages of different lifetimes.
 
-The active stream and one alternative favor closely related track groups. Two
-other alternatives offer distinct routes beyond the immediate neighborhood.
-The [direction planner](radio_directions.py) draws a temporary role for each
-alternative it regenerates. The [route planner](radio_candidates.py) uses a
-twelve-song horizon to pace a six-song preview toward a held-out recording.
-Stream labels describe the proposed songs.
+## Four listening directions
+
+At launch, choose the active card uniformly among all four positions. Use that
+position even while the previews are loading. Save it with the session and
+keep it through resume and tuning until the listener switches streams.
+
+The active stream continues from recent listening and its committed queue.
+For a full refresh the other cards offer three ways to steer the mix.
+
+* **Adjacent** follows the same close group nominations as ordinary continuation.
+* **Nearby** aims for an eligible group beyond the immediate neighbors.
+* **Distant** heads toward a remote group in the listening graph.
+
+For each guided route, the [route planner](radio_candidates.py) holds out a
+reference recording twelve songs ahead. The six visible songs should already
+make progress along the route. Prefer different opening groups for the two
+guides where the graph permits. Favor the current waypoint within the eligible
+listening category and intensity band. Widen when a waypoint runs out of songs.
+The destination recording stays out of its preview and creates no future
+playback commitment.
+
+The [job coordinator](../web/radio_direction_jobs.py) draws roles once per
+regeneration, before the sequential alternative jobs run. A single replacement
+gets equal odds, two get distinct roles and three cover all roles. Keep the
+draw through retries. A refill preserves useful songs. Never save or display
+a strategy or target. Later individual replacements can change the mix of
+roles. Publish each ready stream independently of active queue maintenance.
+
+Compare each new choice with the same position in the other previews. Give
+the listener different opening artists and avoid repeating performers in
+later parallel positions too. Use every credited collaborator and normalized
+full credits. Other previews do not count as heard songs. Keep committed
+successors and relax artist variety when necessary to fill a thin catalog.
 
 On ordinary playback or resume, the eligible next song already confirmed in
 the playback queue can carry forward. The active preview's remaining songs are
@@ -121,8 +148,8 @@ request disconnects. Stop, a newer Apply, a new session or a newer explicit
 stream/song choice supersedes obsolete work. Ordinary observation requires
 rebasing against current listening state rather than silently losing Apply.
 
-Publish the new first song for each stream before filling the previews in the
-background. Keep those songs and their choice IDs as the fill completes.
+Publish each replacement when ready. The active stream can replenish the
+saved queue while other cards are still being calculated.
 Accepted tuning must agree with the saved checkpoint before it is confirmed.
 A failed save or missing response must not manufacture confirmation or
 overwrite a newer action. Session steering remains separate from durable taste

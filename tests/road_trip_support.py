@@ -65,9 +65,16 @@ def _install_route_worker_dispatch(monkeypatch):
 
         def start(work, target, *args, **kwargs):
             dispatch = work._road_trip_test_dispatch
-            release = getattr(target, 'release', None)
-            if dispatch is not None and release is not None and work._active.get(release.token) == 'road_trip':
-                return dispatch(target)
+            if dispatch is not None:
+                if kwargs.get('worker') == 'road_trip':
+                    run = work.worker(
+                        'road_trip', target, *(kwargs.get('args') or ()),
+                        outcome=kwargs.get('outcome'), **(kwargs.get('kwargs') or {}),
+                    )
+                    return dispatch(run)
+                release = getattr(target, 'release', None)
+                if release is not None and work._active.get(release.token) == 'road_trip':
+                    return dispatch(target)
             return original(work, target, *args, **kwargs)
 
         start._road_trip_test_wrapper = True

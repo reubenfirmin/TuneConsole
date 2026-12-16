@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from tests.web.test_local_playback_prototype import (
     RECORDING, acoustic_matches, wait_for_identification, wait_until,
 )
-from yt_playlist.library import local_music
+from yt_playlist.library import local_audio_files
 from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.providers import musicbrainz
@@ -76,7 +76,7 @@ def test_first_sounds_uses_recording_playlists_and_continues_without_a_cloud_acc
             store.tracks.upsert_track(f'video-{index}', f'Song {index}', f'Artist {index}', 'Album', 180)
         else:
             (folder / f'Song {index}.mp3').write_bytes(f'audio {index}'.encode())
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda root, row, probe: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda root, row, probe: {
         'title': Path(row['file']).stem, 'artist': 'Artist ' + Path(row['file']).stem.rsplit(' ', 1)[-1],
         'album': 'Album', 'duration': 180,
     })
@@ -134,14 +134,14 @@ def test_local_profile_can_rate_a_verified_dual_source_recording_without_remote_
     folder = tmp_path / 'music'
     folder.mkdir()
     (folder / 'Shared song.mp3').write_bytes(b'local audio fixture')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Shared song', 'artist': 'Shared artist', 'album': 'Shared album', 'duration': 180,
     })
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
         wait_for_identification(app)
-        local, = store.tracks.repository.local_playback_sources()
+        local, = store.tracks.local_sources.local_playback_sources()
         store.tracks.upsert_track('verified-video', 'Shared song', 'Shared artist', 'Shared album', 180)
         # Importing matching metadata associates the file with the catalog
         # recording. Rate that shared identity, not the former local-only ID.
@@ -173,7 +173,7 @@ def test_recording_page_and_playlist_actions_do_not_depend_on_audio_storage(
     folder = tmp_path / 'music'
     folder.mkdir()
     (folder / 'song.mp3').write_bytes(b'local song')
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Ordinary song', 'artist': 'Ordinary artist', 'album': 'Album', 'duration': 180,
         'recording_tag': RECORDING,
     })
@@ -191,13 +191,13 @@ def test_recording_page_and_playlist_actions_do_not_depend_on_audio_storage(
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
         wait_for_identification(app)
-        source, = store.tracks.repository.local_playback_sources()
+        source, = store.tracks.local_sources.local_playback_sources()
         recording = source['recording_id']
         url = f'/track/recording/{recording}'
         page = client.get('/track/' + source['local_id'])
         assert page.status_code == 200 and page.url.path == url
         assert page.context['track']['recording_id'] == recording
-        for control in ('Edit metadata', 'Musical character', 'Listening history'):
+        for control in ('Edit metadata', 'Sources and musical character', 'Listening history'):
             assert control in page.text
         assert 'Create playlist with song' not in page.text
         assert 'Local sources' not in page.text
@@ -300,7 +300,7 @@ def test_exact_local_and_youtube_recording_has_one_artist_and_album_row(store, t
     folder.mkdir()
     audio = _valid_audio()
     (folder / 'song.wav').write_bytes(audio)
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Shared song', 'artist': 'Shared artist',
         'album': 'Shared album', 'duration': 180, 'recording_tag': RECORDING,
     })
@@ -325,8 +325,8 @@ def test_exact_local_and_youtube_recording_has_one_artist_and_album_row(store, t
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
         wait_until(lambda: any(row['recording_id'] == recording
-                               for row in store.tracks.repository.local_playback_sources()))
-        local_source, = store.tracks.repository.local_playback_sources()
+                               for row in store.tracks.local_sources.local_playback_sources()))
+        local_source, = store.tracks.local_sources.local_playback_sources()
         assert local_source['recording_id'] == recording
         store.history.record_history_plays(owner, 20, [local_source['identity_key']], source_timezone='UTC')
         artists = client.get('/artists')
@@ -374,7 +374,7 @@ def test_verified_alternate_with_different_file_artist_does_not_split_all_artist
     folder.mkdir()
     audio = _valid_audio()
     (folder / 'song.wav').write_bytes(audio)
-    monkeypatch.setattr(local_music, 'read_audio_tags', lambda *_: {
+    monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {
         'title': 'Shared song', 'artist': 'File tag artist',
         'album': 'Shared album', 'duration': 180, 'recording_tag': RECORDING,
     })
@@ -399,7 +399,7 @@ def test_verified_alternate_with_different_file_artist_does_not_split_all_artist
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
         wait_for_identification(app)
-        local_source, = store.tracks.repository.local_playback_sources()
+        local_source, = store.tracks.local_sources.local_playback_sources()
         assert local_source['recording_id'] == recording
         local_artists = client.get('/artists', params={'song_source': 'local'}).context['artists']
         youtube_artists = client.get('/artists', params={'song_source': 'youtube'}).context['artists']

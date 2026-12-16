@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.conftest import FakeClient
 from tests.live_server import LiveServer
@@ -43,13 +44,13 @@ def test_playlist_conflict_does_not_add_a_banner_or_order_choices(store, page):
     account = store.accounts.upsert_account('Main', None, True)
     pid = _playlist(store, account, 'one', 'two')
     provider = MirrorClient()
-    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.youtube, pid, {account: provider}) == 'confirmed'
     remote = store.playlists.get_playlist(pid).provider_playlist_id
     saved = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][1]['id'])
     provider.playlists[remote]['tracks'].append(provider._track('three'))
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'conflict'
+    assert store.youtube.reconcile_mirror(pid, {account: provider}) == 'conflict'
 
     app = create_app(store, lambda: {account: provider}, now_fn=lambda: 1.0)
     with socket.socket() as sock:
@@ -96,11 +97,15 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     source_ids = [store.tracks.metadata_for_video(video)['track_id'] for video in ('v0', 'v1')]
     store.playlists.set_playlist_tracks(pid, [*source_ids, local])
     page.clock.install()
-    with page.expect_response('**/album/track-plays'):
-        page.goto(f'{base}/playlist/{pid}')
+    page.goto(f'{base}/playlist/{pid}')
     rows = page.locator('#playlist-track-body tr')
     expect(rows).to_have_count(3)
     expect(rows.locator('.track-plays')).to_have_text(['', '', ''])
+    with page.expect_response('**/album/track-plays'):
+        page.evaluate(
+            "window.playbackStatus.snapshot = {connected: true, now_playing: {video_id: 'v0', paused: false}}; "
+            "window.dispatchEvent(new CustomEvent('bridge-status', {detail: window.playbackStatus.snapshot}))"
+        )
     records = store.charts.playlist_tracks_detail(pid)
     for row, at in zip([records[0], records[1], records[0], records[2]], [1000, 1400, 1800, 2200]):
         store.history.record_play_event(playlist.account_id, row['identity_key'], row['video_id'] or None,
@@ -110,12 +115,11 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'], timeout=10000)
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
     assert rows.evaluate_all('(rows) => rows.map(row => row.dataset.plays)') == ['2', '1', '1']
-    with page.expect_response('**/album/track-plays'):
-        page.reload()
+    page.reload()
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'])
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
-    # Pause the polling clock after reload's initial read settles so no in-flight
-    # or scheduled /album/track-plays poll can race the 503 route override.
+    # Pause the polling clock after reload settles so no scheduled /album/track-plays
+    # poll can race the 503 route override.
     now = page.evaluate('Date.now() / 1000')
     page.clock.set_fixed_time(now)
     page.clock.pause_at(now)
@@ -126,7 +130,7 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     store.history.record_play_event(playlist.account_id, row['identity_key'], row['video_id'],
                                     2600, playlist_ytm_id='PL1', source_timezone='UTC')
     with page.expect_response(lambda response: response.url.endswith('/album/track-plays') and response.status == 503):
-        page.evaluate("dispatchEvent(new Event('pageshow'))")
+        page.evaluate("dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'])
     page.unroute('**/album/track-plays')
     with page.expect_response('**/album/track-plays'):
@@ -205,7 +209,7 @@ def test_playlist_header_has_no_version_override(live_playlist_app, page, reques
     page.route('https://fixture-art.invalid/**', lambda route: route.fulfill(
         content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">'
         f'<rect width="256" height="256" fill="{colors[int(route.request.url.rsplit("/", 1)[1][:-4]) % len(colors)]}"/></svg>'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    mock_playback(page, {'connected': False})
     page.set_viewport_size({'width': 1440, 'height': 960})
     page.goto(f'{base}/playlist/{pid}')
     hero = page.locator('.pl-head')
@@ -312,17 +316,20 @@ def test_suggestion_metadata_survives_an_older_completion(
     case = live_playlist_app
     store, pid, base = case['store'], case['pid'], case['base']
     added = _bonus_suggestion(case)
+    pending_track = store.playlists.get_playlist_track_ids(pid)[1]
+    store.tracks.set_track_genre(pending_track, '')
     page.clock.install()
-    page.route('**/bridge/status', lambda route: route.fulfill(json={
+    mock_playback(page, {
         'connected': True, 'now_playing': {'video_id': 'v0', 'title': 'Song A',
             'artist': 'Artist X', 'paused': False, 'playlist_ytm_id': 'PL1'},
-    }))
+    })
     cells_url = f'{base}/playlist/{pid}/cells'
     reads, initial = [], []
 
     def cells(route):
         reads.append(route.request)
         if len(reads) == 1:
+            store.tracks.set_track_genre(pending_track, 'Rock')
             snapshot = route.fetch().json()
             assert snapshot['pending'] == 0
             initial.append((route, snapshot))
@@ -526,7 +533,7 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
             expect(page.locator('.head-tools a[href$="/export"]')).to_have_count(0)
 
     page.on('response', loaded)
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))
+    push = mock_playback(page, {'connected': False})
     page.set_viewport_size({'width': 1280, 'height': 1000})
     page.goto(f'{base}/playlist/{ordinary.id}')
     heading = page.locator('#pl-title h1')
@@ -537,7 +544,7 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
     page.goto(f'{base}/playlists')
     page.get_by_role('button', name='Generated playlists').click()
     page.get_by_role('link', name=title, exact=True).click()
-    themed_name = 'More in your wheelhouse with mostly space rock from the 1990s'
+    themed_name = 'Mostly space rock from the 1990s'
     expect(heading).to_have_text(themed_name)
     expect(page.locator('.pl-vibe-badge')).to_have_text('Focus')
     expect(page.locator('.pl-type-badge')).to_have_text('More in your wheelhouse')
@@ -555,13 +562,13 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
       }));
       dispatchEvent(new Event('generated-playback-pending'));
     }''')
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('[data-generated-playback], #playback-error')).to_have_count(0)
     play = page.locator('.playlist-play')
     expect(play).to_be_visible()
     expect(play).to_be_enabled()
     play.focus()
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(play).to_be_focused()
     for playlist, paused in [('OTHER', False), ('PLG', True), ('PLG', False)]:
         page.evaluate('''([playlist, paused]) => dispatchEvent(new CustomEvent('bridge-status', {

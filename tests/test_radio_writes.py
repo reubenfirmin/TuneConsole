@@ -18,7 +18,7 @@ def saved(radio):
 
 
 def synchronize(radio):
-    return radio.work.start_worker(lambda: radio._sync_recording_queue(radio.session),
+    return radio.work.start_worker(lambda: radio.playback.sync(radio._delivery(radio.session)),
                                    worker='radio_session').result(10)
 
 

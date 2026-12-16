@@ -1,5 +1,5 @@
 """Runtime maintenance notices compose repository results without opening storage."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 

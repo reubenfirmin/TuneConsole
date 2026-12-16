@@ -1,5 +1,4 @@
 """Interpret detached serving history without database work in the calculations."""
-import json
 import math
 import statistics
 
@@ -44,7 +43,7 @@ def experiment_facts(inputs, shadows, start, end, now):
     # Inspect the exact mature live rows summarized above. Old cohorts outside
     # the report, pending offers and shadows cannot support or veto a decision.
     for row in inputs[0]:
-        trace = json.loads(row['provenance'])
+        trace = row['provenance']
         experiment = trace.get('experiment') or {}
         label = _experiment_label(trace)
         evidence = provenance.setdefault(label, {'controlled': 0, 'uncontrolled': 0, 'legacy_cache': 0})
@@ -82,7 +81,7 @@ def summarize(inputs, start, end, outcome_window_h=24, min_impressions=100):
                          "completion": False, "open": False, "start": False,
                          "save": False, "promotion": False, "conversion": False,
                          "play_depth": None} for r in impressions}
-    candidates = {r["id"]: json.loads(r["provenance"]).get("candidate", {}) for r in impressions}
+    candidates = {r["id"]: r["provenance"].get("candidate", {}) for r in impressions}
 
     for play in attribution.plays:
         state = states.get(attribution.nearest(play["identity_key"], play["played_at"]))
@@ -166,7 +165,7 @@ def summarize(inputs, start, end, outcome_window_h=24, min_impressions=100):
             clusters = {}
             opportunities = set()
             for row in rows:
-                experiment = json.loads(row["provenance"]).get("experiment") or {}
+                experiment = row["provenance"].get("experiment") or {}
                 if not experiment:
                     continue
                 if experiment.get('comparison_id') is not None:
@@ -223,8 +222,8 @@ def summarize(inputs, start, end, outcome_window_h=24, min_impressions=100):
         "by_surface": breakdown(lambda r: r["surface"]),
         "by_lane": breakdown(lambda r: r["lane"]),
         "by_mode": breakdown(lambda r: str(r["mode_id"]) if r["mode_id"] is not None else "unknown"),
-        "by_ranker": breakdown(lambda r: json.loads(r["provenance"]).get("ranker")),
-        "by_experiment": breakdown(lambda r: _experiment_label(json.loads(r["provenance"]))),
+        "by_ranker": breakdown(lambda r: r["provenance"].get("ranker")),
+        "by_experiment": breakdown(lambda r: _experiment_label(r["provenance"])),
         "by_ownership": breakdown(lambda r: candidates[r["id"]].get("ownership")),
         "by_metadata": {axis: breakdown(lambda r, axis=axis:
             ("present" if candidates[r["id"]]["coverage"].get(axis) else "missing")

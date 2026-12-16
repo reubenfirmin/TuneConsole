@@ -1,7 +1,7 @@
 """Provider-scoped delivery identity, separate from shared immutable response bytes."""
 from dataclasses import dataclass
 import hashlib
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import uuid
 
 from yt_playlist.core.activity import check_cancellable_work

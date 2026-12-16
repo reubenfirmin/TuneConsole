@@ -2,7 +2,7 @@
 import json
 import time
 import threading
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest
@@ -91,7 +91,7 @@ def test_compact_writes_deduplicate_and_keep_policy_subject_facts(store):
     offer(store, 'one')
     assert store.conn.execute('SELECT count(*) FROM rec_served_impressions WHERE policy_kind IS NOT NULL').fetchone()[0] == 1
     row = store.conn.execute('SELECT * FROM rec_served_impressions').fetchone()
-    assert json.loads(row['provenance']) == {}
+    assert 'provenance' not in row.keys()
     assert row['raw_identity_key'] == 'song|artist' and row['recording_id'] is None
     assert 'model_version' not in row.keys()
     assert 'primary_policy_version' not in row.keys()
@@ -113,7 +113,7 @@ def test_missing_corrupt_diagnostic_are_errors_but_reports_work(store):
     with pytest.raises(ValueError, match='Unexpectedly missing'):
         scorecard.served_recommendation(store, 1)
     assert reports(store) == baseline
-    path.write_bytes(encoded.replace(b'large explanation', b'wrong explanation', 1))
+    fao.write(path, encoded.replace(b'"id":1', b'"id":2', 1))
     with pytest.raises(ValueError, match='differs'):
         scorecard.served_recommendation(store, 1)
 
@@ -236,3 +236,30 @@ def test_new_diagnostic_has_a_committed_id_before_file_preparation(file_backed_s
     offer(store, 'one')
     assert observed == [1]
     assert store.rec_ledger.impressions.facts(1)['diagnostic_status'] == 'available'
+
+
+def test_2629_compact_served_v2_round_trips_sparse_nested_candidate_and_experiment(store):
+    sparse_candidate_trace = {
+        'policy_kind': 'live',
+        'ranker': 'ppr',
+        'propensity': 0.5,
+        'candidate': {'video_id': 'v-sparse', 'artist': 'Artist'},
+        'experiment': {'comparison_id': 'cmp-1', 'ranker_controlled': False},
+    }
+    empty_experiment_trace = {
+        'policy_kind': 'live',
+        'ranker': 'ppr',
+        'propensity': 0.5,
+        'candidate': {'video_id': 'v-empty-exp'},
+        'experiment': {},
+    }
+    store.rec_ledger.record_served_impressions('r-1', 'explore', [{
+        'identity_key': 'song|artist', 'rank': 1, 'lane': 'discovery', 'model_version': 'missing',
+        'provenance': sparse_candidate_trace,
+    }], 100)
+    store.rec_ledger.record_served_impressions('r-2', 'explore', [{
+        'identity_key': 'song|artist', 'rank': 1, 'lane': 'discovery', 'model_version': 'missing',
+        'provenance': empty_experiment_trace,
+    }], 101)
+    assert scorecard.served_recommendation(store, 1)['provenance'] == sparse_candidate_trace
+    assert scorecard.served_recommendation(store, 2)['provenance'] == empty_experiment_trace

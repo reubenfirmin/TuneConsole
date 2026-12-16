@@ -1,7 +1,7 @@
 """Runtime metadata keeps bounded facts and reads optional detail from JSON."""
 import json
 import time
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing, contextmanager
 
 import pytest
@@ -10,7 +10,7 @@ from tests.metadata_provenance_support import metadata_provenance
 from yt_playlist.core import fao
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import metadata_native
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime as runtime
 from yt_playlist.repos.metadata_observations import MetadataObservation
@@ -88,11 +88,7 @@ def test_native_file_interruption_preserves_head_and_recovers_after_restart(runt
 
 @pytest.fixture
 def runtime_store(file_backed_store):
-    store = file_backed_store
-    with store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        runtime.activate(store.conn)
-    return store
+    return file_backed_store
 
 
 def entry(store, video='video'):
@@ -114,8 +110,11 @@ def test_native_current_file_retains_source_of_each_field_after_partial_updates(
     record('first', 100, 120, .3)
     record('second', 200, 130, .3)
     record('third', 300, 130, .7)
-    source, revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
-    document = files.read(store.conn, 'native', (source,), revision)
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+    provider, scope, entity, revision = store.conn.execute(
+        'SELECT provider,scope,entity_id,revision FROM rec_musical_sources'
+    ).fetchone()
+    document = files.read(store.conn, 'native', (native_source_key(provider, scope, entity),), revision)
     assert document['field_sources'] == {'bpm': ['second', 200], 'mood_party': ['third', 300]}
     assert [item[:9] for item in document['history']] == [
         ['bpm', 120, 'measurement', 'beats_per_minute', 'first', 100, 'first', 100, 1],
@@ -196,7 +195,7 @@ def test_manual_null_blank_reset_and_rollback_orphan(runtime_store):
     assert decisions[-1]['withdrawn']
     assert [tuple(row) for row in store.conn.execute("SELECT operation,value FROM recording_metadata_history "
         "WHERE entry_id=? AND field='bpm' ORDER BY id", (track,))] == [
-        ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
+        ('edit', None), ('edit', ''), ('reset', 135)]
 
 
 def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):
@@ -209,7 +208,7 @@ def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):
     store.enrichment.refresh_genre(recording, {'a': 'Jazz'}, ('a',), source_tag='Jazz')
     observation = MetadataObservation('mood_party', .8, 'recording', 'native-id', 'prediction', unit='classifier_probability')
     store.enrichment_state.record_metadata_observations(track, 'native', [observation], run_id='native', now=old)
-    key = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
+    key = store.conn.execute('SELECT id FROM rec_musical_sources').fetchone()[0]
     before = metadata_native.source_values(store.conn, key)
     with store.conn:
         assert store.enrichment_state.expire_provider_alternatives(now) == 0
@@ -234,16 +233,21 @@ def test_provider_rechecks_keep_compact_value_provenance(runtime_store):
     assert answer['history'] == [['genre', 'Jazz', at, at, 1], ['genre', 'Rock', at+1, at+1, 1]]
 
 
-def test_repeated_same_provider_answer_keeps_first_last_and_count(runtime_store):
+def test_repeated_same_provider_answer_keeps_replaced_value_provenance(runtime_store):
     store = runtime_store
     _, recording = entry(store)
     at = time.time()
-    for offset, fields in enumerate(({'genre': 'Jazz'}, {'genre': 'Jazz'}, {})):
-        store.enrichment_state.record_enrichment_attempt('song|artist', 'a', fields,
-            now=at+offset, video_id='video')
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {'genre': 'Jazz'},
+        now=at, video_id='video')
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {'genre': 'Jazz'},
+        now=at + 1, video_id='video')
+    # Unchanged re-checks keep current fields without duplicating them into history.
+    assert runtime.alternatives(store.conn, recording, 'a').get('history', []) == []
+    store.enrichment_state.record_enrichment_attempt('song|artist', 'a', {},
+        now=at + 2, video_id='video')
     answer = runtime.alternatives(store.conn, recording, 'a')
     assert answer['fields'] == {}
-    assert answer['history'] == [['genre', 'Jazz', at, at+1, 2]]
+    assert answer['history'] == [['genre', 'Jazz', at + 1, at + 1, 1]]
 
 
 def test_missing_provider_value_does_not_erase_unresolved_conflict(runtime_store):
@@ -269,7 +273,8 @@ def test_conflict_candidates_are_read_from_files_and_chosen_resolution_stays_set
     store.enrichment.apply_provider_fields(track, 'a', {'genre': 'Jazz'}, providers=('a','b'))
     candidates = [{'provider':'a','value':'Jazz'},{'provider':'b','value':'Rock'}]
     store.enrichment.upsert_conflict(track, 'genre', candidates)
-    assert store.conn.execute('SELECT candidates FROM enrichment_conflict').fetchone()[0] == '[]'
+    columns = [row['name'] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)').fetchall()]
+    assert 'candidates' not in columns
     detail = store.enrichment_reports.enrichment_conflict_detail(track, 'genre')
     assert {option['value'] for option in detail['options']} == {'', 'Jazz', 'Rock'}
     assert store.enrichment.resolve_enrichment_candidate(track, 'genre', 'Rock')
@@ -341,9 +346,9 @@ def test_file_integrity_failure_and_reader_fence(runtime_store):
     with store.conn:
         catalog.choose_field(store.conn, track, 'genre', 'Jazz')
     head = store.conn.execute('SELECT id,revision FROM current_runtime_choices').fetchone()
-    path = files.directory(store.conn)/files.relative('choices', (head['id'],), head['revision'])
-    path.write_text('{}')
-    with pytest.raises(ValueError, match='checksum'):
+    path = files.reference_path(store.conn, 'choices', (head['id'],), head['revision'])
+    fao.write(path, b'{}')
+    with pytest.raises(ValueError, match='SQL receipt'):
         metadata_provenance(store, track)
 
 
@@ -375,26 +380,28 @@ def test_invalid_provider_capture_does_not_mark_work_complete(runtime_store, fie
     assert not list(files.directory(store.conn).rglob('*.json'))
 
 
-def test_expiry_collects_deleted_subjects_and_is_bounded(runtime_store):
+def test_expiry_collects_deleted_subjects_and_is_bounded(runtime_store, monkeypatch):
+    from types import SimpleNamespace
+    from yt_playlist.controllers import enrichment_state
+
     store = runtime_store
     track, recording = entry(store)
     now = time.time()
     with store.conn:
         store.conn.execute('BEGIN IMMEDIATE')
-        # Cross the 128-entry traversal budget by one document. Publication is
-        # setup here; keep real durable writes while using the bounded batch API.
-        for start in (0, 128):
-            files.publish_many(store.conn, (
-                ('alternatives', (recording, 999), float(now-revision), {'fields':{}})
-                for revision in range(start, min(start+128, 129))))
+        for revision in range(257):
+            files.publish(store.conn, 'alternatives', (recording, 999), float(now+revision), {'fields':{}})
+        store.conn.execute("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata'")
     root = files.directory(store.conn)
     before = len(list(root.rglob('*.json')))
-    assert before == 129
+    assert before == 257
     # No SQL provider owns these files: failed publications/configuration changes
     # and deleted inputs must not leave expired alternatives indefinitely.
-    with store.conn:
+    with store.conn, monkeypatch.context() as patch:
+        # Exhaust the time slice after the first page of expired receipts.
+        patch.setattr(enrichment_state, 'time', SimpleNamespace(monotonic=iter((0, 1)).__next__))
         removed = store.enrichment_state.expire_provider_alternatives(now+9*86400)
-    assert 0 < removed <= 128 < before
+    assert removed == 256 and store.enrichment_state.pending_expiry
     for _ in range(4):
         with store.conn:
             store.enrichment_state.expire_provider_alternatives(now+9*86400)
@@ -410,7 +417,11 @@ def test_reopen_reads_current_native_inputs_alternatives_and_conflicts(runtime_s
     store.enrichment.upsert_conflict(track,'genre',[{'provider':'a','value':'Jazz'},{'provider':'b','value':'Rock'}])
     store.enrichment_state.record_metadata_observations(track, 'native', [MetadataObservation('mood_party', .8,
         'recording', 'native-id', 'prediction', unit='classifier_probability')], run_id='native', now=now)
-    source = store.conn.execute('SELECT source_key FROM rec_musical_sources').fetchone()[0]
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
+    source, provider, scope, entity = store.conn.execute(
+        'SELECT id,provider,scope,entity_id FROM rec_musical_sources'
+    ).fetchone()
+    file_key = native_source_key(provider, scope, entity)
     native = metadata_native.source_values(store.conn, source)
     with store.conn:
         catalog.choose_field(store.conn, track, 'bpm', None)
@@ -427,8 +438,8 @@ def test_reopen_reads_current_native_inputs_alternatives_and_conflicts(runtime_s
         assert metadata_provenance(moved, track)['decisions'] == decisions
         assert moved.enrichment.resolve_enrichment_candidate(track,'genre','Rock')
         assert moved.tracks.get_track_enrichment(track)[0] == 'Rock'
-        row = moved.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?',(source,)).fetchone()
-        path = files.reference_path(moved.conn, 'native', (source,), row[0])
+        row = moved.conn.execute('SELECT revision FROM rec_musical_sources WHERE id=?',(source,)).fetchone()
+        path = files.reference_path(moved.conn, 'native', (file_key,), row[0])
         path.unlink()
         with pytest.raises(ValueError, match='Missing runtime metadata document'):
             metadata_native.source_values(moved.conn, source)
@@ -475,7 +486,7 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
     _, choices, _ = store.musical_profiles.recording_inputs(['song|artist'])['song|artist']
     assert choices == {'bpm': 130, 'genre': 'Jazz'}
     with store.read_snapshot() as snapshot:
-        assert runtime.active(snapshot.store.conn)
+        assert snapshot.store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='metadata_deliveries'").fetchone() is None
         store.enrichment_state.repository.store_expiry_cursor(1, 10)
         assert snapshot.publish(lambda: None, validate_inputs=True)
     with store.read_snapshot() as snapshot:
@@ -487,3 +498,31 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
         with store.conn:
             catalog.choose_field(store.conn, track, 'bpm', 140)
         assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'), validate_inputs=True)
+
+
+def test_c385_upgrade_retires_enrichment_conflict_candidates_placeholder(tmp_path, monkeypatch):
+    from yt_playlist.core.migrations import (
+        regular,
+        retire_enrichment_conflict_candidates_placeholder as c385,
+        schema_bootstrap,
+        schema_definition,
+    )
+
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path / 'home'))
+    path = tmp_path / 'pre-c385.db'
+    store = Store(path)
+    try:
+        with store.conn.atomic():
+            schema_bootstrap.install_release(store.conn, 1.)
+        idx = next(i for i, change in enumerate(regular.CHANGES) if change.name == c385.NAME)
+        with monkeypatch.context() as previous:
+            previous.setattr(regular, 'CHANGES', regular.CHANGES[:idx])
+            store.init_schema()
+        assert 'candidates' in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
+        schema_definition.validate(store.conn)
+        regular.migrate(store.conn, clock=lambda: 2.0)
+        regular.validate(store.conn)
+        schema_definition.validate(store.conn)
+        assert 'candidates' not in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
+    finally:
+        store.conn.close()

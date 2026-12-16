@@ -68,6 +68,8 @@ def build(ctx) -> APIRouter:
     @router.post("/overlaps/mute-others")
     def mute_other_overlaps(a: str = Form(...), b: str = Form(...)):
         Ctx.cleanup(ctx).mute_others(a, b)
+        if (radio := getattr(ctx, 'radio', None)) is not None and hasattr(radio, 'notify_feedback'):
+            radio.notify_feedback()
         return _refresh()
 
     @router.post("/overlaps/suppress")

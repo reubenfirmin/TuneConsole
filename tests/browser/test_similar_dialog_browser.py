@@ -27,7 +27,7 @@ def similar_catalog_template(_pristine_current_schema):
             title = f'Song {i:02d} ' + 'A long release title with additional details ' * 3 + 'x' * 80
             artist = f'Artist {i:02d} with a long artist credit'
             tids.append(store.tracks.upsert_track(f'layout{i}', title, artist, 'Layout release', 200,
-                album_browse_id='MPRE_layout', thumbnail='/static/nag/intro.png'))
+                album_browse_id='MPRE_layout', thumbnail='/static/nag/intro.webp'))
             vectors.append((identity_key(title, artist), np.array([1, i / 100], dtype=np.float32).tobytes()))
         store.rec_model.replace_rec_vectors(vectors)
         store.settings.set_setting('rec_dim', '2')
@@ -62,6 +62,8 @@ def similar_dialog(similar_app, store, page, request, similar_catalog_template, 
     if not artwork:
         with store.conn:
             store.conn.execute('UPDATE track_sources SET thumbnail=NULL')
+            from yt_playlist.repos import source_metadata
+            source_metadata.refresh_range(store.conn)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_viewport_size({"width": width, "height": 600})

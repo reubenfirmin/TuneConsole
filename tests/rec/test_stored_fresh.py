@@ -7,13 +7,13 @@ from tests.legacy_recommendation_fixture_support import recommendations
 from tests.enrichment_support import seed_discovered_enrichment
 from tests.recommendation_support import mark_video_unavailable, seed_compact_group_history
 from tests.store_fixture_support import native_sql_calls
-from tests.repos.test_typed_recommendation_publication import publish, plan
-from yt_playlist.core import recommendation_pools as pools
+from tests.publication_support import publish, ranked_plan as plan
+from tests import publication_support as pools
 from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.rec import fresh_pool
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-from yt_playlist.repos import recommendation_publication as publication
+from tests import publication_support as publication
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
@@ -40,7 +40,7 @@ def seed_stored_fresh(store):
     ranked = pools.prepare('fresh', 'c' * 64, 'fresh', candidates)
     prepared = replace(original, slots=(publication.Slot('fresh', 'all', 'fresh', ranked),),
         outputs=(publication.Output('fresh', 'empty', outputs.encode('fresh', 'empty', {})),))
-    return publish(store, prepared).generation_id
+    return publish(store, prepared)
 
 
 @pytest.fixture
@@ -72,7 +72,7 @@ def test_rare_family_after_the_global_head_remains_reachable_in_one_rank_read(fr
     tracks = fresh_pool.pick(store, 10, include_genres=('jazz',), size=2, minimum=2)
     assert [track['key'] for track in tracks] == ['fresh-258', 'fresh-259']
     assert reads == [260]
-    assert {track['serving_context']['recommendation_generation_id'] for track in tracks} == {generation}
+    assert {track['serving_context']['recommendation_pool_id'] for track in tracks} == {generation}
 
 
 def test_fresh_round_robin_preserves_requested_families(fresh, monkeypatch):

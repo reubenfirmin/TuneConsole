@@ -1,38 +1,46 @@
 <!doctype html>
-{% set maintenance = {'active': false, 'warning': false, 'banner_message': ''} if read_recovery else storage_maintenance_status() %}
+{% set path = request.url.path if request else "/" %}
+{% set spa_nav = request is defined and request and request.headers is defined and request.headers.get('x-app-nav') == '1' %}
+{% set maintenance = {'active': false, 'warning': false, 'banner_message': ''} if (read_recovery or spa_nav) else storage_maintenance_status() %}
 <html lang="en" data-library-writes-paused="{{ 'true' if maintenance.active else 'false' }}">
 <head>
-  {% set path = request.url.path if request else "/" %}
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if not spa_nav %}<meta name="viewport" content="width=device-width, initial-scale=1">{% endif %}
   <title>{% block title %}TuneConsole{% endblock %}</title>
   <meta name="app-asset-version" content="{{ asset_v }}">
   <meta name="app-shell-version" content="{{ shell_v|default('') }}">
+  {% if not spa_nav %}
   <!-- Vendored from npm (see package.json); refresh with `npm run sync-assets`. Served locally
        so nothing is fetched from a third-party CDN at runtime. -->
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ asset_v }}"
         data-playing-href="/static/favicon-playing.svg?v={{ asset_v }}">
+  {% endif %}
   <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
+  {% if not spa_nav %}
   <script defer src="/static/storage-maintenance.js?v={{ asset_v }}"></script>
   <script type="application/json" id="detail-link-config">{{ detail_link_config|tojson }}</script>
-  {% if path.startswith(('/playlist', '/album', '/merge', '/compare', '/dupe', '/setup', '/move')) %}
-  <script defer src="/static/vendor/sortable.min.js"></script>
   {% endif %}
-  {# d3-force graph layout for the Clusters canvas and Taste map. Order matters: d3-force reads its deps off the
+  {% if path.startswith(('/playlist/', '/setup')) %}
+  <script defer src="/static/vendor/sortable.min.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {# d3-force graph layout for the Clusters canvas and Model map. Order matters: d3-force reads its deps off the
      global `d3`, so dispatch/quadtree/timer must load first. #}
   {% if path.startswith(('/clusters', '/model-admin', '/taste')) %}
-  <script defer src="/static/vendor/d3-dispatch.min.js"></script>
-  <script defer src="/static/vendor/d3-quadtree.min.js"></script>
-  <script defer src="/static/vendor/d3-timer.min.js"></script>
-  <script defer src="/static/vendor/d3-force.min.js"></script>
+  <script defer src="/static/chart-canvas.js?v={{ asset_v }}"></script>
+  {% endif %}
   {% if path.startswith(('/clusters', '/model-admin')) %}
+  <script defer src="/static/vendor/d3-dispatch.min.js?v={{ asset_v }}"></script>
+  <script defer src="/static/vendor/d3-quadtree.min.js?v={{ asset_v }}"></script>
+  <script defer src="/static/vendor/d3-timer.min.js?v={{ asset_v }}"></script>
+  <script defer src="/static/vendor/d3-force.min.js?v={{ asset_v }}"></script>
   {# Clusters canvas renderer (global `ForceGraph`); bundles its own d3-force, draws on demand. #}
-  <script defer src="/static/vendor/force-graph.min.js"></script>
+  <script defer src="/static/vendor/force-graph.min.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% endif %}
+  {% if not spa_nav %}
   <script type="module"{% if path == '/' %} async{% endif %} src="/static/audio-vibe-collection.js?v={{ asset_v }}"></script>
+  {% endif %}
   {% set setup_pending = false if read_recovery else initial_setup_pending() %}
-  <template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>
+  {% if not spa_nav %}<template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>{% endif %}
   {% if path == '/' %}
   <script defer src="/static/home-shell.js?v={{ asset_v }}" data-includes="{{ home_shell_scripts }}" data-page-scripts="home"></script>
   {% else %}
@@ -49,23 +57,26 @@
   {% if path.startswith('/merge') %}
   <script defer src="/static/merge-editor.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith('/album') %}
+  {% if path == '/album' or path.startswith('/album/') %}
   <script defer src="/static/listening-choices.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/taste')) or path == '/library/local' %}
+  {% if path in ('/album', '/artist', '/library/local') or path.startswith(('/track/', '/playlist/', '/album/', '/artist/', '/taste')) %}
   <script defer src="/static/track-detail.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/cleanup', '/taste', '/discovery', '/worker-audit')) %}
+  {% if path in ('/album', '/albums', '/artist', '/artists') or path.startswith(('/track/', '/playlist/', '/album/', '/artist/', '/cleanup', '/taste', '/discovery', '/worker-audit')) %}
   <script defer src="/static/table-controls.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/track/', '/playlist', '/move')) %}
+  {% if path == '/playlists' or path.startswith(('/track/', '/playlist/', '/move')) %}
   <script defer src="/static/library-playlists.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/playlist/', '/album')) %}
+  {% if path == '/album' or path.startswith(('/playlist/', '/album/')) %}
   <script defer src="/static/enrichment-panel.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/track/', '/playlist/', '/album', '/artist', '/taste', '/discovery')) %}
+  {% if path in ('/album', '/artist') or path.startswith(('/track/', '/playlist/', '/album/', '/artist/', '/taste', '/discovery')) %}
   <script defer src="/static/track-tables.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith('/commands') %}
+  <script defer src="/static/custom-commands.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith('/road_trip') %}
   <script defer src="/static/playlist-generation.js?v={{ asset_v }}"></script>
@@ -84,17 +95,54 @@
   {% if path.startswith('/taste') %}
   <script defer data-page-script src="/static/taste-page.js?v={{ asset_v }}"></script>
   <script defer data-page-script src="/static/taste-eclecticism.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/chart-matrix.js?v={{ asset_v }}"></script>
   <script defer data-page-script src="/static/taste-liked-heatmap.js?v={{ asset_v }}"></script>
   {% endif %}
   {% endif %}
   {% block page_assets %}{% endblock %}
-  <script defer src="/static/vendor/alpine.min.js"></script>
+  {% if not spa_nav %}
+  <script defer src="/static/vendor/alpine.min.js?v={{ asset_v }}"></script>
+  {% endif %}
 </head>
-<body data-player-tour-dismissed="{{ 'true' if not read_recovery and player_tour_dismissed() else 'false' }}">
+<body{% if not spa_nav %} data-player-tour-dismissed="{{ 'true' if not read_recovery and player_tour_dismissed() else 'false' }}"{% endif %}>
+  {% set tools_active = path.startswith(('/cleanup', '/move', '/actions', '/setup', '/network', '/enrich', '/discovery', '/model-admin', '/schema-admin', '/share', '/commands', '/mcp')) %}
+  {% if spa_nav %}
+  <span class="setup-status" data-setup-pending="{{ 'true' if setup_pending else 'false' }}" hidden></span>
+  <header class="topbar" hidden>
+    {% if not path.startswith('/clusters') %}<span class="omni"></span>{% endif %}
+    <nav data-guest-active="{{ 'true' if guest_active() else 'false' }}">
+      <a href="/share" class="guest-nav-link {{ 'active' if guest_active() else '' }}" {% if not guest_active() %}hidden{% endif %}>Guest music</a>
+      <a href="/" class="compact-home {{ 'active' if path == '/' else '' }}">Home</a>
+      <a href="/" class="nav-home {{ 'active' if path == '/' else '' }}">Home</a>
+      <a href="/playlists" class="{{ 'active' if path.startswith('/playlist') else '' }}">Playlists</a>
+      <a href="/artists" class="{{ 'active' if path.startswith('/artists') or path.startswith('/artist') else '' }}">Artists</a>
+      <a href="/albums" class="{{ 'active' if path.startswith('/albums') else '' }}">Albums</a>
+      {% with local_folders_configured=has_local_folders is defined and has_local_folders(), local_library_active=path == '/library/local' %}
+        {% include "_partials/local_library_link.html" %}
+      {% endwith %}
+      <a href="/charts" class="{{ 'active' if path.startswith('/charts') else '' }}">Charts</a>
+      <a href="/clusters" class="{{ 'active' if path.startswith('/clusters') else '' }}">Clusters</a>
+      <a href="/road_trip" class="{{ 'active' if path.startswith('/road_trip') else '' }}">Road Trip</a>
+      <span class="tools-btn {{ 'active' if tools_active else '' }}"></span>
+      <a href="/setup" class="{{ 'active' if path.startswith('/setup') else '' }}">Setup</a>
+      <a href="/cleanup" class="{{ 'active' if path.startswith(('/cleanup', '/move')) else '' }}">Playlist organizer</a>
+      <a href="/enrich" class="{{ 'active' if path.startswith('/enrich') else '' }}">Enrichment</a>
+      <a href="/taste" class="{{ 'active' if path.startswith('/taste') else '' }}">Taste model</a>
+      <a href="/share" class="{{ 'active' if path.startswith('/share') else '' }}">Share your collection</a>
+      <a href="/discovery" class="{{ 'active' if path.startswith('/discovery') else '' }}">Discovery pools</a>
+      <a href="{{ '/model-admin' if model_map_available else '/network' }}" class="{{ 'active' if path.startswith(('/model-admin', '/schema-admin', '/worker-audit', '/network', '/actions')) else '' }}">Audit</a>
+      <a href="/commands" class="{{ 'active' if path.startswith('/commands') else '' }}">Custom commands</a>
+      <a href="/mcp" class="{{ 'active' if path == '/mcp' else '' }}">Local MCP</a>
+      <a class="nav-menu-privacy {{ 'active' if path == '/privacy' else '' }}" href="/privacy">Privacy</a>
+    </nav>
+  </header>
+  {% else %}
   {% from '_partials/thumbnails.html' import track_template %}{{ track_template() }}
   {% include "_partials/setup_status.html" %}
   <div id="storage-maintenance" class="storage-maintenance"
        data-warning="false"
+       data-active="{{ 'true' if maintenance.active else 'false' }}"
+       data-phase="{{ maintenance.phase|default('idle') }}"
        role="status"
        aria-live="polite"
        aria-atomic="true"{% if not maintenance.banner_message %} hidden{% endif %}>{{ maintenance.banner_message }}</div>
@@ -112,7 +160,6 @@
       </div>
     </form>
     {% endif %}
-    {% set tools_active = path.startswith(('/cleanup', '/move', '/actions', '/setup', '/network', '/enrich', '/discovery', '/model-admin', '/schema-admin', '/share', '/commands', '/mcp')) %}
     <nav aria-label="Main navigation" data-guest-active="{{ 'true' if guest_active() else 'false' }}"
          x-data="{ menuOpen: false }" @click.outside="menuOpen = false"
          @keydown.escape.window="if (menuOpen) { menuOpen = false; $refs.menuButton.focus() }">
@@ -178,10 +225,12 @@
       the extension will pick the session back up.</span>
     <button type="button" class="authbar-x" @click="dismissed = true" title="Dismiss" aria-label="Dismiss">×</button>
   </div>
+  {% endif %}
   {# `page_class` scopes page rules (e.g. .page-merge) so bare-element
    selectors like `table` cannot leak to every other page. #}
   <main id="app-page" class="{% block page_class %}{% endblock %}">{% block body %}{% endblock %}</main>
   {% block persistent_content %}{% endblock %}
+  {% if not spa_nav %}
   {# Enrichment conflict resolver loads here, OUTSIDE <main>: main's entrance animation keeps a
      transform (its fill state), which would otherwise become this fixed modal's containing block
      and push it off-screen. At body level the backdrop is viewport-relative. #}
@@ -189,6 +238,7 @@
   {# "Songs like this" loads here for the same reason, and on every page: it used to sit inside each
      page's own body block, where main's transform captured it and opened it off-screen (#104). #}
   <div id="similar-modal"></div>
+  <div id="alternates-modal"></div>
   {% include "_partials/song_actions.html" %}
   {% include "_partials/command_run.html" %}
   {% include "_partials/music_search.html" %}
@@ -199,6 +249,7 @@
   {% include "_partials/heartbeat.html" %}
   {% if not read_recovery and early_adopter_notice() %}
   {% include "_partials/early_adopter_notice.html" %}
+  {% endif %}
   {% endif %}
 </body>
 </html>

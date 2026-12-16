@@ -2,11 +2,13 @@
 from contextlib import contextmanager
 import json
 
+from yt_playlist.core import artist_policy
 from yt_playlist.repos import artist_credit_storage as artist_credits
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.repos.artist_keys import canonical_id
+from yt_playlist.repos.state_document_files import REDIRECTS
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, enrichment_recordings_sql
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.repos import catalog_grooming
 from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -44,8 +46,8 @@ class ArtistRepo(Repo):
         """Names select investigation candidates; explicit provider links judge them."""
         with self._store.read_snapshot() as snapshot:
             reader = type(self)(snapshot.store)
-            previous = worker_settings.read(reader.conn, 'catalog_artist_identity_sweep', '{}')
-            state = json.loads(previous)
+            previous = dict(WORKERS.read(reader.conn, 'catalog_artist_identity_sweep') or {})
+            state = dict(previous)
             cursor, next_at = ('independent_cursor', 'independent_next_at') if independent_only else ('cursor', 'next_at')
             if now < state.get(next_at, 0):
                 return None
@@ -76,9 +78,9 @@ class ArtistRepo(Repo):
 
                 def save_checkpoint():
                     with self._lock:
-                        if worker_settings.read(self.conn, 'catalog_artist_identity_sweep', '{}') != previous:
+                        if dict(WORKERS.read(self.conn, 'catalog_artist_identity_sweep') or {}) != previous:
                             return
-                        worker_settings.save(self.conn, 'catalog_artist_identity_sweep', json.dumps(state))
+                        WORKERS.write(self.conn, 'catalog_artist_identity_sweep', state)
 
                 snapshot.publish(save_checkpoint)
                 return None
@@ -91,12 +93,11 @@ class ArtistRepo(Repo):
     @synchronized
     def finish_groom_subject(self, subject, *, independent_only=False):
         with self.conn.atomic(join=True):
-            state = json.loads(worker_settings.read(self.conn, 'catalog_artist_identity_sweep', '{}'))
+            state = dict(WORKERS.read(self.conn, 'catalog_artist_identity_sweep') or {})
             cursor, next_at = ('independent_cursor', 'independent_next_at') if independent_only else ('cursor', 'next_at')
             state.pop(next_at, None)
             state[cursor] = subject['artist_id']
-            worker_settings.save(self.conn, 'catalog_artist_identity_sweep',
-                                 json.dumps(state))
+            WORKERS.write(self.conn, 'catalog_artist_identity_sweep', state)
 
     @synchronized
     def move_provider_ids(self, previous, target):
@@ -113,7 +114,7 @@ class ArtistRepo(Repo):
         state = catalog_grooming._state(self.conn)
         state['version_cursor'] = min(state.get('version_cursor', first - 1), first - 1)
         state.update(song_versions_done=False, album_done=False)
-        worker_settings.save(self.conn, catalog_grooming.STATE, json.dumps(state))
+        WORKERS.write(self.conn, catalog_grooming.STATE, state)
 
     @contextmanager
     def transaction(self):
@@ -142,9 +143,16 @@ class ArtistRepo(Repo):
 
     @snapshot_read
     def alias_rows(self):
-        return [dict(row) for row in self.conn.execute(
-            'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '
-            'FROM artist_aliases l JOIN artists a ON a.id=l.artist_id')]
+        return self._epoch_cached(
+            '_artist_alias_index_cache',
+            ('artist_aliases', 'artists'),
+            lambda: artist_policy.AliasIndex(
+                self.conn.execute(
+                    'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '
+                    'FROM artist_aliases l JOIN artists a ON a.id=l.artist_id'
+                )
+            ),
+        )
 
     @snapshot_read
     def public_key_inputs(self, identities):
@@ -171,19 +179,6 @@ class ArtistRepo(Repo):
     def identity_providers(self, identity):
         return dict(self.conn.execute('SELECT provider,provider_id FROM artist_provider_ids WHERE artist_id=?',
                                       (identity,)))
-
-    @lookup_read
-    def enrichment_artist_inputs(self, entry_id, recording_mbid):
-        """Known primary credit for this exact current recording, without a name search."""
-        return [dict(row) for row in self.conn.execute('''
-            SELECT a.name,a.contextual_credit,p.provider,p.provider_id
-            FROM track_sources e JOIN recordings r ON r.id=e.recording_id
-            JOIN entry_artists c ON c.entry_id=e.id AND c.position=0
-            JOIN artists original ON original.id=c.artist_id
-            JOIN artists a ON a.id=COALESCE(original.redirect_artist_id,original.id)
-            JOIN artist_provider_ids p ON p.artist_id=a.id
-            WHERE e.id=? AND r.effective_mb_recording_id=?
-        ''', (entry_id, recording_mbid))]
 
     @synchronized
     def create(self, name, *, provisional):
@@ -241,11 +236,12 @@ class ArtistRepo(Repo):
     def reconcile_identity(self, previous, target, source, now, *, redirect_source=None):
         with self.conn.atomic(join=True):
             artists.redirect(self.conn, previous, target, redirect_source or source, now)
-            artist_credits.reconcile_current(self.conn, previous, target, source, now)
+            changes = artist_credits.reconcile_current(self.conn, previous, target, source, now)
             self.conn.execute('UPDATE album_artists SET artist_id=? WHERE artist_id=?', (target, previous))
             self.conn.execute('INSERT OR IGNORE INTO artist_aliases SELECT ?,alias,source FROM artist_aliases WHERE artist_id=?',
                               (target, previous))
             self.conn.execute('UPDATE main.spotify_history_listens SET artist_id=? WHERE artist_id=?', (target, previous))
+            artist_credits.publish(self.conn, changes)
 
     @snapshot_read
     def credit_inputs(self, entry_id):
@@ -264,24 +260,41 @@ class ArtistRepo(Repo):
             'SELECT count(*) FROM artist_credit_observations WHERE entry_id=?', (entry_id,)).fetchone()[0]
 
     @synchronized
-    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None):
+    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None, proof=None):
         with self.conn.atomic(join=True):
             version = artist_credits.intern(self.conn, credit)
             observation, select = artist_credits.capture(self.conn, entry_id, version, source, now,
                 delivery_key=delivery_key)
+            if proof is not None:
+                REDIRECTS.write(self.conn, f'credit-observation:{observation}', proof)
             if select:
-                artist_credits.select(self.conn, entry_id, observation)
+                change = artist_credits.select(self.conn, entry_id, observation)
+                artist_credits.publish(self.conn, (change,))
 
     @synchronized
     def artist_row(self, identity):
-        row = self.conn.execute('SELECT id,name,provisional FROM artists WHERE id=?', (identity,)).fetchone()
-        if row is None:
-            return None
-        provider_ids = {r['provider']:r['provider_id'] for r in self.conn.execute(
-            'SELECT * FROM artist_provider_ids WHERE artist_id=?', (identity,))}
-        return {**dict(row), 'provider_ids': provider_ids}
+        return self.artist_rows([identity]).get(identity)
 
     @synchronized
+    def artist_rows(self, identities):
+        ids = list(dict.fromkeys(identities))
+        if not ids:
+            return {}
+        rows = {}
+        for batch in chunked(ids):
+            placeholders = in_placeholders(batch)
+            for row in self.conn.execute(
+                f'SELECT id,name,provisional FROM artists WHERE id IN ({placeholders})', batch,
+            ):
+                rows[row['id']] = {**dict(row), 'provider_ids': {}}
+            for row in self.conn.execute(
+                f'SELECT * FROM artist_provider_ids WHERE artist_id IN ({placeholders})', batch,
+            ):
+                if row['artist_id'] in rows:
+                    rows[row['artist_id']]['provider_ids'][row['provider']] = row['provider_id']
+        return rows
+
+    @snapshot_read
     def album_navigation_credits(self, browse_ids):
         """Ordered credits for the exact albums on an index, in bounded reads."""
         values = list(dict.fromkeys(browse for browse in browse_ids if browse))
@@ -359,4 +372,33 @@ class ArtistRepo(Repo):
         out = {}
         for key, aid in rows:
             out.setdefault(key, set()).add(aid)
+        return out
+
+    @snapshot_read
+    def artist_names_many(self, identities):
+        values = list(dict.fromkeys(int(identity) for identity in identities if identity is not None))
+        result = {}
+        for batch in chunked(values):
+            placeholders = in_placeholders(batch)
+            result.update(self.conn.execute(
+                f'SELECT id, name FROM artists WHERE id IN ({placeholders})', batch))
+        return result
+
+    @snapshot_read
+    def track_keys_for_artists(self, artist_ids):
+        values = list(dict.fromkeys(artist_ids))
+        if not values:
+            return {}
+        out = {}
+        for batch in chunked(values):
+            placeholders = in_placeholders(batch)
+            for key, aid in self.conn.execute(
+                'SELECT DISTINCT r.identity_key, ta.artist_id '
+                f'FROM {self.entry_artists_table} ta '
+                'JOIN track_sources e ON e.id=ta.entry_id '
+                'JOIN recordings r ON r.id=e.recording_id '
+                f'WHERE ta.artist_id IN ({placeholders})',
+                batch,
+            ):
+                out.setdefault(key, set()).add(aid)
         return out

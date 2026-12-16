@@ -4,8 +4,7 @@ from yt_playlist.util import genre_matching as genres
 
 
 def provider_configuration(store, registry, config=None, *, policy_version=enrichment.GENRE_POLICY_VERSION):
-    config = config if config is not None else enrichment.normalize_config(
-        store.settings.get_setting(enrichment.SETTING_KEY))
+    config = config if config is not None else EnrichmentConfiguration(store.settings, store.genres).query()
     facts = {}
     for item in config:
         name = item['name']
@@ -25,11 +24,10 @@ class EnrichmentConfiguration:
         self.settings, self.vocabulary, self.wake = settings, vocabulary, wake
 
     def query(self):
-        return enrichment.normalize_config(self.settings.get_setting(enrichment.SETTING_KEY))
+        return enrichment.normalize_config(self.settings.get_settings(enrichment.SETTING_KEYS))
 
     def save(self, items):
-        content = enrichment.serialize_config(items)
-        self.settings.set_setting(enrichment.SETTING_KEY, content)
+        self.settings.set_values(enrichment.setting_values(items))
         self.wake()
 
     def lastfm_key(self, value):

@@ -6,17 +6,13 @@ from yt_playlist.rec.mode_selection import (PROTO_SIZE, CARD_LABELS as _CARD_LAB
 CARD_SURFACES = ('wheelhouse', 'explore', 'comfort', 'fresh')
 
 
-def bundle_metadata(store, *, generation=None):
-    row = store.recommendations.framing('home', generation=generation)
-    if row is None:
+def bundle_metadata(store):
+    comfort = store.recommendations.pool('home', 'all', 'comfort')
+    explore = store.recommendations.pool('home', 'all', 'explore')
+    if not explore:
         return {}
-    result = {field: row[field] for bit, field in
-              ((0, 'comfort_pool'), (2, 'full_pools'), (3, 'unmodeled'), (4, 'musical_generation'))
-              if row['presence'] & (1 << bit)}
-    if row['presence'] & 2:
-        result['year_cuts'] = ([row['year_low'], row['year_high']]
-            if row['year_low'] is not None or row['year_high'] is not None else None)
-    return result
+    return {'comfort_pool': comfort['eligible_count'] if comfort else 0,
+            'year_cuts': [explore['year_low'], explore['year_high']] if explore['year_low'] is not None else None}
 
 
 def _item_dict(it):

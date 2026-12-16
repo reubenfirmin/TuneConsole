@@ -1,6 +1,6 @@
 """Ordinary consumer fixtures preserve fresh data and independent ownership."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest
@@ -28,14 +28,16 @@ def _logical_state(conn):
 
 
 @pytest.fixture(scope='module')
-def fresh_reference():
-    fresh = Store(':memory:')
-    try:
-        fresh.init_schema()
-        fresh.conn.execute('PRAGMA query_only=ON')
-        yield fresh
-    finally:
-        fresh.conn.close()
+def fresh_reference(tmp_path_factory):
+    # Only memory stores register private file cleanup during startup.
+    memory = Store(':memory:')
+    with closing(memory.conn):
+        disk = Store(tmp_path_factory.mktemp('fresh-reference') / 'library.db')
+        with closing(disk.conn):
+            for fresh in (memory, disk):
+                fresh.init_schema()
+                fresh.conn.execute('PRAGMA query_only=ON')
+            yield memory, disk
 
 
 @pytest.fixture
@@ -53,7 +55,8 @@ def consumer_file(consumer_store, tmp_path):
 def test_consumer_fixture_matches_a_genuine_fresh_bootstrap(
         request, fixture_name, _pristine_current_schema, fresh_reference):
     store = request.getfixturevalue(fixture_name)
-    fresh = fresh_reference
+    memory, disk = fresh_reference
+    fresh = memory if store._db_path is None else disk
     expected = _logical_state(fresh.conn)
     assert _logical_state(store.conn) == expected
     assert _logical_state(_pristine_current_schema) == expected

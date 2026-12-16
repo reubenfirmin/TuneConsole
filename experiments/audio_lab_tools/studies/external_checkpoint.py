@@ -215,7 +215,7 @@ def fingerprint(step):
     if step == 'emotify-plus':
         paths.append(LAB / 'local/datasets/emotify-plus/musicemotions_dataset_v2.csv')
     if step == 'propagation':
-        from yt_playlist.rec import vibe_prediction
+        from ..replay import vibe_prediction
         paths.append(Path(vibe_prediction.__file__))
     if step in ('consensus-core', 'consensus-selected', 'ranking-core', 'semantics-core', 'projection', 'multitask', 'exports'):
         paths.extend(OUT / (name + '.features.json') for name in CORE)

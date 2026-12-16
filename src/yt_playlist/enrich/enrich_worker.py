@@ -2,7 +2,8 @@
 import threading
 
 from yt_playlist.providers import enrichment
-from yt_playlist.providers.waterfall import run_waterfall, TrackSink, REGISTRY
+from yt_playlist.providers.enrichment_attempts import TrackSink
+from yt_playlist.providers.waterfall import run_waterfall, REGISTRY
 from yt_playlist.core.activity import activity_for, cancellable_work, WorkClosing
 from yt_playlist.controllers.enrichment_drain import EnrichmentDrain, EnrichmentBatch
 from yt_playlist.controllers.enrichment_conflicts import EnrichmentConflicts
@@ -21,6 +22,7 @@ class EnrichWorker:
         self._activity = {}
         self._priority = {}
         self._priority_revision = 0
+        self._idle_streak = 0
         self.work = activity_for(ctx)
         from yt_playlist.enrich import artwork
         self.commands = EnrichmentDrain(ctx.store.settings, ctx.store.enrichment_queue,
@@ -63,12 +65,14 @@ class EnrichWorker:
                 return
             self._started = True
             self._shutdown = False
+            self._idle_streak = 0
         self.ctx.store.enrichment_queue.save_caught_up_at(self._now(), initialize=True)
         self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def trigger(self):
         """Make the next turn due now, coalescing repeated arrivals."""
         if self._started and not self._shutdown:
+            self._idle_streak = 0
             self.work.schedule('enrichment', self._turn, interval=self.idle_sleep_s)
 
     def prioritize(self, keys):
@@ -88,12 +92,8 @@ class EnrichWorker:
 
     def shutdown(self):
         self._shutdown = True
-        self.work.coordinator.cancel('enrichment')
-
-    def join(self, timeout):
-        if self._busy and not self.work.wait(timeout):
-            raise RuntimeError("Enrichment worker did not stop")
         self._started = False
+        self.work.coordinator.cancel('enrichment')
 
     def _turn(self):
         if self._shutdown or not self._enabled():
@@ -103,7 +103,12 @@ class EnrichWorker:
                 count = self.drain_once(limit=1)
         except WorkClosing:
             return
-        return Again(0 if count else self.idle_sleep_s)
+        if count:
+            self._idle_streak = 0
+            return Again(0)
+        self._idle_streak += 1
+        delay = min(60.0, self.idle_sleep_s * (2 ** min(self._idle_streak - 1, 5)))
+        return Again(delay)
 
     # --- the drain step (synchronous; the unit tests call this directly) -------------------------
     def drain_once(self, limit=None) -> int:
@@ -124,9 +129,11 @@ class EnrichWorker:
             with self._lock:
                 for key in completed:
                     self._priority.pop(key, None)
-            providers = [row['name'] for row in enrichment.load_config(self.ctx.store)
-                         if row.get('enabled') and row['name'] in registry
-                         and registry[row['name']].available(self.ctx.store)]
+            providers = self.commands.last_available_providers
+            if providers is None:
+                providers = [row['name'] for row in enrichment.load_config(self.ctx.store)
+                             if row.get('enabled') and row['name'] in registry
+                             and registry[row['name']].available(self.ctx.store)]
             return count + self.conflicts.drain(providers,
                 lambda: self._batch_stopped(priority_revision), self._update_activity)
         finally:
@@ -142,6 +149,8 @@ class EnrichWorker:
     def _refresh(self, keys):
         if keys:
             finalize(self.ctx.store.rec_refresh.enqueue)
+            if (radio := getattr(self.ctx, 'radio', None)) is not None and hasattr(radio, 'notify_metadata'):
+                radio.notify_metadata(keys)
 
     def _run_batch(self, batch, scope, should_stop, activity):
         def lookup(*args, **kwargs):

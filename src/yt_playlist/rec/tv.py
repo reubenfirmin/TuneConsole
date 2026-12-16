@@ -5,6 +5,7 @@ first resolver uses recordings; artist-connected long-form videos can share the
 same pool without pretending that a concert or set is a single recording.
 """
 from collections import Counter, defaultdict
+from functools import partial
 import hashlib
 import json
 import math
@@ -13,11 +14,11 @@ from yt_playlist.controllers.tv_preparation import TVPoolPreparation
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
 from yt_playlist.repos.recommendation_work import TV_POOL_LIMIT, TV_QUEUE_LIMIT
-from yt_playlist.rec import fresh_pool, mix_tuning, tv_visual
+from yt_playlist.rec import fresh_pool, home_themes, mix_tuning, tv_visual
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.matching import identity_key, normalize, search_squash, track_artist
-from yt_playlist.util.thumbnails import best_thumb
+from yt_playlist.util.thumbnails import best_thumb, is_placeholder_art
 
 SURFACE = 'tv_pool'
 SETTING = 'tv_max_minutes'
@@ -29,6 +30,7 @@ SCHEMA = 3
 QUEUE_SIZE = TV_QUEUE_LIMIT
 MAX_AGE = 86400
 SEARCH_RETRY_S = 300
+TUNING_DURATION_S = 4 * 3600
 _VIDEO = re.compile(r'^[A-Za-z0-9_-]{11}$')
 _VISUAL = re.compile(r'\b(visuali[sz]er|music video|official video|live|session|performance|concert)\b', re.I)
 _STILL = re.compile(r'\b(official audio|audio only|lyric(?:s| video)?|full album|static image|'
@@ -61,8 +63,33 @@ def _interleave(lanes, limit, offset=0):
     return tracks
 
 
+def tuning_state(store, now):
+    prep = getattr(store, 'tv_preparation', None)
+    saved = prep.tuning() if prep is not None else None
+    if not isinstance(saved, dict) or saved.get('until', 0) <= now:
+        return {'genres': [], 'remaining': 0}
+    genres = list(dict.fromkeys(g for g in (saved.get('genres') or []) if isinstance(g, str) and g))
+    remaining = max(0.0, min(TUNING_DURATION_S, saved['until'] - now)) if genres else 0
+    return {'genres': genres, 'remaining': remaining}
+
+
+def tuning_remaining(store, now):
+    return max(mix_tuning.remaining(store, now), tuning_state(store, now)['remaining'])
+
+
+def _matching_tv_genres(store, items, include_genres):
+    if not include_genres or not items:
+        return items
+    probes = [{'key': item['source_key'], 'artist': item.get('source_artist') or item['artist'], 'genre': ''}
+              for item in items]
+    matched = home_themes.matching_genres(store, probes, include=include_genres)
+    allowed_keys = {probe['key'] for probe in matched}
+    return [item for item in items if item['source_key'] in allowed_keys]
+
+
 def seed_tracks(store, now, offset=0):
     """Worker-only: reuse prepared ranks, without fitting or logging mix exposure."""
+    include_genres = tuple(tuning_state(store, now)['genres'])
     library = store.rec_query.library_songs()
     owned = {track['key']: track for track in library}
     recent_likes = set(store.rec_model.recent_liked_keys())
@@ -72,8 +99,11 @@ def seed_tracks(store, now, offset=0):
     ranked_keys = _ranked_seed_keys(store, 1200) if liked else []
     liked_order = dict.fromkeys([*ranked_keys, *liked])
     lanes = {group: [] for group in GROUPS}
-    lanes['liked'] = [{**liked[key], 'group': 'liked'} for key in liked_order if key in liked]
-    for track in fresh_pool.pick(store, now, size=120, minimum=1):
+    liked_tracks = [{**liked[key], 'group': 'liked'} for key in liked_order if key in liked]
+    if include_genres:
+        liked_tracks = home_themes.matching_genres(store, liked_tracks, include=include_genres)
+    lanes['liked'] = liked_tracks
+    for track in fresh_pool.pick(store, now, include_genres=include_genres, size=120, minimum=1):
         if track['key'] in owned:
             continue
         group = 'your_artists' if search_squash(track['artist']) in artists else 'discovery'
@@ -86,7 +116,7 @@ def seed_tracks(store, now, offset=0):
 
 def _ranked_seed_keys(store, limit):
     """Read ranks together and give each mode a turn in the search seed order."""
-    slots = [('home', None, None, lane) for lane in ('wheelhouse', 'comfort', 'explore')]
+    slots = [('home', None, lane) for lane in ('wheelhouse', 'comfort', 'explore')]
     ranked = defaultdict(list)
     for row in store.recommendations.complete_ranks(slots):
         ranked[row['slot'], row['mode_key']].append(row)
@@ -151,12 +181,28 @@ def record_draw(store, items):
     store.onboarding_progress.record(time.time(), used=('tv',))
 
 
+_UNSET = object()
+
+
+def _eligible_and_drawn(store, now, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE,
+                        pool=_UNSET, tuning=_UNSET, limit_minutes=_UNSET):
+    if pool is _UNSET:
+        pool = cached(store)
+    if tuning is _UNSET:
+        tuning = tuning_state(store, now)
+    if limit_minutes is _UNSET:
+        limit_minutes = max_minutes(store)
+    all_eligible = eligible(store, (pool or {}).get('items', []), limit_minutes, now)
+    matched = _matching_tv_genres(store, all_eligible, tuning['genres'])
+    number, history, last = store.tv_preparation.draw()
+    drawn = draw(matched, exclude=exclude, recent=recent, current=current, limit=limit,
+                 number=number, history=history, last=last)
+    return pool, tuning, limit_minutes, all_eligible, drawn
+
+
 def queue(store, now, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE):
     """A bounded draw from the pool; length changes never require another search."""
-    items = eligible(store, (cached(store) or {}).get('items', []), max_minutes(store), now)
-    number, history, last = store.tv_preparation.draw()
-    return draw(items, exclude=exclude, recent=recent, current=current, limit=limit,
-                number=number, history=history, last=last)
+    return _eligible_and_drawn(store, now, exclude=exclude, recent=recent, current=current, limit=limit)[4]
 
 
 def draw(items, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE, number=0, history=(), last=()):
@@ -189,27 +235,64 @@ def draw(items, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE, number
     return picked
 
 
-def preparation_message(store, now):
-    pool = cached(store) or {}
+def preparation_message(store, now, *, pool=_UNSET, tuning=_UNSET, limit_minutes=_UNSET,
+                        all_eligible=_UNSET, drawn=_UNSET):
+    if pool is _UNSET:
+        pool = cached(store)
+    pool_dict = pool or {}
     if (store.tv_preparation.state() or {}).get('failed'):
         return 'TV couldn’t reach the video catalog. We’re reconnecting; you can also reset TV to try again.'
-    if pool.get('state') == 'no_sources':
+    if pool_dict.get('state') == 'no_sources':
         return 'TV needs a few liked songs or discoveries to find videos. Your library is still being prepared.'
-    if pool.get('state') == 'exhausted' and not queue(store, now):
-        if eligible(store, pool.get('items', []), None, now):
-            return 'No playable videos matched this length. Try a longer video length, or reset TV to search again.'
-        return 'No playable videos matched your current TV choices. Reset TV to search again.'
+    if pool_dict.get('state') == 'exhausted':
+        if drawn is _UNSET:
+            pool_val, tuning_val, limit_val, eligible_val, drawn_val = _eligible_and_drawn(
+                store, now, pool=pool, tuning=tuning, limit_minutes=limit_minutes)
+        else:
+            pool_val, tuning_val, limit_val, eligible_val, drawn_val = (
+                pool,
+                tuning_state(store, now) if tuning is _UNSET else tuning,
+                max_minutes(store) if limit_minutes is _UNSET else limit_minutes,
+                all_eligible,
+                drawn,
+            )
+        if not drawn_val:
+            raw_items = (pool_val or {}).get('items', [])
+            if eligible_val is _UNSET:
+                eligible_val = eligible(store, raw_items, limit_val, now) if raw_items else []
+            if tuning_val['genres'] and eligible_val:
+                return 'No playable videos matched these genres yet. Try different genres or reset TV adjustments.'
+            if limit_val is not None and raw_items and eligible(store, raw_items, None, now):
+                return 'No playable videos matched this length. Try a longer video length, or reset TV to search again.'
+            if limit_val is None and eligible_val:
+                return 'No playable videos matched this length. Try a longer video length, or reset TV to search again.'
+            return 'No playable videos matched your current TV choices. Reset TV to search again.'
     return None
 
 
 def status(store, now):
     """No search, ranking, playlist creation or preview on a read."""
-    ready = bool(queue(store, now))
-    result = {'ready': ready, 'max_minutes': max_minutes(store)}
+    pool, tuning, limit_minutes, all_eligible, drawn = _eligible_and_drawn(store, now)
+    ready = bool(drawn)
+    result = {'ready': ready, 'max_minutes': limit_minutes}
+    if tuning['genres']:
+        result['genres'] = tuning['genres']
+    if tuning['remaining']:
+        result['tuning_remaining'] = round(tuning['remaining'])
+    thumbnails = list(dict.fromkeys(
+        item['thumbnail'] for item in drawn
+        if isinstance(item.get('thumbnail'), str) and item['thumbnail']
+        and not is_placeholder_art(item['thumbnail'])
+    ))[:9]
+    if thumbnails:
+        result['thumbnails'] = thumbnails
     account = next((a for a in store.accounts.get_accounts() if a.is_master), None)
     if account and (pending := store.tv.pending_launch(account.id)):
         result['pending_launch'] = pending
-    if not ready and (message := preparation_message(store, now)):
+    if not ready and (message := preparation_message(
+        store, now, pool=pool, tuning=tuning, limit_minutes=limit_minutes,
+        all_eligible=all_eligible, drawn=drawn,
+    )):
         result['message'] = message
     return result
 
@@ -274,18 +357,24 @@ class Preparation(TVPoolPreparation):
             requested=lambda: getattr(store, '_tv_refresh_requested', 0),
             publish=lambda payload, now: store.rec_proposals.publish_prepared_home(
                 json.dumps(payload, separators=(',', ':')), now, surface=SURFACE),
-            record=store.tv_preparation.record, prepare=_prepare,
+            record=store.tv_preparation.record, prepare=partial(_prepare, store, tv_visual.Inspector()),
             expiry=lambda reader, now: reader.rec_model.next_suppression_change(now),
             current_expiry=lambda now: store.rec_model.next_suppression_change(now),
-            tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S,
-            candidate_head=lambda: store.recommendations.head('home'),
+            tuning=tuning_remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S,
+            candidate_head=lambda: store.recommendations.available('home'),
             filter_payload=lambda payload, now: _filter_publish_payload(store, payload, now))
 
 
-def _prepare(reader, client, now, previous, publish):
+def _prepare(store, inspector, reader, client, now, previous, publish):
     recovering = not previous.get('items')
     if recovering:
         previous = {**previous, 'items': _saved_videos(reader, now)}
+    more_checks = inspector.inspect_pool(store, client, valid_items(previous['items']), now, MAX_SEEDS)
+    inspect = partial(inspector.inspect, store, client, now=now)
+    return _search_pool(reader, client, now, previous, publish, recovering, inspect) or more_checks
+
+
+def _search_pool(reader, client, now, previous, publish, recovering, inspect):
     offset = previous.get('offset', 0)
     seeds = seed_tracks(reader, now, offset)
     if not seeds:
@@ -345,15 +434,43 @@ def _prepare(reader, client, now, previous, publish):
         raise
     check_cancellable_work()
     seen = {t['video_id'] for t in items}
-    items.extend(t for t in found if t['video_id'] not in seen)
+    before_count = len(items)
+    for item in found:
+        if item['video_id'] in seen:
+            continue
+        check_cancellable_work()
+        result = inspect(item)
+        if result['verdict'] != 'static':
+            items.append(item)
+            seen.add(item['video_id'])
     attempted.update(t['key'] for t in batch)
+    more_pending = len(pending) > len(batch)
+    pool_at = previous['at'] if reusable else now
+    trimmed = items[-MAX_POOL:]
+    eligible_items = eligible(reader, trimmed, None, now)
+    tuning = tuning_state(reader, now)
+    eligible_for_tuning = _matching_tv_genres(reader, eligible_items, tuning['genres'])
+    pool_ready = len(trimmed) >= MAX_POOL or len(eligible_for_tuning) >= QUEUE_SIZE
+    wrapped_empty = not more_pending and offset >= MAX_POOL and len(items) == before_count
+    if more_pending:
+        state = 'searching'
+        retry_at = 0
+        next_offset = offset
+    elif pool_ready:
+        state = 'ready'
+        retry_at = pool_at + MAX_AGE
+        next_offset = offset
+    else:
+        state = 'exhausted'
+        retry_at = pool_at + MAX_AGE if wrapped_empty else now + SEARCH_RETRY_S
+        next_offset = 0 if wrapped_empty else offset
     payload = {'schema': SCHEMA, 'key': key,
-        'at': previous['at'] if reusable else now, 'items': items[-MAX_POOL:],
-        'attempted': sorted(attempted), 'offset': offset,
-        'state': 'searching' if len(pending) > len(batch) else 'exhausted',
-        'retry_at': 0 if len(pending) > len(batch) else now + SEARCH_RETRY_S}
+        'at': pool_at, 'items': trimmed,
+        'attempted': sorted(attempted), 'offset': next_offset,
+        'state': state,
+        'retry_at': retry_at}
     published = publish(payload)
-    return not published or len(pending) > len(batch)
+    return not published or more_pending
 
 
 def _saved_videos(store, now):

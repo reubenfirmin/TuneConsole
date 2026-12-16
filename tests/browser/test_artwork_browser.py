@@ -12,16 +12,16 @@ from yt_playlist.util.matching import identity_key
 def artwork_library(store, live_app):
     iid = store.accounts.upsert_account("main", None, True)
     pid = store.playlists.upsert_playlist(iid, "PLZ", "Shape Mix", 2, "h", 0.0,
-                                thumbnail="/static/nag/intro.png")
+                                thumbnail="/static/nag/intro.webp")
     first = store.tracks.upsert_track("v1", "Shape Song", "Shape Artist", "Shape Album", 180,
-                               album_browse_id="MPRE_shape", thumbnail="/static/nag/intro.png")
+                               album_browse_id="MPRE_shape", thumbnail="/static/nag/intro.webp")
     second = store.tracks.upsert_track("v2", "Missing Song", "Missing Artist", "Missing Album", 180,
                                       album_browse_id="MPRE_missing")
     store.playlists.set_playlist_tracks(pid, [first, second])
     missing_pid = store.playlists.upsert_playlist(iid, "PLMISSING", "Missing Mix", 1, "h", 0.0)
     store.playlists.set_playlist_tracks(missing_pid, [second])
     store.collection.add_saved_album({"browse": "MPRE_shape", "title": "Shape Album", "artist": "Shape Artist",
-                           "thumbnail": "/static/nag/lastfm.png"})
+                           "thumbnail": "/static/nag/lastfm.webp"})
     keys = [identity_key("Shape Song", "Shape Artist"), identity_key("Missing Song", "Missing Artist")]
     # live_app's clock is 1.0; a coarse day's noon key must precede that clock.
     store.history.record_history_plays(iid, -86400.0, keys, source_timezone="UTC")
@@ -65,9 +65,9 @@ def test_charts_have_shaped_artwork_and_fallbacks(page, artwork_library, width):
     base, _pid = artwork_library
     page.set_viewport_size({"width": width, "height": 1000})
     page.goto(f"{base}/charts")
-    for dim, radius, image in [("artist", "50%", "/static/nag/intro.png"),
-                               ("album", "0px", "/static/nag/lastfm.png"),
-                               ("playlist", "12.5%", "/static/nag/intro.png")]:
+    for dim, radius, image in [("artist", "50%", "/static/nag/intro.webp"),
+                               ("album", "0px", "/static/nag/lastfm.webp"),
+                               ("playlist", "12.5%", "/static/nag/intro.webp")]:
         page.get_by_role("button", name=dim.title() + "s", exact=True).click()
         chart = page.locator(f'.ticker[data-dimension="{dim}"]')
         expect(chart).to_be_visible()

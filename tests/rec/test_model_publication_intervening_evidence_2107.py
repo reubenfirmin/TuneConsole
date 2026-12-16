@@ -3,7 +3,8 @@ import numpy as np
 import pytest
 
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import daily_model_selection as daily, model_calculations, model_refresh, model_setup
+from yt_playlist.composition import model_composition
+from yt_playlist.rec import daily_model_selection as daily, model_calculations, model_setup
 from yt_playlist.repos.model_state import RecordingModelUpdate
 
 
@@ -47,7 +48,7 @@ def test_full_model_rebuild_publishes_after_cross_connection_metadata_and_listen
         return prepared
 
     monkeypatch.setattr(model_calculations, 'calculate', prepare_then_mutate)
-    result = model_refresh.rebuild(store, 20_000.0)
+    result = model_composition.preparation(store).rebuild(20_000.0)
     assert result is not None
     assert len(intervened) == 1
     assert result['recording'].generation
@@ -65,7 +66,7 @@ def test_full_model_rebuild_publishes_after_cross_connection_metadata_and_listen
 
     # Subsequent pass incorporates the newer metadata/listen and clears pending refresh.
     monkeypatch.setattr(model_calculations, 'calculate', original_prepare)
-    follow_up = model_refresh.rebuild(store, 20_100.0)
+    follow_up = model_composition.preparation(store).rebuild(20_100.0)
     assert follow_up is not None
     assert follow_up['recording'].generation != result['recording'].generation
     assert not store.rec_refresh.has_pending_changes()
@@ -77,7 +78,7 @@ def test_full_model_rebuild_defers_on_concrete_destination_change(file_backed_st
     db_path = store._db_path
     _, track_ids = _seed_library_corpus(store)
     store.settings.set_setting('rec_dim', '4')
-    initial = model_refresh.rebuild(store, 20_000.0)
+    initial = model_composition.preparation(store).rebuild(20_000.0)
     assert initial is not None
     initial_gen = store.rec_model.recording_state().generation
     restore_run = None
@@ -105,7 +106,7 @@ def test_full_model_rebuild_defers_on_concrete_destination_change(file_backed_st
         return prepared
 
     monkeypatch.setattr(model_calculations, 'calculate', prepare_then_conflict)
-    assert model_refresh.rebuild(store, 20_100.0) is None
+    assert model_composition.preparation(store).rebuild(20_100.0) is None
     if conflict == 'basis':
         assert store.rec_model.recording_state().generation == 'competing-generation'
     else:

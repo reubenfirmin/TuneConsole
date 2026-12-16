@@ -14,7 +14,7 @@ from tests.store_fixture_support import (
 )
 from tests.repos.test_album_aliases import OLD, ALIAS, release
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.rec import choice_evidence, choice_learning, rec_params, scoring
+from yt_playlist.rec import choice_evidence, choice_learning, rec_params, taste_context
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -172,7 +172,7 @@ def measure(store, now, *, corroborated_track=None):
     contexts = [row for row in choice_learning.contexts(store, now) if row['format'] == 'albums']
     expected_track_days = {contexts[0]['option_id']: {corroborated_track: 1}} if corroborated_track else {}
     assert (projection.get('album_track_days') or {}) == expected_track_days
-    tastes = (scoring.playlist_taste(store, now=now), scoring.content_taste(store, now=now))
+    tastes = (taste_context.playlist_taste(store, now=now), taste_context.content_taste(store, now=now))
     assert raw(store) == frozen
     return contexts, tastes
 

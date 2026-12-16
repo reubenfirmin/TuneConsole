@@ -1,10 +1,25 @@
 """Radio checkpoint ownership and revision fencing; no provider operations."""
 from yt_playlist.core import collection_recovery, radio_checkpoint_policy
+from yt_playlist.repos import collection_recovery_epoch
 
 SELECTED_REVISION = 'SELECT id,revision FROM radio_sessions WHERE selected=1'
 
 
-def write_checkpoint(conn, owner, account, scope, phase, revision, reference, now, *, observed):
+def require_session_scope(conn, account, scope):
+    from yt_playlist.core import sqlite as sqlite3
+    if scope is None:
+        return
+    if not conn.execute(
+        'SELECT 1 FROM playlist_scopes s WHERE s.id=? AND '
+        "((s.kind='app' AND ? IS NULL) OR s.kind='shared' OR (s.kind='account' AND s.account_id=?))",
+        (scope, account, account),
+    ).fetchone():
+        raise sqlite3.IntegrityError('Radio playlist belongs to another account')
+
+
+def write_checkpoint(conn, owner, account, scope, phase, revision, reference, now, *, observed, notify=True):
+    require_session_scope(conn, account, scope)
+    before = collection_recovery_epoch.references(conn, 'radio_sessions', 'id=?', (owner,)) if notify else None
     changed = conn.execute('''
         INSERT INTO radio_sessions(id,account_id,playlist_scope_id,status,revision,recovery_filename,
             recovery_digest,recovery_bytes,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
@@ -18,6 +33,8 @@ def write_checkpoint(conn, owner, account, scope, phase, revision, reference, no
     ''', (owner, account, scope, phase, revision, *reference, now, observed)).rowcount
     if changed != 1:
         raise ValueError('Radio episode identity cannot be reassigned or resurrected')
+    if notify and before != collection_recovery_epoch.references(conn, 'radio_sessions', 'id=?', (owner,)):
+        collection_recovery_epoch.changed(conn)
 
 
 def select_session(conn, owner):

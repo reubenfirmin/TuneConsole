@@ -53,6 +53,23 @@ def test_conflict_support_ring_loads_beside_enrichment_coverage(live_app, store,
     page.screenshot(path=Path(request.config.getoption('output')) / f'enrichment-conflict-ring-{width}.png', full_page=True)
 
 
+def test_provider_rates_keep_each_period_denominator(live_app, store, page, request, monkeypatch):
+    row = dict(provider='musicbrainz', checked=400, offered=290, used=80,
+               run_checked=20, run_offered=12, run_used=4,
+               offer_pct=72.5, run_offer_pct=60., win_pct=50., run_win_pct=40.)
+    monkeypatch.setattr(store.enrichment_reports, 'provider_outcomes', lambda **_: {
+        'providers': [row], 'wins': 160, 'run_wins': 10, 'has_prior': True,
+        'total': 500, 'run_total': 25, 'run_id': 'repeat'})
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(f'{live_app}/enrich')
+    provider = page.locator('.enrich-provider-row[data-provider="musicbrainz"]')
+    expect(provider.locator('.enrich-provider-count')).to_have_text(['290 / 400', '12 / 20', '80 / 160', '4 / 10'])
+    expect(provider.locator('.enrich-provider-pct')).to_have_text(['72.5%', '60%', '50%', '40%'])
+    assert provider.locator('.enrich-provider-bar i').evaluate_all(
+        'bars => bars.map(el => parseFloat(el.style.width))') == [72.5, 60, 50, 40]
+    provider.screenshot(path=Path(request.config.getoption('output')) / 'provider-periods.png', animations='disabled')
+
+
 def test_enrichment_runs_are_distinct_in_desktop_chart(live_app, store, page, request):
     first = store.tracks.upsert_track('run-first', 'First', 'Artist', None, 200)
     second = store.tracks.upsert_track('run-second', 'Second', 'Artist', None, 200)
@@ -84,7 +101,9 @@ def test_enrichment_runs_are_distinct_in_desktop_chart(live_app, store, page, re
     expect(chart.locator('.enrich-run-label')).to_have_count(0)
     chart.locator('.enrich-repeat-series .enrich-run-dot').last.hover()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('Latest run · 1 track')
+    page.mouse.move(0, 0)
     chart.locator('.enrich-repeat-series').first.focus()
+    expect(chart.locator('.enrich-repeat-series').first).to_be_focused()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('Re-enrichment · 2 tracks')
     colors = chart.locator('.enrich-repeat-series .enrich-run-dot').evaluate_all(
         '(dots) => dots.map(dot => getComputedStyle(dot).fill)')
@@ -132,8 +151,12 @@ def test_fifteen_runs_show_date_and_count_when_inspecting_each_line(live_app, st
         expect(readout.locator('.enrich-run-dates')).to_contain_text('Nov')
         expect(run).to_have_class('enrich-series enrich-repeat-series is-active')
     page.screenshot(path=Path(request.config.getoption('output')) / 'enrichment-runs-fifteen-hover.png', full_page=True)
+    # End pointer inspection before testing keyboard focus. SVG focus can scroll
+    # the chart beneath a stationary pointer and select another hovered run.
+    page.mouse.move(0, 0)
     for index in range(14):
         repeats.nth(index).focus()
+        expect(repeats.nth(index)).to_be_focused()
         expect(chart.locator('.enrich-run-readout:visible')).to_contain_text(f'{4 + index} tracks')
     chart.locator('.enrich-first-series').focus()
     expect(chart.locator('.enrich-run-readout:visible')).to_contain_text('First checks · 60 tracks')

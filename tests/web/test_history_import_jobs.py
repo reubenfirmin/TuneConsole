@@ -160,7 +160,7 @@ def test_slow_import_keeps_requests_and_bridge_replies_responsive_and_serializes
                 frame = callers.submit(ws.receive_json).result(timeout=2)
                 ws.send_json({'id': frame['id'], 'status': 200, 'body': 'reply'})
                 assert remote.result(timeout=2) == (200, 'reply')
-                second = callers.submit(client.post, '/import/spotify', files={'file': ('history.json', b'second')})
+                second = callers.submit(client.post, '/import/spotify', files={'file': ('history.json', b'[]')})
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     waiting = client.get('/import/history/status?source=spotify',
@@ -177,9 +177,10 @@ def test_slow_import_keeps_requests_and_bridge_replies_responsive_and_serializes
             finally:
                 release.set()
             assert 'Import complete' in first.result(timeout=3).text
-            assert 'Spotify import complete' in second.result(timeout=3).text
-            assert second_entered.is_set()
+            assert 'Spotify history import is running in the background' in second.result(timeout=3).text
             assert ctx.work.wait(2)
+            assert second_entered.is_set()
+            assert 'Spotify import complete' in client.get('/import/spotify/status').text
             completed = client.get('/import/history/status?source=takeout',
                                    headers={'accept': 'application/json'}).json()
             assert completed['done'] and completed['outcome'] == 'complete'
@@ -190,6 +191,8 @@ def test_import_error_is_terminal_visible_and_keeps_retry_form(store, monkeypatc
     def fail(*args, **kwargs):
         raise ValueError('bad <export>')
 
+    if source == 'spotify':
+        store.accounts.upsert_account('main', None, True)
     module, function = ((takeout, 'import_takeout') if source == 'takeout' else
                         (spotify_data, 'import_spotify_data'))
     monkeypatch.setattr(module, function, fail)
@@ -198,17 +201,24 @@ def test_import_error_is_terminal_visible_and_keeps_retry_form(store, monkeypatc
     app.include_router(setup.build(ctx))
     with TestClient(app) as client:
         response = client.post('/import/' + source, files=[
-            ('file', ('history.json', b'data')), ('unused', ('extra.json', b'extra')),
+            ('file', ('history.json', b'[]' if source == 'spotify' else b'data')),
+            ('unused', ('extra.json', b'extra')),
         ])
-        assert 'History import failed' in response.text
-        assert 'HX-Retarget' not in response.headers
+        if source == 'takeout':
+            assert 'History import failed' in response.text
+            assert 'HX-Retarget' not in response.headers
+            progress = client.get('/import/history/status?source=' + source).text
+            assert 'Choose the file to try again.' in progress and 'bad' not in progress
+        else:
+            assert 'Spotify history import is running in the background' in response.text
+            assert ctx.work.wait(2)
+            terminal = client.get('/import/spotify/status').text
+            assert 'Spotify history import stopped.' in terminal and 'bad' not in terminal
         status = client.get('/import/history/status?source=' + source,
                             headers={'accept': 'application/json'}).json()
         assert status['done'] and status['outcome'] == 'failed'
         assert status['error'] == 'History import failed.'
         assert 'bad' not in status['error'] and 'bad' not in status['message']
-        progress = client.get('/import/history/status?source=' + source).text
-        assert 'Choose the file to try again.' in progress and 'bad' not in progress
         assert not ctx.jobs.has_active() and not ctx.work.active
         assert len(received_files) == 2 and all(file.file.closed for file in received_files)
 

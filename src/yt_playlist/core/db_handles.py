@@ -1,7 +1,7 @@
 """Serialize SQLite calls on shared connections and close their cursors."""
 from contextlib import ExitStack
 from functools import wraps
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import weakref
 
@@ -118,6 +118,8 @@ class Connection(sqlite3.Connection):
             for connection in connections:
                 if isinstance(connection, Connection):
                     locks.enter_context(connection._sqlite_lock)
+            if self._handle_closed or getattr(target, '_handle_closed', False):
+                raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
             result = super().backup(target, **kwargs)
             if hasattr(target, 'bump_write_epoch'):
                 target.bump_write_epoch()

@@ -1,5 +1,6 @@
 """Resume evidence maintenance and capture protection without owning storage mechanics."""
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class EvidenceProtection:
@@ -43,13 +44,14 @@ class EvidenceProtection:
 class ChoiceStorage:
     def __init__(self, ledger, evidence_files, *, inventory, acknowledge, more, capture,
                  pending, protected, pending_protection, retired, phase, progress, retention_days,
-                 diagnostic_days, diagnostic_fraction):
+                 diagnostic_days, diagnostic_fraction, admission=None):
         self.ledger, self.evidence_files = ledger, evidence_files
         self.inventory, self.acknowledge, self.more, self.capture = inventory, acknowledge, more, capture
         self.pending, self.protected = pending, protected
         self.pending_protection, self.retired = pending_protection, retired
         self.phase, self.progress, self.retention_days = phase, progress, retention_days
         self.diagnostic_days, self.diagnostic_fraction = diagnostic_days, diagnostic_fraction
+        self.admission = admission
 
     def run(self, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
         phase = self.evidence_files.maintenance_state()['phase']
@@ -59,7 +61,7 @@ class ChoiceStorage:
                 if should_yield is not None and should_yield():
                     return {'deferred': True}
                 check_cancellable_work()
-            self.evidence_files.update_maintenance(phase='checkpoint')
+            finalize(self.evidence_files.update_maintenance, phase='checkpoint')
             phase = 'checkpoint'
             self.phase(phase)
         if phase == 'checkpoint':
@@ -70,7 +72,7 @@ class ChoiceStorage:
                 if should_yield is not None and should_yield():
                     return {'deferred': True}
                 check_cancellable_work()
-            self.evidence_files.update_maintenance(phase='retention')
+            finalize(self.evidence_files.update_maintenance, phase='retention')
         protected, opportunities = self.pending()
         protected, opportunities = set(protected) | set(protected_artifacts), set(opportunities)
         # The context ends before ledger collection takes its exclusive file fence.
@@ -88,7 +90,8 @@ class ChoiceStorage:
             context_byte_budget=int(self.ledger.byte_budget * self.diagnostic_fraction),
             required_bytes=required_bytes, progress=progress, pending_protection=self.pending_protection,
             should_yield=should_yield,
-            retire_references=self.retired)
+            retire_references=self.retired,
+            **({'admission': self.admission} if self.admission is not None else {}))
         if self.more() or self.protected():
             result['deferred'] = True
         return result

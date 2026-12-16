@@ -8,9 +8,8 @@ from yt_playlist.controllers.choice_context import ChoiceContexts
 
 
 class ChoiceEvidence:
-    def __init__(self, ledger, *, publish_mix, retain):
+    def __init__(self, ledger, *, publish_mix):
         self.ledger, self.publish_mix = ledger, publish_mix
-        self.retain = retain
 
     def issue(self, record, context, *, reuse=False):
         identity = record['id']
@@ -50,7 +49,6 @@ class ChoiceEvidence:
                     opportunity_id, kind, record['option_id']):
                 raise ValueError('Response ID was reused for another action')
             return False
-        self.retain('response', record['id'], {'artifact': offer['context']}, now)
         saved = self.ledger.put('response', record['id'], record)
         return saved
 
@@ -74,6 +72,10 @@ def response_record(offer, kind, now, *, option_id, action_id, visible, details)
     if offer['format'] == 'mixes' and details:
         details = {key: value for key, value in details.items()
             if key not in {'tracks', 'keys', 'feature', 'recipe', 'group_id', 'group_version', 'group_generation'}}
+    elif details and isinstance(details.get('tracks'), list):
+        details = {**details, 'tracks': [
+            {k: item[k] for k in ('video_id', 'key') if k in item}
+            if isinstance(item, dict) else item for item in details['tracks']]}
     identity = action_id or f"{offer['id']}:{kind}:{option_id or ''}"
     return {'schema': 1, 'id': identity, 'opportunity_id': offer['id'], 'kind': kind,
         'option_id': str(option_id) if option_id is not None else None,

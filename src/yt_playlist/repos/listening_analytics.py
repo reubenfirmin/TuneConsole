@@ -142,7 +142,8 @@ class ListeningAnalyticsRepo(Repo):
     @snapshot_read
     def eclecticism_player(self, since, now):
         return [dict(row) for row in self.conn.execute('''
-            SELECT account_id,video_id,playlist_ytm_id,kind,position,duration,payload,at
+            SELECT account_id,video_id,playlist_ytm_id,kind,position,duration,
+                playback_state,volume,paused,muted,tab_muted,rating_status,is_album,at
             FROM player_events INDEXED BY ix_player_event_recent
             WHERE at BETWEEN ? AND ?
               AND kind IN ('listen_start','tick','state','volume','track_exit','ended','bye')
@@ -158,15 +159,15 @@ class ListeningAnalyticsRepo(Repo):
                 SELECT DISTINCT item_key FROM rec_feedback
                 WHERE kind='like' AND artist_id IS NULL AND created_at<=?
             ), library AS MATERIALIZED ({LIKED_LIBRARY_SQL})
-            SELECT g.family_key,t.id,t.current_definition,COUNT(*)
+            SELECT g.family_key,t.id,t.name,COUNT(*)
             FROM likes l
             LEFT JOIN recordings r ON r.identity_key=l.item_key
             LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key
             LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,d.key)
             LEFT JOIN library s ON s.recording_id=r.id
             LEFT JOIN group_members m ON m.recording_id=s.recording_id
-            LEFT JOIN taste_groups t ON t.id=m.group_id AND t.current_definition IS NOT NULL
-            GROUP BY g.family_key,t.id,t.current_definition
+            LEFT JOIN taste_groups t ON t.id=m.group_id AND t.name IS NOT NULL
+            GROUP BY g.family_key,t.id,t.name
         """, (now,))]
 
     @snapshot_read

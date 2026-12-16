@@ -44,7 +44,7 @@ def test_completion_ranks_once_without_public_names_or_repeated_credit_reads(sto
     suggestions = surfaces.complete_playlist(store, target, limit=4, now=1)
     assert [item.video_id for item in suggestions] == ["one", "two"]
     assert [item.score for item in suggestions] == [0.8, 0.6]
-    assert ranks == [{artists[0]}] and reads == [{}]
+    assert ranks == [{artists[0]}] and reads == [{'keys': {'anchor|seed'}}]
 
 
 def test_shared_artist_scores_expand_owned_and_discovered_tracks_without_reranking(store, monkeypatch):
@@ -105,10 +105,11 @@ def test_completion_uses_the_same_artist_and_genre_rules_for_every_storage_type(
             entry = track_sources.create(store.conn, original['recording_id'], None, None,
                 original['title'], original['artist'], local={
                     'local_id': f'file-{index}', 'local_root': str(tmp_path),
-                    'local_path': str(tmp_path / f'{index}.flac'), 'local_revision': '[1,2,3,4]',
-                    'local_details': '{}', 'local_present': 1})
-            store.conn.execute('UPDATE track_sources SET available=1 WHERE id=?', (entry,))
-            store.conn.execute('UPDATE track_sources SET available=0 WHERE id=?', (entries[index],))
+                    'local_path': str(tmp_path / f'{index}.flac'),
+                    'local_file': {'revision': [1, 2, 3, 4], 'details': {}}, 'local_present': 1})
+            store.conn.execute('UPDATE track_sources SET available=1, effective_available=1 WHERE id=?', (entry,))
+            store.conn.execute('UPDATE track_sources SET available=0, effective_available=0 WHERE id=?',
+                               (entries[index],))
             store.conn.execute('''INSERT INTO entry_artists(entry_id,position,artist_id,credit,source)
                 SELECT ?,position,artist_id,credit,source FROM entry_artists WHERE entry_id=?''',
                 (entry, entries[index]))

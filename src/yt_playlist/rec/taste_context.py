@@ -1,5 +1,9 @@
-"""Scoring against saved, independently weighted listening contexts."""
+"""Build independently weighted listening contexts from playlists, albums and choices."""
+import math
+
 import numpy as np
+
+from yt_playlist.rec import album_feedback_state, embedding_vectors as vectors, rec_params, vector_math
 
 
 class PlaylistTaste:
@@ -59,3 +63,225 @@ class PlaylistTaste:
         for rank, candidate in enumerate(ranked):
             result[candidate] = 1 - rank / size
         return result
+
+
+def _playlist_track_rows(store, idx):
+    """(title, pid, matrix-row indices) for each non-excluded playlist with at least one modeled
+    track. Generated + grab-bag catch-all playlists are skipped (they don't shape taste)."""
+    excluded = store.rec_eligibility.excluded_playlist_ids()  # generated playlists don't shape taste
+    catchall = store.rec_eligibility.catchall_playlist_ids()  # overlarge grab-bags carry weak signal
+    eligible = [p for p in store.playlists.get_playlists()
+                if p.id not in excluded and p.id not in catchall]
+    track_keys = store.playlists.get_playlists_track_keys([p.id for p in eligible])
+    result = []
+    for p in eligible:
+        rows = [idx[k] for k in track_keys.get(p.id, ()) if k in idx]
+        if rows:
+            result.append((p.title, p.id, rows))
+    return result
+
+
+_centroid_from_rows = vector_math.centroid
+
+
+def _centroids_from_playlist_rows(M, rows, stats) -> PlaylistTaste:
+    """Pure: normalized, play-weighted centroid per playlist row-set. `stats` = {pid: (last_ts, count)}."""
+    titles, cents, ws, pids = [], [], [], []
+    for title, pid, item_rows in rows:
+        c = _centroid_from_rows(M, item_rows)
+        if c is None:
+            continue
+        titles.append(title)
+        cents.append(c)
+        ws.append(stats.get(pid, (None, 0))[1] or 0)        # how much you listen to this playlist
+        pids.append(pid)
+    if not titles:
+        return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
+    w = np.asarray(ws, dtype=np.float64)
+    w = w / w.sum() if w.sum() > 0 else np.full(len(titles), 1.0 / len(titles))   # uniform if no plays
+    return PlaylistTaste(titles, np.asarray(cents), w, pids)
+
+
+def _playlist_centroids(store, M, idx) -> PlaylistTaste:
+    """Per-playlist taste model over a vector space: each non-excluded playlist's normalized centroid in
+    `M` (rows indexed by `idx` = {key: row}), play-weighted. Shared by playlist_taste (co-occurrence
+    space) and content_taste (#38, content space)."""
+    stats = store.charts.get_playlist_listen_stats()                # {pid: (last_ts, listen_count)}
+    rows = _playlist_track_rows(store, idx)
+    return _centroids_from_playlist_rows(M, rows, stats)
+
+
+def _behavior_centroid(store, M, idx):
+    """Unit centroid of the tracks you've actually played, in vector space M (the behavior taste signal,
+    #38). Flat membership: the A/B found play-count/like/save weighting added nothing over plain played-
+    membership, so this stays simple. None when nothing you've played is modeled."""
+    rows = [idx[k] for k in store.rec_query.play_counts() if k in idx]
+    return _centroid_from_rows(M, rows)
+
+
+def _with_albums(store, taste, matrix, index):
+    """Keep release interests separate in either vector space, including cold saved libraries."""
+    base = rec_params.get_param(store, "album_saved_weight")
+    returns = rec_params.get_param(store, "album_return_weight")
+    feedback = album_feedback_state.state(store)
+    confirmed = (store.rec_proposals.get_proposals('choice_interests') or {}).get('album_track_days', {})
+    include_browse = set(confirmed) | {browse for browse, item in feedback.items() if item['kind'] == 'more'}
+    albums = store.memoized_read(('taste-album-inputs', frozenset(include_browse)),
+        lambda: store.collection.taste_album_contexts(include_browse=include_browse))
+    feedback_weight = rec_params.get_param(store, "album_feedback_weight") if any(
+        item['kind'] == 'more' for item in feedback.values()) else 0.
+    return album_contexts_from_inputs(taste, matrix, index, albums, feedback, confirmed,
+        saved_weight=base, return_weight=returns, feedback_weight=feedback_weight)
+
+
+def album_contexts_from_inputs(taste, matrix, index, albums, feedback, confirmed, *,
+                               saved_weight, return_weight, feedback_weight):
+    titles, cents = list(taste.titles), list(taste.centroids)
+    weights = list(taste.weights * max(1, len(taste.titles)))
+    pids = list(taste.pids)
+    contexts = list(getattr(taste, "sources", [{"kind": "playlist", "id": p} for p in pids]))
+    base, returns = saved_weight, return_weight
+    for album in albums:
+        judgment = feedback.get(album["browse"], {}).get("kind")
+        if judgment == "reject":
+            continue
+        rows = [index[k] for k in album["keys"] if k in index]
+        if not rows:
+            continue
+        whole = matrix[rows].mean(0)
+        whole_norm = np.linalg.norm(whole)
+        saved_weight = base * bool(album["saved"]) if whole_norm else 0.
+        # Average per-track log return days over the full release, including unheard
+        # and unmodeled tracks in the denominator. Never pool different songs' days
+        # into invented returns. Whole-record repeats retain length-neutral support.
+        # Organic history and deliberate queue observations can overlap. Taking
+        # the stronger per-track day count avoids counting either source twice;
+        # mixed-source days without a shared calendar remain conservative.
+        track_days = {key: max(count, confirmed.get(album['browse'], {}).get(key, 0))
+                      for key, count in album['track_days'].items()}
+        repeated = [(index[key], math.log(count)) for key, count in track_days.items()
+                    if count >= 2 and key in index] if album["tracklist_complete"] else []
+        return_weight = 0.
+        center = saved_weight * whole / whole_norm if whole_norm else np.zeros(matrix.shape[1])
+        if repeated:
+            repeated_rows, strengths = zip(*repeated)
+            heard = np.average(matrix[list(repeated_rows)], axis=0, weights=strengths)
+            heard_norm = np.linalg.norm(heard)
+            if heard_norm:
+                return_weight = returns * sum(strengths) / len(album["keys"])
+                center = center + return_weight * heard / heard_norm
+        weight = saved_weight + return_weight
+        if judgment == "more":
+            # This is an explicit release judgment, so its geometry can include
+            # the full record even when organic returns cover only a few favorites.
+            center = whole
+            weight = max(1., weight) * feedback_weight
+        norm = np.linalg.norm(center)
+        if weight <= 0 or norm == 0:
+            continue
+        titles.append(f"{album['artist']} · {album['title']}")
+        cents.append(center / norm)
+        weights.append(weight)
+        pids.append(None)
+        contexts.append({"kind": "album", "id": album["id"], "browse": album["browse"],
+                         "saved": bool(album["saved"]), "return_days": max(track_days.values(), default=0),
+                         "return_coverage": (sum(count >= 2 for count in track_days.values()) / len(album['keys'])
+                                             if album['tracklist_complete'] else None),
+                         "return_weight": return_weight,
+                         "tracklist_complete": album["tracklist_complete"],
+                         "feedback": judgment,
+                         "modeled_tracks": len(rows), "known_tracks": len(album["keys"])})
+    if not titles:
+        return taste
+    weights = np.asarray(weights, dtype=np.float64)
+    result = PlaylistTaste(titles, np.asarray(cents), weights / weights.sum(), pids)
+    result.sources = contexts
+    return result
+
+
+def _with_choices(store, taste, matrix, index, *, content=False, now=None):
+    from yt_playlist.rec import choice_learning
+    interests = choice_learning.contexts(store, now)
+    if not interests:
+        return taste
+    sources = getattr(taste, 'sources', ())
+    saved_albums = {source.get('browse') for source in sources if source['kind'] == 'album'}
+    album_ids = [interest['option_id'] for interest in interests if interest['format'] == 'albums']
+    preferred = store.collection.preferred_album_ids(set(album_ids) | saved_albums)
+    feedback = album_feedback_state.state(store, album_ids)
+    basis = vectors.content_space_id(store) if content and any(
+        interest.get('feature') and not any(key in index for key in interest['keys'])
+        for interest in interests if interest['format'] != 'mixes') else None
+    return choice_contexts_from_inputs(taste, matrix, index, interests, preferred, feedback,
+        content=content, basis=basis)
+
+
+def choice_contexts_from_inputs(taste, matrix, index, interests, preferred, feedback, *, content, basis):
+    titles, cents = list(taste.titles), list(taste.centroids)
+    weights = list(taste.weights * max(1, len(taste.titles)))
+    pids = list(taste.pids)
+    sources = list(getattr(taste, "sources", [{"kind": "playlist" if p is not None else "history"} for p in pids]))
+    saved_albums = {source.get("browse") for source in sources if source["kind"] == "album"}
+    saved_albums = {preferred[browse] for browse in saved_albums}
+    for interest in interests:
+        if interest['format'] == 'mixes':
+            continue  # A displayed theme/genre choice cannot define a track-vector centroid.
+        # Saved releases already supply a deliberate collecting context. Do not count that
+        # same album again merely because the listener launched it from our surface.
+        if interest["format"] == "albums" and (preferred[interest["option_id"]] in saved_albums
+                or feedback.get(interest["option_id"], {}).get("kind") == "reject"):
+            continue
+        rows = [index[key] for key in interest["keys"] if key in index]
+        center = matrix[rows].mean(0) if rows else None
+        if center is None and content and interest.get("feature"):
+            if interest.get("basis") == basis:
+                center = np.asarray(interest["feature"])
+        if center is None or len(center) != matrix.shape[1] or np.linalg.norm(center) == 0:
+            continue
+        titles.append({"albums": "Album choice", "mixes": "Mix choice", "radio": "On air choice"}[interest["format"]])
+        cents.append(center / np.linalg.norm(center))
+        weights.append(interest["weight"])
+        pids.append(None)
+        sources.append({"kind": interest["format"], "id": interest["option_id"],
+                        "days": interest["days"], "episodes": interest["episodes"],
+                        "layer_weights": interest["layer_weights"], "at": interest["at"]})
+    if not titles:
+        return taste
+    weights = np.asarray(weights, dtype=np.float64)
+    result = PlaylistTaste(titles, np.asarray(cents), weights / weights.sum(), pids)
+    result.sources = sources
+    return result
+
+
+def playlist_taste(store, *, now=None, vector_space=None) -> PlaylistTaste:
+    """Separate playlist, album and choice contexts in the co-occurrence embedding.
+
+    The #56 experiment rejected blending a flat lifetime listening centroid into
+    existing contexts. Listening supplies a fallback only when those contexts are empty.
+    """
+    if vector_space is None:
+        keys, V, idx = store.memoized_read(('collaborative-vectors',), lambda: vectors.load_vectors(store))
+    else:
+        keys, V, idx = vector_space
+    if V is None:
+        return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
+    base = store.memoized_read(('playlist-centroids',), lambda: _playlist_centroids(store, V, idx))
+    pt = _with_choices(store, _with_albums(store, base, V, idx), V, idx, now=now)
+    if pt:
+        return pt
+    bc = _behavior_centroid(store, V, idx)
+    if bc is None:
+        return pt
+    return PlaylistTaste(["Your listening"], bc[None, :], np.array([1.0]), [None])
+
+
+def content_taste(store, *, snapshot=None, now=None) -> PlaylistTaste:
+    """The content-space (genre/era + audio) sibling of playlist_taste (#38). Builds per-playlist taste
+    centroids over the CONTENT vectors, so genre/era-described tracks that have no co-occurrence vector
+    can still be ranked by how well they fit the contexts you actually play, no projection needed.
+    Empty until content vectors are built. Pass the candidate generation's snapshot when scoring
+    vectors that were loaded separately, so a concurrent rebuild cannot change column meanings."""
+    ckeys, CV, cidx = vectors.load_content_vectors(store, snapshot=snapshot)
+    if CV is None:
+        return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
+    return _with_choices(store, _with_albums(store, _playlist_centroids(store, CV, cidx), CV, cidx), CV, cidx, content=True, now=now)

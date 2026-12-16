@@ -8,18 +8,18 @@ import numpy as np
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.rec import (candidate_policy, candidate_refresh, content_model, eval_recs,
-    graduation, layers, model_refresh, musical_preparation, ppr,
-    scoring, taste_analysis, transient)
+from yt_playlist.rec import (candidate_policy, content_model, eval_recs,
+    graduation, layers, model_calculations, musical_preparation, ppr,
+    score_weights, scoring, taste_context, taste_analysis, transient)
 
 pytestmark = pytest.mark.usefixtures('no_database')
 
 
 def test_centroids_skip_empty_and_opposing_members_and_default_to_uniform_weights():
     matrix = np.array([[2., 0.], [-2., 0.], [0., 4.]])
-    assert scoring._centroid_from_rows(matrix, []) is None
-    assert scoring._centroid_from_rows(matrix, [0, 1]) is None
-    taste = scoring._centroids_from_playlist_rows(matrix,
+    assert taste_context._centroid_from_rows(matrix, []) is None
+    assert taste_context._centroid_from_rows(matrix, [0, 1]) is None
+    taste = taste_context._centroids_from_playlist_rows(matrix,
         [('cancelled', 1, [0, 1]), ('east', 2, [0]), ('north', 3, [2])], {})
     assert taste.titles == ['east', 'north'] and taste.pids == [2, 3]
     np.testing.assert_allclose(taste.centroids, np.eye(2))
@@ -31,10 +31,49 @@ def test_axis_weights_preserve_mutes_and_unknown_metadata_neutrality():
         leans={}, standing={}, bfac={}, genres={'jazz': 'Jazz', 'rock': 'Rock'}, decades={},
         artists={}, pops={}, pop_min=70, fparams=(1., .5, 2.),
         genre_axes={'Jazz': ('jazz', None), 'Rock': ('rock', None)})
-    weights, details = scoring._compute_axis_weights(inputs, with_details=True)
+    weights, details = score_weights._compute_axis_weights(inputs, with_details=True)
     assert weights == {'jazz': 1., 'rock': 0., 'unknown': 1.}
     assert details['unknown']['metadata_present']['genre'] is False
     assert details['rock']['raw_product'] == 0
+
+
+def test_axis_weight_modes_and_subset_details_agree_across_axes():
+    inputs = dict(
+        keys=['full', 'muted', 'sparse'],
+        gw={'jazz': 2., 'bebop': 1.5, 'rock': 0.},
+        ew={'1960': 1.4},
+        aw={'Miles': 1.6, 'MutedArtist': 0.},
+        pw={'mainstream': .8},
+        leans={'genre:jazz': .3, 'era:1960': -.2},
+        standing={'artist:Miles': 1.1},
+        bfac={'jazz': 1.25},
+        genres={'full': 'Bebop', 'muted': 'Rock'},
+        decades={'full': '1960'},
+        artists={'full': 'Miles', 'muted': 'MutedArtist'},
+        pops={'full': 85, 'sparse': 40},
+        pop_min=70,
+        fparams=(1., .5, 2.),
+        genre_axes={'Bebop': ('jazz', 'bebop'), 'Rock': ('rock', None)},
+    )
+    fast_mult, centers = score_weights._compute_axis_weights(inputs, with_details=False, with_centers=True)
+    detail_mult, details = score_weights._compute_axis_weights(inputs, with_details=True)
+    assert detail_mult == pytest.approx(fast_mult)
+
+    fake_store = Mock()
+    fake_store.rec_query.track_genres.return_value = inputs['genres']
+    fake_store.rec_query.track_decades.return_value = inputs['decades']
+    fake_store.rec_query.track_artists.return_value = inputs['artists']
+    fake_store.rec_query.track_popularity.return_value = inputs['pops']
+    fake_store.genres.feature_axes.return_value = inputs['genre_axes']
+
+    subset_details = score_weights.axis_details_for_subset(
+        fake_store, ['muted', 'sparse', 'full'], score_weights._axis_state(inputs), centers)
+    assert set(subset_details) == {'full', 'muted', 'sparse'}
+    for key in inputs['keys']:
+        assert subset_details[key]['metadata_present'] == details[key]['metadata_present']
+        assert subset_details[key]['axes'] == pytest.approx(details[key]['axes'])
+        assert subset_details[key]['raw_product'] == pytest.approx(fast_mult[key])
+    assert fast_mult['muted'] == 0.0
 
 
 def test_fingerprint_hides_facets_and_promotes_pinned_subgenres_without_duplicates():
@@ -101,30 +140,15 @@ def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay
     result = scoring.mood_components_from_inputs([.2, .4], matrix, np.array([.5, 0.]),
         np.array([-.125, 0.]), recent_weight=.6, session_alpha=.8, audio_boost=None, audio_weight=1.)
     np.testing.assert_allclose(result['combined'], [.2 + .6 * .5 - .1, .4])
-    assert scoring.discovery_multiplier(0., 2., 2.) is None
+    assert score_weights.discovery_multiplier(0., 2., 2.) is None
     assert graduation.mood_contributions(['a', 'a', 'unknown'], {'genre:jazz': ['a']}, 2.) == {'genre:jazz': 1.}
     assert graduation.mood_contributions(['a'], {'genre:jazz': ['a']}, -2.) == {}
     assert graduation.migrated_lean(1.5, 1., 1.1) * 1.1 == pytest.approx(1.5)
 
 
-def test_freshness_tracks_decay_configuration_and_deadlines_without_source_writes():
-    inputs = dict(choices={}, choice_decay=False, album_feedback={}, models={}, home={}, exposure={})
-    ranking = {'records': {}, 'params': {'comfort_min_plays': 4}}
-    neutral = candidate_refresh.preference_fingerprint(ranking, now=0, **inputs)
-    assert candidate_refresh.preference_fingerprint(ranking, now=3600, **inputs) == neutral
-    muted = {'records': {'genre:jazz': {'weight': 0., 'updated_at': 0}}, 'params': ranking['params']}
-    assert candidate_refresh.preference_fingerprint(muted, now=0, **inputs) == candidate_refresh.preference_fingerprint(muted, now=3600, **inputs)
-    decaying = deepcopy(muted)
-    decaying['records']['genre:jazz']['weight'] = 1.5
-    assert candidate_refresh.preference_fingerprint(decaying, now=0, **inputs) != candidate_refresh.preference_fingerprint(decaying, now=3600, **inputs)
-    assert not candidate_refresh.refresh_due('100', neutral, neutral, 99)
-    assert candidate_refresh.refresh_due('100', neutral, neutral, 100)
-    assert candidate_refresh.refresh_due('', neutral, 'changed', 0)
-
-
 def preparation_inputs():
     content = content_model.ContentInputs(['a', 'b'], {'a': ('Jazz', 1960), 'b': ('Rock', 1990)}, {})
-    return model_refresh.PreparationInputs(method='svd', dim=2, baskets=[['a', 'b']], weights=None,
+    return model_calculations.PreparationInputs(method='svd', dim=2, baskets=[['a', 'b']], weights=None,
         recording_fit=None, artist_fit=None,
         content=content, previous={'model': None, 'inputs': None, 'revision': '', 'library': [], 'discovered': []},
         discoveries=[], axes={'Jazz': ('jazz', None), 'Rock': ('rock', None)},
@@ -133,17 +157,17 @@ def preparation_inputs():
 
 def test_model_fingerprints_chain_through_new_content_and_reuse_unchanged_fits():
     captured = preparation_inputs()
-    first = model_refresh.calculate(captured, 100, new_generation=lambda: 'first')
+    first = model_calculations.calculate(captured, 100, new_generation=lambda: 'first')
     recording = first['recording']
     reference = {'model': recording.encoder, 'inputs': recording.input_fingerprint,
         'revision': recording.genre_revision, 'library': first['vectors']['rec_content_vectors'],
         'discovered': first['vectors']['rec_discovered_content_vectors'], 'generation': 'first'}
     fitted = replace(captured, previous=reference, recording_fit=recording.fit_fingerprint,
                      artist_fit=first['artist'].fit_fingerprint)
-    assert model_refresh.calculate(fitted, 101)['vectors'] == {}
+    assert model_calculations.calculate(fitted, 101)['vectors'] == {}
     modified = replace(fitted, content=content_model.ContentInputs(['a', 'b'],
         {'a': ('Jazz', 1960), 'b': ('Jazz', 1990)}, {}))
-    changed = model_refresh.calculate(modified, 102, new_generation=lambda: 'changed')
+    changed = model_calculations.calculate(modified, 102, new_generation=lambda: 'changed')
     assert 'rec_vectors' not in changed['vectors']
     assert changed['recording'].input_fingerprint != recording.input_fingerprint
     assert changed['recording'].generation == 'changed'
@@ -155,8 +179,8 @@ def test_detached_budget_rejection_precedes_numerical_fitting(monkeypatch):
     from yt_playlist.rec import embedding_training
     fit = Mock(side_effect=AssertionError('unadmitted fit'))
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets', fit)
-    with pytest.raises(model_refresh.MemoryBudgetExceeded):
-        model_refresh.calculate(preparation_inputs(), 100, memory_bytes=1)
+    with pytest.raises(model_calculations.MemoryBudgetExceeded):
+        model_calculations.calculate(preparation_inputs(), 100, memory_bytes=1)
     fit.assert_not_called()
 
 
@@ -165,8 +189,6 @@ def test_musical_profiles_require_admitted_inputs_and_keep_unknown_explicit():
     assert musical_preparation.recordings(rows, inputs={})[0][1] is None
     with pytest.raises(TypeError):
         musical_preparation.recordings(rows)
-    with pytest.raises(TypeError):
-        musical_preparation.masked_recordings(rows)
 
 
 def test_detached_evaluation_retains_missing_and_causal_boundaries(monkeypatch):

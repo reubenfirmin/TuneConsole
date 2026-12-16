@@ -2,7 +2,7 @@
 
 Domain adapters own logical paths, formats, references and retention decisions.
 The physical name is unchanged; no SQL locator, compression suffix or registry
-is introduced. Existing plain files remain readable during explicit conversion.
+is introduced. Packaged assets and external inputs use read_asset.
 """
 import bz2
 from contextlib import contextmanager
@@ -99,10 +99,12 @@ def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _info(stream):
+def _info(stream, *, asset=False):
     info = os.fstat(stream.fileno())
     stream.seek(0)
     compressed = stream.read(3) == b'BZh'
+    if not compressed and not asset:
+        raise CorruptFile('Expected a compressed managed file')
     logical, modified, changed, digest = info.st_size, info.st_mtime_ns, info.st_ctime_ns, None
     if compressed:
         if info.st_size < TRAILER.size:
@@ -117,9 +119,9 @@ def _info(stream):
                     modified, changed, compressed, digest, _identity(info))
 
 
-def _stat(path):
+def _stat(path, *, asset=False):
     with Path(path).open('rb') as stream:
-        return _info(stream)
+        return _info(stream, asset=asset)
 
 
 def _current_identity(path):
@@ -202,14 +204,14 @@ class _Reader:
 
 
 @contextmanager
-def _open_reader(path, *, max_bytes=MAX_BYTES, work_bytes=None, digest=None, verify_digest=True):
+def _open_reader(path, *, max_bytes=MAX_BYTES, work_bytes=None, digest=None, verify_digest=True, asset=False):
     """Pin the inode for streams/leases. Collectors never remove active readers."""
     with Path(path).open('rb') as stream:
         unlock = _try_file_lock(stream, exclusive=False)
         if unlock is None:
             raise FileChanged('Managed file is being collected')
         try:
-            reader = _Reader(stream, _info(stream), max_bytes,
+            reader = _Reader(stream, _info(stream, asset=asset), max_bytes,
                              work_bytes if work_bytes is not None else max_bytes*2, digest,
                              verify_digest=verify_digest)
             try:
@@ -368,11 +370,16 @@ def read(path, *, max_bytes=MAX_BYTES, work_bytes=None, digest=None):
     """Return bounded file content; decoding and reader leases are implicit.
 
     Use .bytes for an entire document, or a with block for streaming. Metadata
-    describes the logical file, including the supported installed plain format.
+    describes the logical file.
     Passing this content to write/prepare streams a verified copy and preserves
     its timestamps. A write back to the same path also fences replacement.
     """
     return Content(path=Path(path), max_bytes=max_bytes, work_bytes=work_bytes, digest=digest)
+
+
+def read_asset(path, *, max_bytes=MAX_BYTES, digest=None):
+    """Read application assets or external input, which may be distributed uncompressed."""
+    return Content(path=Path(path), max_bytes=max_bytes, asset=True, digest=digest)
 
 
 def read_cache(path, *, max_bytes):
@@ -408,7 +415,7 @@ class Content:
     Ordinary cache/evidence content requires no synchronous disk publication.
     """
     def __init__(self, data=None, *, path=None, metadata=None, max_bytes=MAX_BYTES, work_bytes=None,
-                 digest=None, durable=False):
+                 digest=None, durable=False, asset=False):
         if data is not None and not isinstance(data, bytes):
             raise TypeError('Managed content requires bytes')
         self.path, self.data, self.metadata = path, data, metadata
@@ -416,6 +423,7 @@ class Content:
         self.expected = metadata.identity if metadata is not None else None
         self.required_digest = digest
         self.durable = durable
+        self.asset = asset
 
     @property
     def bytes(self):
@@ -428,7 +436,7 @@ class Content:
     @property
     def info(self):
         if self.metadata is None:
-            self.metadata = _stat(self.path)
+            self.metadata = _stat(self.path, asset=self.asset)
         return self.metadata
 
     @property
@@ -447,7 +455,7 @@ class Content:
 
     def __enter__(self):
         self.reader = _open_reader(self.path, max_bytes=self.max_bytes,
-                                   work_bytes=self.work_bytes, digest=self.required_digest)
+                                   work_bytes=self.work_bytes, digest=self.required_digest, asset=self.asset)
         source = self.reader.__enter__()
         if self.metadata is not None and self.path is not None and source.info.identity != self.metadata.identity:
             self.reader.__exit__(None, None, None)

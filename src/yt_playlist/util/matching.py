@@ -79,7 +79,7 @@ def primary_artist(artist: str) -> str:
 
 
 def artist_matches(wanted: str, candidates) -> bool:
-    """Match an artist string against candidate credit names, supporting comma-joined YouTube credits."""
+    """Match an artist string against candidate credit names, supporting comma- and ampersand-joined credits."""
     norm_wanted = normalize(wanted)
     if not norm_wanted:
         return False
@@ -88,13 +88,23 @@ def artist_matches(wanted: str, candidates) -> bool:
         return True
     parts = [normalize(part) for part in split_artists(wanted)]
     parts = [part for part in parts if part]
-    if len(parts) <= 1:
-        return False
-    # Primary artist must match one of the candidate credits (either directly or as a combined credit).
-    if parts[0] in norm_candidates:
-        return True
-    combined = " ".join(parts)
-    return combined in norm_candidates
+    if len(parts) > 1:
+        # Primary artist must match one of the candidate credits (either directly or as a combined credit).
+        if parts[0] in norm_candidates:
+            return True
+        combined = " ".join(parts)
+        if combined in norm_candidates:
+            return True
+    if "&" in wanted:
+        ampersand_parts = [
+            normalize(part)
+            for segment in split_artists(wanted)
+            for part in re.split(r"\s*&\s*", segment)
+            if normalize(part)
+        ]
+        if len(ampersand_parts) > 1 and all(part in norm_candidates for part in ampersand_parts):
+            return True
+    return False
 
 
 def recording_duration_matches(expected, candidate):

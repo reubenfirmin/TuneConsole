@@ -16,7 +16,8 @@ from yt_playlist.providers import (
     acousticbrainz, discogs, enrichment, lastfm, musicbrainz, wikidata,
 )
 from yt_playlist.providers.base import EnrichmentResult
-from yt_playlist.providers.waterfall import SUSTAINED_OUTAGE_FAILURES, run_waterfall
+from yt_playlist.providers.enrichment_attempts import SUSTAINED_OUTAGE_FAILURES
+from yt_playlist.providers.waterfall import run_waterfall
 
 
 def _http_error(url, code, headers=None):
@@ -108,10 +109,12 @@ def test_lastfm_403_persists_auth_cooldown_unblocks_completions_and_recovers_on_
     assert iao.availability('api').ready(clock[0])
 
     # Whole-recording run history advanced for both tracks, while lastfm stays queued=1.
-    hist_r1 = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0])
-    hist_r2 = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r2,)).fetchone()[0])
+    hist_r1 = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    hist_r2 = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r2,)).fetchall()
     assert len(hist_r1) == 1 and len(hist_r2) == 1
     assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
     assert store.enrichment_state.enrichment_provider_jobs(r2) == ['lastfm']
@@ -139,10 +142,12 @@ def test_lastfm_403_persists_auth_cooldown_unblocks_completions_and_recovers_on_
     clock[0] = 1031.0
     w.drain_once(limit=2)
     assert len(lastfm_calls) == 2
-    assert json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0]) == hist_r1
-    assert json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r2,)).fetchone()[0]) == hist_r2
+    assert store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall() == hist_r1
+    assert store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r2,)).fetchall() == hist_r2
     assert w.drain_once(limit=2) == 0
 
     # Replacing the key clears lastfm:auth immediately and backfills only Last.fm (no extra Deezer calls).
@@ -272,8 +277,9 @@ def test_wikidata_defers_during_musicbrainz_cooldown_without_wasting_sparql_call
     assert wd_calls == []  # Wikidata did NOT burn a SPARQL call while MB is in cooldown.
     assert deezer.calls == [t1]
     # Whole-recording completion still recorded under sustained outage, with MB and Wikidata queued.
-    hist = json.loads(store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0])
+    hist = store.conn.execute(
+        'SELECT run_id,completed_at,is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
     assert len(hist) == 1
     assert set(store.enrichment_state.enrichment_provider_jobs(r1)) == {'musicbrainz', 'wikidata'}
     # No bogus wikidata:retry row was written.
@@ -309,7 +315,7 @@ def test_transient_outage_below_threshold_still_holds_whole_recording_completion
     assert w.drain_once(limit=2) == 0
     assert deezer.calls == [t1]
     assert store.conn.execute(
-        'SELECT enrichment_run_history FROM recordings WHERE id=?', (r1,)).fetchone()[0] == '[]'
+        'SELECT count(*) FROM recording_enrichment_runs WHERE recording_id=?', (r1,)).fetchone()[0] == 0
 
 
 def test_wikidata_with_mb_tags_only_does_not_spin_during_musicbrainz_cooldown(store, monkeypatch):
@@ -425,3 +431,227 @@ def test_resweep_does_not_spin_on_acousticbrainz_with_older_cycle_mb_no_match(st
     batch = store.enrichment_queue.resweep_batch(
         stale_before=900.0, limit=5, providers=['musicbrainz', 'acousticbrainz', 'deezer'], now=clock[0])
     assert batch == []
+
+
+def test_resweep_advances_stale_recording_with_degraded_queued_provider_and_catches_up_on_recovery(
+        store, monkeypatch):
+    monkeypatch.delenv('LASTFM_API_KEY', raising=False)
+    clock = [1000.0]
+    lastfm_calls = []
+
+    def open_lastfm(request, *, timeout):
+        lastfm_calls.append(request.full_url)
+        if 'api_key=bad-key' in request.full_url:
+            raise _http_error(request.full_url, 403)
+        payload = {'track': {'name': 'Song', 'artist': {'name': 'Artist'},
+                             'toptags': {'tag': [{'name': 'rock'}]}}}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    iao = lastfm_access.LastFmIAO(
+        now_fn=lambda: clock[0], monotonic_fn=lambda: clock[0],
+        open_fn=open_lastfm, pacer=SimpleNamespace(wait=lambda: None),
+    )
+    monkeypatch.setattr(lastfm, '_iao', iao)
+    store.settings.set_setting('lastfm_api_key', 'bad-key')
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('lastfm', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    t1 = store.tracks.upsert_track('v1', 'Song', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    # Leave bpm NULL so recording remains eligible for resweep.
+    deezer = _healthy_provider('deezer', genre='House', year='1999')
+    w = _worker(store, clock, [lastfm, deezer])
+
+    # Initial pass completes under degraded lastfm:auth; lastfm stays queued=1.
+    assert w.drain_once(limit=5) == 1
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
+
+    # 35 days later, cooldown expired so primary probes lastfm once, hits 403 to re-arm auth cooldown;
+    # the next turn (within cooldown) unblocks resweep and stamps a refresh completion.
+    clock[0] += 35 * 86400
+    assert w.drain_once(limit=5) == 0
+    clock[0] += 1.0
+    assert w.drain_once(limit=5) == 1
+    hist = store.conn.execute(
+        'SELECT completed_at, is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    assert [(row['completed_at'], row['is_refresh']) for row in hist] == [(1000.0, 0), (clock[0], 1)]
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
+    # Does not loop immediately on the same tick.
+    assert w.drain_once(limit=5) == 0
+
+    # Once valid key is configured, primary queue drains queued lastfm job and clears queued=0.
+    store.settings.set_setting('lastfm_api_key', 'good-key')
+    clock[0] += 60.0
+    assert w.drain_once(limit=5) == 1
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == []
+    assert any('api_key=good-key' in u for u in lastfm_calls)
+
+
+def test_resweep_unstucks_stale_recording_with_completed_healthy_providers_in_cycle(store, monkeypatch):
+    monkeypatch.delenv('LASTFM_API_KEY', raising=False)
+    clock = [500.0 + 35 * 86400]
+    monkeypatch.setattr(lastfm, 'probe', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('should skip auth cooldown')))
+    store.settings.set_setting('lastfm_api_key', 'bad-key')
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('lastfm', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    t1 = store.tracks.upsert_track('v1', 'Stranded Refresh', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([r1], now=500.0)
+    # Healthy provider already finished in cycle=500 with queued=0, while lastfm remained queued=1.
+    store.enrichment_state.record_enrichment_attempt(
+        'stranded refresh|artist', 'deezer', {'genre': 'House'}, retry=False, now=500.0, video_id='v1',
+        providers=('lastfm', 'deezer'))
+    store.enrichment_state.repository.queue_provider_jobs(r1, ['lastfm'])
+    deezer = _healthy_provider('deezer', genre='House', year='1999')
+    w = _worker(store, clock, [lastfm, deezer])
+    w.commands.state.reconcile_provider_configuration(w.commands.configuration({'lastfm': lastfm, 'deezer': deezer}))
+    tag = __import__('hashlib').sha256(b'bad-key').hexdigest()[:16]
+    store.enrichment_state.defer_integration(
+        'lastfm:auth', now=clock[0], retry_after=clock[0] + 60.0, error=f'{tag}|Last.fm HTTP 403')
+
+    assert w.drain_once(limit=5) == 1
+    hist = store.conn.execute(
+        'SELECT completed_at, is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    assert [(row['completed_at'], row['is_refresh']) for row in hist] == [(500.0, 0), (clock[0], 1)]
+    assert deezer.calls == []  # Reused completed current-cycle Deezer evidence cleanly.
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
+    assert w.drain_once(limit=5) == 0
+
+
+def test_first_pass_stranded_recording_completes_when_only_degraded_provider_remains(store, monkeypatch):
+    monkeypatch.delenv('LASTFM_API_KEY', raising=False)
+    clock = [1000.0]
+    store.settings.set_setting('lastfm_api_key', 'bad-key')
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('lastfm', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    t1 = store.tracks.upsert_track('v1', 'Stranded First', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    # First pass: deezer already ran (cycle=-1, queued=0), lastfm queued=1, first_enriched_at still NULL.
+    store.enrichment_state.record_enrichment_attempt(
+        'stranded first|artist', 'deezer', {'genre': 'House'}, retry=False, now=950.0, video_id='v1',
+        providers=('lastfm', 'deezer'))
+    store.enrichment_state.repository.queue_provider_jobs(r1, ['lastfm'])
+    deezer = _healthy_provider('deezer', genre='House', year='1999')
+    w = _worker(store, clock, [lastfm, deezer])
+    w.commands.state.reconcile_provider_configuration(w.commands.configuration({'lastfm': lastfm, 'deezer': deezer}))
+    tag = __import__('hashlib').sha256(b'bad-key').hexdigest()[:16]
+    store.enrichment_state.defer_integration(
+        'lastfm:auth', now=clock[0], retry_after=clock[0] + 60.0, error=f'{tag}|Last.fm HTTP 403')
+
+    assert w.drain_once(limit=5) == 1
+    hist = store.conn.execute(
+        'SELECT completed_at, is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    assert [(row['completed_at'], row['is_refresh']) for row in hist] == [(1000.0, 0)]
+    assert w.drain_once(limit=5) == 0
+
+
+def test_resweep_does_not_bypass_transient_single_failure_cooldown(store):
+    clock = [500.0 + 35 * 86400]
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('musicbrainz', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    t1 = store.tracks.upsert_track('v1', 'Transient Pause', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([r1], now=500.0)
+    store.enrichment_state.record_enrichment_attempt(
+        'transient pause|artist', 'deezer', {'genre': 'House'}, retry=False, now=500.0, video_id='v1',
+        providers=('musicbrainz', 'deezer'))
+    store.enrichment_state.defer_integration(
+        'musicbrainz', now=clock[0], retry_after=clock[0] + 60.0, error='MusicBrainz HTTP 503')
+    assert store.enrichment_queue.resweep_batch(
+        stale_before=clock[0] - 30 * 86400, limit=5, providers=['musicbrainz', 'deezer'], now=clock[0]) == []
+
+
+def test_resweep_advances_under_sustained_musicbrainz_outage_with_wikidata_pending(store, monkeypatch):
+    clock = [500.0 + 35 * 86400]
+    wd_calls = []
+    monkeypatch.setattr(wikidata, 'probe', lambda t, store=None: (wd_calls.append(t['id']), EnrichmentResult('wikidata', {}))[1])
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('musicbrainz', 'wikidata', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    mbid = '55555555-5555-5555-5555-555555555555'
+    t1 = store.tracks.upsert_track('v1', 'MB Outage Stale', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    store.enrichment.apply_provider_fields(t1, 'musicbrainz', {'mb_recording_id': mbid}, providers=('musicbrainz',))
+    store.enrichment_queue.mark_recordings_enriched([r1], now=500.0)
+    store.enrichment_state.record_enrichment_attempt(
+        'mb outage stale|artist', 'deezer', {'genre': 'House'}, retry=False, now=500.0, video_id='v1',
+        providers=('musicbrainz', 'wikidata', 'deezer'))
+    store.enrichment_state.record_enrichment_attempt(
+        'mb outage stale|artist', 'musicbrainz', {'mb_recording_id': mbid}, retry=False, now=500.0, video_id='v1',
+        providers=('musicbrainz', 'wikidata', 'deezer'))
+    store.enrichment_state.repository.queue_provider_jobs(r1, ['wikidata'])
+    for _ in range(SUSTAINED_OUTAGE_FAILURES):
+        store.enrichment_state.defer_integration(
+            'musicbrainz', now=clock[0], retry_after=clock[0] + 300.0, error='MusicBrainz HTTP 503')
+
+    deezer = _healthy_provider('deezer')
+    w = _worker(store, clock, [musicbrainz, wikidata, deezer])
+    assert w.drain_once(limit=5) == 1
+    assert wd_calls == []
+    hist = store.conn.execute(
+        'SELECT completed_at, is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    assert [(row['completed_at'], row['is_refresh']) for row in hist] == [(500.0, 0), (clock[0], 1)]
+    assert w.drain_once(limit=5) == 0
+
+
+def test_priority_enrichment_does_not_loop_while_provider_is_degraded(store, monkeypatch):
+    monkeypatch.delenv('LASTFM_API_KEY', raising=False)
+    clock = [1000.0]
+    lastfm_calls = []
+
+    def open_lastfm(request, *, timeout):
+        lastfm_calls.append(request.full_url)
+        if 'api_key=bad-key' in request.full_url:
+            raise _http_error(request.full_url, 403)
+        payload = {'track': {'name': 'Ungenred Song', 'artist': {'name': 'Artist'},
+                             'toptags': {'tag': [{'name': 'rock'}]}}}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    iao = lastfm_access.LastFmIAO(
+        now_fn=lambda: clock[0], monotonic_fn=lambda: clock[0],
+        open_fn=open_lastfm, pacer=SimpleNamespace(wait=lambda: None),
+    )
+    monkeypatch.setattr(lastfm, '_iao', iao)
+    store.settings.set_setting('lastfm_api_key', 'bad-key')
+    enrichment.save_config(store, [
+        {'name': p['name'], 'enabled': p['name'] in ('lastfm', 'deezer')}
+        for p in enrichment.PROVIDERS
+    ])
+    t1 = store.tracks.upsert_track('v1', 'Ungenred Song', 'Artist', None, 200, created_at=10)
+    r1 = store.tracks.catalog_subject(t1)['recording_id']
+    deezer = _healthy_provider('deezer', genre=None, year=None)
+    w = _worker(store, clock, [lastfm, deezer])
+
+    assert w.commands.drain(limit=5, priority=['ungenred song|artist'])[0] == 1
+    assert deezer.calls == [t1]
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == ['lastfm']
+
+    clock[0] += 1.0
+    assert store.enrichment_queue.priority_enrich_batch(
+        ['ungenred song|artist'], 5, clock[0] - 30 * 86400,
+        providers=['lastfm', 'deezer'], now=clock[0]) == []
+    assert w.commands.drain(limit=5, priority=['ungenred song|artist'])[0] == 0
+    assert deezer.calls == [t1]
+    hist = store.conn.execute(
+        'SELECT completed_at, is_refresh FROM recording_enrichment_runs WHERE recording_id=? ORDER BY position',
+        (r1,)).fetchall()
+    assert [(row['completed_at'], row['is_refresh']) for row in hist] == [(1000.0, 0)]
+
+    store.settings.set_setting('lastfm_api_key', 'good-key')
+    clock[0] += 60.0
+    assert w.commands.drain(limit=5, priority=['ungenred song|artist'])[0] == 1
+    assert deezer.calls == [t1]
+    assert store.enrichment_state.enrichment_provider_jobs(r1) == []
+    assert any('api_key=good-key' in u for u in lastfm_calls)

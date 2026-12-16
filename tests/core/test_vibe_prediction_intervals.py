@@ -1,6 +1,6 @@
 """Upgrade retained Vibe predictions to publish their score intervals."""
 
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 

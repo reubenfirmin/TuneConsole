@@ -2,9 +2,10 @@
 import json
 
 from yt_playlist.core.action_policy import SETTLED_STATUSES, UNDO_RETENTION_SECONDS
-from yt_playlist.core.playlist_backup_paths import record_id as backup_record_id
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.file_paths import playlist_backup_record_id as backup_record_id
 from yt_playlist.repos import action_backup_inventory, recording_relationships
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos import playlist_undo
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -14,7 +15,9 @@ def prune_expired_edit_undo(conn, now, *, retention_seconds=UNDO_RETENTION_SECON
     cutoff = now - retention_seconds
     rows = conn.execute('''
         SELECT id FROM playlists
-        WHERE edit_undo IS NOT NULL AND (last_changed IS NULL OR last_changed < ?)
+        WHERE EXISTS(SELECT 1 FROM collection_file_writes f WHERE f.kind='playlist-undo'
+                     AND f.owner_id='playlist:'||playlists.id AND f.file_status='ready')
+          AND (last_changed IS NULL OR last_changed < ?)
         ORDER BY id
         LIMIT ?
     ''', (cutoff, limit + 1)).fetchall()
@@ -22,24 +25,17 @@ def prune_expired_edit_undo(conn, now, *, retention_seconds=UNDO_RETENTION_SECON
     ids = [row[0] for row in rows[:limit]]
     if not ids:
         return 0, False
-    cleared = 0
-    for batch in chunked(ids):
-        marks = in_placeholders(batch)
-        cleared += conn.execute(
-            f'UPDATE playlists SET edit_undo=NULL WHERE id IN ({marks}) '
-            'AND edit_undo IS NOT NULL AND (last_changed IS NULL OR last_changed < ?)',
-            (*batch, cutoff),
-        ).rowcount
-    return cleared, has_more
+    for identity in ids:
+        playlist_undo.save(conn, identity, None)
+    return len(ids), has_more
 
 
 def prune_expired_actions(conn, now, *, retention_seconds=UNDO_RETENTION_SECONDS, limit=64):
     """Delete settled actions older than 7 days, preserving active and referenced rows.
 
     Orders descending so undo records expire before the original actions they
-    reference via undo_of_action_id. Deleting action_steps,
-    action_targets and actions automatically bumps ownership_revision so
-    CollectionRetention reclaims their state.db.collections documents.
+    reference via undo_of_action_id. Publish removed ownership after deleting
+    the complete batch so CollectionRetention can reclaim its documents.
     """
     cutoff = now - retention_seconds
     settled = in_placeholders(SETTLED_STATUSES)
@@ -74,9 +70,12 @@ def prune_expired_actions(conn, now, *, retention_seconds=UNDO_RETENTION_SECONDS
             has_more = True
         batch_ids = [row[0] for row in rows[:remaining]]
         marks = in_placeholders(batch_ids)
-        conn.execute(f'DELETE FROM action_steps WHERE action_id IN ({marks})', batch_ids)
-        conn.execute(f'DELETE FROM action_targets WHERE action_id IN ({marks})', batch_ids)
-        conn.execute(f'DELETE FROM actions WHERE id IN ({marks})', batch_ids)
+        with collection_recovery_epoch.changing(conn, 'actions', f'id IN ({marks})', batch_ids):
+            conn.execute(f'DELETE FROM action_steps WHERE action_id IN ({marks})', batch_ids)
+            conn.execute(f'DELETE FROM action_targets WHERE action_id IN ({marks})', batch_ids)
+            for identity in batch_ids:
+                action_backup_inventory.clear(conn, identity)
+            conn.execute(f'DELETE FROM actions WHERE id IN ({marks})', batch_ids)
         deleted.extend(batch_ids)
         if not has_more:
             # One extra pass catches parents whose only child was just deleted.
@@ -93,12 +92,9 @@ def referenced_playlist_backup_ids(conn):
         capture_id = backup_record_id(filename)
         if capture_id is not None:
             referenced.add(capture_id)
-    for (raw,) in conn.execute(
-            f"SELECT {action_backup_inventory.COLUMN} FROM actions WHERE {action_backup_inventory.COLUMN} <> '[]'"):
-        try:
-            items = json.loads(raw)
-        except (ValueError, TypeError):
-            continue
+    for (action,) in conn.execute("SELECT a.id FROM collection_file_writes w JOIN actions a "
+            "ON a.id=CAST(substr(w.owner_id,8) AS INTEGER) WHERE w.kind='action-backup-inventories' AND w.file_status='ready'"):
+        items = action_backup_inventory.records(conn, action)
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -162,21 +158,18 @@ def active_action_ids(conn):
 
 
 class UndoRetentionRepo(Repo):
-    @finalizer
     @synchronized
     def prune_relationships(self, now, *, retention_seconds=UNDO_RETENTION_SECONDS, limit=512):
         with self.conn.atomic():
             return recording_relationships.prune_expired_revisions(
                 self.conn, now, retention_seconds=retention_seconds, limit=limit)
 
-    @finalizer
     @synchronized
     def prune_edit_undo(self, now, *, retention_seconds=UNDO_RETENTION_SECONDS, limit=256):
         with self.conn.atomic():
             return prune_expired_edit_undo(
                 self.conn, now, retention_seconds=retention_seconds, limit=limit)
 
-    @finalizer
     @synchronized
     def prune_actions(self, now, *, retention_seconds=UNDO_RETENTION_SECONDS, limit=64):
         with self.conn.atomic():
@@ -188,7 +181,6 @@ class UndoRetentionRepo(Repo):
         return expired_playlist_backups(
             self.conn, now, retention_seconds=retention_seconds, limit=limit)
 
-    @finalizer
     @synchronized
     def delete_playlist_backup_receipts(self, candidates):
         with self.conn.atomic():

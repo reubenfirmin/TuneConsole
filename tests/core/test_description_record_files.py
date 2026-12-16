@@ -27,6 +27,13 @@ def test_identical_paid_copy_keeps_distinct_file_owners_and_exact_original_text(
         files.read(*first[:2])
 
 
+@pytest.mark.parametrize('identity', [0, -1, True, '257'])
+def test_invalid_paid_description_identity_is_rejected_before_writing(tmp_path, identity):
+    with pytest.raises(ValueError, match='^Invalid paid-description file identity$'):
+        files.publish_reserved(tmp_path, identity, '{}')
+    assert not list(tmp_path.iterdir())
+
+
 def test_invalid_paid_copy_does_not_create_a_file(tmp_path):
     for raw in ('[]', '{"value": NaN}', json.dumps({'value': 'x' * files.MAX_BYTES})):
         with pytest.raises(ValueError):
@@ -34,11 +41,12 @@ def test_invalid_paid_copy_does_not_create_a_file(tmp_path):
     assert not list(tmp_path.rglob('*.json'))
 
 
-def test_installed_hash_paths_remain_readable_beside_reserved_files(tmp_path):
+def test_managed_reader_rejects_hash_paths(tmp_path):
     raw = '{"status":"unknown"}'
     encoded = files.document(raw)
     digest = sha256(encoded).hexdigest()
     legacy = tmp_path / digest[:2] / f'{digest}.json'
     fao.write(legacy, encoded)
-    assert files.read(str(legacy), digest) == raw
+    with pytest.raises(ValueError, match='identity'):
+        files.read(str(legacy), digest)
     assert files.read(*files.publish_reserved(tmp_path, 1, raw)[:2]) == raw

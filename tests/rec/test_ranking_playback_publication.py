@@ -1,8 +1,6 @@
 """Disposable rankings can finish while the retained listening evidence advances."""
 from contextlib import closing
-from concurrent.futures import ThreadPoolExecutor
-import sqlite3
-import threading
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 import numpy as np
@@ -14,11 +12,9 @@ from tests.genre_catalog_support import bound_catalog
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.repos import listening_writes as listening
-from yt_playlist.composition import mode_composition
-from yt_playlist.repos import recommendation_chunks
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import candidate_refresh, discover, home_prepared, embedding_vectors, measurement, mode_inputs, surfaces, mode_inputs as mode_surfaces
+from yt_playlist.rec import discover, home_prepared, measurement, recording_ranking
 
 
 @pytest.fixture
@@ -26,11 +22,7 @@ def ranker_library(tmp_path, playback_schema, record_property, monkeypatch):
     """Completed small model inputs; ranking and concurrent publication stay real."""
     started = time.monotonic()
     bound_catalog(monkeypatch, entries=(('rock', 'Rock'), ('jazz', 'Jazz'), ('techno', 'Techno')))
-    # Maintenance and the full policy/input fingerprint have independent
-    # owners. Keep genuine policy identities, file staging and publication.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args: True)
-    monkeypatch.setattr(candidate_refresh, 'prepared_settings',
-                        lambda reader, now: {'rec_candidate_preferences': 'captured-ranker-inputs'})
     store = Store(tmp_path / 'rankers.db')
     with closing(store.conn):
         # This check owns visibility and concurrency, not power-loss recovery.
@@ -117,12 +109,7 @@ def playback_schema():
 def library(tmp_path, playback_schema, monkeypatch):
     # Policy retirement has its own real maintenance owners in
     # test_policy_storage; it is below this coordination check.
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', completed_rankings)
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args, **kwargs: True)
-    # Captured preference fingerprints have independent coverage in
-    # test_candidate_refresh. These checks own publication and its schema fence.
-    monkeypatch.setattr(candidate_refresh, 'prepared_settings',
-                        lambda reader, now: {'rec_candidate_preferences': 'captured-fixture-inputs'})
     # Four native subjects are cheaper to seed than capturing and relocating
     # every unrelated file owner in a prepared-template copy.
     store = Store(tmp_path / 'playback.db')
@@ -168,7 +155,8 @@ def playback_change(store, change):
             elif change == 'calendar-delete':
                 store.conn.execute('UPDATE play_events SET day=NULL WHERE id=?', (event,))
             elif change == 'source-update':
-                store.conn.execute("UPDATE play_events SET sources=json_array('renamed') WHERE id=?", (event,))
+                store.conn.execute('DELETE FROM play_event_sources WHERE event_id=?', (event,))
+                store.conn.execute("INSERT INTO play_event_sources VALUES (?,'renamed')", (event,))
             else:
                 raise AssertionError(change)
 
@@ -189,7 +177,7 @@ def prepare_change(store, change):
 
 
 @pytest.mark.parametrize('change', CHANGES)
-def test_bundle_publication_keeps_one_coherent_generation_during_playback(
+def test_rankings_finish_from_a_pinned_reader_during_playback(
         library, monkeypatch, change, record_property):
     prepare_change(library, change)
     # The unchanged account is an input, not a transition under test. Its real
@@ -197,34 +185,26 @@ def test_bundle_publication_keeps_one_coherent_generation_during_playback(
     other = next(account.id for account in library.accounts.get_accounts()
                  if account.label == 'Other listener')
     other_evidence = tuple(row for row in evidence(library) if row[0] == other)
-    old_heads = library.recommendations.heads()
-    calculate = mode_inputs._calculate_bundles
-    captured = []
+    calculate = recording_ranking._placements
 
-    def calculate_while_playing(reader, now):
+    def calculate_while_playing(reader, *args):
         before = evidence(reader)
-        result = calculate(reader, now)
+        result = calculate(reader, *args)
         playback_change(library, change)
         # Calculation retains the same pinned evidence, including after writes.
         assert evidence(reader) == before
-        captured.append(result[0])
         return result
 
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', calculate_while_playing)
+    monkeypatch.setattr(recording_ranking, '_placements', calculate_while_playing)
     # Detailed ranker/SQL profiling belongs to the independent real-ranker
     # control, rather than wrapping every cursor in these publication cases.
     started, cpu = time.monotonic(), time.thread_time()
-    result = mode_composition.prepare_bundles(library, 2000)
+    recording_ranking.run_batch(library, 2001)
     record_property('wall_seconds', time.monotonic() - started)
     record_property('thread_cpu_seconds', time.thread_time() - cpu)
-    assert result is captured[0]
-    assert result['all']['wheelhouse'] and result['all']['fresh']
-    assert result['all']['temporal']
-    assert library.recommendations.heads() != old_heads
-    heads = [library.recommendations.head(surface) for surface in ('home', 'fresh')]
-    assert heads[0]['id'] == heads[1]['id']
-    assert [row['key'] for row in library.recommendations.page('home', 'all', 'temporal')] == [
-        row['key'] for row in result['all']['temporal']]
+    assert library.recommendations.page('home', 'all', 'explore')
+    assert library.recommendations.page('fresh', 'all', 'fresh')
+    assert library.conn.execute("SELECT count(*) FROM recommendation_candidates WHERE evaluated_at=2001").fetchone()[0]
     assert not library.conn.in_transaction
     assert not library.conn.execute('PRAGMA foreign_key_check').fetchall()
     assert tuple(row for row in evidence(library) if row[0] == other) == other_evidence
@@ -275,11 +255,9 @@ def test_discovery_preserves_current_tiles_when_a_consumed_receipt_changes(libra
         else:
             context = track['serving_context']
             with atomic_write(library):
-                chunk = library.conn.execute('''SELECT id FROM recommendation_chunks
-                    WHERE generation_id=? AND pool_id=? AND ? BETWEEN first_rank AND last_rank''',
-                    (context['recommendation_generation_id'], context['recommendation_pool_id'],
-                     track['pool_rank'])).fetchone()
-                recommendation_chunks.relocate(library.conn, chunk[0], 'moved-display-chunk')
+                assert library.conn.execute('''UPDATE recommendation_candidates SET reason='Revised'
+                    WHERE pool_id=? AND recording_id=(SELECT id FROM recordings WHERE identity_key=?)''',
+                    (context['recommendation_pool_id'], track['key'])).rowcount == 1
         return rows
 
     monkeypatch.setattr(discover, 'pick_discovered_albums', pick_then_change_receipt)
@@ -294,13 +272,12 @@ def test_discovery_preserves_current_tiles_when_a_consumed_receipt_changes(libra
         assert home_prepared.load_discovery(library) == result
 
 
-@pytest.mark.parametrize('change', ['feedback', 'preferences', 'model', 'schema', 'external-writer'])
-def test_captured_rankings_finish_despite_input_changes_but_preserve_the_schema_boundary(library, monkeypatch, change):
-    calculate = mode_inputs._calculate_bundles
-    old_heads = library.recommendations.heads()
+@pytest.mark.parametrize('change', ['feedback', 'preferences', 'model', 'external-writer'])
+def test_completed_ranking_survives_changes_to_evidence(library, monkeypatch, change):
+    calculate = recording_ranking._placements
 
-    def superseded(reader, now):
-        result = calculate(reader, now)
+    def superseded(reader, subjects, cached, now, cuts):
+        result = calculate(reader, subjects, cached, now, cuts)
         playback_change(library, 'live')
         if change == 'feedback':
             seed_dislike(library, 'song 000|artist 0', until=None, now=now)
@@ -311,22 +288,14 @@ def test_captured_rankings_finish_despite_input_changes_but_preserve_the_schema_
                 "SELECT count(*) FROM recording_embedding_files WHERE space='content_library'").fetchone()[0]
             with library.conn:
                 library.conn.execute("DELETE FROM recording_embedding_files WHERE space='content_library'")
-        elif change == 'schema':
-            with library.conn:
-                library.conn.execute('CREATE TABLE unrelated_new_schema (value TEXT)')
         else:
             with closing(sqlite3.connect(library._db_path)) as other, other:
                 other.execute("UPDATE play_events SET day='1970-01-03'")
         return result
 
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', superseded)
-    result = mode_composition.prepare_bundles(library, 2000)
-    if change == 'schema':
-        assert result is None
-        assert library.recommendations.heads() == old_heads
-    else:
-        assert result is not None
-        assert library.recommendations.heads() != old_heads
+    monkeypatch.setattr(recording_ranking, '_placements', superseded)
+    recording_ranking.run_batch(library, 2001)
+    assert library.conn.execute("SELECT count(*) FROM recommendation_candidates WHERE evaluated_at=2001").fetchone()[0]
     assert not library.conn.in_transaction
 
 
@@ -340,116 +309,31 @@ def test_strict_snapshot_publication_rejects_listening_projection_changes(librar
         assert snapshot.publish(lambda: None)
 
 
-def test_real_rankers_finish_from_pinned_inputs_while_playback_arrives(ranker_library, monkeypatch, record_property):
-    from tests.group_support import publish_keyed
-    from yt_playlist.rec import vibe_pools
-
-    library = ranker_library
-    assert not library.recommendations.heads()
-    by_genre = {}
-    for library_key, (genre, _year) in library.rec_query.track_content().items():
-        by_genre.setdefault(genre, []).append(library_key)
-    membership = publish_keyed(library, [(genre, keys, index * .3)
-                                         for index, (genre, keys) in enumerate(sorted(by_genre.items()))])
-    record_property('prepared_group_count', len(set(membership.values())))
-    account = library.accounts.get_accounts()[0].id
-    key = library.tracks.identity_key_for_video('v1')
-    calculating, first_play, stopped = threading.Event(), threading.Event(), threading.Event()
-    ranked, writes = [], []
-    rank = surfaces.for_you
-
-    def while_playing(reader, *args, **kwargs):
-        calculating.set()
-        assert first_play.wait(3)
-        result = rank(reader, *args, **kwargs)
-        ranked.append(len(writes))
-        return result
-
-    def play():
-        assert calculating.wait(3)
-        # Two arrivals prove continuing writes. Replaying dozens of equivalent
-        # daily events adds lock contention without another concurrency state.
-        for index in range(2):
-            if stopped.is_set():
-                break
-            library.history.record_play_event(account, key, 'v1', 150000 + index * 86400)
-            writes.append(index)
-            first_play.set()
-            if index == 0 and stopped.wait(.02):
-                break
-
-    monkeypatch.setattr(surfaces, 'for_you', while_playing)
-    # This independent control runs actual Home/Fresh rankers while playback
-    # advances. Vibe family production is covered in test_vibe_pool_reads.
-    monkeypatch.setattr(vibe_pools, 'prepare', lambda *args: None)
-    started, cpu = time.monotonic(), time.thread_time()
-    with ThreadPoolExecutor(1) as playback:
-        future = playback.submit(play)
-        try:
-            with library.read_snapshot() as snapshot:
-                before = evidence(snapshot.store)
-                result, fresh = mode_inputs._calculate_bundles(snapshot.store, 2000)
-                assert evidence(snapshot.store) == before
-        finally:
-            stopped.set()
-        future.result(3)
-    record_property('wall_seconds', time.monotonic() - started)
-    record_property('thread_cpu_seconds', time.thread_time() - cpu)
-    record_property('live_events', len(writes))
-    assert result is not None and result['all']['wheelhouse']
-    assert result['all']['explore'] and result['all']['fresh']
-    assert 'temporal' not in result['all']
-    assert fresh == result['all']['fresh']
-    version = membership[key]
-    assert version not in result
-    assert key in result['_radio']['members']['all']
-    assert not library.recommendations.heads()
-    assert not library.conn.in_transaction
-    assert not library.conn.execute('PRAGMA foreign_key_check').fetchall()
-    assert ranked and len(writes) == 2
-    assert [row['played_at'] for row in library.history.play_events_since(150000)] == [150000, 236400]
-    # Typed publication while listening changes is owned above by
-    # test_bundle_publication_keeps_one_coherent_generation_during_playback.
-
-
 def test_published_rankings_retain_rows_after_later_explicit_suppression(ranker_library, monkeypatch):
     from yt_playlist.rec.eligibility import home_exclusions
 
     library = ranker_library
     account = library.accounts.get_accounts()[0].id
     played = library.tracks.identity_key_for_video('v1')
+    calculate = recording_ranking._placements
 
-    def captured_rankings(reader, now):
+    def captured_rankings(reader, *args):
         listening_before = evidence(reader)
-        keys = [f'song {index:03}|artist {index}' for index in range(9)]
-        tracks = reader.rec_query.tracks_by_keys(keys)
-        fresh = reader.discovery.discovered_tracks_by_keys(['new song|new artist'])
-        lanes = {lane: [{'key': key, **tracks[key]} for key in keys]
-                 for lane in ('wheelhouse', 'temporal')}
-        discovery = fresh['new song|new artist']
-        lanes['fresh'] = [{'key': 'new song|new artist', **{
-            name: discovery.get(name) for name in ('video_id', 'title', 'artist', 'album', 'genre', 'year')}}]
+        result = calculate(reader, *args)
         for at in (150000, 236400):
             library.history.record_play_event(account, played, 'v1', at)
         assert evidence(reader) == listening_before
-        return {'all': lanes, '1': lanes, '_meta': {'full_pools': True}}, lanes['fresh']
+        return result
 
-    # Real scoring is owned immediately above; this case owns the real typed
-    # publication and render-time verdict against its captured lower result.
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', captured_rankings)
-    result = mode_composition.prepare_bundles(library, 2000)
-    assert result
-    assert library.recommendations.head('home')['id'] == library.recommendations.head('fresh')['id']
-    assert [row['key'] for row in library.recommendations.page('home', 'all', 'temporal')] == [
-        row['key'] for row in result['all']['temporal']]
+    monkeypatch.setattr(recording_ranking, '_placements', captured_rankings)
+    recording_ranking.run_batch(library, 2000)
     assert [row['played_at'] for row in library.history.play_events_since(150000)] == [150000, 236400]
     # A later explicit verdict is enforced at serving while the published
     # pool remains intact. Current group-card suppression is tested separately.
-    excluded = result['all']['wheelhouse'][0]['key']
+    excluded = library.recommendations.page('home', 'all', 'wheelhouse')[0]['key']
     seed_dislike(library, excluded, until=None, now=2001)
     with library.read_view() as reader:
         assert excluded in home_exclusions(reader, {excluded}, 2001)
     assert excluded in {item['key'] for item in library.recommendations.page('home', 'all', 'wheelhouse')}
-    assert library.recommendations.page('home', 'all', 'temporal')
     assert not library.conn.in_transaction
     assert not library.conn.execute('PRAGMA foreign_key_check').fetchall()

@@ -241,7 +241,8 @@ def inputs(store):
 
 
 def profiles(data, arm, *, first_excerpts=False):
-    from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_prediction
+    from yt_playlist.rec import home_vibe, musical_character, musical_profiles
+    from . import vibe_prediction
     from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
     from .external_propagation import cohorts
     acoustic = {} if first_excerpts else data['acoustic']

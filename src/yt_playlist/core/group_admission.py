@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import threading
 
-from . import fao, group_documents
+from . import fao, file_paths
 from .activity import WorkBudgetExceeded, check_cancellable_work
 from .db_writes import atomic_write
 from .evidence_ledger import _mkdir
@@ -33,7 +33,7 @@ def admission(store, *, blocking=True):
             finally:
                 store._group_root_depth.value -= 1
             return
-        root = group_documents.root_for_database(store._db_path, store._evidence_key)
+        root = file_paths.root_for_database(store._db_path, store._evidence_key, 'recommendations')
         _mkdir(root)
         with (root / '.evidence.lock').open('a+b') as stream:
             unlock = fao._try_file_lock(stream, exclusive=True)

@@ -4,9 +4,35 @@ MusicBrainz identifies local audio independently. YouTube supplies metadata,
 never a verified MusicBrainz recording ID or audio fingerprint.
 """
 from yt_playlist.core.local_source_policy import metadata_conflicts, verified_identification
+from yt_playlist.core.recording_matching import title_key
 from yt_playlist.core.track_policy import equivalent_recording_metadata
 from yt_playlist.library import local_filename_formats, local_identification
+from yt_playlist.util.matching import fuzzy_ratio, recording_title
 from yt_playlist.util.recording_names import described, identified_title_agrees, title_parts
+
+
+_CONTRASTING_VERSION_MARKERS = frozenset({
+    'mixed', 'unmixed', 'live', 'acoustic', 'instrumental',
+    'radio', 'club', 'extended', 'dub', 'demo',
+})
+
+
+def _qualified_version_typo(option, identified):
+    if (option.get('artist') and local_identification._artist_rank(
+            option['artist'], identified.get('artist') or '') is None):
+        return False
+    option_base, option_version = title_parts(option)
+    ident_base, ident_version = title_parts(identified)
+    if not option_version or not ident_version:
+        return False
+    if title_key({'title': option_base}) != title_key({'title': ident_base}):
+        return False
+    opt_words = set(recording_title(option_version).split())
+    ident_words = set(recording_title(ident_version).split())
+    if (opt_words ^ ident_words) & _CONTRASTING_VERSION_MARKERS:
+        return False
+    return (len(opt_words) == len(ident_words)
+            and fuzzy_ratio(recording_title(option_version), recording_title(ident_version)) >= 0.85)
 
 
 def names(row, source, patterns):
@@ -28,22 +54,31 @@ def names(row, source, patterns):
         # must not discard a named filename version or the MB description.
         qualified = [option for option in options if title_parts(option)[1]]
         choices = qualified or [described({**identified, **source})]
-        result = []
-        for option in choices:
-            if (option.get('artist') and local_identification._artist_rank(
-                    option['artist'], identified.get('artist') or '') is None):
-                continue
-            named = {**source, 'title': option['title'], 'basis': 'identified_local_metadata'}
-            if option.get('version'):
-                named['version'] = option['version']
-            named.update(corrections)
-            if 'artist' in corrections:
-                named.pop('performer_ids', None)
-            if 'title' in corrections:
-                named.pop('version', None)
-            if (identified_title_agrees(identified, named)
-                    and not metadata_conflicts(row, named, named=named)):
-                result.append(named)
+        def _collect(candidate_options):
+            collected = []
+            for option in candidate_options:
+                if (option.get('artist') and local_identification._artist_rank(
+                        option['artist'], identified.get('artist') or '') is None):
+                    continue
+                named = {**source, 'title': option['title'], 'basis': 'identified_local_metadata'}
+                if option.get('version'):
+                    named['version'] = option['version']
+                named.update(corrections)
+                if 'artist' in corrections:
+                    named.pop('performer_ids', None)
+                    named.pop('performer_profiles', None)
+                if 'title' in corrections:
+                    named.pop('version', None)
+                if (identified_title_agrees(identified, named)
+                        and not metadata_conflicts(row, named, named=named)):
+                    collected.append(named)
+            return collected
+        result = _collect(choices)
+        if not result and qualified and 'title' not in corrections and any(
+                _qualified_version_typo(option, identified) for option in qualified):
+            # Filename typos (e.g. "Seperation Mix" vs verified "Separation Mix")
+            # must not block an acoustically verified match, while distinct mixes stay separate.
+            result = _collect([described({**identified, **source})])
         return result
     for option in result:
         if source.get('performer_ids') and 'artist' not in corrections:

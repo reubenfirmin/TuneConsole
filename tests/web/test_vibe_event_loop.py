@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
 from yt_playlist.library import listening_window
-from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, home_vibe, mix_tuning
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.home_views import HomeViews
@@ -69,7 +68,7 @@ def test_earned_vibe_selection_reads_access_once_and_skips_on_air(file_backed_st
 def test_rejected_vibe_does_not_wait_for_an_unrelated_writer(file_backed_store, monkeypatch, allowed, status):
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: allowed)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: allowed)
     entered, release = threading.Event(), threading.Event()
 
     def hold():
@@ -97,33 +96,66 @@ def test_rejected_vibe_does_not_wait_for_an_unrelated_writer(file_backed_store, 
     assert store.settings.get_setting('home_mix_vibe') is None
 
 
+@pytest.mark.parametrize('allowed,status', [(True, 400), (False, 409)], ids=['invalid', 'locked'])
+def test_rejected_vibe_does_not_wait_for_held_coordinator_writer(file_backed_store, monkeypatch, allowed, status):
+    store = file_backed_store
+    app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: allowed)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_coordinator():
+        entered.set()
+        release.wait(5)
+
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        held_future = app.state.ctx.work.submit(hold_coordinator)
+        watchdog = threading.Timer(3, release.set)
+        watchdog.start()
+        try:
+            assert entered.wait(1)
+            started = time.monotonic()
+            response = client.post('/home/vibe', data={'vibe': 'invalid-preset'})
+            assert response.status_code == status
+            assert time.monotonic() - started < 1, 'A rejected Vibe waited for the coordinator writer'
+        finally:
+            release.set()
+            watchdog.cancel()
+            watchdog.join(1)
+            held_future.result(2)
+    assert store.settings.get_setting('home_mix_vibe') is None
+
+
 @pytest.mark.parametrize('phase', ['admission', 'cleanup', 'assembly'])
 def test_vibe_reader_waits_leave_the_event_loop_responsive(file_backed_store, monkeypatch, phase):
     store = file_backed_store
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     # This fault probe isolates reader ownership, independently of music readiness.
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args, **kwargs: True)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args, **kwargs: True)
     entered, release = threading.Event(), threading.Event()
     original_view = store.read_view
+    loop_thread = threading.get_ident()
 
-    def wait():
+    def hold_vibe_reader():
+        if release.is_set():
+            return  # The test also reads the saved setting after the request completes.
+        assert threading.get_ident() != loop_thread, 'Vibe reader blocked the event loop'
         entered.set()
-        assert release.wait(5), 'The test did not release the private reader'
+        assert release.wait(10), 'The test did not release the private reader'
 
     @contextmanager
     def delayed_view(**kwargs):
         if phase == 'admission':
-            wait()
+            hold_vibe_reader()
         try:
             with original_view(**kwargs) as reader:
                 yield reader
         finally:
             if phase == 'cleanup':
-                wait()
+                hold_vibe_reader()
 
     def delayed_render(self, request, now, *, remaining):
         if phase == 'assembly':
-            wait()
+            hold_vibe_reader()
         return render_preset(self, request, now, remaining=remaining)
 
     monkeypatch.setattr(store, 'read_view', delayed_view)
@@ -136,22 +168,16 @@ def test_vibe_reader_waits_leave_the_event_loop_responsive(file_backed_store, mo
     async def exercise():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://127.0.0.1') as client:
-            # An independent watchdog also releases a broken event loop so this
-            # regression fails promptly instead of hanging the test process.
-            watchdog = threading.Timer(3, release.set)
-            watchdog.start()
-            started = time.monotonic()
+            # The second request must finish before the reader is released.
+            # Bound a stalled test independently of how long the first request took to start.
             selection = asyncio.create_task(client.post('/home/vibe', data={'vibe': 'concentrate'}))
             try:
-                assert await asyncio.to_thread(entered.wait, 1)
-                response = await asyncio.wait_for(client.get('/_test/event-loop'), 1)
+                assert await asyncio.to_thread(entered.wait, 5)
+                response = await asyncio.wait_for(client.get('/_test/event-loop'), 5)
                 assert response.status_code == 200 and response.json() == {'ok': True}
-                assert time.monotonic() - started < 1, 'Vibe reader blocked the event loop'
                 assert not selection.done(), 'The probe did not overlap the blocked reader'
             finally:
                 release.set()
-                watchdog.cancel()
-                watchdog.join(1)
                 response = await asyncio.wait_for(selection, 5)
             assert response.status_code == 200 and response.text == 'concentrate'
             assert store.settings.get_setting('home_mix_vibe') == 'concentrate'

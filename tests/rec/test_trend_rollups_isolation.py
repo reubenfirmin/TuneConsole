@@ -2,7 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -49,7 +49,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
                           "SELECT n+1 FROM slow WHERE n<1000000000) SELECT sum(n) FROM slow").fetchone()
 
     monkeypatch.setattr(TrendsRepo, "first_play_map", slow_query)
-    monkeypatch.setattr(worker, "_rebuild", worker._refresh_trends)
+    monkeypatch.setattr(worker, "_rebuild", lambda: worker.projections.run("trends"))
 
     async def ui_interaction():
         # Deliberately execute these synchronous repository calls on an event loop, as some
@@ -69,7 +69,8 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
             assert worker.busy  # the slow query is still running, not just finished quickly
             work.close_admission()
             worker.shutdown()
-            worker.join(3)
+            assert worker.work.wait(3)
+            worker.finish_shutdown()
             assert work.wait(0)
             assert store.trends.first_play_map("track") == {"saved": 1}
             assert store.rec_proposals.get_proposals("trend_rollups") == {"saved": True}
@@ -77,7 +78,8 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
         finally:
             work.close_admission()
             worker.shutdown()
-            worker.join(5)
+            assert worker.work.wait(5)
+            worker.finish_shutdown()
             store.conn.close()
 
 

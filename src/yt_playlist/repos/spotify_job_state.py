@@ -1,10 +1,9 @@
 """Account-owned import reports with revision admission for worker completion."""
-import json
 import uuid
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import spotify_records
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import SPOTIFY
 
 KEY = 'spotify_library_import_job'
 KEYS = frozenset({KEY})
@@ -16,8 +15,8 @@ CURRENT = 'spotify_import_current'
 
 
 def current(conn):
-    identity = worker_settings.read(conn, CURRENT)
-    return spotify_records.read(conn, spotify_records.IMPORT + identity) if identity else None
+    identity = SPOTIFY.read(conn, CURRENT)
+    return spotify_records.read(conn, spotify_records.IMPORT + str(identity)) if identity else None
 
 
 @collection_recovery.pinned_read
@@ -93,12 +92,11 @@ def register(conn, prepared, reference):
         row = dict(id=identity, account_id=known, unresolved_account_id=None if known else value.get('account_id'),
                    account_present=int('account_id' in value))
         spotify_records.note_identity(conn, spotify_records.IMPORT, identity)
-        worker_settings.save(conn, CURRENT, str(identity))
+        SPOTIFY.write(conn, CURRENT, identity)
     spotify_records.save(conn, key, {**row, **dict(zip(columns, data))})
     return revision
 
 
 def clear(conn):
-    worker_settings.save(conn, CURRENT, None)
-    conn.execute('DELETE FROM settings WHERE key GLOB ?',
-                 (spotify_records.IMPORT + '[0-9]*',))
+    SPOTIFY.clear(conn, CURRENT)
+    spotify_records.clear(conn, spotify_records.IMPORT + '[0-9]')

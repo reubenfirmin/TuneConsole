@@ -1,7 +1,9 @@
 """Capture model and facet facts for local recommendation scores."""
 from yt_playlist.rec import embedding_vectors as vectors
-from yt_playlist.rec.scoring import (_apply_axis_weights, content_taste,
-                                     personalized_track_components, score_with_traces)
+from yt_playlist.rec.scoring import personalized_track_components
+from yt_playlist.rec.score_traces import score_with_traces
+from yt_playlist.rec.score_weights import _apply_axis_weights
+from yt_playlist.rec.taste_context import content_taste
 from yt_playlist.rec.surface_values import _catalog_scores
 
 

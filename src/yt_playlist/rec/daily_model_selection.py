@@ -16,7 +16,7 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_sto
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.repos import embeddings
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.rec import embedding_training as training, model_calculations as model_refresh, model_setup, progressive
+from yt_playlist.rec import embedding_training as training, model_calculations, model_setup, progressive
 from yt_playlist.rec.vector_math import rank_by_context
 from yt_playlist.core.rec_model_policy import VectorChanges
 
@@ -110,7 +110,7 @@ def _evaluate(setup, captured):
     if len(vocabulary) < setup['dim'] + training.MIN_VOCAB_MARGIN:
         return {**setup, 'valid': False, 'unsupported': True,
                 'reason': f"Needs at least {setup['dim'] + training.MIN_VOCAB_MARGIN} reconstructable tracks."}
-    model_refresh._check_fit_memory(captured['baskets'], setup['dim'], progressive.Budget().full_memory_bytes)
+    model_calculations._check_fit_memory(captured['baskets'], setup['dim'], progressive.Budget().full_memory_bytes)
     keys, vectors = training.build_vectors_from_baskets(captured['baskets'], dim=setup['dim'],
                                                        method=setup['method'], weights=captured['weights'])
     check_stopping()
@@ -161,7 +161,7 @@ def _publish_fit(store, snapshot, run, now):
     previous_rows = dict(reader.rec_model.get_rec_vectors())
     previous_basis = reader.rec_model.collaborative_basis()
     snapshot.release_reader()
-    model_refresh._check_fit_memory(baskets, selected['dim'], progressive.Budget().full_memory_bytes)
+    model_calculations._check_fit_memory(baskets, selected['dim'], progressive.Budget().full_memory_bytes)
     keys, vectors = training.build_vectors_from_baskets(baskets, dim=selected['dim'],
                                                        method=selected['method'], weights=weights)
     check_stopping()
@@ -169,7 +169,7 @@ def _publish_fit(store, snapshot, run, now):
         raise ValueError('The selected setup could not fit the current library')
     rows = [(key, vector.astype('float32').tobytes()) for key, vector in zip(keys, vectors)]
     fresh = dict(rows)
-    fit_inputs = model_refresh._fingerprint(['canonical-baskets-1', selected['method'], selected['dim'], baskets, weights])
+    fit_inputs = model_calculations._fingerprint(['canonical-baskets-1', selected['method'], selected['dim'], baskets, weights])
     basis = embeddings.version('rec_vectors', {'rec_fit_inputs': fit_inputs,
         'rec_embed_method': selected['method'], 'rec_dim': str(selected['dim'])})
     changes = {'rec_vectors': (VectorChanges(tuple(rows), (), replace=True, model_version=basis)
@@ -297,7 +297,7 @@ def maintain(store, now, *, checkpoint=None):
         store.model_selection.save_selection(run['id'], run)
         _schedule(store, now, 60)
         return run
-    except (ValueError, np.linalg.LinAlgError, model_refresh.MemoryBudgetExceeded) as exc:
+    except (ValueError, np.linalg.LinAlgError, model_calculations.MemoryBudgetExceeded) as exc:
         durable = store.model_selection.selection_run(run['id'])
         if durable and durable.get('phase') == 'complete':
             store.model_selection.schedule_daily(durable['ran_at'] + DAY, now)

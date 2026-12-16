@@ -1,11 +1,11 @@
 """Explicit action ownership survives supported legacy formats and lost workers."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
-from yt_playlist.core import action_backup_files, collection_recovery, fao
+from yt_playlist.core import collection_recovery, fao, file_paths
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import workflow_settings
 from yt_playlist.composition.store import Store
@@ -13,9 +13,9 @@ from yt_playlist.composition.store import Store
 
 def backup(tmp_path, account, remote):
     path = tmp_path / (remote + '.json')
-    path.write_text(json.dumps({'snapshot_version': 2, 'identity_id': account,
+    fao.write(path, json.dumps({'snapshot_version': 2, 'identity_id': account,
         'ytm_playlist_id': remote, 'title': remote,
-        'tracks': [{'video_id': 'one'}, {'video_id': 'one'}]}))
+        'tracks': [{'video_id': 'one'}, {'video_id': 'one'}]}).encode())
     return str(path)
 
 
@@ -50,14 +50,11 @@ def test_idempotent_intent_and_target_agreement_are_enforced(store):
         store.actions.record_action('delete_playlist','{}','{}','planned','{}',2,idempotency_key='request')
     assert json.loads(store.actions.get_action(first).plan_json)==json.loads(plan)
     target = store.conn.execute('SELECT * FROM action_targets WHERE action_id=?',(first,)).fetchone()
-    with pytest.raises(sqlite3.IntegrityError,match='disagrees'):
-        with store.conn:
-            store.conn.execute('INSERT INTO action_targets(action_id,position,role,account_id,playlist_scope_id,'
-                               'provider_playlist_id_snapshot) VALUES (?,1,?,?,?,?)',
-                               (first,'deletion',other,target['playlist_scope_id'],'LM'))
-    with pytest.raises(sqlite3.IntegrityError,match='immutable'):
-        with store.conn:
-            store.conn.execute('UPDATE action_targets SET account_id=? WHERE id=?',(other,target['id']))
+    with pytest.raises(ValueError,match='disagrees'), store.actions.repository.transaction():
+        store.actions.repository.store_target(first, 'deletion', 1, account=other, remote='LM', membership=membership)
+    with pytest.raises(ValueError,match='disagrees|cannot change'), store.actions.repository.transaction():
+        store.actions.repository.store_target(first, target['role'], target['position'], account=other,
+                                               remote='LM', membership=membership)
 
 
 def test_recovery_uses_existing_local_adapter_and_keeps_one_undo_link(store,tmp_path,monkeypatch):
@@ -112,14 +109,14 @@ def test_reviewed_draft_is_frozen_before_merge_and_stale_review_cannot_write(sto
 def test_retained_backup_bytes_survive_original_file_removal(store,tmp_path,monkeypatch):
     from pathlib import Path
     from tests.test_undo_recovery import RecoveryClient, _deleted
-    from yt_playlist.core import action_backup_files, fao
+    from yt_playlist.core import fao, file_paths
     from yt_playlist.library.playlist_undo import undo_action
     monkeypatch.setenv('YT_PLAYLIST_HOME',str(tmp_path/'home'))
     client = RecoveryClient({'SOURCE':['one','one','two']})
     account,action = _deleted(store,client)
     reference, = store.actions.repository.backups(action)
     original, retained = reference['filename'], reference['retained_filename']
-    assert action_backup_files.record_id(retained) is not None
+    assert file_paths.action_backup_record_id(retained) is not None
     assert fao.read(original).bytes == fao.read(retained).bytes
     Path(original).unlink()
     assert store.actions.repository.backups(action)[0]['retained_filename'] == retained
@@ -169,10 +166,10 @@ def test_tv_append_intent_preserves_order_and_completion_across_reload(store):
     checkpoint = {'request_id':'request','state':'pending','at':3,'before':['one','one'],
                   'items':[{'video_id':'two','title':'Two'}],'additions':[{'video_id':'two','title':'Two'}]}
     recipe = {'tv_stream':'stream','tv_refill':checkpoint}
+    from yt_playlist.repos import append_work
     store.playlist_recipes.set_recipe('TV',recipe,3)
     assert store.playlist_recipes.get_recipe('TV')==recipe
-    assert json.loads(store.conn.execute("SELECT tv_appends FROM playlist_scopes WHERE id='TV'").fetchone()[0])[0][
-        'checkpoint']['before'] == ['one', 'one']
+    assert append_work.entries(store.conn, 'TV')[0]['checkpoint']['before'] == ['one', 'one']
     complete = {**recipe,'tv_refill':{'request_id':'request','state':'complete','items':checkpoint['items']}}
     store.playlist_recipes.set_recipe('TV',complete,4)
     assert store.playlist_recipes.get_recipe('TV')==complete
@@ -195,12 +192,11 @@ def test_radio_checkpoint_retains_revision_fence_without_provider_receipt_storag
     assert not {'operation_json', 'seeded_recovery'} & columns
 
 
-def test_terminal_action_and_frozen_review_are_guarded_in_sql(store):
+def test_terminal_action_and_frozen_review_are_guarded_by_repository(store):
     action = store.actions.record_action('add_tracks','{}','{}','pending','{}',1)
     store.actions.update_action(action,'cancelled',2)
-    with pytest.raises(sqlite3.IntegrityError,match='transition'),store.conn:
-        store.conn.execute("UPDATE actions SET status='executed' WHERE id=?",(action,))
-    with pytest.raises(sqlite3.IntegrityError,match='identity'),store.conn:
-        store.conn.execute("UPDATE actions SET kind='delete_playlist' WHERE id=?",(action,))
+    with pytest.raises(ValueError,match='transition'):
+        store.actions.update_action(action, 'executed', 3)
+    assert store.actions.get_action(action).kind == 'add_tracks'
 
 

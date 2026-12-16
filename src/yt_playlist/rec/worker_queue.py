@@ -1,6 +1,7 @@
 """Recommendation job admission and coalescing. The caller holds its worker lock."""
-from dataclasses import dataclass
 from enum import StrEnum
+
+from yt_playlist.core.retry_schedule import RetrySchedule as Retry
 
 
 class Job(StrEnum):
@@ -39,52 +40,23 @@ NON_VISIBLE_JOBS = frozenset({
 })
 
 
-@dataclass
-class Retry:
-    dirty: bool = False
-    failures: int = 0
-    retry_at: float = 0
-    attempted_at: float = float("-inf")
-    deferrals: int = 0
-    minimum_interval: float = 0
-
-    def started(self, now):
-        self.attempted_at = now
-        self.retry_at = max(self.retry_at, now + self.minimum_interval)
-
-    def failed(self, now, *, base=1, cap=30, exponent_cap=5):
-        self.failures += 1
-        backoff = min(cap, base * 2 ** min(self.failures - 1, exponent_cap))
-        self.retry_at = max(self.attempted_at + self.minimum_interval, now + backoff)
-        self.dirty = True
-        return backoff
-
-    def succeeded(self):
-        self.failures = 0
-        self.deferrals = 0
-        self.retry_at = max(0, self.attempted_at + self.minimum_interval)
-        self.dirty = False
-
-    def deferred(self, now):
-        """Source churn is retriable, but must not become a continuous calculation loop."""
-        self.deferrals += 1
-        self.retry_at = max(self.retry_at, self.attempted_at + self.minimum_interval,
-                            now + min(60, 5 * 2 ** min(self.deferrals - 1, 4)))
-        self.dirty = True
+_JOB_RETRY_POLICIES = {
+    Job.FULL: {'minimum_interval': 60, 'base': 2, 'cap': 30, 'exponent_cap': 4},
+    Job.PREPARE: {'minimum_interval': 5, 'base': 5, 'cap': 300, 'exponent_cap': 6},
+    Job.BUNDLES: {'base': 5, 'cap': 300, 'exponent_cap': 6},
+    Job.TASTE: {'minimum_interval': 5, 'base': 5, 'cap': 30, 'exponent_cap': 5},
+    Job.RETENTION: {'base': 5, 'cap': 300, 'exponent_cap': 5},
+    Job.HOME: {'minimum_interval': 60, 'base': 60, 'cap': 300, 'exponent_cap': 5, 'defer_base': 60, 'defer_cap': 300},
+    Job.CHOICES: {'base': 60, 'cap': 3600, 'exponent_cap': 5},
+    Job.GROUPS: {'minimum_interval': 60, 'base': 60, 'cap': 3600, 'exponent_cap': 5},
+    Job.TV: {'minimum_interval': 60, 'base': 60, 'cap': 3600, 'exponent_cap': 5, 'defer_base': 60, 'defer_cap': 300},
+}
 
 
 class PendingJobs:
     def __init__(self):
         self.pending = {}
-        self.retry = {job: Retry() for job in Job}
-        # Retry limits apply within a scheduled grooming pass.
-        for job in (Job.FULL, Job.GROUPS):
-            self.retry[job].minimum_interval = 60
-        from yt_playlist.rec.candidate_refresh import CHECK_INTERVAL_S
-        self.retry[Job.BUNDLES].minimum_interval = CHECK_INTERVAL_S
-        self.retry[Job.PREPARE].minimum_interval = 5
-        self.retry[Job.TV].minimum_interval = 60
-        self.retry[Job.TASTE].minimum_interval = 5
+        self.retry = {job: Retry(**_JOB_RETRY_POLICIES.get(job, {})) for job in Job}
 
     def __bool__(self):
         return bool(self.pending)

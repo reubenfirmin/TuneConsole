@@ -34,7 +34,7 @@ def test_seed_source_endpoint_cannot_prepare_a_session_or_mirror(store, monkeypa
 
         monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', forbidden)
         monkeypatch.setattr(store.tracks, 'version_policy', forbidden)
-        monkeypatch.setattr(store.playlists, 'reconcile_mirror', forbidden)
+        monkeypatch.setattr(store.youtube, 'reconcile_mirror', forbidden)
         result = client.post('/radio/seed', json={'recording_key': seed['key']}).json()
         assert result['ok']
         assert result['entry']['recordingId'] == seed['recording_id']
@@ -124,7 +124,9 @@ const fetch = async (path, options) => {
 };
 const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal,
   crypto: require('node:crypto').webcrypto, CustomEvent, performance, console, setTimeout, clearTimeout});
-vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
 const adapter = {
   async start() {
     starts++;
@@ -237,6 +239,51 @@ def test_seed_preparation_runs_independently_without_any_playing_report(store, m
         assert all(branch['tracks'] for branch in radio.status()['directions'])
 
 
+@pytest.mark.parametrize('when', ['normal', 'shutdown', 'user_stop'])
+def test_playlist_delivery_after_queue_read(store, monkeypatch, caplog, when):
+    from unittest.mock import Mock
+    from yt_playlist.controllers.youtube.playback import PlaybackRequest
+
+    app = create_app(store, dict, background_work=False)
+    radio = app.state.ctx.radio
+    work = radio.work
+    entered, release, published = Event(), Event(), Event()
+    shutdown = work.coordinator.shutdown
+
+    def read_queue(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return PlaybackRequest('PLdelivery', ('sample',))
+
+    def finish_shutdown():
+        shutdown()
+        release.set()
+
+    send = Mock(return_value=True)
+    monkeypatch.setattr(work.coordinator, 'shutdown', finish_shutdown)
+    monkeypatch.setattr(radio.playback, 'request', read_queue)
+    monkeypatch.setattr(radio.playback.bridge, 'send_control', send)
+    monkeypatch.setattr(radio.playback, 'sync', lambda delivery: published.set())
+    with TestClient(app, base_url='http://localhost'):
+        session = SimpleNamespace(local_id=77, seed_playback_id=None, stop=Event(),
+            playback_intent=radio.playback.bridge.begin_playback_intent(),
+            stopped_by_user=False, delivery=None, directions=None)
+        radio.session = session
+        radio.playback.schedule(radio._delivery(session))
+        assert entered.wait(3)
+        if when == 'user_stop':
+            session.stop.set()
+        if when != 'shutdown':
+            release.set()
+            if when == 'normal':
+                assert published.wait(3)
+            assert work.wait(3)
+    assert work.coordinator.join(1) and not work.active
+    assert send.call_count == (1 if when == 'normal' else 0)
+    assert published.is_set() == (when == 'normal')
+    assert not [record for record in caplog.records if record.levelno >= 40]
+
+
 def test_shutdown_unwinds_running_radio_iterator_before_store_closure(store, monkeypatch):
     from yt_playlist.core.activity import check_stopping, WorkClosing
 
@@ -310,7 +357,7 @@ def test_new_seed_mirror_creates_its_song_and_reads_back_once(store, monkeypatch
             return read(*args, **kwargs)
 
         monkeypatch.setattr(provider, 'get_playlist', observe_read)
-        assert store.playlists.reconcile_mirror(started['local_id'], {account: provider}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(started['local_id'], {account: provider}) == 'confirmed'
         assert provider.creations == 1 and provider.writes == 0
         assert len(reads) == 1
         assert [row['videoId'] for row in provider.playlists['PL_MIRROR_1']['tracks']] == ['seed-video']
@@ -330,7 +377,7 @@ def test_seed_mirror_recovery_keeps_one_playlist_and_one_song(store, monkeypatch
         if failure == 'lost-create':
             provider.fail_after_create = True
             with pytest.raises(OSError, match='acknowledgement lost'):
-                store.playlists.reconcile_mirror(playlist, {account: provider})
+                store.youtube.reconcile_mirror(playlist, {account: provider})
         else:
             read = provider.get_playlist
 
@@ -343,8 +390,8 @@ def test_seed_mirror_recovery_keeps_one_playlist_and_one_song(store, monkeypatch
                 raise error
 
             monkeypatch.setattr(provider, 'get_playlist', missing_once)
-            assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'pending_create'
-        context = store.playlists.occurrence_playback_context(
+            assert store.youtube.reconcile_mirror(playlist, {account: provider}) == 'pending_create'
+        context = store.youtube.occurrence_playback_context(
             playlist, started['entries'][0]['occurrenceId'], 'seed-video')
         if failure == 'lost-create':
             assert context is None
@@ -352,6 +399,6 @@ def test_seed_mirror_recovery_keeps_one_playlist_and_one_song(store, monkeypatch
             # A returned create ID already contains the seed song, so the first
             # navigation can use it without waiting for provider readback.
             assert context == {'provider_id': 'PL_MIRROR_1', 'index': 0}
-        assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'confirmed'
+        assert store.youtube.reconcile_mirror(playlist, {account: provider}) == 'confirmed'
         assert provider.creations == 1 and provider.writes == 0
         assert [row['videoId'] for row in provider.playlists['PL_MIRROR_1']['tracks']] == ['seed-video']

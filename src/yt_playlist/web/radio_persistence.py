@@ -3,7 +3,7 @@ import json
 import logging
 import threading
 
-from yt_playlist.core import radio_checkpoint
+from yt_playlist.core import radio_checkpoint, radio_journal
 from yt_playlist.core.radio_checkpoint import encoder_digest
 from yt_playlist.core.worker_coordinator import finalizer
 
@@ -39,7 +39,7 @@ def encode(s: Session) -> str:
     state = {"version": 2, "phase": s.phase.value, "playlist": None, "local_id": s.local_id,
         "identity": None, "title": s.title, "episode_id": s.episode_id, "app_owned": True,
         "started_at": s.started_at, "tracks": s.tracks, "position": s.position, "furthest": s.furthest,
-        "heard": s.heard, "transition": s.transition,
+        "heard": s.heard, "transition": s.transition, "journal": s.journal,
         "launch_id": s.launch_id, "seed_playback_id": s.seed_playback_id,
         "seed_video_id": s.seed_video_id,
         "tuning": s.candidates.tuning, "recent_states": s.edits.recent_states,
@@ -69,10 +69,12 @@ def restore(state: dict, candidates) -> Session:
         raise ValueError('Native Radio checkpoint must be upgraded before restoration')
     s = Session(candidates, state["title"], phase=state["phase"])
     for key in ("local_id", "episode_id", "started_at", "tracks", "position",
-                "heard", "transition", "choices"):
+                "heard", "transition", "choices", "journal"):
         if key in state:
             setattr(s, key, state[key])
     s.furthest = state.get("furthest", s.position)
+    if 'journal' not in state:
+        s.journal = radio_journal.historical(state)
     s.launch_id = state.get("launch_id")
     s.seed_playback_id = state.get('seed_playback_id')
     s.seed_video_id = state.get('seed_video_id')
@@ -110,8 +112,11 @@ class RadioPersistence:
         self.snapshot = snapshot
         self.transient = None
         self.last_saved = None
+        self.replaced = None
         self.lock = threading.RLock()
-        _, self.revision = checkpoints.load()
+        state, self.revision = checkpoints.load()
+        self.unjoined_playlist_id = (state.get('local_id') if state and state.get('app_owned')
+                                     and state.get('phase') not in {Phase.STOPPING, Phase.STOPPED} else None)
 
     def launch_receipts(self):
         return self.checkpoints.launch_receipts()
@@ -153,12 +158,13 @@ class RadioPersistence:
         """Avoid entering the SQLite writer on idle monitor ticks when unchanged."""
         encoded = self.snapshot(session)
         if encoded is None:
-            return
+            return False
         if self.transient is None and self.last_saved is not None and (
                 encoded == self.last_saved
                 or _durable_signature(encoded) == _durable_signature(self.last_saved)):
-            return
+            return False
         self.save(session)
+        return True
 
     @finalizer
     def save(self, session: Session, *, store=None, now=None):
@@ -174,18 +180,43 @@ class RadioPersistence:
                 self._write(encoded)
 
     @finalizer
-    def stop_saved(self, launch_id: str | None = None, *, episode_id: str):
-        """Cancel saved recovery without requiring a live native player."""
+    def stop_saved(self, launch_id: str | None = None, *, episode_id: str,
+                   reason: str | None = None, ending: dict | None = None, at: float | None = None,
+                   track: dict | None = None):
+        """Cancel saved recovery or record a final exit without requiring a live native player."""
         with self.lock:
+            resolved_track = track
+            if resolved_track is None and ending and at is not None and (occ := ending.get('occurrence')) is not None:
+                lookup = getattr(self.checkpoints, 'occurrence_track', None)
+                if lookup is not None:
+                    resolved_track = lookup(episode_id, occ)
+            if ending and at is not None and self.replaced and self.replaced[0] == episode_id:
+                radio_journal.finish(self.replaced[1], at=at, **ending, track=resolved_track)
             state = self.load()
-            if (not state or state.get('stopped')
-                    or state.get('episode_id') != episode_id
-                    or (launch_id is not None and state.get('launch_id') != launch_id)):
+            if not state or state.get('episode_id') != episode_id:
+                if ending and at is not None and not self.paused() and hasattr(self.checkpoints, 'finish'):
+                    self.checkpoints.finish(episode_id, ending, at=at, track=resolved_track)
                 return
+            if launch_id is not None and state.get('launch_id') != launch_id:
+                return
+            if state.get('stopped'):
+                if not ending or at is None:
+                    return
+                journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
+                if not radio_journal.finish(journal, at=at, **ending, track=resolved_track):
+                    return
+                state['journal'] = journal
+                self._write(json.dumps(state, sort_keys=True))
+                return
+            self.unjoined_playlist_id = None
+            if ending and at is not None:
+                journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
+                radio_journal.finish(journal, at=at, **ending, track=resolved_track)
+                state['journal'] = journal
             # Retain the saved queue and history; the ordinary compare-and-save
             # token prevents overwriting a concurrent replacement.
             logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s playlist=%s position=%s phase=%s',
-                        'cancel_saved_launch' if launch_id else 'stop_saved_request',
+                        reason or ('cancel_saved_launch' if launch_id else 'stop_saved_request'),
                         state.get('episode_id'), state.get('local_id'), state.get('playlist'),
                         state.get('position'), state.get('phase'))
             state.update(phase=Phase.STOPPED, stopped=True, halted=False)
@@ -202,7 +233,11 @@ class RadioPersistence:
                 self.transient = encoded
                 return
         if encoded != self.last_saved or self.transient is not None:
-            self.revision = self.checkpoints.save(encoded, expected=self.revision)
+            previous = self.replaced
+            extra = {'replaced': previous} if previous else {}
+            self.revision = self.checkpoints.save(encoded, expected=self.revision, **extra)
+            if previous and self.revision[0] != previous[0] and self.replaced is previous:
+                self.replaced = None
         if encoded != self.last_saved:
             self.last_saved = encoded
         self.transient = None

@@ -72,7 +72,7 @@ def test_album_playlist_creation_routes_and_preserves_complete_order(store, owne
     assert [row['video_id'] for row in store.charts.playlist_tracks_detail(playlist.id)] == ['u1', 'u2']
     from tests.test_playlist_mirroring import MirrorClient, settle_mirror
     mirror = MirrorClient()
-    assert settle_mirror(store.playlists, playlist.id, {iid: mirror}) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist.id, {iid: mirror}) == 'confirmed'
     playlist = store.playlists.get_playlist(playlist.id)
     assert [row['videoId'] for row in mirror.playlists[playlist.provider_playlist_id]['tracks']] == ['u1', 'u2']
 

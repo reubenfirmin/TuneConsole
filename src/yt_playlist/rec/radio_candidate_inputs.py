@@ -4,10 +4,10 @@ from yt_playlist.rec import embedding_vectors as vectors, group_viz
 
 
 def prepared_inputs(store, *, prepared, blocked=(), muted=(), comfort=.5, capture=None):
-    """Read one committed model and candidate generation."""
+    """Read the model and current lists together for this planning pass."""
     owned = (getattr(store, '_read_only', False)
              or getattr(store._lock, 'held_by_current_thread', False))
-    with (nullcontext(store) if owned else store.read_view(seconds=None)) as reader:
+    with (nullcontext(store) if owned else store.read_view(pinned=True, seconds=None)) as reader:
         if capture is not None:
             blocked, muted = capture(reader)
         generation = reader.rec_model.recording_state().generation

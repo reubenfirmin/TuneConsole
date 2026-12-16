@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from yt_playlist.core.sqlite import PINNED_SQLITE_VERSION
+
 ROOT = Path(__file__).parents[1]
 smoke = runpy.run_path(ROOT / "packaging/flatpak/smoke.py")
 
@@ -26,7 +28,10 @@ def test_identity_probe_accepts_ci_and_release_versions_only_in_our_flatpak(tmp_
     if app_id == smoke["APP"]:
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {
-            "version": version, "origin": "chrome-extension://opmmbolbdgdkphfocffpjpgmelkkjkcn"}
+            "version": version,
+            "origin": "chrome-extension://opmmbolbdgdkphfocffpjpgmelkkjkcn",
+            "sqlite_version": PINNED_SQLITE_VERSION,
+        }
     else:
         assert result.returncode != 0
         assert "AssertionError" in result.stderr

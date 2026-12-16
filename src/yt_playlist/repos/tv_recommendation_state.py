@@ -6,6 +6,7 @@ from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import worker_settings
 from . import tv_artwork_state, tv_continuations
 from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos.state_document_files import TV
 
 SURFACES = frozenset({'tv_pool', 'tv_artist_artwork', 'tv_artist_artwork_requests',
                       'tv_visual_checks', 'tv_continuations'})
@@ -89,7 +90,7 @@ def validate(surface, value):
             if value.get(field) is not None and (type(value[field]) is not int or value[field] < 0):
                 raise ValueError('Invalid TV pool version or cursor')
         _text(value.get('key'), nullable=True)
-        if value.get('state') is not None and value['state'] not in ('searching', 'exhausted', 'no_sources'):
+        if value.get('state') is not None and value['state'] not in ('searching', 'ready', 'exhausted', 'no_sources'):
             raise ValueError('Invalid TV preparation state')
         _items(value.get('items', []))
         attempts = _list(value.get('attempted', []), 60)
@@ -160,8 +161,18 @@ def _read_items(raw):
 
 
 def save_pool(conn, pool):
-    worker_settings.save(conn, POOL_KEY, json.dumps(pool) if pool is not None else None)
-    worker_settings.save(conn, POOL_PRESENT, '1' if pool is not None and len(pool) > 1 else None)
+    if pool is None:
+        TV.clear(conn, 'pool')
+    else:
+        TV.write(conn, 'pool', pool)
+
+
+def clear_disposable(conn):
+    """Keep demand and retry receipts when catalog identity invalidates output."""
+    if not conn.in_transaction:
+        raise ValueError('TV invalidation requires its outer transaction')
+    tv_artwork_state.clear_results(conn)
+    save_pool(conn, None)
 
 
 def _write_pool(conn, value, at):
@@ -189,7 +200,7 @@ def publish_visual(conn, video, value, at, *, limit=240):
 
 
 def _write_visuals(conn, results, at):
-    worker_settings.save(conn, VISUAL_KEY, json.dumps({'built_at': at, 'results': results}))
+    TV.write(conn, 'visuals', {'built_at': at, 'results': results})
 
 
 def _address(key):
@@ -253,10 +264,9 @@ def write(conn, surface, value, at):
 
 def read(conn, surface):
     if surface == 'tv_pool':
-        raw = worker_settings.read(conn, POOL_KEY)
-        if raw is None:
+        result = TV.read(conn, 'pool')
+        if result is None:
             return None
-        result = json.loads(raw)
         result.pop('built_at')
         if 'items' in result:
             result['items'] = _read_items(result['items'])
@@ -266,8 +276,8 @@ def read(conn, surface):
     if surface in (tv_artwork_state.RESULTS, tv_artwork_state.REQUESTS):
         return tv_artwork_state.read(conn, surface)
     if surface == 'tv_visual_checks':
-        raw = worker_settings.read(conn, VISUAL_KEY)
-        return json.loads(raw)['results'] if raw is not None else None
+        value = TV.read(conn, 'visuals')
+        return value['results'] if value is not None else None
     if surface == 'tv_continuations':
         return {row['request_key']: _receipt_value(row) for row in tv_continuations.read_all(conn)}
     raise ValueError('Unknown TV owner')
@@ -275,15 +285,12 @@ def read(conn, surface):
 
 def present(conn, surface):
     if surface == 'tv_pool':
-        with setting_reads(conn, (POOL_PRESENT,)):
-            return conn.execute('SELECT 1 FROM settings WHERE key=?', (POOL_PRESENT,)).fetchone() is not None
+        return len(TV.read(conn, 'pool') or {}) > 1
     if surface in (tv_artwork_state.RESULTS, tv_artwork_state.REQUESTS):
         section = 'results' if surface == tv_artwork_state.RESULTS else 'requests'
         return bool(tv_artwork_state.load(conn)[section])
     if surface == 'tv_continuations':
         return tv_continuations.present(conn)
     if surface == VISUAL_KEY:
-        with setting_reads(conn, (VISUAL_KEY,)):
-            return conn.execute("SELECT 1 FROM settings WHERE key=? AND value->>'results'<>'{}'",
-                                (VISUAL_KEY,)).fetchone() is not None
+        return bool(read(conn, surface))
     raise ValueError('Unknown TV owner')

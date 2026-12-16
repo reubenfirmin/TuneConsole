@@ -6,7 +6,7 @@ from tests.store_fixture_support import bounded_consumer_schema, initialize_cons
 from yt_playlist.repos import audio_vibe_metadata, schema_inspection
 from yt_playlist.core import metadata_values
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import genre_classifications, genre_identity, metadata_runtime
+from yt_playlist.repos import genre_classifications, genre_identity, metadata_history, metadata_runtime
 from yt_playlist.composition.store import Store
 from yt_playlist.providers import genres
 from yt_playlist.rec import album_choices, content_model, group_similarity, radio_genres, transient
@@ -80,7 +80,8 @@ def test_alias_edit_does_not_change_existing_selected_key(store):
         store.conn.execute("INSERT INTO genre_alias VALUES ('a historical label','A historical label','synth pop','custom')")
     entry = store.tracks.upsert_track('v','Song','Artist',None,None)
     with store.conn:
-        metadata.select(store.conn,entry,'genre','A historical label','provider',now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', 'A historical label', 'provider',
+                                now=10, evidence=PROVEN_CAPTURE)
     with store.conn:
         store.conn.execute("UPDATE genre_alias SET genre_key='drum bass' WHERE label_key='a historical label'")
     assert genre_identity.resolve(store.conn,'A historical label') == ('drum bass',None)
@@ -141,6 +142,9 @@ def test_detached_family_consumers_use_current_relationships(store):
         {'inputs':{'genres':['Jazz']},'genre_families':{g:row[0] for g,row in axes.items()}})
 
 
+PROVEN_CAPTURE = {'capture': 'provider'}
+
+
 def retained_genre(store, recording):
     return store.conn.execute("SELECT * FROM recording_metadata_history WHERE recording_id=? "
                               "AND field='genre' AND operation='select' ORDER BY id DESC LIMIT 1",
@@ -152,7 +156,7 @@ def replay_or_transfer(store, operation, entry, original):
         prepared = metadata_values.prepare_value('genre', original['value'], genre=original['genre_key'])
         with store.conn:
             metadata_runtime.select(store.conn, entry, 'genre', original['value'], original['source'],
-                                    now=original['changed_at'], prepared=prepared)
+                                    now=original['changed_at'], prepared=prepared, evidence=PROVEN_CAPTURE)
         return entry, original['recording_id']
     target = store.tracks.upsert_track('equivalent', 'Equivalent song', 'Artist', None, 200)
     recording = store.tracks.catalog_subject(target)['recording_id']
@@ -174,7 +178,7 @@ def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignmen
         store.conn.execute("INSERT INTO genre_alias VALUES (?,?,'synth pop','custom')", (label.casefold(), label))
     entry = store.tracks.upsert_track('retained', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', label, 'provider', now=10, evidence=PROVEN_CAPTURE)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
     original = retained_genre(store, recording)
     assert (original['value'], original['genre_key']) == (label, 'synth pop')
@@ -214,7 +218,8 @@ def test_retained_genre_evidence_follows_chained_merges_without_rewriting_captur
         store.genres.add_genre(label)
     entry = store.tracks.upsert_track('merged-genre', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', 'Captured original style', 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', 'Captured original style', 'provider',
+                                now=10, evidence=PROVEN_CAPTURE)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
     original = retained_genre(store, recording)
     assert (original['value'], original['genre_key']) == ('Captured original style', 'captured original style')
@@ -248,7 +253,7 @@ def test_retained_unresolved_genre_is_not_reinterpreted_by_a_new_alias(store, op
     label = 'An unresolved historical provider label'
     entry = store.tracks.upsert_track('unknown-genre', 'Original song', 'Artist', None, 200)
     with store.conn:
-        metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
+        metadata_runtime.select(store.conn, entry, 'genre', label, 'provider', now=10, evidence=PROVEN_CAPTURE)
     original = retained_genre(store, store.tracks.catalog_subject(entry)['recording_id'])
     assert original['genre_key'] is None
     assert original['value'] == label
@@ -287,8 +292,16 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     # A migrated base value can have known text and no provable supplying observation.
     with store.conn:
         genre_classifications.write(store.conn, 'recordings', previous, label)
-    original = tuple(store.conn.execute('SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
-                                        'FROM recordings WHERE id=?', (previous,)).fetchone())
+    def snapshot(rec_id):
+        return (
+            tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
+                                     (rec_id,)).fetchone()),
+            list(map(tuple, store.conn.execute(
+                'SELECT field,runtime_provider_id,legacy_source,selected_at FROM field_metadata_selections '
+                'WHERE recording_id=? ORDER BY field', (rec_id,)))),
+            metadata_history.event_tuples(store.conn, rec_id),
+        )
+    original = snapshot(previous)
     with store.conn:
         store.conn.execute("INSERT INTO genre_alias VALUES (?,?,'synth pop','custom')", (label.casefold(), label))
     assert genre_identity.resolve(store.conn, label) == ('synth pop', None)
@@ -300,10 +313,7 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (target_entry,)).fetchone()[0] == label
     selected = retained_genre(store, target)
     assert (selected['value'], selected['genre_key'], selected['source']) == (label, None, 'catalog_merge')
-    assert tuple(store.conn.execute(
-        'SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
-        'FROM recordings WHERE id=?', (previous,)).fetchone()) == original
+    assert snapshot(previous) == original
     assert tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
                                     (previous,)).fetchone()) == (None, label)
-    assert store.conn.execute("SELECT metadata_provider_history->'$[#-1][8]'->>'recording_id' "
-                              'FROM recordings WHERE id=?', (target,)).fetchone()[0] == previous
+    assert metadata_history.event_tuples(store.conn, target)[-1][8]['recording_id'] == previous

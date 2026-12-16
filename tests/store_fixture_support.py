@@ -6,7 +6,7 @@ they retain real repositories, revision guards, repair and WAL configuration.
 """
 from copy import deepcopy
 from contextlib import closing, contextmanager, nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -22,8 +22,7 @@ def install_file_receipts(conn):
     for sql in statements():
         if sql.startswith(('CREATE TABLE collection_file_writes ', 'CREATE TABLE "collection_file_writes" ',
                            'CREATE UNIQUE INDEX ix_collection_file_address ',
-                           'CREATE UNIQUE INDEX ix_collection_selected_', 'CREATE INDEX ix_collection_metadata_subject ',
-                           'CREATE TRIGGER collection_file_contract_')):
+                           'CREATE UNIQUE INDEX ix_collection_selected_', 'CREATE INDEX ix_collection_metadata_subject ')):
             conn.execute(sql)
 
 
@@ -244,7 +243,11 @@ def mock_snapshot_coordinator(store, monkeypatch):
 
     @finalizer
     def publish(target, **kwargs):
-        target()
+        if store.conn.in_transaction:
+            target()
+        else:
+            with store.conn:
+                target()
         return True
 
     with reuse_reporting_reader(store, monkeypatch) as reader:

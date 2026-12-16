@@ -1,6 +1,4 @@
 """Genre vocabulary, ambiguity and preference decisions over catalog facts."""
-import json
-
 from yt_playlist.util import genre_catalog
 
 
@@ -45,14 +43,14 @@ def matcher(facts):
             if len(keys) == 1 and next(iter(keys)) in enabled}
 
 
-def configuration(current, settings, *, reset=False):
+def configuration(current, state, *, reset=False):
     defaults = genre_catalog.builtin_names()
-    upgrading = settings.get('genre_catalog_revision') != genre_catalog.REVISION
-    if reset or not (settings.get('genres_seeded') or current):
+    upgrading = state['revision'] != genre_catalog.REVISION
+    if reset or not (state['initialized'] or current):
         target = defaults
     elif upgrading and current:
-        previous = settings.get('genre_defaults')
-        baseline = json.loads(previous) if previous is not None else genre_catalog.legacy_names()
+        previous = state['defaults']
+        baseline = previous if previous is not None else genre_catalog.legacy_names()
         previous_keys = {genre_catalog.normalize(genre_catalog.canonical_name(name)) for name in baseline}
         active_keys = {genre_catalog.normalize(genre_catalog.canonical_name(name)) for name in current}
         blocked = set()

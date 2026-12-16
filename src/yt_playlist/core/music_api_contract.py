@@ -60,14 +60,7 @@ class SearchMusic(Contract):
 class TrackSelection(Contract):
     track_id: int = Field(gt=0)
     source_id: int | None = Field(default=None, gt=0)
-    source_pin_id: int | None = Field(default=None, gt=0)
     source: Source = 'all'
-
-    @model_validator(mode='after')
-    def coherent_pin(self):
-        if self.source_id is not None and self.source_pin_id is not None and self.source_id != self.source_pin_id:
-            raise ValueError('A source pin must select the same copy as source_id')
-        return self
 
 
 class PlayMusic(Contract):

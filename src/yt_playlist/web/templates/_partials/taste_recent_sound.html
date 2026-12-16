@@ -1,4 +1,5 @@
 {% import "_partials/_viz_tip.html" as vt %}
+{% from "charts/comparisons.html" import signed_pair %}
 {% if tilt.families %}
 <div class="sound-key" aria-label="Comparison periods">
   <span class="sound-period sound-period--today">Today · since midnight</span>
@@ -19,10 +20,8 @@
     <div class="sound-genre">{{ f.label }}
       <small>{{ f.examples }} library {{ 'example' if f.examples == 1 else 'examples' }}</small>
     </div>
-    <div class="sound-pair" aria-hidden="true">
-      {% if f.session is not none %}<i class="sound-dot sound-dot--today" style="left:{{ '%.6f'|format(f.session_position) }}%"></i>{% endif %}
-      {% if f.transient is not none %}<i class="sound-dot sound-dot--recent" style="left:{{ '%.6f'|format(f.transient_position) }}%"></i>{% endif %}
-    </div>
+    {{ signed_pair(f.session_position if f.session is not none else none,
+                   f.transient_position if f.transient is not none else none) }}
     {% for label, score, activity in [('Today', f.session, f.session_activity), ('Recent', f.transient, f.transient_activity)] %}
     <div class="sound-reading sound-reading--{{ label|lower }}" role="group" aria-label="{{ label }}">
       {% if score is not none %}

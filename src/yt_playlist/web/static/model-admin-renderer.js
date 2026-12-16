@@ -3,18 +3,22 @@ window.createModelMapRenderer = function(container, data, events) {
   const START_ZOOM = 1.1, d3 = window.d3;
   const home = {x: 0, y: 0, zoom: START_ZOOM};
   let homeFramed = false;
-  const colors = window.themePalette({
-    bg: '--canvas', surface: '--surface-card', text: '--text', dim: '--dim',
-    line: '--border-strong', conditional: '--amber', feedback: '--teal',
-  });
   const root = container.closest('#model-map');
-  const featureColors = {
-    interactive: getComputedStyle(root.querySelector('.mm-key-feature')).color,
-    backend: getComputedStyle(root.querySelector('.mm-key-backend')).color,
-  };
-  const familyColors = new Map([...container.closest('#model-map').querySelectorAll('[data-mm-group]')]
-    .map(element => [element.dataset.mmGroup, getComputedStyle(element).color]));
-  const traceColors = [...root.querySelectorAll('.mm-trace-key i')].map(element => getComputedStyle(element).color);
+  let colors, featureColors, familyColors, traceColors;
+  function refreshColors() {
+    colors = window.themePalette({
+      bg: '--canvas', surface: '--surface-card', text: '--text', dim: '--dim',
+      line: '--border-strong', conditional: '--amber', feedback: '--teal',
+    });
+    featureColors = {
+      interactive: getComputedStyle(root.querySelector('.mm-key-feature')).color,
+      backend: getComputedStyle(root.querySelector('.mm-key-backend')).color,
+    };
+    familyColors = new Map([...root.querySelectorAll('[data-mm-group]')]
+      .map(element => [element.dataset.mmGroup, getComputedStyle(element).color]));
+    traceColors = [...root.querySelectorAll('.mm-trace-key i')].map(element => getComputedStyle(element).color);
+  }
+  refreshColors();
   const traceWeights = [[1, 3.2], [.86, 2.3], [.68, 1.8], [.35, 1.35]];
   const {nodes: models, outgoing, direction, separation, featurePlacement, areas, tasteLayers} = window.createModelMapLayout(data);
   const firstLayer = tasteLayers[0], lastLayer = tasteLayers.at(-1);
@@ -23,7 +27,7 @@ window.createModelMapRenderer = function(container, data, events) {
   const areaElements = new Map([...root.querySelectorAll('[data-mm-feature-area]')]
     .map(element => [element.dataset.mmFeatureArea, {element, heading: element.querySelector('h2')}]));
   let visible = new Set(), linkRoutes = new Map(), tasteInputs = new Map();
-  let selected = null, related = new Set(), traced = new Map(), resizeFrame = null;
+  let selected = null, related = new Set(), traced = new Map();
   const graph = window.ForceGraph()(container);
   const color = node => node.area === 'feature' ? featureColors[node.feature_type] : familyColors.get(node.group) || colors.dim;
 
@@ -310,7 +314,7 @@ window.createModelMapRenderer = function(container, data, events) {
   graph.d3Force('depth', d3.forceX(node => node.branchX).strength(node => node.area === 'feature' ? 0 : .055));
   graph.d3Force('branch', d3.forceY(node => node.branchY).strength(node => node.branchStrength ?? (node.area === 'feature' ? 1.1 : .055)));
   graph.d3Force('link').distance(350)
-    .strength(link => link.feedback ? 0 : link.target.area === 'feature' ? .002 : outgoing.get(link.source.id).length === 1 ? .2 : .06);
+    .strength(link => link.feedback ? 0 : link.target.area === 'feature' ? .002 : outgoing.get(link.source.id).length === 1 ? .2 : link.target.precursor ? .002 : .06);
   // Resolve card spacing after the branch and link forces have moved nodes.
   graph.d3Force('collision', collision());
 
@@ -325,11 +329,11 @@ window.createModelMapRenderer = function(container, data, events) {
   function size() {
     graph.width(container.clientWidth).height(container.clientHeight);
   }
-  const resize = new ResizeObserver(() => {
-    if (resizeFrame !== null) return;
-    resizeFrame = requestAnimationFrame(() => { resizeFrame = null; size(); });
+  const canvasWatch = watchChartCanvas([container], size, () => {
+    refreshColors();
+    graph.nodeCanvasObjectMode(() => 'replace');
   });
-  resize.observe(container); size();
+  size();
   // Start with the four taste horizons in view. Once the layout settles,
   // frameHome fits a connected feature alongside them when space allows.
   home.x = (layerLeft + layerRight) / 2;
@@ -352,6 +356,6 @@ window.createModelMapRenderer = function(container, data, events) {
     fit,
     resetView() { graph.centerAt(home.x, home.y, 350).zoom(home.zoom, 350); },
     center(id) { const node = models.get(id); if (node) graph.centerAt(node.x, node.y, 350); },
-    destroy() { resize.disconnect(); if (resizeFrame !== null) cancelAnimationFrame(resizeFrame); graph._destructor(); container.replaceChildren(); },
+    destroy() { canvasWatch.destroy(); graph._destructor(); container.replaceChildren(); },
   };
 };

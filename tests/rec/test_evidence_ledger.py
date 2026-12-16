@@ -8,11 +8,14 @@ import pytest
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls, without_query_timing,
 )
+from tests.rec.evidence_files import EvidenceLedger
 from yt_playlist.core.evidence_ledger import (
-    EvidenceBudgetExceeded, EvidenceConflict, EvidenceLedger, canonical, library_byte_budget,
+    EvidenceBudgetExceeded, EvidenceConflict, canonical, library_byte_budget,
 )
 from yt_playlist.composition.store import Store
 from yt_playlist.core import fao
+from yt_playlist.core.evidence_inventory import RetentionInventory
+from yt_playlist.core.evidence_retirement import RetentionPolicy, Retirements, plan_retirement
 
 
 @pytest.fixture(scope='module')
@@ -43,6 +46,24 @@ def test_competing_publications_are_atomic_and_artifacts_are_shared(tmp_path):
     first = ledger.artifact(value)
     assert ledger.artifact(value) == first
     assert len(ledger.records("artifact")) == 1
+
+
+def test_retirement_plan_preserves_a_shared_component_without_deleting_files(tmp_path):
+    ledger = EvidenceLedger(tmp_path, byte_budget=1024)
+    path = ledger._path
+    entries = {
+        path('artifact', 'shared'): dict(size=10, mtime=1, data=[]),
+        path('response', 'vote'): dict(size=10, data=dict(
+            id='vote', kind='choice', opportunity_id='chosen', observed_at=2)),
+    }
+    for identity in ('expired', 'chosen'):
+        entries[path('opportunity', identity)] = dict(
+            size=10, data=dict(id=identity, observed_at=1, context=identity))
+        entries[path('artifact', identity)] = dict(size=10, mtime=1, data=['shared'])
+    records = RetentionInventory(ledger, entries)
+    plan = plan_retirement(records, RetentionPolicy(3, ledger.byte_budget), Retirements(tmp_path))
+    assert plan.paths == {path('opportunity', 'expired'), path('artifact', 'expired')}
+    assert not list(tmp_path.iterdir())
 
 
 def test_album_pool_survives_optional_context_and_retires_with_last_menu(tmp_path):
@@ -271,7 +292,7 @@ def test_orphan_grace_is_independent_of_choice_retention_and_protects_components
     scan = Inventory.scan
     reads = []
 
-    def readable_inventory(inventory):
+    def readable_inventory(inventory, *, should_yield=None):
         # A serving reader can acquire its lifetime and read useful evidence
         # while maintenance performs its expensive inventory.
         def read():
@@ -280,7 +301,7 @@ def test_orphan_grace_is_independent_of_choice_retention_and_protects_components
 
         with ThreadPoolExecutor(1) as workers:
             reads.append(workers.submit(read).result(2))
-        return scan(inventory)
+        return scan(inventory, should_yield=should_yield)
 
     monkeypatch.setattr(Inventory, 'scan', readable_inventory)
     result = ledger.maintain(50, protected_artifacts=[prepared], orphan_before=900)
@@ -289,7 +310,7 @@ def test_orphan_grace_is_independent_of_choice_retention_and_protects_components
     for identity in (component, prepared, in_flight, chosen, reused):
         assert ledger.get('artifact', identity) is not None
     assert ledger.get('response', 'selected') is not None
-    assert result['used_bytes'] == sum(fao.read(p).info.logical_bytes for p in tmp_path.glob('*/*/*.json'))
+    assert result['used_bytes'] == sum(fao.read(p).info.logical_bytes for p in ledger.paths())
 
 
 def test_capacity_tracks_library_growth_without_counting_discovery_or_duplicate_entries(store):
@@ -347,7 +368,7 @@ def test_capacity_retires_oldest_unanswered_graphs_and_preserves_protected_roots
     second_ledger = EvidenceLedger(tmp_path, ledger.byte_budget)
     assert second_ledger.put('response', 'later-choice', {'choice': 'kept'})
     assert int((tmp_path / '.budget').read_text()) == sum(
-        fao.read(path).info.logical_bytes for path in tmp_path.glob('*/*/*.json'))
+        fao.read(path).info.logical_bytes for path in ledger.paths())
 
 
 def test_capacity_never_discards_protected_evidence_when_it_cannot_recover(tmp_path):
@@ -418,7 +439,7 @@ def test_pending_write_reclaims_old_optional_graphs_but_preserves_learning_and_s
     restarted = EvidenceLedger(tmp_path, ledger.byte_budget)
     assert restarted.get('response', 'choice') == required_record
     assert int((tmp_path / '.budget').read_text()) == sum(
-        fao.read(path).info.logical_bytes for path in tmp_path.glob('*/*/*.json'))
+        fao.read(path).info.logical_bytes for path in ledger.paths())
 
 
 def test_pending_write_reports_shortfall_without_releasing_required_context(tmp_path):

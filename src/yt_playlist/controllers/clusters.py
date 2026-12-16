@@ -29,22 +29,45 @@ class ClusterQuery:
         playable = self.playable
         include_new = bool(body.get('include_new'))
         versions = self.version_policy() if self.version_policy else None
-        grouped = sum(map(len, versions['confirmed_memberships'].values())) if versions else 0
-        neighbors = self.rank_candidates(pos_keys=pos, neg_keys=neg, exclude=exclude,
-            topn=len(preferred) + max(size * 4, size + 12) + grouped, allow=allow, include_new=include_new,
-            seed_groups=groups, candidate_seed_keys=preferred, artist_groups=artist_keys)
         basis = body.get('count_keys')
         if basis is None:
             basis = list(set(exclude) - set(neg))
+        occupied = songs | set(basis)
+        if versions and versions.get('confirmed_memberships'):
+            memberships = versions['confirmed_memberships']
+            occupied_groups = {group for key in occupied for group in memberships.get(key, ())}
+            occupied_peers = sum(
+                1 for key, groups in memberships.items()
+                if key not in occupied and not occupied_groups.isdisjoint(groups)
+            )
+        else:
+            occupied_peers = 0
+        topn = len(preferred) + max(size * 4, size + 12) + occupied_peers
+        neighbors = self.rank_candidates(pos_keys=pos, neg_keys=neg, exclude=exclude,
+            topn=topn, allow=allow, include_new=include_new,
+            seed_groups=groups, candidate_seed_keys=preferred, artist_groups=artist_keys)
         existing = playable(basis)
-        keys = [key for key, _ in neighbors]
-        metadata = playable(keys)
-        discovered = self.discovery.playable_discoveries_by_keys(keys) if include_new else {}
-        genres = self.query.track_genres(keys)
-        axes = self.genres.feature_axes([*genres.values(), *(m.get('genre') for m in discovered.values())])
-        check_stopping()
-        return ring(body, neighbors, metadata, discovered, genres, axes, existing, version_policy=versions,
-                    occupied_keys=songs | set(basis))
+
+        def _project(cands):
+            keys = [key for key, _ in cands]
+            metadata = playable(keys)
+            discovered = self.discovery.playable_discoveries_by_keys(keys) if include_new else {}
+            genres = self.query.track_genres(keys)
+            axes = self.genres.feature_axes([*genres.values(), *(m.get('genre') for m in discovered.values())])
+            check_stopping()
+            return ring(body, cands, metadata, discovered, genres, axes, existing, version_policy=versions,
+                        occupied_keys=occupied)
+
+        result = _project(neighbors)
+        payload, _offered = result
+        if (versions and len(payload['ring']) < size and len(neighbors) == topn
+                and payload.get('version_notice')):
+            expanded = self.rank_candidates(pos_keys=pos, neg_keys=neg, exclude=exclude,
+                topn=topn * 4, allow=allow, include_new=include_new,
+                seed_groups=groups, candidate_seed_keys=preferred, artist_groups=artist_keys)
+            if len(expanded) > len(neighbors):
+                result = _project(expanded)
+        return result
 
     def explanation(self, body):
         key = (body.get('key') or '').strip()

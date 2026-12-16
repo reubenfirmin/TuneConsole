@@ -3,7 +3,7 @@ import os
 import tomllib
 
 from yt_playlist.core import paths
-from yt_playlist.core.config_files import ConfigFiles
+from yt_playlist.core.config import ConfigFiles
 
 
 def clean(value):

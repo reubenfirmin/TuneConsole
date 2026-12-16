@@ -265,7 +265,7 @@ function onboardingArrival(artistsRequired = false) {
       }
     },
     async refreshArrival() {
-      if (this._disposed || this._suspended || this._readingArrival) return;
+      if (this._disposed || this._suspended || this._readingArrival || document.hidden) return;
       this._readingArrival = true;
       const requests = this._requests;
       clearTimeout(this._timer);
@@ -281,7 +281,7 @@ function onboardingArrival(artistsRequired = false) {
       } finally {
         if (requests === this._requests) {
           this._readingArrival = false;
-          if (!this._disposed && !this._suspended && !this.complete)
+          if (!this._disposed && !this._suspended && !this.complete && !document.hidden)
             this._timer = setTimeout(() => this.refreshArrival(), 3000);
         }
       }
@@ -393,16 +393,20 @@ function homeStatus() {
     running: false,
     failed: false,
     _job: null, _completedJob: null, _checkingJob: false, _refreshPending: false,
-    _scan: null, _stream: null, _disposed: false, _suspended: false, _initialized: false,
+    _scan: null, _bootScan: null, _scanDelay: 0, _stream: null, _disposed: false, _suspended: false, _initialized: false,
     _requests: new AbortController(), _scanning: false,
     destroy() {
       this._disposed = true;
       this._requests.abort();
-      clearInterval(this._scan);
+      clearTimeout(this._bootScan); this._bootScan = null;
+      clearInterval(this._scan); this._scan = null; this._scanDelay = 0;
       this._stream?.close();
+      window.playbackStatus?.subscribeSync?.(false);
       window.removeEventListener('app-page-leaving', this._onLeave);
       window.removeEventListener('pagehide', this._onHide);
       window.removeEventListener('pageshow', this._onShow);
+      window.removeEventListener('sync-status', this._onSyncStatus);
+      window.removeEventListener('bridge-status', this._onSocketSync);
       if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     },
     applyBridgeStatus(data) {
@@ -420,29 +424,67 @@ function homeStatus() {
       window.addEventListener('app-page-leaving', this._onLeave);
       this.$el.closest('main.page-home')?.classList.toggle('page-setup', !!this.$el.querySelector('#onboarding-feed'));
       window.playbackStatus.start();
+      window.playbackStatus.subscribeSync?.(true);
       if (window.playbackStatus.snapshot) this.applyBridgeStatus(window.playbackStatus.snapshot);
+      const syncSchedule = () => {
+        if (this._disposed || this._suspended || document.hidden) {
+          if (this._scan) { clearInterval(this._scan); this._scan = null; this._scanDelay = 0; }
+          return;
+        }
+        const needFast = Boolean(this._refreshPending || (this.running && !this._stream));
+        const connected = Boolean(window.playbackStatus?.isConnected?.());
+        if (connected && !needFast && this._bootScan) {
+          clearTimeout(this._bootScan);
+          this._bootScan = null;
+        }
+        const wanted = needFast ? 3000 : (connected ? 0 : 15000);
+        if (wanted === this._scanDelay) return;
+        if (this._scan) { clearInterval(this._scan); this._scan = null; this._scanDelay = 0; }
+        if (wanted > 0) {
+          this._scanDelay = wanted;
+          this._scan = setInterval(scan, wanted);
+        }
+      };
+      this._syncSchedule = syncSchedule;
       // Watch completion without surfacing routine background retries as user actions.
-      const scan = () => { if (this._disposed || this._suspended || document.hidden) return;
+      const scan = () => {
+        if (this._disposed || this._suspended || document.hidden) return;
         if (this._refreshPending) this.refreshOffers();
         if (this.running) {
           if (!this._stream) this.checkJob(this._job);
+          syncSchedule();
           return;
         }
-        if (this._scanning) return;
+        if (this._scanning || window.playbackStatus?.isConnected?.()) { syncSchedule(); return; }
         this._scanning = true;
         const requests = this._requests;
         fetch('/sync/active', {signal: requests.signal}).then(r => r.json())
         .then(d => {
           if (!this._suspended && requests === this._requests && d?.job_id) this.attach(d.job_id);
         }).catch(() => {})
-        .finally(() => { if (requests === this._requests) this._scanning = false; }); };
-      scan();
-      this._scan = setInterval(scan, 3000);
+        .finally(() => { if (requests === this._requests) { this._scanning = false; syncSchedule(); } });
+      };
+      this._onSyncStatus = event => {
+        if (this._disposed || this._suspended) return;
+        if (event.detail?.job_id) this.attach(event.detail.job_id);
+      };
+      this._onSocketSync = () => syncSchedule();
+      window.addEventListener('sync-status', this._onSyncStatus);
+      window.addEventListener('bridge-status', this._onSocketSync);
+      if (!window.playbackStatus?.isConnected?.()) {
+        this._bootScan = setTimeout(() => {
+          this._bootScan = null;
+          if (!this._disposed && !this._suspended && !document.hidden && !window.playbackStatus?.isConnected?.()) scan();
+        }, 1500);
+      }
+      syncSchedule();
       this._onHide = event => {
         if (!event.persisted) { this.destroy(); return; }
         this._suspended = true;
         this._requests.abort();
-        clearInterval(this._scan);
+        clearTimeout(this._bootScan); this._bootScan = null;
+        clearInterval(this._scan); this._scan = null; this._scanDelay = 0;
+        window.playbackStatus?.subscribeSync?.(false);
         this._stream?.close(); this._stream = null;
       };
       this._onShow = event => {
@@ -450,10 +492,14 @@ function homeStatus() {
         this._suspended = false;
         this._requests = new AbortController();
         this._scanning = this._checkingJob = false;
+        window.playbackStatus?.subscribeSync?.(true);
         scan();
-        this._scan = setInterval(scan, 3000);
+        syncSchedule();
       };
-      this._onVisibility = () => { if (!document.hidden) scan(); };
+      this._onVisibility = () => {
+        if (!document.hidden) scan();
+        syncSchedule();
+      };
       document.addEventListener('visibilitychange', this._onVisibility);
       window.addEventListener('pagehide', this._onHide);
       window.addEventListener('pageshow', this._onShow);
@@ -461,6 +507,7 @@ function homeStatus() {
     attach(jobId) {
       if (this._disposed || this._suspended || this.running || this._completedJob === jobId) return;
       this._job = jobId; this.running = true; this.failed = false;
+      this._syncSchedule?.();
       this._stream?.close();
       const es = this._stream = new EventSource(`/sync/events/${jobId}`);
       let errors = 0;
@@ -483,6 +530,7 @@ function homeStatus() {
           // Keep the known job until its terminal status or expiry is observed.
           // The existing scan polls status after the bounded stream retries.
           this.checkJob(jobId);
+          this._syncSchedule?.();
         }
       };
     },
@@ -515,6 +563,7 @@ function homeStatus() {
       } else {
         this.failed = true;
       }
+      this._syncSchedule?.();
     },
     async refreshOffers() {
       if (this._disposed || this._suspended || this._refreshing) return;
@@ -542,8 +591,8 @@ function homeStatus() {
       } catch (error) {
         if (!signal.aborted) console.debug('[Home sync] refresh unavailable', error);
       } finally {
-        // A guarded or failed refresh stays pending for the next scan.
         this._refreshing = false;
+        if (this._refreshPending) this._syncSchedule?.();
       }
     },
   };
@@ -569,6 +618,13 @@ function homeDashboard(defaultPanel) {
     fromHash() {
       const destination = this.homePanel(location.hash.slice(1));
       if ([...this.$el.querySelectorAll('[data-dash]')].some(el => el.dataset.dash === destination)) {
+        // A return link can specify the initial panel for the server. Keep
+        // it aligned with later tab changes so reload opens the current tab.
+        const url = new URL(location.href);
+        if (url.searchParams.has('panel') && url.searchParams.get('panel') !== destination) {
+          url.searchParams.set('panel', destination);
+          history.replaceState(history.state, '', url);
+        }
         this.openPanel(destination);
       }
     },

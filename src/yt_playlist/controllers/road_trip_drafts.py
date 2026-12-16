@@ -1,4 +1,5 @@
 """One application's Road Trip draft mutations and generation-scoped build jobs."""
+from copy import deepcopy
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ from uuid import uuid4
 from yt_playlist.rec import road_trip_state as road_trip
 from yt_playlist.rec.road_trip_artists import recipe_inputs
 from yt_playlist.rec.road_trip_axes import canonical_genre
+from yt_playlist.rec.road_trip_rules import sync_build_progress
 from yt_playlist.util.matching import identity_key
 
 
@@ -22,10 +24,11 @@ class _Build:
 
 class RoadTripDrafts:
     def __init__(self, repository, transitions, acquisition, *, now, work, spawn,
-                 artist_genre, served, identity, record):
+                 artist_genre, served, identity, record, identity_keys=None):
         self.repository, self.transitions, self.acquisition = repository, transitions, acquisition
         self.now, self.work, self.spawn = now, work, spawn
         self.artist_genre, self.served, self.identity, self.record = artist_genre, served, identity, record
+        self.identity_keys = identity_keys
         self._lock = threading.RLock()
         self._jobs = {}
 
@@ -34,6 +37,7 @@ class RoadTripDrafts:
         return self._normalize(recipe_id, state) if state is not None else None
 
     def _normalize(self, recipe_id, state):
+        state = dict(state)
         inputs = state.get('inputs') or {}
         if inputs.get('artists') and 'artist_refs' not in inputs:
             recipe = self.repository.get_road_trip_recipe(recipe_id)
@@ -58,9 +62,9 @@ class RoadTripDrafts:
         return job
 
     def save_recipe(self, recipe_id, name, own_pct, artists, genres, target_minutes, *,
-                    familiarity_pct, blacklist_genres, client, song_source='all'):
+                    familiarity_pct, blacklist_genres, client, broad_genres=None, song_source='all'):
         """Resolve a genre for any newly added artist, save the recipe, then refresh its draft."""
-        artists, genres = list(artists), list(genres)
+        artists, genres, broad = list(artists), list(genres), list(broad_genres or ())
         previous = self.repository.get_road_trip_recipe(recipe_id) if recipe_id is not None else None
         previous_artists = {a.casefold() for a in recipe_inputs(previous or {})['artists']}
         known_genres = {canonical_genre(g) for g in genres}
@@ -74,7 +78,8 @@ class RoadTripDrafts:
         with self._lock:
             recipe_id = self.repository.save_road_trip_recipe(
                 recipe_id, name, own_pct, artists, genres, target_minutes, self.now(),
-                familiarity_pct=familiarity_pct, blacklist_genres=blacklist_genres, song_source='all')
+                familiarity_pct=familiarity_pct, blacklist_genres=blacklist_genres,
+                broad_genres=broad, song_source='all')
             state = self.repository.get_road_trip_draft(recipe_id)
             job = None
             if state is not None:
@@ -86,14 +91,14 @@ class RoadTripDrafts:
         self._launch(job)
         return recipe_id
 
-    def build(self, recipe_id, client):
+    def build(self, recipe_id, client, *, initial_targets=None):
         with self._lock:
             recipe = self.repository.get_road_trip_recipe(recipe_id)
             if recipe is None:
                 return None
             previous = self.repository.get_road_trip_draft(recipe_id) or {}
             state = self.transitions.start(recipe, self.now(), random.randrange(1 << 30),
-                                         previous.get('picks'))
+                                         previous.get('picks'), initial_targets=initial_targets)
             if client is None:
                 state = self.transitions.finish(state, self.now())
                 if not state['picks']:
@@ -134,6 +139,21 @@ class RoadTripDrafts:
         self._launch(job)
         return state
 
+    def progress_revision(self, recipe_id):
+        with self._lock:
+            state = self.repository.get_road_trip_draft(recipe_id)
+            if state is None:
+                return None
+            job = self._jobs.get(recipe_id)
+            if state.get('building') and (job is None or job.generation != state.get('generation')):
+                return None
+            stats = state.get('stats') or {}
+            return (
+                f"{int(bool(state.get('building')))}:{state.get('phase') or ''}:"
+                f"{len(state.get('done_inputs') or ())}:{len(state.get('pending') or ())}:"
+                f"{stats.get('own_count', 0)}:{stats.get('their_count', 0)}"
+            )
+
     def view(self, recipe_id=None):
         with self._lock:
             entry = (None if recipe_id is None else
@@ -143,16 +163,32 @@ class RoadTripDrafts:
             if not entry or entry['state'] is None:
                 return None
             rid = entry['recipe_id']
-            state = self._normalize(rid, entry['state'])
+            before_revision = entry['state'].get('revision')
             job = self._jobs.get(rid)
-            if state.get('building') and (job is None or job.generation != state.get('generation')):
+            orphaned = bool(entry['state'].get('building') and (job is None or job.generation != entry['state'].get('generation')))
+            check_norm_diff = (not orphaned and not entry['state'].get('building') and before_revision is not None)
+            original = ({k: (v if k == 'pool' else deepcopy(v)) for k, v in entry['state'].items()}
+                        if check_norm_diff else None)
+            state = self._normalize(rid, entry['state'])
+            if orphaned:
                 # A process restart can leave a persisted build without a job.
-                revision = state.get('revision')
                 state = self.transitions.finish(state, self.now())
+            changed = orphaned or (check_norm_diff and state != original)
+            if changed and before_revision is not None:
                 state['revision'] = uuid4().hex
-                self.repository.replace_road_trip_draft(rid, state, self.now(),
-                                                           expected_revision=revision)
-            return {'recipe_id': rid, 'state': state}
+        if changed and before_revision is not None:
+            def _persist_updated():
+                with self._lock:
+                    current_job = self._jobs.get(rid)
+                    if current_job is None or current_job.generation != state.get('generation'):
+                        self.repository.replace_road_trip_draft(rid, state, self.now(),
+                                                                   expected_revision=before_revision)
+
+            if callable(getattr(self.work, 'command', None)):
+                self.work.command(_persist_updated)
+            else:
+                _persist_updated()
+        return {'recipe_id': rid, 'state': state}
 
     def view_with_measurement(self, recipe_id=None):
         """The draft to show, recording one impression per distinct shown content.
@@ -164,12 +200,28 @@ class RoadTripDrafts:
             return None
         state, rid = entry['state'], entry['recipe_id']
         tracks = road_trip.draft_tracks(state)
-        fingerprint = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+        digest_input = {
+            'rid': rid,
+            'revision': state.get('revision'),
+            'tracks': [(t.get('key'), t.get('video_id'), t.get('source')) for t in tracks],
+            'seed': state.get('seed'),
+            'own_pct': state.get('own_pct'),
+            'familiarity_pct': state.get('familiarity_pct'),
+            'targets': state.get('targets'),
+            'blacklist_genres': state.get('blacklist_genres'),
+        }
+        fingerprint = hashlib.sha256(json.dumps(digest_input, sort_keys=True).encode()).hexdigest()[:16]
         request_id = f"road-trip:{rid}:{fingerprint}"
         if not self.served(request_id):
+            missing_videos = [t['video_id'] for t in tracks if not t.get('key') and t.get('video_id')]
+            resolved_keys = (
+                self.identity_keys(missing_videos)
+                if missing_videos and callable(self.identity_keys) else {}
+            )
             self.record("road_trip", [
-                {**track, "key": track.get('key') or (self.identity(track['video_id']) if track['video_id'] else None) or
-                                identity_key(track["title"], track["artist"]),
+                {**track, "key": track.get('key') or (resolved_keys.get(track['video_id']) if callable(self.identity_keys)
+                                                      else (self.identity(track['video_id']) if track['video_id'] else None))
+                                or identity_key(track["title"], track["artist"]),
                  "out_of_corpus": track.get("source") == "theirs"} for track in tracks],
                 self.now(), lane="draft", ranker="road-trip-mix", request_id=request_id,
                 provenance={"recipe_id": rid, "seed": state.get("seed"),
@@ -256,6 +308,7 @@ class RoadTripDrafts:
                 revision = state['revision']
             if state.get('own_facts_left'):
                 state['phase'] = 'mine'
+                sync_build_progress(state, reset=True)
                 if not self._publish(job, state):
                     return
                 revision = state['revision']

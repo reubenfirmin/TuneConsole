@@ -7,7 +7,7 @@ import pytest
 from tests.radio_candidate_support import intensity_inputs
 from tests.radio_session_support import radio_controller, play, wait_for_preparation
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.rec import embedding_vectors, musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, GENRE_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
@@ -42,6 +42,8 @@ def intensity_controller(store, intensity_inputs, monkeypatch):
             [(i, i, t['video_id'], t['title'], t['artist'], 'youtube') for i, t in enumerate(tracks, 1)])
         store.conn.executemany("UPDATE track_sources SET library_origin='observed',library_added_at=1 WHERE id=? AND library_origin IS NULL",
             [(i,) for i in range(1, len(tracks) + 1)])
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, range(1, len(tracks) + 1))
     with radio_controller(monkeypatch, store, tracks) as state:
         entries = {t['video_id']: i for i, t in enumerate(tracks, 1)}
 
@@ -89,6 +91,32 @@ def candidate(store, **tuning):
     return RadioCandidates(store, 1000, {**radio_tuning.DEFAULTS, 'theme': 1, 'energy': 0, **tuning})
 
 
+@pytest.mark.parametrize('one_artist', [False, True])
+def test_parallel_choices_space_collaborators_and_keep_thin_previews_full(
+        intensity_inputs, request, monkeypatch, one_artist):
+    inputs = intensity_inputs
+    seed = inputs.pools['1'][0]
+    credits = {}
+    for group, tracks in inputs.pools.items():
+        for index, track in enumerate(tracks):
+            if track is not seed:
+                # Unique displayed collaborations with one performer in common
+                # across the otherwise highest-ranked recordings of each group.
+                credits[track['key']] = [1 if one_artist else 1 + index, 1000 + len(credits)]
+    inputs.store.artists.track_keys = lambda *, keys: {k: credits[k] for k in keys if k in credits}
+    c = candidate(inputs.store, theme=.5, energy=.5)
+    request.addfinalizer(c.close)
+    monkeypatch.setattr(c, '_score', lambda t, *_: -100 * credits[t['key']][0])
+    menu = RadioDirections(c, seed)
+    menu.active = 3
+    for slot in (3, 0, 1, 2):
+        menu.update_slot(slot, [seed], [], 0, force=True, draw=('adjacent', set()))
+    assert all(len(branch['tracks']) == 6 for branch in menu.slots)
+    if not one_artist:
+        for index in range(6):
+            assert len({branch['tracks'][index]['artist_ids'][0] for branch in menu.slots}) == 4
+
+
 @pytest.mark.parametrize('depth', [1, 6])
 def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, request, monkeypatch, depth):
     c = candidate(intensity_inputs.store, theme=.5, energy=.5)
@@ -97,7 +125,7 @@ def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, reque
     groups = {'1': ['2', '3', '4', '5'], '2': ['6'], '4': ['7'], '7': ['8'], '8': ['9']}
     monkeypatch.setattr(c, '_neighbours', lambda group: groups.get(group, []))
     targets = []
-    stream_pool = c.stream_pool
+    stream_pool = c.streams.stream_pool
 
     def sample(group, history, excluded, **kwargs):
         tracks = stream_pool(group, history, excluded, **kwargs)
@@ -105,7 +133,7 @@ def test_on_air_previews_nearby_and_distant_destinations(intensity_inputs, reque
             targets.append((group, tracks[0]['key']))
         return tracks
 
-    monkeypatch.setattr(c, 'stream_pool', sample)
+    monkeypatch.setattr(c.streams, 'stream_pool', sample)
     history = [intensity_inputs.pools['1'][0]]
     directions = RadioDirections(c, history[0])
     directions.update(history, [], 0, force=True, depth=depth)
@@ -135,14 +163,14 @@ def test_disconnected_stream_guides_diverge_before_the_last_song(
     for group, value in [('2', .5), ('3', .3), ('4', .1), ('5', .9), ('7', .5), ('8', .5)]:
         c.modes[group]['medians'] = {'danceability': value}
     if thin_destination:
-        stream_pool = c.stream_pool
+        stream_pool = c.streams.stream_pool
 
         def only_held_out_at_destination(group, history, excluded, **kwargs):
             if group == '6' and kwargs.get('limit') != 1:
                 return []
             return stream_pool(group, history, excluded, **kwargs)
 
-        monkeypatch.setattr(c, 'stream_pool', only_held_out_at_destination)
+        monkeypatch.setattr(c.streams, 'stream_pool', only_held_out_at_destination)
     history = [intensity_inputs.pools['1'][0]]
     directions = RadioDirections(c, history[0])
     guided = {}

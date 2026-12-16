@@ -191,26 +191,23 @@ def test_catalog_review_finds_a_differently_punctuated_version_but_excludes_othe
     assert candidates[0]['reviewed_reference'] is None
 
 
-@pytest.mark.parametrize('source_choice', ['local_policy', 'local_pin'])
-def test_explicit_youtube_recording_review_preserves_mirror_source_choice(store, registered, source_choice):
+def test_explicit_youtube_recording_review_preserves_mirror_entry_identity(store, registered):
     account = store.accounts.upsert_account('main', None, True)
     local = store.conn.execute('''SELECT s.id,s.recording_id,r.identity_key FROM track_sources s
         JOIN recordings r ON r.id=s.recording_id WHERE s.local_id='local-file' ''').fetchone()
-    entry = (local['id'], local['recording_id'], REFERENCE,
-             'local' if source_choice == 'local_policy' else None,
-             local['id'] if source_choice == 'local_pin' else None)
+    entry = (local['id'], local['recording_id'], REFERENCE)
     playlist = store.playlists.create_device_playlist('Local song', [entry], account_id=account)
     client = MirrorClient()
     saved = store.playlists.device_playlist(playlist)['entries'][0]
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'local_only'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'local_only'
     confirm_youtube_source(store, registered)
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_update'
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'pending_update'
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'confirmed'
     assert [row['videoId'] for row in client.playlists['PL_MIRROR_1']['tracks']] == [VIDEO]
-    assert store.playlists.playback_plan(playlist) == {'kind': 'local'}
+    assert store.youtube.playback_plan(playlist) == {
+        'kind': 'provider', 'provider_id': 'PL_MIRROR_1', 'first_video_id': VIDEO}
     linked = store.playlists.device_playlist(playlist)['entries'][0]
-    assert (linked['id'], linked['track_source_id'], linked['playback_source_policy'], linked['source_pin_id']) == (
-        saved['id'], saved['track_source_id'], entry[3], entry[4])
+    assert (linked['id'], linked['track_source_id']) == (saved['id'], saved['track_source_id'])
 
 
 def test_verified_sources_share_display_art_and_refresh_after_correction(store, registered):

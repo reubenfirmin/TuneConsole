@@ -4,7 +4,7 @@ from tests.metadata_provenance_support import metadata_provenance
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.providers.base import MetadataObservation
 
 
@@ -107,11 +107,15 @@ def test_in_flight_answer_cannot_follow_a_recording_correction(store):
             run_id='in-flight', now=30, expected_recording_id=old_recording)
     assert store.enrichment_state.metadata_observations('correct song|artist') == []
     # The compact source document retains its captured owner after reassociation.
+    from yt_playlist.core.native_metadata_policy import source_key as native_source_key
     from yt_playlist.repos import metadata_native
     from yt_playlist.repos import metadata_runtime_files
-    source = store.conn.execute("SELECT source_key FROM rec_musical_sources WHERE provider='provider'").fetchone()[0]
-    values = metadata_native.source_values(store.conn, source)
-    revision = store.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source,)).fetchone()[0]
-    document = metadata_runtime_files.read(store.conn, 'native', (source,), revision)
+    source_id, scope, entity, revision = store.conn.execute(
+        "SELECT id,scope,entity_id,revision FROM rec_musical_sources WHERE provider='provider'"
+    ).fetchone()
+    values = metadata_native.source_values(store.conn, source_id)
+    document = metadata_runtime_files.read(
+        store.conn, 'native', (native_source_key('provider', scope, entity),), revision
+    )
     assert document['recording_id'] == old_recording
     assert values['mood_party']['value'] == 0.8

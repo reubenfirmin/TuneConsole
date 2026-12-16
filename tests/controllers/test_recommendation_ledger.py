@@ -8,6 +8,7 @@ from yt_playlist.controllers.recommendation_ledger import RecommendationLedger
 from yt_playlist.controllers.playback_contexts import PlaybackContexts
 from yt_playlist.controllers.recommendation_impressions import RecommendationImpressions
 from yt_playlist.repos.rec_ledger import RecLedgerRepo
+from yt_playlist.repos import served_facts
 from yt_playlist.repos.scorecard_attribution import ScorecardFacts
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -16,7 +17,8 @@ pytestmark = pytest.mark.usefixtures('no_database')
 @pytest.fixture
 def ledger():
     repository = create_autospec(RecLedgerRepo, instance=True, spec_set=True)
-    repository.scorecard_impressions.return_value = [{'id': 1, 'identity_key': 'song'}]
+    repository.scorecard_impressions.return_value = [{'id': 1, 'identity_key': 'song',
+        'facts': dict(zip(served_facts.FIELDS, served_facts.extract({})))}]
     facts = create_autospec(ScorecardFacts, instance=True, spec_set=True)
     facts.owners.return_value = []
     facts.outcomes.return_value = ([], [])

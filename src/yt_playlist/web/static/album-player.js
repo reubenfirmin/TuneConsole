@@ -35,22 +35,30 @@ function playAlbumLink(element) {
   return startAlbum(element, album.browse);
 }
 
+function activeAlbumContext() {
+  const status = window.playbackController?.nativeStatus?.();
+  const song = status?.connected && (status.now_playing || status.resumable_player);
+  let sourceOrigin = null, sourceBrowse = null;
+  if (song?.video_id && song.source?.kind === 'album' && song.source.url) {
+    const source = new URL(song.source.url, location.href);
+    sourceOrigin = source.origin;
+    sourceBrowse = source.searchParams.get('browse');
+  }
+  return {song, sourceOrigin, sourceBrowse};
+}
+
 function albumPlayback(browse, playlist = '', fallback = '') {
   return {
     active: false,
     playing: false,
     busy: false,
     init() { this.apply(); },
-    apply() {
-      const status = window.playbackController.nativeStatus();
-      const song = status?.connected && (status.now_playing || status.resumable_player);
+    apply(context = activeAlbumContext()) {
+      const {song, sourceOrigin, sourceBrowse} = context;
       let same = false;
       if (song?.video_id) {
         if (playlist && song.playlist_ytm_id) same = song.playlist_ytm_id === playlist;
-        else if (song.source?.kind === 'album' && song.source.url) {
-          const source = new URL(song.source.url, location.href);
-          same = source.origin === location.origin && source.searchParams.get('browse') === browse;
-        }
+        else if (sourceOrigin !== null) same = sourceOrigin === location.origin && sourceBrowse === browse;
       }
       this.active = same;
       this.playing = same && song.paused === false;
@@ -112,8 +120,11 @@ if (typeof document !== 'undefined') (() => {
     button.disabled = state.busy;
   }
   function refresh() {
-    for (const button of document.querySelectorAll('[data-album-play]')) {
-      control(button).state.apply();
+    const buttons = document.querySelectorAll('[data-album-play]');
+    if (!buttons.length) return;
+    const context = activeAlbumContext();
+    for (const button of buttons) {
+      control(button).state.apply(context);
       render(button);
     }
   }

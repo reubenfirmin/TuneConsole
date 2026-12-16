@@ -21,7 +21,7 @@ from yt_playlist.repos import genre_identity
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
 from yt_playlist.controllers.genres import Genres
-from yt_playlist.rec import embedding_vectors as embed, mode_inputs
+from yt_playlist.rec import embedding_vectors as embed, group_ranking
 from yt_playlist.rec import musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, GENRE_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
@@ -201,7 +201,13 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
         intensities = {track['key']: electronic_intensity for track in owned if electronic_intensity is not None}
         intensities[contrast['key']] = contrast_intensity
         with atomic_write(store):
-            store.conn.execute('UPDATE recordings SET genre_key=? WHERE identity_key=?', (label, contrast['key']))
+            rid = store.conn.execute(
+                'UPDATE recordings SET genre_key=? WHERE identity_key=? RETURNING id',
+                (label, contrast['key']),
+            ).fetchone()[0]
+            from yt_playlist.repos import catalog_metadata, recording_selection
+            catalog_metadata.refresh_recordings(store.conn, (rid,))
+            recording_selection.refresh(store.conn, (rid,))
         publish_intensities(store, intensities, now=1)
         preview = [track for rows in cohorts for track in rows[:12]]
     elif electronic_intensity is not None:
@@ -210,9 +216,11 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
     snapshot = store.rec_model.content_generation()
     bundles['_radio'] = {'generation': snapshot['generation'],
                          'members': {'all': sorted(track['key'] for tracks in pools.values() for track in tracks)}}
-    mode_inputs._group_prior(store, 1, head, bundles)
     radio_intensity.prepare(store, bundles['_radio'], {}, {})
     publish_bundles(store, bundles, now=1, fresh=fresh)
+    groups = group_ranking.GroupPass()
+    while groups.run(store, 1):
+        pass
     return pools
 
 
@@ -326,11 +334,11 @@ def test_apply_chill_ranks_current_scores_even_without_prepared_bands(
     publish_intensities(store, {another['key']: contrast_intensity}, now=2)
     with closing(candidates(store, .5, comfort=1, energy=.08)) as reader:
         plan = reader.for_tuning(reader.tuning)
-        plan.prepared.has_intensity = False
+        monkeypatch.setattr(plan.prepared, 'intensity_headings', lambda: {})
         monkeypatch.setattr(plan.prepared, 'tracks', lambda *args, **kwargs: pytest.fail('paged group read on Apply'))
         with plan.prepared.planning_read():
             plan.tuning_inputs([seed], 100_000)
-            heads = plan.tuned_heads([seed], seed, {seed['video_id']}, {}, mix_position=0)
+            heads = plan.streams.tuned_heads([seed], seed, {seed['video_id']}, {}, mix_position=0)
         assert len({track['key'] for track in heads}) == 4
         assert {track['key'] for track in heads} & {quiet['key'], another['key']}
         for track in heads:
@@ -410,7 +418,6 @@ def test_themed_energy_prefers_full_on_catalog_to_quieter_group_tracks(store, ge
 def test_automatic_continuation_reads_current_intensity_for_pinned_groups(store, genre_pools, monkeypatch):
     seed = first_track(genre_pools)
     with closing(candidates(store, 1, comfort=.28, energy=.79)) as reader:
-        publication = reader.prepared.generation
         order = reader._ordered_track_groups(reader.cluster_for(seed))
         farther = [group for group in order if genre(genre_pools[group][0]) == 'electronic'][-1]
         measured = genre_pools[farther][0]
@@ -431,7 +438,6 @@ def test_automatic_continuation_reads_current_intensity_for_pinned_groups(store,
         with reader.prepared.planning_read():
             tracks = directions.continue_sequence(history, [], seed, (), depth=6)
         assert len(reads) == 1
-        assert reader.prepared.generation == publication
         assert history == [seed]
         assert len({track['key'] for track in tracks}) == 6
         assert tracks[0]['key'] == measured['key']

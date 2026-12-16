@@ -11,7 +11,7 @@ from threading import RLock
 from yt_playlist.core import fao, file_pack
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.core.profile_paths import record_id, record_path
+from yt_playlist.core.file_paths import profile_record_id as record_id, profile_record_path as record_path
 from yt_playlist.repos import profile_file_references
 from yt_playlist.repos.profile_file_references import KINDS, reference_rows
 
@@ -29,6 +29,28 @@ class Cache(dict):
         self.remaining = work_bytes
 
 
+def _canonical_json(value):
+    return canonical(value).decode('utf-8')
+
+
+def _decode_entry(value, version, digest, byte_size):
+    if (not isinstance(value, dict) or set(value) != {'body', 'version', 'digest'}
+            or (value['version'], value['digest']) != (version, digest)):
+        raise fao.CorruptFile('Musical profile differs from its exact head')
+    body = value['body']
+    if isinstance(body, dict):
+        raw = _canonical_json(body)
+    elif isinstance(body, str):
+        # XXX: legacy musical-profile-1 double-encoded body reader (#2628)
+        raw = body
+    else:
+        raise fao.CorruptFile('Musical profile differs from its exact head')
+    raw_bytes = raw.encode()
+    if len(raw_bytes) != byte_size or hashlib.sha256(raw_bytes).hexdigest() != digest:
+        raise fao.CorruptFile('Musical profile differs from its exact head')
+    return raw
+
+
 class ProfileFiles:
     def __init__(self, root):
         self.root = Path(root)
@@ -40,12 +62,7 @@ class ProfileFiles:
     def _original(self, kind, reference, cache):
         _, identity, publication, size, version, digest = reference[:6]
         value = _chunk_at(self.root, kind, publication, cache).get(str(identity))
-        if (not isinstance(value, dict) or set(value) != {'body', 'version', 'digest'}
-                or not isinstance(value['body'], str) or (value['version'], value['digest']) != (version, digest)
-                or len(value['body'].encode()) != size
-                or hashlib.sha256(value['body'].encode()).hexdigest() != digest):
-            raise fao.CorruptFile('Musical profile differs from its exact head')
-        return value['body']
+        return _decode_entry(value, version, digest, size)
 
     @staticmethod
     def describe(kind, values):
@@ -56,13 +73,14 @@ class ProfileFiles:
             for key, identity, raw, version, digest in values:
                 if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != digest:
                     raise ValueError('Musical-profile body differs from its digest')
-                json.loads(raw)
-                record = {'body': raw, 'version': version, 'digest': digest}
+                parsed = json.loads(raw)
+                body = parsed if isinstance(parsed, dict) and _canonical_json(parsed) == raw else raw
+                record = {'body': body, 'version': version, 'digest': digest}
                 # One comma per entry, with the spare comma removed from overhead.
                 size = len(canonical({str(identity): record})) - 1
                 yield (key, identity, raw, version, digest), record, size
 
-        overhead = len(canonical({'format': 'musical-profile-1', 'kind': kind, 'profiles': {}})) - 1
+        overhead = len(canonical({'format': 'musical-profile-2', 'kind': kind, 'profiles': {}})) - 1
         packs = []
         for entries_batch in file_pack.batches(entries(), size=lambda entry: entry[2],
                 max_rows=MAX_ROWS, max_bytes=MAX_BYTES, overhead=overhead):
@@ -74,7 +92,7 @@ class ProfileFiles:
                 records[str(identity)] = record
                 batch.append((key, identity, len(raw.encode()), version, digest))
                 originals.append(original)
-            encoded = canonical({'format': 'musical-profile-1', 'kind': kind, 'profiles': records})
+            encoded = canonical({'format': 'musical-profile-2', 'kind': kind, 'profiles': records})
             file_pack.validate(encoded, len(batch), max_bytes=MAX_BYTES, max_rows=MAX_ROWS)
             publication = hashlib.sha256(encoded).digest()
             packs.append({'kind': kind, 'raw': encoded, 'digest': publication, 'size': len(encoded),
@@ -129,19 +147,13 @@ class ProfileFiles:
         for key, raw, version, digest, identity, publication, byte_size in sorted(rows, key=_head_order):
             if not raw:
                 value = _chunk_at(self.root, kind, publication, cache).get(str(identity))
-                if (not isinstance(value, dict) or set(value) != {'body', 'version', 'digest'}
-                        or not isinstance(value['body'], str) or (value['version'], value['digest']) != (version, digest)
-                        or len(value['body'].encode()) != byte_size
-                        or hashlib.sha256(value['body'].encode()).hexdigest() != digest):
-                    raise fao.CorruptFile('Musical profile differs from its exact head')
-                raw = value['body']
+                raw = _decode_entry(value, version, digest, byte_size)
             result[key] = json.loads(raw)
         return result
 
 
 def _head_order(row):
-    publication = row[5]
-    return publication if isinstance(publication, tuple) else (publication or b'', 0)
+    return row[5] or (b'', 0)
 
 
 def _head_size(row):
@@ -150,15 +162,6 @@ def _head_size(row):
 
 def directory(conn):
     return file_paths.directory(conn, 'profiles')
-
-
-def relative(kind, publication):
-    if isinstance(publication, tuple) and len(publication) == 2:
-        return record_path(kind, publication[1])
-    if kind not in KINDS or not isinstance(publication, bytes) or len(publication) != 32:
-        raise ValueError('Invalid profile publication identity')
-    digest = publication.hex()
-    return Path(kind, digest[:2], digest + '.json')
 
 
 def _physical_identity(path):
@@ -170,7 +173,8 @@ def _chunk_at(root, kind, publication, cache):
     identity = kind, publication
     if cache is not None and identity in cache:
         return cache[identity]
-    path = root / relative(kind, publication)
+    digest, file_id = publication
+    path = root / record_path(kind, file_id)
     physical = _physical_identity(path)
     identity_key = (str(path), publication, physical)
     cached_entry = None
@@ -186,11 +190,9 @@ def _chunk_at(root, kind, publication, cache):
             if cache.remaining < 0:
                 raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
     else:
-        digest = publication[0] if isinstance(publication, tuple) else publication
-        digest_hex = digest.hex() if isinstance(digest, (bytes, bytearray)) else digest
         max_allowed = min(MAX_BYTES, cache.remaining) if isinstance(cache, Cache) else MAX_BYTES
         try:
-            encoded = fao.read(path, max_bytes=max_allowed, digest=digest_hex).bytes
+            encoded = fao.read(path, max_bytes=max_allowed, digest=digest.hex()).bytes
         except fao.FileBudgetExceeded as exc:
             if isinstance(cache, Cache) and cache.remaining < MAX_BYTES:
                 raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget') from exc
@@ -203,8 +205,9 @@ def _chunk_at(root, kind, publication, cache):
             if cache.remaining < 0:
                 raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
         value = json.loads(encoded)
+        # XXX: legacy musical-profile-1 double-encoded chunk reader (#2628)
         if (not isinstance(value, dict) or set(value) != {'format', 'kind', 'profiles'}
-                or value['format'] != 'musical-profile-1' or value['kind'] != kind
+                or value['format'] not in ('musical-profile-2', 'musical-profile-1') or value['kind'] != kind
                 or not isinstance(value['profiles'], dict) or not 0 < len(value['profiles']) <= MAX_ROWS):
             raise fao.CorruptFile('Invalid musical-profile chunk')
         file_pack.validate(encoded, len(value['profiles']), max_bytes=MAX_BYTES, max_rows=MAX_ROWS)
@@ -253,16 +256,20 @@ def available(conn):
 
 def references(conn):
     root = directory(conn)
-    for kind, digest, file_id in profile_file_references.selected_documents(conn):
-        yield root / relative(kind, (digest, file_id) if file_id is not None else digest)
+    for kind, _, file_id in profile_file_references.selected_documents(conn):
+        yield root / record_path(kind, file_id)
 
 
 def _garbage(files, before, *, limit, state=None):
-    # The installed cursor stores a numeric kind/shard index. The new traversal
-    # covers both layouts and starts its own cursor rather than reinterpreting it.
+    def classify(path):
+        identity = record_id(path)
+        if identity is None:
+            return None
+        info = file_collection.read_aged_info(path, before, max_bytes=MAX_BYTES)
+        return (path.relative_to(files.root).parts[0], identity, path, info) if info is not None else None
+
     return file_collection.scan_garbage(
         files, files.root, name='.collection-v2.json', valid_shard=file_paths.is_shard_dir,
-        prefixes=('recording', 'source', 'recording/by-id', 'source/by-id'),
+        prefixes=('recording/by-id', 'source/by-id'),
         limit=limit, state=state, budget_error='Profile collection budget must be 1 to 512',
-        classify=lambda path: file_collection.classify_sharded_record(
-            files.root, path, before=before, max_bytes=MAX_BYTES, suffix='.json', record_id=record_id))
+        classify=classify)

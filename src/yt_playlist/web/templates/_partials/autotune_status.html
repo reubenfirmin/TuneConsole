@@ -1,3 +1,4 @@
+{% from "charts/series.html" import model_comparison %}
 {% set s = selection %}
 {% set r = s.last %}
 {% set latest = s.latest %}
@@ -17,7 +18,7 @@
 </div>
 {% endmacro %}
 {% macro score(value) %}{{ '%.1f'|format(value * 100) }}%{% endmacro %}
-<div id="autotune-status" hx-get="/taste/autotune-status?version={{ s.version }}" hx-trigger="every {{ '3' if busy else '30' }}s[document.getElementById('taste-health-panel').offsetParent !== null]" hx-swap="outerHTML">
+<div id="autotune-status" hx-get="/taste/autotune-status?version={{ s.version }}" hx-trigger="every {{ '3' if busy else '30' }}s[document.visibilityState === 'visible' && document.getElementById('taste-health-panel')?.offsetParent !== null]" hx-swap="outerHTML">
   <header class="selection-header">
     <div class="selection-status" role="status">
       <span class="selection-dot {{ 'ready' if measured and not evidence and s.state == 'waiting' else s.state }}" aria-hidden="true"></span>
@@ -86,17 +87,7 @@
     {% endif %}
 
     {% if has_chart %}
-    <figure class="selection-chart">
-      <figcaption>Later plays predicted over time <span>{{ f.trials }} later tracks</span></figcaption>
-      <div class="selection-chart-plot">
-        <div class="selection-axis" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
-        <svg viewBox="40 20 620 140" preserveAspectRatio="none" role="img" aria-label="Prediction matches since model selection, from zero to one hundred percent">
-          <g class="selection-grid"><path d="M40 20H660 M40 90H660 M40 160H660"/></g>
-          {% if not unchanged %}<polyline class="previous" points="{{ f.previous_path }}"/>{% endif %}<polyline class="selected" points="{{ f.selected_path }}"/>
-        </svg>
-      </div>
-      <div class="selection-chart-dates"><span>{{ r.date }}</span><span>{{ f.updated_date }}</span></div>
-    </figure>
+    {{ model_comparison(f, r.date, unchanged) }}
     {% endif %}
   </div>
 

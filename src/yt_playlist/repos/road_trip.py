@@ -5,17 +5,16 @@ import json
 from yt_playlist.repos import genre_identity, track_sources
 from yt_playlist.repos import road_trip_selections
 from yt_playlist.repos.artist_keys import canonical_id
-from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 from yt_playlist.repos import collection_file_writes
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import RECIPES
 from yt_playlist.core.sql import in_placeholders
 
-_RECIPE_COLUMNS = ('id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at,'
-                   'selections')
+_RECIPE_COLUMNS = 'id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at'
 
 
 class RoadTripRepo(Repo):
-    @finalizer
     @synchronized
     def reserve_draft_file(self, owner, integrity):
         with self.conn.atomic(join=True):
@@ -30,8 +29,18 @@ class RoadTripRepo(Repo):
 
     @snapshot_read
     def list_road_trip_recipes(self):
-        return [self._recipe(row) for row in self.conn.execute(
-            'SELECT ' + _RECIPE_COLUMNS + ' FROM road_trip_recipes ORDER BY updated_at DESC').fetchall()]
+        rows = self.conn.execute(
+            'SELECT ' + _RECIPE_COLUMNS + ' FROM road_trip_recipes ORDER BY updated_at DESC').fetchall()
+        if not rows:
+            return []
+        docs = {row['id']: RECIPES.read(self.conn, f'road-trip:{row["id"]}') for row in rows}
+        projected = road_trip_selections.project_many(self.conn, docs)
+        recipes = []
+        for row in rows:
+            recipe = dict(row)
+            recipe.update(projected.get(row['id'], {}))
+            recipes.append(recipe)
+        return recipes
 
     @snapshot_read
     def get_road_trip_recipe(self, recipe_id):
@@ -64,9 +73,8 @@ class RoadTripRepo(Repo):
     @synchronized
     def save_recipe(self, recipe_id, values, *, selections):
         with self.conn.atomic(join=True):
-            fields = ('name', 'own_pct', 'target_minutes', 'familiarity_pct', 'updated_at',
-                      'selections')
-            arguments = [values[field] for field in fields[:-1]] + [json.dumps(selections)]
+            fields = ('name', 'own_pct', 'target_minutes', 'familiarity_pct', 'updated_at')
+            arguments = [values[field] for field in fields]
             if recipe_id is None:
                 recipe_id = self.conn.execute('INSERT INTO road_trip_recipes('+','.join(fields)+',created_at) VALUES ('+
                     in_placeholders(arguments)+',?)', (*arguments, values['updated_at'])).lastrowid
@@ -75,12 +83,15 @@ class RoadTripRepo(Repo):
                     ','.join(field+'=?' for field in fields)+' WHERE id=?', (*arguments, recipe_id)).rowcount
                 if not changed:
                     raise ValueError('Unknown recipe')
+            RECIPES.write(self.conn, f'road-trip:{recipe_id}', selections)
             return recipe_id
 
     @synchronized
     def delete_road_trip_recipe(self, recipe_id):
-        with self.conn.atomic(join=True):
+        with collection_recovery_epoch.changing(self.conn, 'road_trip_recipes', 'id=?', (recipe_id,)):
             self.conn.execute('DELETE FROM road_trip_recipes WHERE id=?', (recipe_id,))
+            RECIPES.clear(self.conn, f'road-trip:{recipe_id}')
+            RECIPES.clear(self.conn, f'draft:{recipe_id}')
 
     @synchronized
     def draft_owner(self, recipe_id):
@@ -110,26 +121,25 @@ class RoadTripRepo(Repo):
     def draft_facts(self, recipe_id=None, *, latest=False):
         condition = 'ORDER BY draft_updated_at DESC,draft_id DESC LIMIT 1' if latest else 'AND id=?'
         row = self.conn.execute('SELECT id AS recipe_id,draft_id AS id,draft_revision AS revision,'
-            'recovery_filename,recovery_digest,recovery_bytes,draft_selections '
+            'recovery_filename,recovery_digest,recovery_bytes '
             f'FROM road_trip_recipes WHERE draft_id IS NOT NULL {condition}', () if latest else (recipe_id,)).fetchone()
         if row is None:
             return None
         facts = dict(row)
-        selections = [tuple(selection) for selection in json.loads(facts.pop('draft_selections'))]
+        selections = [tuple(selection) for selection in RECIPES.read(self.conn, f'draft:{row["recipe_id"]}')]
         return {'recipe_id': row['recipe_id'], 'row': facts, 'selections': selections}
 
-    @finalizer
     @synchronized
     def save_draft(self, recipe_id, owner, account_id, revision, status, reference, selections, now,
                    *, file_id, expected_revision=None, conditional=False):
-        with self.conn.atomic():
+        with self.conn.atomic(), collection_recovery_epoch.changing(self.conn, 'road_trip_recipes', 'id=?', (recipe_id,)):
             changed = self.conn.execute(
                 'UPDATE road_trip_recipes SET draft_id=?,'
                 'draft_account_id=CASE WHEN draft_id IS NULL THEN ? ELSE draft_account_id END,'
                 'draft_revision=?,draft_state=?,recovery_filename=?,recovery_digest=?,recovery_bytes=?,'
-                'draft_updated_at=?,draft_selections=? WHERE id=? AND (draft_id IS NULL OR draft_id=?) '
+                'draft_updated_at=? WHERE id=? AND (draft_id IS NULL OR draft_id=?) '
                 'AND (NOT ? OR draft_revision=?)',
-                (owner, account_id, revision, status, *reference, now, json.dumps(selections), recipe_id, owner,
+                (owner, account_id, revision, status, *reference, now, recipe_id, owner,
                  conditional, expected_revision)).rowcount
             if not changed:
                 if not conditional and not self.conn.execute(
@@ -137,6 +147,7 @@ class RoadTripRepo(Repo):
                 ).fetchone():
                     raise ValueError('Unknown recipe')
                 return False
+            RECIPES.write(self.conn, f'draft:{recipe_id}', selections)
             collection_file_writes.complete(self.conn, file_id, 'road-trip-draft', owner, reference)
             return True
 
@@ -144,10 +155,9 @@ class RoadTripRepo(Repo):
     def draft_updated_ats(self):
         return dict(self.conn.execute('SELECT id,draft_updated_at FROM road_trip_recipes WHERE draft_id IS NOT NULL'))
 
-    @finalizer
     @synchronized
     def rekey_draft_reference(self, identity, expected_revision, revision, reference, *, file_id):
-        with self.conn.atomic(join=True):
+        with collection_recovery_epoch.changing(self.conn, 'road_trip_recipes', 'draft_id=?', (identity,)):
             changed = bool(self.conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,'
                 'recovery_digest=?,recovery_bytes=? WHERE draft_id=? AND draft_revision=?',
                 (revision, *reference, identity, expected_revision)).rowcount)
@@ -157,10 +167,11 @@ class RoadTripRepo(Repo):
 
     @synchronized
     def delete_road_trip_draft(self, recipe_id):
-        self.conn.execute('UPDATE road_trip_recipes SET draft_id=NULL,draft_account_id=NULL,draft_revision=NULL,'
-            'draft_state=NULL,draft_updated_at=NULL,recovery_filename=NULL,recovery_digest=NULL,recovery_bytes=NULL,'
-            'draft_selections=NULL WHERE id=? AND draft_id IS NOT NULL', (recipe_id,))
-        self.conn.commit()
+        with collection_recovery_epoch.changing(self.conn, 'road_trip_recipes', 'id=?', (recipe_id,)):
+            self.conn.execute('UPDATE road_trip_recipes SET draft_id=NULL,draft_account_id=NULL,draft_revision=NULL,'
+                'draft_state=NULL,draft_updated_at=NULL,recovery_filename=NULL,recovery_digest=NULL,recovery_bytes=NULL '
+                'WHERE id=? AND draft_id IS NOT NULL', (recipe_id,))
+            RECIPES.clear(self.conn, f'draft:{recipe_id}')
 
     @synchronized
     def set_road_trip_last_playlist(self, recipe_id, playlist_ytm):
@@ -169,5 +180,5 @@ class RoadTripRepo(Repo):
 
     def _recipe(self, row):
         recipe = dict(row)
-        recipe.update(road_trip_selections.project(self.conn, recipe.pop('selections')))
+        recipe.update(road_trip_selections.project(self.conn, json.dumps(RECIPES.read(self.conn, f'road-trip:{row["id"]}'))))
         return recipe

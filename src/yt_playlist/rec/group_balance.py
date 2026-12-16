@@ -124,3 +124,47 @@ def join(rows, group, members, sizes, links_for, scorer, *, available, occupied=
     with_room = [value for value in evaluated if sizes[value[1]] + len(home) <= target_size]
     plausible = with_room or evaluated
     return max(plausible, key=lambda value: (value[0], -sizes[value[1]], str(value[1])))[1]
+
+
+def select_batch(inputs, keys, fingerprints, saved, *, after, cycle, now, batch):
+    """Reserve balance and rotation slots before assigning remaining visits."""
+    library, memberships, states = inputs.library, inputs.memberships, inputs.states
+    start = next((place for place, key in enumerate(keys) if key > after), len(keys))
+    # Balance is the dominant requirement. Reserve both size tails and process
+    # their joins/splits before polishing individual membership. Perfect sound
+    # coherence must not prevent a useful balance step; cyclic passes refine it.
+    # Changed inputs and the rotating sweep still retain separate slots.
+    sweep_slots = max(1, batch // 4) if batch > 1 else 0
+    large, small = candidates(keys, library, memberships, states, inputs.sizes, inputs.pending, batch // 4)
+    priority = list(dict.fromkeys(large + small))
+    priority_set = set(priority)
+    changed = [place for place, key in enumerate(keys)
+               if (library[key][0] not in inputs.pending or place in saved) and (
+                   (state := states(library[key][0])) is None
+                   or place in saved or state[1] != fingerprints[key])]
+    # Prefer unassigned changed recordings before refining grouped ones.
+    # Queued provider work runs in separate coordinator turns and does not
+    # reorder or suppress grooming; completed updates change the fingerprint
+    # and receive a prompt visit on a later pass.
+    changed.sort(key=lambda place: memberships.get(keys[place]) is not None)
+    changed = [place for place in changed if place not in priority_set]
+    changed_limit = max(0, batch - sweep_slots - len(priority))
+    more_changed = len(changed) > changed_limit
+    changed = changed[:changed_limit]
+    chosen_set = set(priority + changed)
+    periodic = []
+    last = after
+    periodic_budget = batch - len(chosen_set)
+    if periodic_budget:
+        for place in range(start, len(keys)):
+            last = keys[place]
+            if place not in chosen_set and (library[last][0] not in inputs.pending or place in saved):
+                periodic.append(place)
+            if place - start + 1 >= periodic_budget:
+                break
+    selected = priority + changed + periodic
+    # A change outside the sweep window does not advance its watermark.
+    completed = not more_changed and (start == len(keys) or last == keys[-1])
+    cursor = {'after': '' if completed else last,
+              'cycle': cycle + int(completed), 'at': now}
+    return selected, large, small, cursor

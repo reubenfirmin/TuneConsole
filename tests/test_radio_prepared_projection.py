@@ -2,7 +2,6 @@
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
-import json
 
 import pytest
 
@@ -13,10 +12,10 @@ from tests.recommendation_support import publish_bundles
 from tests.test_radio_catalog import catalog_track, seed  # noqa: F401 - real prepared-mode fixture
 from yt_playlist.core import json_cache
 from yt_playlist.rec import (embedding_vectors, musical_character, musical_profiles, radio_candidate_inputs,
-                             radio_candidates, radio_tuning, group_roots)
+                             radio_candidates, radio_tuning)
 from yt_playlist.rec.stored_radio import PreparedRadio, initial_pool
 from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 
 
 def _bundles():
@@ -125,9 +124,9 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
     publish_bundles(store, bundles, 1000)
     if spaces == 'changed':
         monkeypatch.setattr(embedding_vectors, 'content_space_id', lambda *args, **kwargs: 'different-space')
-    head = store.recommendations.head('home')
-    assert json.loads(head['evidence_roots']) == []
-    ranks = list(map(tuple, store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')))
+    head = store.recommendations.pool('home', 'all', 'wheelhouse')
+    assert head['eligible_count'] == len(bundles['all']['wheelhouse'])
+    ranks = list(map(tuple, store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,order_key')))
     tuning = {**radio_tuning.DEFAULTS, 'comfort': comfort}
     batches, candidate_rows = [], RecommendationPublicationsRepo.candidate_rows
 
@@ -144,10 +143,10 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
         for mode in modes:
             bucket = {}
             for lane in ('wheelhouse', 'explore', 'comfort', 'fresh'):
-                pool = reader.recommendations.pool('home', 'all', lane, generation=self.generation)
+                pool = reader.recommendations.pool('home', 'all', lane)
                 count = pool['eligible_count'] if pool else 0
                 bucket[lane] = (reader.recommendations.candidate_page('home', 'all', lane,
-                    generation=self.generation, after=-1, limit=count, group_key=mode)['tracks'] if count else [])
+                    after=-1, limit=count, group_key=mode)['tracks'] if count else [])
             result[mode] = bucket
         # The reference constructor receives complete hydrated lanes from the pinned
         # reader, rather than the bounded pools selected by the production capture.
@@ -174,19 +173,14 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
             with projected.prepared.planning_read():
                 assert projected.next_track([seed])
                 assert projected.direction_anchor([seed], [])
-        open_head = store.recommendations.head('home')
-        leases = json.loads(open_head['evidence_roots'])
-        assert len(leases) == 2 and leases[0] != leases[1]
-        assert all(kind == 'pending' and key for kind, key in leases)
-        assert {**open_head, 'evidence_roots': head['evidence_roots']} == head
-        assert list(map(tuple, store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank'))) == ranks
+        open_head = store.recommendations.pool('home', 'all', 'wheelhouse')
+        assert open_head == head
+        assert list(map(tuple, store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,order_key'))) == ranks
     finally:
         projected.close()
         if original is not None:
             original.close()
-    # A contended close leaves a conservative SQL lease for the bounded reaper.
-    group_roots.reap_pending(store)
-    assert store.recommendations.head('home') == head
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == head
 
 
 @pytest.mark.parametrize('value', [None, {}, []])
@@ -199,7 +193,7 @@ def test_missing_prepared_values_still_reach_the_real_catalog_fallback(store, va
     account = store.accounts.upsert_account('Main', None, True)
     playlist = store.playlists.upsert_playlist(account, 'LIBRARY', 'Library', 1, 'hash', 1)
     store.playlists.set_playlist_tracks(playlist, [entry])
-    assert store.recommendations.head('home') is None
+    assert not store.recommendations.available('home')
     if initial_queue:
         def full_taxonomy(*args):
             pytest.fail('The initial fallback batch needs only its own genre labels')
@@ -234,11 +228,10 @@ def test_sql_input_reuse_honors_exclusions_and_keeps_publications_separate(store
         assert prepared.initial_track_group_pool(mode, set(), set(), .5)[0]['title'] == tracks[0]['title']
         publish_bundles(store, {**bundles, 'all': {'wheelhouse': tracks[::-1]}}, 1001)
         replacement = PreparedRadio(store, 1001)
-        assert replacement.generation != prepared.generation
         assert [track['key'] for track in replacement.initial_track_group_pool(mode, set(), set(), .5)] == [
             track['key'] for track in tracks[::-1]]
         assert [track['key'] for track in prepared.initial_track_group_pool(mode, set(), set(), .5)] == [
-            track['key'] for track in tracks]
+            track['key'] for track in tracks[::-1]]
     finally:
         prepared.close()
         if replacement is not None:

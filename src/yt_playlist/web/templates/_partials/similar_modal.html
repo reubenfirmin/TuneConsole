@@ -11,23 +11,36 @@
       </button>
     </header>
     {% if items %}
-    <p class="section-note">Similar songs from your library, including songs in other playlists.{% if pid %}
-      Choose songs to add immediately after this track.{% endif %}</p>
+    {% if pid %}<p class="section-note">Choose songs to add immediately after this track.</p>{% endif %}
     <div id="similar-results">
+      {% from '_partials/thumbnails.html' import track_thumbnail %}
+      {% from '_partials/music_library_control.html' import song_bookmark %}
       {% if pid %}<input type="hidden" name="after_video_id" value="{{ seed_vid }}">{% endif %}
       <div class="alt-list">
         {% for f in items %}
+        {% if pid %}
         <label class="alt-row">
-          {% if pid %}<input type="checkbox" name="track"
+          <input type="checkbox" name="track"
                  value='{{ {"videoId": f.video_id, "recording_id": f.recording_id, "title": f.title, "artist": f.artist,
-                            "album": f.album, "thumbnail": f.thumbnail}|tojson }}'>{% endif %}
-          {% from '_partials/thumbnails.html' import track_thumbnail %}
+                            "album": f.album, "thumbnail": f.thumbnail}|tojson }}'>
           {{ track_thumbnail(f.thumbnail, f.title, recording_id=f.recording_id, video_id=f.video_id) }}
           <span class="alt-meta">
             <a class="alt-title" href="{{ track_url(f) }}" @click.stop>{{ f.title }}</a>
             <span class="alt-sub">{{ f.artist }}{% if f.album %} · {{ f.album }}{% endif %}</span>
           </span>
         </label>
+        {% else %}
+        <div class="alt-row" data-video-id="{{ f.video_id or '' }}">
+          {{ track_thumbnail(f.thumbnail, f.title, recording_id=f.recording_id, video_id=f.video_id) }}
+          <span class="alt-meta">
+            <a class="alt-title" href="{{ track_url(f) }}" @click.stop>{{ f.title }}</a>
+            <span class="alt-sub">{{ f.artist }}{% if f.album %} · {{ f.album }}{% endif %}</span>
+          </span>
+          {% if f.video_id and not f.owned %}
+          {{ song_bookmark({"video_id": f.video_id, "title": f.title, "artist": f.artist, "album": f.album, "thumbnail": f.thumbnail, "owned": false, "retained": false, "can_remove": true}) }}
+          {% endif %}
+        </div>
+        {% endif %}
         {% endfor %}
       </div>
     </div>

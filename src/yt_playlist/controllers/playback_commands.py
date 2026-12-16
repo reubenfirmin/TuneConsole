@@ -1,7 +1,9 @@
 """Complete playback actions over player, library and retained-feedback capabilities."""
 import asyncio
+import inspect
 import math
 import time
+from yt_playlist.controllers.youtube.controls import YouTubeControls
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from yt_playlist.util.navigation import album_url, playlist_url
 from yt_playlist.library.playback_context import actual_entry, matching_rows, matching_album, normalize_playlist_id
@@ -12,11 +14,17 @@ class PlaybackCommands:
                  radio, work, now, ops, rating, identity, duration, record_next,
                  paused, measure, logger, monotonic=time.monotonic, clients=dict,
                  save_rating=None, queue_mirror=None, playlist_playback=None,
-                 remember_playback=None, first_mirror=None):
-        self.player, self.accounts, self.tracks = player, accounts, tracks
+                 remember_playback=None, first_mirror=None, youtube=None):
+        self.youtube = youtube
+        self.controls = YouTubeControls(player, accounts, monotonic)
+        self.player, self.tracks = player, tracks
         self.playlists, self.recipes, self.collection = playlists, recipes, collection
         self.radio, self.work, self.now, self.ops = radio, work, now, ops
         self.rating, self.identity, self.duration, self.record_next = rating, identity, duration, record_next
+        try:
+            self._rating_accepts_brand = 'brand_id' in inspect.signature(rating).parameters
+        except (TypeError, ValueError):
+            self._rating_accepts_brand = False
         self.paused, self.measure, self.logger = paused, measure, logger
         self.monotonic = monotonic
         self.clients = clients
@@ -120,7 +128,9 @@ class PlaybackCommands:
                 playing['queue_entry'] = native_entry
             album = playing.get('album_browse_id')
             album_entries = self.collection.playback_context_entries(album) if self.collection and album else []
-            album_match = matching_album(self.collection, playing, self.tracks) if self.collection else None
+            album_match = (matching_album(self.collection, playing, self.tracks,
+                                          browse_entries=album_entries, browse_key=album)
+                           if self.collection else None)
             if album_match is not None:
                 playing['album_entry'] = self._album_entry(album_match, playing)
                 album = album_match.get('album_browse_id') or album
@@ -129,7 +139,10 @@ class PlaybackCommands:
                 duration = self.tracks.duration_for_video(playing.get('video_id'), observed=playing['duration'])
                 if type(duration) in (int, float) and math.isfinite(duration) and duration > 0:
                     playing['duration'] = duration
-                rating = self.rating(playing.get('video_id'))
+                brand_id = playing.get('brand_id') if playing.get('brand_known') is True else None
+                rating = (self.rating(playing.get('video_id'), brand_id=brand_id)
+                          if self._rating_accepts_brand and brand_id is not None
+                          else self.rating(playing.get('video_id')))
                 if rating:
                     playing['likeStatus'] = rating['status']
                 if not playing.get('thumbnail') and playing.get('video_id'):
@@ -163,7 +176,7 @@ class PlaybackCommands:
                  and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
                 or (source_playlist_id is not None and source_playlist_id == session.get('local_id')))
             if session.get('active') and radio_matches:
-                source = dict(kind='radio', title=session['title'], url='/#radio', external=False)
+                source = dict(kind='radio', title=session['title'], url='/?panel=radio#radio', external=False)
             playing = {**playing, 'source': source, 'snapshot_age': max(0, self.monotonic() - seen) if seen else 0}
         resumable = (resumable_raw if bridge.connected and resumable_raw
                      and resumable_raw.get('paused') else None)
@@ -171,6 +184,9 @@ class PlaybackCommands:
             resumable = {**resumable, 'snapshot_age': max(0, self.monotonic() - retained_at)
                          if retained_at is not None else None}
         return dict(connected=bridge.connected, now_playing=playing,
+            radio_episode=session.get('episode_id') if session.get('active') else None,
+            last_end=getattr(bridge, 'last_track_end', None),
+            uncertain_end=getattr(bridge, 'last_uncertain_end', None),
             resumable_player=resumable,
             sensor_health=getattr(bridge, 'sensor_health', None), radio=bool(session.get('active')),
             radio_ready=bool(session.get('active') and not session.get('starting')))
@@ -205,7 +221,10 @@ class PlaybackCommands:
                                     queue_index=queue_index if type(queue_index) is int else None,
                                     at=requested_at,
                                     position=playing.get('position'), duration=playing.get('duration'))
-            return self.save_rating(recording, status, requested_at, playback=playback, **kwargs)
+            result = self.save_rating(recording, status, requested_at, playback=playback, **kwargs)
+            if recording and result.get('ok') and self.radio is not None:
+                self.radio.record_rating(recording, status, requested_at)
+            return result
         try:
             return await self.work.to_thread(save)
         except Exception:
@@ -239,7 +258,7 @@ class PlaybackCommands:
                 # occurrence IDs, but the active On Air queue still owns them.
                 # Require one exact saved source and honor either supplied ID;
                 # never guess across playlists or override another occurrence.
-                projected, _ = self.playlists.transfer_projection(session.local_id)
+                projected, _ = self.youtube.transfer_projection(session.local_id)
                 matching = [item for item in projected if item['video_id'] == video_id
                             and (occurrence_id is None or item['local_id'] == occurrence_id)]
                 if len(matching) == 1:
@@ -265,7 +284,7 @@ class PlaybackCommands:
                 context = created_context
                 if context is None:
                     try:
-                        context = self.playlists.occurrence_playback_context(
+                        context = self.youtube.occurrence_playback_context(
                             playlist_id, occurrence_id, video_id, allow_pending_append=on_air)
                     except Exception:
                         self.logger.warning('Playback mirror deferred: playlist=%s', playlist_id, exc_info=True)
@@ -275,26 +294,12 @@ class PlaybackCommands:
                     url = urlunparse(urlparse(url)._replace(query=urlencode(query, doseq=True)))
             if inferred_occurrence and (self.radio.session is not session or session.stop.is_set()):
                 return {'ok': False}
-            frame = {"type": "navigate", "url": url}
-            if isinstance(radio_launch_id, str) and 1 <= len(radio_launch_id) <= 64:
-                frame['radioLaunchId'] = radio_launch_id
-            if continuation:
-                frame['continuation'] = True
-            if generated and video_id and (not playlist or playback_id):
-                frame['generatedSelection'] = True
-            if playback_id and video_id:
-                frame['playbackId'] = playback_id
-                if type(album_id) is int and album_id > 0:
-                    # This is a document's candidate album, never proof that
-                    # later native audio still belongs to that saved album.
-                    frame['albumContext'] = album_id
-                if type(playlist_id) is int:
-                    # Listening belongs to the complete local playlist, including
-                    # when this occurrence opens in a partial YouTube mirror.
-                    saved = self.playlists.get_playlist(playlist_id)
-                    if saved:
-                        frame['playlistContext'] = saved.playlist_scope_id
-            if self.player.send_control(frame, intent=intent) is False:
+            saved = (self.playlists.get_playlist(playlist_id)
+                     if playback_id and video_id and type(playlist_id) is int else None)
+            if self.controls.navigate(url, intent, launch_id=radio_launch_id, continuation=continuation,
+                    generated=generated and video_id and (not playlist or playback_id),
+                    playback_id=playback_id if video_id else None, album_id=album_id,
+                    playlist_scope=saved.playlist_scope_id if saved else None) is False:
                 return {'ok': False, 'error': 'Playback selection changed.'}
             mirror_playlist_id = playlist_id if type(playlist_id) is int else None
             on_air_binding = False
@@ -353,112 +358,8 @@ class PlaybackCommands:
                         (item for item in self.playlists.get_playlists() if item.provider_playlist_id == list_id), None))
                 if pl is not None:
                     self.measure("start", self.now(), playlist_id=pl.id)
-            return {"ok": True, "playback_id": playback_id} if 'playbackId' in frame else {"ok": True}
+            return {"ok": True, "playback_id": playback_id} if playback_id and video_id else {"ok": True}
         except Exception:
             self.logger.warning('Playback dispatch failed: video=%s playlist=%s',
                                 video_id, playlist_id, exc_info=True)
             return {"ok": False}
-
-    async def skip(self, video_id, *, brand_id=None, account_id=None, rating_advance=False,
-                   playlist=None, queue_index=None):
-        playing = dict(self.player.now_playing or {})
-        if not self.player.connected or not video_id:
-            return {'ok': False}
-        if playing.get('video_id') != video_id:
-            playing = {}
-        if brand_id is None and account_id is not None:
-            identities = await asyncio.to_thread(self.accounts.get_accounts)
-            identity = next((i for i in identities if i.id == account_id), None)
-            if identity is None:
-                return {'ok': False}
-            brand_id = identity.brand_account_id or ''
-        if brand_id is None and playing.get('brand_known') is True:
-            brand_id = playing.get('brand_id') or ''
-        # Dispatch intent only. The extension validates the actual player,
-        # captures its Next event and executes the command. Independent
-        # observations update presentation and normal listening history only.
-        # Never submit Radio work or wait for a browser reply here: a rating
-        # callback can reach this method while the sole writer is occupied.
-        frame = {"type": "next", "videoId": video_id}
-        if brand_id is not None:
-            frame['brandId'] = brand_id
-        if rating_advance:
-            frame['ratingAdvance'] = True
-        resolved_playlist = playlist if playlist is not None else playing.get('playlist_ytm_id')
-        if resolved_playlist:
-            frame['playlist'] = resolved_playlist
-        resolved_index = queue_index if type(queue_index) is int else (playing.get('queue_item') or {}).get('index')
-        if resolved_index is not None:
-            frame['queueIndex'] = resolved_index
-        return {'ok': self.player.send_control(frame) is not False}
-
-    async def seek(self, video_id, position):
-        from math import isfinite
-
-        if not isfinite(position) or position < 0:
-            return {'ok': False}
-        if not self.player.connected or not video_id:
-            return {'ok': False}
-        playing = self.player.now_playing or self.player.resumable_player or {}
-        frame = {'type': 'playpause', 'action': 'seek', 'videoId': video_id, 'position': position}
-        if playing.get('video_id') == video_id:
-            self._guard_control(frame, playing)
-        # Return dispatch acceptance only. Independent sensor frames own the
-        # actual seek position; a command reply must not gate the frontend FIFO.
-        return {'ok': self.player.send_control(frame) is not False}
-
-    @staticmethod
-    def _guard_control(frame, playing):
-        if playing.get('brand_known') is True:
-            frame['brandId'] = playing.get('brand_id') or ''
-        if playlist := playing.get('playlist_ytm_id'):
-            frame['playlist'] = playlist
-        if (index := (playing.get('queue_item') or {}).get('index')) is not None:
-            frame['queueIndex'] = index
-
-    async def toggle(self, action: str = "toggle", resume: bool = False, videoId: str = "",
-                     *, playlist: str | None = None, queue_index: int | None = None):
-        if action not in ("toggle", "play", "pause"):
-            return {"ok": False, "error": "invalid playback action"}
-        if not self.player.connected:
-            return {'ok': False}
-        if action == 'toggle' and not resume:
-            playing = self.player.now_playing
-            seen = getattr(self.player, 'now_playing_seen_at', None)
-            if playing is not None and seen is not None and self.monotonic() - seen > 8:
-                playing = None
-            if playing and playing.get('video_id'):
-                player = playing
-            else:
-                resumable = self.player.resumable_player
-                if (resumable and resumable.get('video_id') and resumable.get('paused')
-                        and resumable.get('ended') is not True):
-                    player = resumable
-                    resume = True
-                else:
-                    player = {}
-        else:
-            player = (self.player.resumable_player if resume else self.player.now_playing) or {}
-        video = videoId or player.get('video_id')
-        if not video:
-            return {'ok': False}
-        # Convert a click to an idempotent desired state before dispatch. The
-        # extension may retry; replaying a toggle would invert a successful try.
-        if action == 'toggle':
-            if player.get('video_id') != video:
-                return {'ok': False}
-            action = 'play' if (player.get('paused') or resume) else 'pause'
-        frame = {'type': 'playpause', 'action': action, 'videoId': video}
-        if resume:
-            frame['resumeOnly'] = True
-        # Trust extension execution. A delayed/absent sensor frame cannot gate
-        # an explicit action; target guards are enforced by the extension.
-        if player.get('video_id') == video:
-            self._guard_control(frame, player)
-        if playlist is not None:
-            frame['playlist'] = playlist
-        if queue_index is not None:
-            frame['queueIndex'] = queue_index
-        # pause-for-tv remains the separate, confirmed all-tab handoff used
-        # before local audio, including automatic local continuation.
-        return {'ok': self.player.send_control(frame) is not False}

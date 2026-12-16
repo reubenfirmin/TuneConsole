@@ -20,7 +20,6 @@ MESSAGES = {
     'playlist_account_disconnected': "That playlist's account isn't connected.",
     'playlist_song_missing': 'This song is no longer in the playlist.',
     'device_playlist_changed': 'The playlist changed. Review the current order and try again.',
-    'device_playlist_source': 'Choose a source available for this recording.',
     'playlist_sources_required': 'Choose at least one source playlist.',
     'playlist_name_required': "Name can't be empty",
     'playlist_tracks_required': 'Select at least one version to add.',

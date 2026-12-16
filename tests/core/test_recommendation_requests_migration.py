@@ -1,6 +1,6 @@
 """Demand has explicit ownership and survives disposable output replacement."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

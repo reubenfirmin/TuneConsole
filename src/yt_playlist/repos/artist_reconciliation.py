@@ -1,4 +1,5 @@
 """Transfer stored state between confirmed artist identities."""
+from yt_playlist.repos.state_document_files import PROVIDERS
 
 
 def move_scan_time(conn, previous, target):
@@ -22,12 +23,13 @@ def move_image_retry(conn, previous, target):
 
 
 def move_lastfm_cache(conn, previous, target):
-    conn.execute(
-        'UPDATE artists AS current SET lastfm_similar_json=prior.lastfm_similar_json, '
-        'lastfm_fetched_at=prior.lastfm_fetched_at FROM artists AS prior '
-        'WHERE current.id=? AND prior.id=? AND prior.lastfm_similar_json IS NOT NULL '
-        'AND (current.lastfm_similar_json IS NULL OR (prior.lastfm_fetched_at IS NOT NULL '
-        'AND (current.lastfm_fetched_at IS NULL OR current.lastfm_fetched_at<prior.lastfm_fetched_at)))',
-        (target, previous))
-    conn.execute('UPDATE artists SET lastfm_similar_json=NULL,lastfm_fetched_at=NULL '
-                 'WHERE id=? AND lastfm_similar_json IS NOT NULL', (previous,))
+    value = PROVIDERS.read(conn, f'similar:{previous}')
+    if value is None:
+        return
+    prior = conn.execute('SELECT lastfm_fetched_at FROM artists WHERE id=?', (previous,)).fetchone()[0]
+    current = conn.execute('SELECT lastfm_fetched_at FROM artists WHERE id=?', (target,)).fetchone()[0]
+    if PROVIDERS.reference(conn, f'similar:{target}') is None or (prior is not None and (current is None or current < prior)):
+        PROVIDERS.write(conn, f'similar:{target}', value)
+        conn.execute('UPDATE artists SET lastfm_fetched_at=? WHERE id=?', (prior, target))
+    PROVIDERS.clear(conn, f'similar:{previous}')
+    conn.execute('UPDATE artists SET lastfm_fetched_at=NULL WHERE id=?', (previous,))

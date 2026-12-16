@@ -7,7 +7,7 @@ from functools import wraps
 from html.parser import HTMLParser
 import json
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -18,11 +18,11 @@ import numpy as np
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.composition import mode_composition
+from yt_playlist.composition import model_composition, pool_composition
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.composition.store import Store
-from yt_playlist.composition import mode_composition
-from yt_playlist.rec import account_growth, artist_model, embedding_training as embed, model_refresh, model_calculations, mode_inputs, rec_params, mode_inputs as mode_surfaces
+from yt_playlist.controllers.model_preparation import ModelPreparation
+from yt_playlist.rec import account_growth, artist_model, embedding_training as embed, model_calculations, recording_ranking, rec_params, mode_rules as mode_surfaces
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 from tests.home_fixture_support import (
@@ -51,7 +51,7 @@ def model_catalog_template(_pristine_current_schema):
     with ExitStack() as resources:
         with native_model_input_sql():
             template = resources.enter_context(prepared_template(_pristine_current_schema, seed))
-        assert template.source.recommendations.head('home') is None
+        assert not template.source.recommendations.available('home')
         assert template.source.rec_model.get_rec_vectors() == []
         yield template
 
@@ -60,8 +60,8 @@ def model_catalog_template(_pristine_current_schema):
 def initial_generation_template(_pristine_current_schema):
     def build(store):
         tids = seed(store)
-        assert model_refresh.rebuild(store, 2000) is not None
-        assert store.recommendations.head('home') is None
+        assert model_composition.preparation(store).rebuild(2000) is not None
+        assert not store.recommendations.available('home')
         return tids
 
     with ExitStack() as resources:
@@ -99,10 +99,9 @@ def initial_model_store(tmp_path, initial_generation_template, monkeypatch):
 def refresh_costs(monkeypatch, record_property):
     totals, lock = {}, threading.Lock()
     for owner, name in (
-        (model_refresh, 'rebuild'), (model_refresh, 'prepare'),
+        (ModelPreparation, 'rebuild'), (model_calculations, 'calculate'),
         (embed, 'build_vectors_from_baskets'),
-        (mode_composition, 'prepare_bundles'), (mode_inputs, '_calculate_bundles'),
-        (mode_inputs, '_publish_typed_bundles'),
+        (pool_composition, 'scheduled'), (recording_ranking, '_placements'),
     ):
         original = getattr(owner, name)
 
@@ -133,10 +132,10 @@ def refresh_costs(monkeypatch, record_property):
 
 def test_unchanged_inputs_reuse_fits_but_metadata_and_baskets_invalidate_their_models(store, model_library, monkeypatch):
     tids = model_library
-    assert model_refresh.rebuild(store, 2000)
-    assert model_refresh.rebuild(store, 2001)['vectors'] == {}
+    assert model_composition.preparation(store).rebuild(2000)
+    assert model_composition.preparation(store).rebuild(2001)['vectors'] == {}
     store.tracks.set_track_genre(tids[0], 'Classical')
-    prepared = model_refresh.rebuild(store, 2002)
+    prepared = model_composition.preparation(store).rebuild(2002)
     assert 'rec_content_vectors' in prepared['vectors']
     assert 'rec_vectors' in prepared['vectors']  # genre baskets are collaborative inputs too
     assert not store.rec_refresh.has_pending_changes()
@@ -151,9 +150,9 @@ def test_production_refresh_invalidates_content_without_a_coverage_gate(store, m
 
     tid = store.tracks.upsert_track('one', 'One', 'Artist', None, None)
     store.tracks.set_track_genre(tid, 'Techno')
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     before = store.rec_model.content_generation()
-    assert model_refresh.rebuild(store, 1001)['vectors'] == {}
+    assert model_composition.preparation(store).rebuild(1001)['vectors'] == {}
     if change == 'genre':
         store.tracks.set_track_genre(tid, 'Folk')
     elif change == 'year':
@@ -170,14 +169,14 @@ def test_production_refresh_invalidates_content_without_a_coverage_gate(store, m
         monkeypatch.setattr(genre_catalog, 'REVISION', 'next-catalog')
     elif change == 'missing-revision':
         store.rec_model.publish_model_state(recording=RecordingModelUpdate(genre_revision=None))
-    prepared = model_refresh.rebuild(store, 1002)
+    prepared = model_composition.preparation(store).rebuild(1002)
     assert 'rec_content_vectors' in prepared['vectors']
     after = store.rec_model.content_generation()
     assert after['generation'] != before['generation']
     assert after['revision'] == genre_catalog.REVISION
     if change == 'empty-library':
         assert after['library'] == []
-    assert model_refresh.rebuild(store, 1003)['vectors'] == {}
+    assert model_composition.preparation(store).rebuild(1003)['vectors'] == {}
 
 
 @pytest.mark.parametrize('external', [False, True])
@@ -208,7 +207,7 @@ def test_changed_source_keeps_last_good_generation_and_notification(
     # Iterative workers apply completed calculations rather than discarding
     # them for concurrent metadata edits, while leaving pending changes queued
     # for the next grooming pass.
-    assert model_refresh.rebuild(store, 2001) is not None
+    assert model_composition.preparation(store).rebuild(2001) is not None
     assert store.tracks.get_track_enrichment(tids[1])[0] == 'Ambient'
     assert store.rec_model.content_generation()['generation'] != before['generation']
     assert store.rec_refresh.has_pending_changes()
@@ -223,32 +222,32 @@ def test_enrichment_stamps_allow_full_model_and_pool_publication(store, monkeypa
 
     def stamp():
         with store.conn:
-            store.conn.execute("UPDATE recordings SET enrichment_run_history=json_insert(enrichment_run_history,'$[#]',"
-                               "json_array('fixture',COALESCE(enrichment_run_history->>'$[#-1][1]',0)+1,"
-                               "enrichment_run_history<>'[]'))")
+            store.conn.execute(
+                'UPDATE recordings SET '
+                'first_enriched_at=COALESCE(first_enriched_at, 1), '
+                'last_enriched_at=COALESCE(last_enriched_at, 0) + 1'
+            )
 
     def fitting(captured, now, **kwargs):
         result = original_prepare(captured, now, **kwargs)
         stamp()
         return result
 
-    def ranking(reader, now):
-        # Scoring is below this stamp/publication race. Keep every original
-        # subject in a completed bucket while the real snapshot is open.
-        keys = sorted(reader.rec_query.library_keys())
-        tracks = reader.rec_query.tracks_by_keys(keys)
-        items = [dict(tracks[key], key=key) for key in keys]
+    rank = recording_ranking._placements
+
+    def ranking(*args):
+        result = rank(*args)
         stamp()
-        return {'all': {'wheelhouse': items}, '_meta': {'full_pools': True}}, []
+        return result
 
     calculate = Mock(wraps=fitting)
     monkeypatch.setattr(model_calculations, 'calculate', calculate)
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranking)
-    assert model_refresh.rebuild(store, 2000) is not None
+    monkeypatch.setattr(recording_ranking, '_placements', ranking)
+    assert model_composition.preparation(store).rebuild(2000) is not None
     calculate.assert_called_once()
     assert not store.rec_refresh.has_pending_changes()
-    assert mode_composition.prepare_bundles(store, 2000) is not None
-    assert store.recommendations.head('home') is not None
+    assert pool_composition.scheduled(store, 2000) is not None
+    assert store.recommendations.available('home')
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
@@ -264,7 +263,7 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
     assert tids == model_catalog_template.result
     for getter in ('library_keys', 'track_content', 'track_audio_features', 'play_counts'):
         assert getattr(store.rec_query, getter)() == getattr(model_catalog_template.source.rec_query, getter)()
-    assert model_refresh.rebuild(store, 2000)
+    assert model_composition.preparation(store).rebuild(2000)
     assert not store.rec_refresh.has_pending_changes()
     before = store.rec_model.content_generation()
     assert before['coherent'] and before['generation'] and before['library']
@@ -297,8 +296,8 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
     def selected():
         tables = {table: [tuple(row) for row in store.conn.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
                   for table in ('recording_embedding_files', 'artist_embedding_files')}
-        tables['model_settings'] = dict(store.conn.execute(
-            "SELECT key,value FROM settings WHERE key IN ('recording_model_state','artist_model_state')"))
+        from yt_playlist.repos.state_document_files import MODEL_STATE
+        tables['model_settings'] = {key: MODEL_STATE.read(store.conn, key) for key in MODEL_STATE.names}
         return tables
 
     def recording_references():
@@ -323,7 +322,7 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
                            "WHEN NEW.space='content' BEGIN SELECT publication_started(); "
                            "SELECT RAISE(ABORT,'injected failure'); END")
         with pytest.raises(sqlite3.IntegrityError, match='injected failure'):
-            model_refresh.rebuild(store, 2001)
+            model_composition.preparation(store).rebuild(2001)
         assert writes
         assert len(reached) == 1
         in_transaction, changed_references, written_chunks = reached[0]
@@ -348,7 +347,7 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
     # real on both attempts.
     assert len(prepared_batches) == 1
     monkeypatch.setattr(model_calculations, 'calculate', lambda *args, **kwargs: deepcopy(prepared_batches[0]))
-    retry = model_refresh.rebuild(store, 2002)
+    retry = model_composition.preparation(store).rebuild(2002)
     assert retry is not None
     after = store.rec_model.content_generation()
     assert after['coherent'] and after['generation'] != before['generation']
@@ -381,7 +380,7 @@ def test_coalesced_notifications_survive_restart_and_do_not_acknowledge_later_ch
         store.conn.execute('PRAGMA synchronous=OFF')
         store.init_schema()
         assert store.rec_refresh.has_pending_changes()
-        assert model_refresh.rebuild(store, 2000)
+        assert model_composition.preparation(store).rebuild(2000)
         assert not store.rec_refresh.has_pending_changes()
         store.rec_refresh.enqueue()
         latest = store.rec_refresh.revision()
@@ -428,7 +427,7 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
     # This completed library has no out-of-corpus artist profiles. Discovery's
     # independent producer and its model parity are not part of worker dispatch.
     monkeypatch.setattr(artist_model, '_discovered_artist_profiles', lambda reader: {})
-    assert model_refresh.rebuild(store, 2000) is not None
+    assert model_composition.preparation(store).rebuild(2000) is not None
     assert store.rec_model.rec_vectors_count() > 0
     # Change an actual collaborative input so the worker must enter its fitter.
     pid = store.playlists.upsert_playlist(iid, 'second', 'Second', 2, '', 1)
@@ -508,7 +507,8 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
     finally:
         release.set()
         worker.shutdown()
-        worker.join(5)
+        assert worker.work.wait(5)
+        worker.finish_shutdown()
 
 
 def test_cancelled_fit_never_publishes_partial_models(store, model_library, monkeypatch):
@@ -517,6 +517,6 @@ def test_cancelled_fit_never_publishes_partial_models(store, model_library, monk
         raise WorkClosing('stopped')
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', cancelled)
     with pytest.raises(WorkClosing):
-        model_refresh.rebuild(store, 2000)
+        model_composition.preparation(store).rebuild(2000)
     assert store.rec_model.get_rec_vectors() == before
     assert store.rec_refresh.has_pending_changes()

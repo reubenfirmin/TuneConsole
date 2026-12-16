@@ -15,7 +15,7 @@ def run(job, finished_at, *, duration=1):
 
 def observation(identity, finished_at):
     return dict(kind='phases', id=identity, started_at=finished_at - 1,
-                finished_at=finished_at, phases=[])
+                finished_at=finished_at, read=0.0, finalize=0.0, jobs={})
 
 
 def test_audit_retains_latest_old_runs_and_expires_rolling_windows(tmp_path):
@@ -181,48 +181,24 @@ def test_phase_logs_are_split_pruned_at_one_day_and_do_not_trigger_run_rescan(tm
     assert len(decoded) == first_pass
 
 
-def test_legacy_expired_phase_lines_are_skipped_without_json_decode(tmp_path, monkeypatch):
-    day1 = 86_400
+def test_legacy_inline_phase_lines_are_ignored_and_split_phase_records_load(tmp_path):
     day2 = 2 * 86_400
     now = day2 + 40_000
-    # Write legacy mixed run + huge phase lines directly into daily run files.
-    legacy_old = dict(kind='phases', id='old-day', started_at=day1 + 10, finished_at=day1 + 15,
-                      phases=[dict(job='retention', phase='read', started_at=day1 + 10,
-                                   finished_at=day1 + 15, call_duration=5)] * 200)
-    legacy_earlier_today = dict(kind='phases', id='earlier-today', started_at=day2 + 10,
-                                finished_at=day2 + 15,
-                                phases=[dict(job='retention', phase='finalize', started_at=day2 + 10,
-                                             finished_at=day2 + 15, call_duration=5)] * 200)
-    legacy_in_window = dict(kind='phases', id='in-window', started_at=now - 100, finished_at=now - 95,
-                            phases=[dict(job='home', phase='read', started_at=now - 100,
-                                         finished_at=now - 95, call_duration=5)])
-    run_old = run('old_job', day1 + 20)
+    legacy_inline = dict(kind='phases', id='legacy-inline', started_at=now - 100, finished_at=now - 95,
+                         phases=[dict(job='home', phase='read', started_at=now - 100,
+                                      finished_at=now - 95, call_duration=5)])
     run_with_tricky_result = dict(run('tricky', day2 + 20), result='saw "kind": "phases" text')
-    (tmp_path / '1970-01-02.jsonl').write_bytes(
-        b'\n'.join(json.dumps(r).encode() for r in (legacy_old, run_old)) + b'\n')
     (tmp_path / '1970-01-03.jsonl').write_bytes(
-        b'\n'.join(json.dumps(r).encode() for r in (legacy_earlier_today, run_with_tricky_result, legacy_in_window)) + b'\n')
-
-    decode = json.loads
-    decoded = []
-    def spy(line):
-        decoded.append(line)
-        return decode(line)
-    monkeypatch.setattr('yt_playlist.core.worker_ledger.json.loads', spy)
-
+        b'\n'.join(json.dumps(r).encode() for r in (legacy_inline, run_with_tricky_result)) + b'\n')
     ledger = WorkerLedger(tmp_path)
-    runs, phases = ledger.audit(lambda: now)
-    assert {r['job'] for r in runs} == {'old_job', 'tricky'}
-    assert [p['id'] for p in phases] == ['in-window']
-    # Only the 2 run lines and 1 in-window legacy phase line were JSON-decoded.
-    assert len(decoded) == 3
-    # Second audit advances from cached EOF offset with zero additional decodes.
-    assert ledger.audit(lambda: now + 1)[1][0]['id'] == 'in-window'
-    assert len(decoded) == 3
+    split_phase = observation('split-ok', now - 10)
+    ledger.append(split_phase)
 
-    decoded.clear()
-    assert {r['job'] for r in ledger.records()} == {'old_job', 'tricky'}
-    assert len(decoded) == 2
+    runs, phases = ledger.audit(lambda: now)
+    assert {r['job'] for r in runs} == {'tricky'}
+    assert [p['id'] for p in phases] == ['split-ok']
+    assert {r['job'] for r in ledger.records()} == {'tricky'}
+    assert [p['id'] for p in ledger.records(timings=True)] == ['split-ok']
 
 
 def test_malformed_phase_summary_and_interrupted_phase_tail_are_isolated(tmp_path):

@@ -23,7 +23,7 @@ def completed(provider, recording, *, genre=None, offered=True):
     """Current durable summary; provider detail is independently tested below."""
     return {'provider': provider, 'provider_id': None, 'recording_id': recording,
             'status': 'found' if offered else 'no_match', 'at': 0,
-            'outcomes': json.dumps([[0, offered, genre]])}
+            'outcomes': [(0, offered, genre)]}
 
 
 def test_provider_rates_count_checks_and_credit_only_the_selected_provider(reports):
@@ -132,7 +132,7 @@ def test_provider_rates_do_not_infer_a_genre_from_an_expired_metadata_match(repo
     assert [(row['provider'], row['checked'], row['offered'], row['offer_pct'])
             for row in reports.provider_outcomes()['providers']] == [('one', 1, 0, 0.), ('two', 1, 0, 0.)]
     saved = reports.repository.save_missing_provider_outcomes.call_args.args[0]
-    assert [json.loads(row[0]) for row in saved] == [[[999999., True, None]], [[0, False, None]]]
+    assert saved == [(10, 'one', 999999., True, None), (20, 'two', 0, False, None)]
 
 
 def test_provider_outcomes_persist_false_defers_writes_and_chunks_backfill(reports):
@@ -170,7 +170,7 @@ def test_reset_uses_the_recording_source_instead_of_an_old_video_choice(reports)
     reports.repository.provider_outcome_facts.return_value = {
         'runtime': False,
         'tracks': {1: {'id': 1, 'recording_id': 10, 'genre': 'Rock',
-                       'metadata_corrections': '[[1,1,"genre","user","reset",null,null,1]]'}},
+                       'metadata_corrections': [[1, 1, 'genre', 'user', 'reset', None, None, 1]]}},
         'sources': {(10, None, 'genre'): 'one'},
         'overrides': {(1, 'genre'): 'two'},
         'states': []}
@@ -290,9 +290,9 @@ def test_timeline_counts_first_passes_once_and_latest_refresh_separately(reports
 
 def test_runs_keep_counts_and_cumulative_completion_times(reports):
     reports.repository.run_histories.return_value = [
-        '[["first",10,false],["second",50,true]]',
-        '[["first",20,false],["second",40,true]]',
-        '[["first",10,false],["second",30,false]]',
+        [['first', 10, False], ['second', 50, True]],
+        [['first', 20, False], ['second', 40, True]],
+        [['first', 10, False], ['second', 30, False]],
     ]
     assert reports.run_timelines() == [
         {'id': 'second', 'started_at': 40, 'finished_at': 50, 'count': 2,
@@ -302,8 +302,8 @@ def test_runs_keep_counts_and_cumulative_completion_times(reports):
 
 def test_retried_recording_counts_once_in_each_run(reports):
     reports.repository.run_histories.return_value = [
-        '[["initial",1,0],["repeat",20,1],["repeat",30,1]]',
-        '[["initial",2,0],["repeat",25,1]]',
+        [['initial', 1, 0], ['repeat', 20, 1], ['repeat', 30, 1]],
+        [['initial', 2, 0], ['repeat', 25, 1]],
     ]
     assert reports.run_timelines() == [
         {'id': 'repeat', 'started_at': 25, 'finished_at': 30, 'count': 2,

@@ -25,8 +25,11 @@ def test_unmatched_interest_accumulates_once_across_overlapping_files(store):
     assert store.history.spotify_unmatched_artists(iid) == {'Unmatched': 3}
     store.tracks.upsert_track('yt', 'Unknown', 'Unmatched', None, 180)
     matched = import_spotify_data(store, payload([1, 2, 3]))
-    assert matched['events_added'] == 3 and matched['unmatched_artists'] == {}
+    assert matched['events_added'] == 0 and matched['unmatched_artists'] == {}
     assert store.history.spotify_history_stats()['events'] == 3
+    detail = store.tracks.track_detail('yt')
+    ledger, _ = store.tracks.repository.track_play_ledger(detail['recording_id'])
+    assert sum(1 for row in ledger if row['kind'] == 'play') == 3
 
 
 @pytest.mark.parametrize('source', ['spotify', 'spotify_export', 'takeout'])

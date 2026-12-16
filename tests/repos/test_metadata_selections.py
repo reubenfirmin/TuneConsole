@@ -1,10 +1,11 @@
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from yt_playlist.repos import metadata_writes as metadata
-from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.providers.waterfall import TrackSink, run_waterfall
+from tests import catalog_write_support as catalog
+from yt_playlist.providers.enrichment_attempts import TrackSink
+from yt_playlist.providers.waterfall import run_waterfall
 from tests.test_waterfall import FakeProv
 from tests.metadata_provenance_support import metadata_provenance
 
@@ -41,7 +42,7 @@ def test_catalog_stores_effective_genre_and_audits_edit_refresh_and_reset(store)
                            "WHERE entry_id=? AND field='genre' ORDER BY id", (track,)).fetchall()
     assert list(map(tuple, history)) == [
         ('edit', 'user', 'Indie Rock', 'indie rock', 101),
-        ('select', 'lastfm', 'Jazz', 'jazz', 102), ('reset', 'user', 'Jazz', 'jazz', 103),
+        ('reset', 'user', 'Jazz', 'jazz', 103),
     ]
     with pytest.raises(sqlite3.OperationalError, match='view'), conn:
         conn.execute('DELETE FROM recording_metadata_history')

@@ -1,0 +1,9 @@
+{% if initial_view == 'home' %}
+<section data-chart-panel="home" x-show="view === 'home'" x-cloak aria-label="Listening journal">
+  {% include "_partials/listening_editorial.html" %}
+</section>
+{% elif initial_view == 'analytics' %}
+<section data-chart-panel="analytics" x-show="view === 'analytics'" x-cloak aria-label="Listening analytics">
+  {% with analytics_mode='charts' %}{% include "_partials/listening_analytics.html" %}{% endwith %}
+</section>
+{% endif %}

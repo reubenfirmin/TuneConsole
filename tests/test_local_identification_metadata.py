@@ -80,10 +80,6 @@ def test_identification_retains_release_choices_and_publishes_supported_facts(
     assert source['available']
     fields = ['title', 'artist', *(['album'] if album else []), *(['mb_year'] if year else [])]
     assert set(metadata_writes.selected_sources(store.conn, source['id'], fields).values()) == {'musicbrainz'}
-    history = list(store.conn.execute("SELECT field,value FROM recording_metadata_history "
-                                     "WHERE entry_id=? AND source='musicbrainz'", (source['id'],)))
-    assert {(event['field'], str(event['value'])) for event in history} >= {
-        ('title', 'Identified Song'), ('artist', 'Artist'), *({('mb_year', year)} if year else set())}
     assert store.tracks.load_local_music(101)['files']['local-file']['identification'] == saved
     assert music.catalog['tracks']['local-file']['available']
     assert str(music.catalog['tracks']['local-file']['year'] or '') == (year or '')
@@ -182,7 +178,8 @@ def test_metadata_refresh_preserves_explicit_corrections(store, registered, monk
     saved = music.snapshot['files']['local-file']['identification']
     assert saved['album'] == 'Original Album'
     assert saved['year'] == '1997'
-    assert json.loads(store.conn.execute('SELECT local_details FROM track_sources WHERE id=?', (source,)).fetchone()[0])['identification']['musicbrainz'] == document
+    from yt_playlist.repos.state_document_files import LOCAL
+    assert LOCAL.read(store.conn, 'file:local-file')['details']['identification']['musicbrainz'] == document
 
 
 def test_replaced_file_cannot_receive_stale_metadata(registered, monkeypatch):

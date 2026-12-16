@@ -77,6 +77,7 @@ def intensity_inputs(monkeypatch):
         tracks=SimpleNamespace(preferred_playback_sources=Mock(
             spec=TrackRepo.preferred_playback_sources, return_value={})),
         radio_catalog=SimpleNamespace(details=lambda keys: {key: all_tracks[key] for key in keys},
+            membership_scores=lambda keys: {}, withdrawn=lambda keys: set(),
             recording_details=lambda keys: {key: deepcopy(all_tracks[key]) for key in keys if key in all_tracks},
             genre_labels=lambda: sorted({track['genre'] for track in chain.from_iterable(pools.values())
                                          if track['genre']}),

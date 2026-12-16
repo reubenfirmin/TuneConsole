@@ -9,14 +9,14 @@ from yt_playlist.rec import scorecard
 def _impressions(store, requests):
     with store.conn:
         store.conn.executemany(
-            'INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,provenance,served_at) '
-            "VALUES (?,'home','comfort','song',1,?,?)", requests)
+            'INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,policy_kind,'
+            'diagnostic_expired,ranker,served_at) VALUES (?,\'home\',\'comfort\',\'song\',1,\'live\',1,?,?)', requests)
 
 
 def test_retention_batches_converge_and_preserve_cutoff_facts(store):
     count = RETENTION_BATCH_SIZE * 2 + 17
-    _impressions(store, [(f'old-{n}', '{}', 10) for n in range(count)] +
-                 [('boundary', '{"ranker":"comfort"}', 50)])
+    _impressions(store, [(f'old-{n}', None, 10) for n in range(count)] +
+                 [('boundary', 'comfort', 50)])
     with store.conn:
         store.conn.executemany(
             "INSERT INTO rec_response_events(event_id,kind,identity_key,at) VALUES (?,'open','song',?)",
@@ -61,7 +61,7 @@ def test_insertion_releases_serving_lock_before_cleanup(store, monkeypatch):
 
 
 def test_bounded_cleanup_does_not_scan_unexpired_impressions(store):
-    _impressions(store, [('kept', '{}', 100)])
+    _impressions(store, [('kept', None, 100)])
 
     def work():
         steps = [0]
@@ -76,6 +76,6 @@ def test_bounded_cleanup_does_not_scan_unexpired_impressions(store):
         return steps[0]
 
     small = work()
-    _impressions(store, [(f'unrelated-{n}', '{}', 100) for n in range(3000)])
+    _impressions(store, [(f'unrelated-{n}', None, 100) for n in range(3000)])
     large = work()
     assert large <= small * 2 + 500

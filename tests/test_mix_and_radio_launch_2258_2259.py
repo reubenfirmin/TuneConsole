@@ -90,7 +90,7 @@ def test_mix_tape_save_uses_interactive_priority_and_logs_rejections(store, monk
         original_start = work.start_worker
 
         def recorded_start(*args, **kwargs):
-            if kwargs.get('worker') == 'create generated playlist':
+            if (kwargs.get('name') or kwargs.get('worker')) == 'create generated playlist':
                 priorities.append(kwargs.get('priority'))
             return original_start(*args, **kwargs)
 
@@ -149,13 +149,20 @@ def test_on_air_direction_and_queue_refill_jobs_use_background_parallel_priority
     radio_scheduled = []
     with TestClient(app, base_url='http://localhost'):
         radio = app.state.ctx.radio
-        monkeypatch.setattr(radio.work, 'schedule', lambda name, target, **kwargs: radio_scheduled.append((name, kwargs)))
-        s = SimpleNamespace(stop=threading.Event(), directions=None)
+        def schedule(name, target, **kwargs):
+            radio_scheduled.append((name, kwargs))
+            # Interactive queue composition now admits the slower provider write.
+            if name.startswith('playlist queue '):
+                target()
+
+        monkeypatch.setattr(radio.work, 'schedule', schedule)
+        s = SimpleNamespace(stop=threading.Event(), directions=None, stopped_by_user=False,
+                            local_id=1, delivery=None, playback_intent=None, seed_playback_id=None)
         radio.session = s
-        radio._schedule_recording_fill(s)
-        radio._dispatch_recording_boundary(s)
+        radio.queue.schedule_fill(s)
+        radio.queue.dispatch(s)
         radio.session = None
-    names = {name.split('-')[1]: kwargs for name, kwargs in radio_scheduled}
+    names = {name.replace('-', ' ').split()[1]: kwargs for name, kwargs in radio_scheduled}
     for kind in ('fill', 'publish'):
         assert kind in names
         assert names[kind].get('priority') == BACKGROUND

@@ -1,8 +1,8 @@
 """Audit and import reviewed song-version relationships."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
-from . import recording_relationships as relationships
+from . import recording_relationships as relationships, recording_versions
 from .catalog_query import LIBRARY_RECORDINGS_SQL
 
 
@@ -27,7 +27,7 @@ def audit(path):
 
 def _candidates(conn):
     catalog = _sources(conn)
-    memberships = relationships.policy(conn)['confirmed_memberships']
+    memberships = recording_versions.policy(conn)['confirmed_memberships']
     rows = conn.execute(f'''
         WITH library AS MATERIALIZED ({LIBRARY_RECORDINGS_SQL})
         SELECT DISTINCT a.video_id AS base,b.video_id AS version

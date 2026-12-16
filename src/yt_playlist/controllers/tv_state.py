@@ -26,6 +26,7 @@ class TVState:
             return self.repository.replace_artwork(key, value, now, observation, name=name,
                 complete=complete, limit=self.ARTWORK_LIMIT)
 
+    @finalizer
     def publish_visual(self, video, value, now):
         state.validate('tv_visual_checks', {video: value})
         with self.repository.transaction():

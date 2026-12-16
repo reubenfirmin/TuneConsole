@@ -3,7 +3,7 @@ import logging
 import random
 
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.controllers.youtube.accounts import account_access
 from yt_playlist.rec import mix_tuning, rec_params
 from yt_playlist.rec.onboarding_outputs import starter_album
 
@@ -60,7 +60,7 @@ def starter(store, radio, now):
 
 
 def sample(store, kind, clients, now):
-    from yt_playlist.core.accounts import main_client
+    from yt_playlist.controllers.youtube.accounts import main_client
     from yt_playlist.rec import home_cards
     tracks = (radio_sample(store, main_client(store, clients()), now, n=home_cards.PROTO_SIZE)
               if kind == 'onboard_radio' else library_sample(store, n=home_cards.PROTO_SIZE))
@@ -244,7 +244,7 @@ def radio_sample(store, client, now, n=12) -> list[dict]:
     if len(out) >= n:
         return out[:n]
     try:
-        tracks = YouTubeMusicAccess.for_client(client).home_tracks()
+        tracks = account_access(client).home_tracks()
     except WorkClosing:
         raise
     except Exception:  # noqa: BLE001 - keep any local tracks when the provider is unavailable

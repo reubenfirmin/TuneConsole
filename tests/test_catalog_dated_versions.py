@@ -11,7 +11,7 @@ from tests.test_catalog_song_versions import grouped, official, sweep
 from yt_playlist.composition.store import Store
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.rec import catalog_work_grooming
-from yt_playlist.repos import catalog_grooming, recording_relationships, worker_settings
+from yt_playlist.repos import catalog_grooming, recording_relationships, recording_versions, worker_settings
 from yt_playlist.util.song_versions import song_family, song_title
 
 
@@ -45,7 +45,7 @@ def offshore_sources(store, monkeypatch, *, title=None, artist=None):
 
 
 def investigate(store, tracks, clients, now=100):
-    youtube = catalog_work_grooming.YouTubeMusicAccess.for_client(
+    youtube = catalog_work_grooming.account_access(
         catalog_work_grooming.catalog_client(clients()))
     for track in tracks:
         with store.conn.atomic():
@@ -72,7 +72,7 @@ def test_offshore_dated_mix_joins_only_after_attributed_writer_evidence(store, m
     assert all(len(source['songwriter_credit']['writers']) == 2 for source in evidence['sources'])
     assert [store.tracks.catalog_subject(track['id']) for track in tracks] == tracks
     with closing(Store(store._db_path).conn) as reopened:
-        assert recording_relationships.policy(reopened) == store.tracks.version_policy()
+        assert recording_versions.policy(reopened) == store.tracks.version_policy()
 
 
 @pytest.mark.parametrize('case', ['missing-writers', 'different-writers', 'wrong-channel', 'wrong-duration',

@@ -14,7 +14,7 @@ def test_releases_keep_equal_titles_separate_and_multiple_release_links(store):
     assert {r[0] for r in store.conn.execute('SELECT album_id FROM album_tracks WHERE entry_id=?', (entry,))} == {first,second}
     assert store.conn.execute('SELECT COUNT(*) FROM saved_album_memberships WHERE album_id=?', (first,)).fetchone()[0] == 1
     assert store.conn.execute('SELECT discovery_found_at FROM albums WHERE id=?', (second,)).fetchone()[0] == 1
-    store.conn.execute('DELETE FROM discovered_albums WHERE browse_id=\'second\'')
+    store.discovery.delete_discovered_albums(['second'])
     assert albums.lookup(store.conn,'second') == second
     assert store.conn.execute('SELECT COUNT(*) FROM album_tracks WHERE album_id=?', (second,)).fetchone()[0] == 1
 

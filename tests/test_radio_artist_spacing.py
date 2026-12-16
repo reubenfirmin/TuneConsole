@@ -102,7 +102,7 @@ def test_artist_spacing_input_keeps_all_repeated_artists_and_published_candidate
     assert len({track['artist'] for track in tracks}) == 9
     source = spacing_template.source
     assert source.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 54
-    assert source.recommendations.head('home')
+    assert source.recommendations.pool('home', '1', 'wheelhouse')
     assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
 
 

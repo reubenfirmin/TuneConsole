@@ -15,21 +15,22 @@ import statistics
 import sys
 import time
 
-from experiments.investigations.bench_musical_character import _catalog, _lookup_evidence, _vector_digest
-from tests.bench_svd_background import _saved_library_source
-from tests.library_image.fixtures import benchmark_library
-from tests.musical_evaluation_support import coverage, holdouts, listening_packet
-from yt_playlist.core.activity import cancellable_work
-from yt_playlist.composition.store import Store
-from yt_playlist.rec import home_vibe, mix_tuning, mode_surfaces, musical_profiles, radio_tuning, vibe_pools
-from yt_playlist.rec.radio_candidates import RadioCandidates
-from yt_playlist.rec.radio_directions import RadioDirections
-
 from ..support.external_experiment import digest
 from .repo_sources import replay as queries
 
 
 def evaluate(temporary, patch, *, publication_seconds, diagnostics=None, warm_samples=20):
+    # These consumers and their benchmark belong to the frozen replay runtime.
+    from experiments.investigations.bench_musical_character import _catalog, _lookup_evidence, _vector_digest
+    from tests.bench_svd_background import _saved_library_source
+    from tests.library_image.fixtures import benchmark_library
+    from tests.musical_evaluation_support import coverage, holdouts, listening_packet
+    from yt_playlist.core.activity import cancellable_work
+    from yt_playlist.composition.store import Store
+    from yt_playlist.rec import home_vibe, mix_tuning, mode_surfaces, musical_profiles, radio_tuning, vibe_pools
+    from yt_playlist.rec.radio_candidates import RadioCandidates
+    from yt_playlist.rec.radio_directions import RadioDirections
+
     if not 180 < publication_seconds <= 600:
         raise ValueError('Extended publication diagnostic requires a bound above 180 and at most 600 seconds')
     if warm_samples not in (0, 20):

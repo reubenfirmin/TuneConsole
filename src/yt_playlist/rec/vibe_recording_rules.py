@@ -54,10 +54,10 @@ def recording_values(rows, inputs, source_inputs, axes, predictor, *, matches, m
             track = {'artist': inputs[key]['artist'], 'genre': audio_vibe_metadata.subgenre({'genre': genre}, genre_axes=axes),
                      'evidence': evidence}
             if key in matches:
-                source_key, mbid = matches[key]
+                source_id, mbid = matches[key]
                 classifiers = acousticbrainz_vibes.input_values(native, mbid)
                 if classifiers is not None:
-                    track['acousticbrainz_input'] = (source_key, mbid, profiles.canonical(classifiers))
+                    track['acousticbrainz_input'] = (source_id, mbid, tuple(float(value) for value in classifiers))
                     measured_fits = evidence['fits'] if evidence else {}
                     missing = {vibe: row for vibe, row in (model or {}).items() if vibe not in measured_fits}
                     if missing:
@@ -68,8 +68,7 @@ def recording_values(rows, inputs, source_inputs, axes, predictor, *, matches, m
     return tracks
 
 
-def heuristic_values(index, eligible, recording_ids, tracks, albums):
-    credits = {key: json.loads(tracks[key]['artist'] or '[]') for key in eligible}
+def heuristic_values(index, credits, recording_ids, tracks, albums):
     estimates = {}
     for key, artists in credits.items():
         check_stopping()

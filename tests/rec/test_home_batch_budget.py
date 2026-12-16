@@ -39,7 +39,7 @@ def test_worker_leaves_existing_mixes_alone(store, cached_menu, monkeypatch, alb
     tasks = tasks_for(store, monkeypatch, forbidden, albums_pending=albums_pending)
     for _ in range(34):
         assert tasks.home() is albums_pending
-    assert store.recommendations.head('home') is not None
+    assert store.recommendations.available('home')
 
 
 def test_forced_worker_refresh_schedules_shelves_without_a_finished_mix_board(store, monkeypatch):
@@ -102,4 +102,4 @@ def test_summary_budget_retry_and_new_discovery_leave_ready_mixes_alone(
     assert tasks.home() is False
     discovery = store.rec_proposals.get_proposals(home_prepared.DISCOVERY_SURFACE)
     assert {album['browse_id'] for album in discovery['discovery_albums']} == {'first', 'second'}
-    assert store.recommendations.head('home') is not None
+    assert store.recommendations.available('home')

@@ -125,3 +125,63 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
     for identity in (main, brand):
         rating = store.tracks.item_rating(identity, 'known-video')
         assert (rating is not None) is (identity == expected)
+
+
+def test_observer_extracts_large_fetch_and_xhr_rate_targets(store):
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required for the extension observer harness')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+(async () => {
+  const sent = [];
+  class FakeXHR extends EventTarget {
+    open(method, url) { this.method = method; this.url = url; }
+    send(body) {
+      this.status = 200;
+      this.dispatchEvent(new Event('loadend'));
+    }
+  }
+  const window = {
+    fetch: () => Promise.resolve(new Response('', {status: 200})),
+    postMessage: msg => sent.push(msg.__tcCuration),
+    ytcfg: {get: key => key === 'LOGGED_IN' ? true : ''},
+  };
+  vm.runInNewContext(fs.readFileSync('extension/observer_main.js', 'utf8'),
+    {window, XMLHttpRequest: FakeXHR, location: {href: 'https://music.youtube.com/'},
+     Promise, Date, TextDecoder, URLSearchParams, EventTarget, Event, ArrayBuffer});
+  const large = JSON.stringify({
+    context: {client: {padding: 'x'.repeat(5000)}},
+    target: {videoId: 'large-vid11', playlistId: 'PLlarge'},
+  });
+  await window.fetch('https://music.youtube.com/youtubei/v1/like/like?key=x', {
+    method: 'POST', body: large,
+  });
+  const xhr = new FakeXHR();
+  xhr.open('POST', 'https://music.youtube.com/youtubei/v1/like/dislike?key=x');
+  xhr.send(JSON.stringify({target: {videoId: 'xhr-video11'}}));
+  await new Promise(setImmediate);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].videoId, 'large-vid11');
+  assert.equal(sent[0].playlistId, 'PLlarge');
+  assert.equal(sent[0].body.length, 4096);
+  assert.equal(sent[1].videoId, 'xhr-video11');
+  assert.equal(sent[1].success, true);
+  process.stdout.write(JSON.stringify(sent));
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    events = json.loads(result.stdout)
+    main = store.accounts.upsert_account('Main', None, True)
+    store.tracks.upsert_track('large-vid11', 'Large Song', 'Artist', '', None)
+    store.tracks.upsert_track('xhr-video11', 'XHR Song', 'Artist', '', None)
+    from tests import player_event_support as player_events
+    from yt_playlist.composition import playback_feedback
+    for ev in events:
+        assert player_events.handle_player_event(SimpleNamespace(store=store), ev, 200)
+    assert playback_feedback.drain(store) == 2
+    assert store.tracks.item_rating(main, 'large-vid11')['status'] == 'LIKE'
+    assert store.tracks.item_rating(main, 'xhr-video11')['status'] == 'DISLIKE'

@@ -4,6 +4,7 @@ from fastapi import Response
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
 from yt_playlist.composition.home_board_composition import board
 from yt_playlist.rec.home_prepared import card_record_gate
+from yt_playlist.web import artist_links
 from yt_playlist.web.jobs import start_fresh_pool, start_library_pool
 from yt_playlist.web.routes.home_access import state as growth_state
 from yt_playlist.web.theme import genre_tint
@@ -78,11 +79,9 @@ class HomeViews:
         response.headers['X-Mix-Tuning-Active'] = str(self.commands.tuning(now) if active is None else active).lower()
         return response
 
-    def feed_context(self, request, now):
-        return card_view(self.commands.feed(self.prepared(now, request), now,
-            **self._options(request)))
-
-    def discovery_context(self, now, request=None):
+    def discovery_context(self, now, request=None, *, sections=None):
+        if sections is not None:
+            return self.commands.discovery_query(lambda: self.prepared(now, request), now, sections=sections)
         return self.commands.discovery_query(lambda: self.prepared(now, request), now)
 
     def busy(self):
@@ -95,6 +94,10 @@ class HomeViews:
                                     use_genre_request=use_genre_request, genre_notice=genre_notice)
         if request.url.path == '/home/vibe' and not context['protos']:
             return Response(status_code=503)
+        card_tracks = [track for card in context.get('protos') or () for track in (card.get('tracks') or ())]
+        card_tracks.extend(track for slot in context.get('slots') or () if slot.get('proto')
+                           for track in (slot['proto'].get('tracks') or ()))
+        artist_links.preload(request, self.store.artists, tracks=card_tracks)
         response = self.templates.TemplateResponse(request, '_partials/mode_cards.html',
             {**context, 'regenerating': regenerating, 'swap_oob': swap_oob, 'status_oob': True})
         return self.tuning_response(response, now, remaining=remaining,
@@ -113,7 +116,7 @@ class HomeViews:
                 {'protos': [], 'swap_oob': swap_oob, 'status_oob': True})
 
     def tuning_fragment(self, request, now):
-        context = self.commands.controls(self.prepared(now), now)
+        context = self.commands.controls(self.prepared(now, request), now)
         cards = self.cards_safe(request, now, swap_oob=True)
         controls = self.templates.TemplateResponse(request, '_partials/taste_fingerprint.html', context)
         return self.tuning_response(Response(controls.body + cards.body, media_type='text/html'), now)

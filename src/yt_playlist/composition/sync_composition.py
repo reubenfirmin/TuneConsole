@@ -3,7 +3,7 @@ from yt_playlist.controllers.sync_execution import SyncExecution
 from yt_playlist.controllers.sync_commands import SyncCommands
 from yt_playlist.core.activity import activity_for
 from yt_playlist.library import sync_outcomes, ratings
-from yt_playlist.library.playlist_positions import retry_insertions
+from yt_playlist.controllers.youtube.playlist_positions import retry_insertions
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.controllers.library_synchronization import LibrarySynchronization
 
@@ -43,5 +43,6 @@ def commands(ctx):
             lambda: execution(ctx), state=state,
             due=lambda max_age_s, **options: sync_outcomes.sync_due(
                 ctx.store, ctx.now_fn(), max_age_s, **options),
-            enabled=lambda: not getattr(ctx.store, 'activity_paused', False))
+            enabled=lambda: not getattr(ctx.store, 'activity_paused', False),
+            on_change=lambda: ctx.live_events.notify('sync') if getattr(ctx, 'live_events', None) else None)
     return ctx._sync_commands

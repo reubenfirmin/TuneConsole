@@ -46,6 +46,71 @@ from . import action_history_retention
 from . import consolidate_schema_triggers, optimize_schema_views, drop_dead_schema_columns
 from . import repair_compaction_file_paths, retire_legacy_modes_and_mood_events, retire_native_radio_sessions, simplify_recommendation_publication, slow_sql_indexes, storage_retention_and_trigger_fixes
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
+from . import enrichment_preference_storage, playlist_merge_dismissal_storage
+from . import provenance_cutover, runtime_cutover, state_document_storage
+from . import retire_recommendation_counters
+from . import remove_library_update_triggers
+from . import remove_recommendation_input_triggers
+from . import remove_playlist_and_playback_refresh_triggers
+from . import remove_feedback_write_triggers
+from . import remove_artist_credit_triggers
+from . import remove_vibe_accuracy_triggers
+from . import remove_vibe_evidence_triggers, remove_vibe_link_triggers, remove_album_evidence_triggers
+from . import remove_recovery_operation_triggers
+from . import remove_recovery_reference_triggers
+from . import remove_prepared_input_triggers
+from . import remove_native_queue_triggers
+from . import remove_sample_embedding_triggers
+from . import remove_catalog_refresh_triggers, remove_source_projection_triggers, remove_album_work_triggers
+from . import remove_recommendation_publication_guards, remove_embedding_publication_guards
+from . import remove_vibe_calculation_guards, remove_served_impression_triggers, remove_classifier_retirement_triggers
+from . import remove_album_publication_guards, remove_action_recovery_guards, remove_paid_description_guards
+from . import remove_artist_credit_guards, remove_mix_choice_guards
+from . import local_album_primary, managed_layout, retire_vibe_labels, retire_credit_checkpoint
+from . import choice_learning_files, tv_state_files, audio_annotation_files
+from . import spotify_record_files
+from . import worker_document_files
+from . import model_state_files
+from . import taste_control_files
+from . import action_inventory_files
+from . import playlist_undo_files
+from . import model_run_files
+from . import recipe_selection_files
+from . import local_state_files
+from . import provider_document_files, playback_document_files
+from . import home_demand_files
+from . import clicked_selection_files
+from . import background_document_files
+from . import catalog_redirect_files
+from . import listening_event_fields
+from . import local_source_files
+from . import content_and_exposure
+from . import acousticbrainz_score_columns
+from . import current_rankings
+from . import retire_vibe_intervals
+from . import remove_vibe_artist_snapshots
+from . import acousticbrainz_classifier_columns
+from . import playback_state_cutover
+from . import playlist_scope_state_cutover
+from . import remove_domain_integrity_guards
+from . import recording_alias_index
+from . import catalog_credits_and_relationships_cutover
+from . import catalog_metadata_storage_cutover
+from . import remove_remaining_schema_triggers
+from . import discovery_exposure_cutover
+from . import enrichment_results_and_musical_sources_cutover
+from . import taste_group_and_graduation_cutover
+from . import recheck_untyped_youtube_sources
+from . import file_receipt_and_publication_cutover
+from . import optimize_listening_and_playback_queries
+from . import optimize_eligible_listening_evidence
+from . import retire_settings_json_and_runtime_state
+from . import optimize_charts_panel_indexes
+from . import retire_orphan_settings_keys
+from . import retire_enrichment_conflict_candidates_placeholder
+from . import retire_playlist_item_source_choices
+from . import pack_small_files_and_prune_history
+from . import individual_rankings
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
 
@@ -196,6 +261,151 @@ POST_RELEASE_CHANGES = (
     Change(301, storage_retention_and_trigger_fixes.NAME,
            storage_retention_and_trigger_fixes.install,
            storage_retention_and_trigger_fixes.validate),
+    Change(302, enrichment_preference_storage.NAME,
+           enrichment_preference_storage.install, enrichment_preference_storage.validate),
+    Change(303, playlist_merge_dismissal_storage.NAME,
+           playlist_merge_dismissal_storage.install, playlist_merge_dismissal_storage.validate),
+    Change(304, provenance_cutover.NAME, provenance_cutover.install, provenance_cutover.validate),
+    Change(305, runtime_cutover.NAME, runtime_cutover.install, runtime_cutover.validate),
+    Change(306, state_document_storage.NAME, state_document_storage.install, state_document_storage.validate),
+    Change(307, retire_recommendation_counters.NAME, retire_recommendation_counters.install,
+           retire_recommendation_counters.validate),
+    Change(308, remove_library_update_triggers.NAME, remove_library_update_triggers.install,
+           remove_library_update_triggers.validate),
+    Change(309, remove_recommendation_input_triggers.NAME, remove_recommendation_input_triggers.install,
+           remove_recommendation_input_triggers.validate),
+    Change(310, remove_playlist_and_playback_refresh_triggers.NAME, remove_playlist_and_playback_refresh_triggers.install,
+           remove_playlist_and_playback_refresh_triggers.validate),
+    Change(311, remove_feedback_write_triggers.NAME, remove_feedback_write_triggers.install,
+           remove_feedback_write_triggers.validate),
+    Change(312, remove_artist_credit_triggers.NAME, remove_artist_credit_triggers.install,
+           remove_artist_credit_triggers.validate),
+    Change(313, remove_vibe_accuracy_triggers.NAME, remove_vibe_accuracy_triggers.install,
+           remove_vibe_accuracy_triggers.validate),
+    Change(314, remove_vibe_evidence_triggers.NAME, remove_vibe_evidence_triggers.install,
+           remove_vibe_evidence_triggers.validate),
+    Change(315, remove_vibe_link_triggers.NAME, remove_vibe_link_triggers.install,
+           remove_vibe_link_triggers.validate),
+    Change(316, remove_album_evidence_triggers.NAME, remove_album_evidence_triggers.install,
+           remove_album_evidence_triggers.validate),
+    Change(317, remove_recovery_operation_triggers.NAME, remove_recovery_operation_triggers.install,
+           remove_recovery_operation_triggers.validate),
+    Change(318, remove_recovery_reference_triggers.NAME, remove_recovery_reference_triggers.install,
+           remove_recovery_reference_triggers.validate),
+    Change(319, remove_prepared_input_triggers.NAME, remove_prepared_input_triggers.install,
+           remove_prepared_input_triggers.validate),
+    Change(320, remove_native_queue_triggers.NAME, remove_native_queue_triggers.install,
+           remove_native_queue_triggers.validate),
+    Change(321, remove_sample_embedding_triggers.NAME, remove_sample_embedding_triggers.install,
+           remove_sample_embedding_triggers.validate),
+    Change(322, remove_catalog_refresh_triggers.NAME, remove_catalog_refresh_triggers.install,
+           remove_catalog_refresh_triggers.validate),
+    Change(323, remove_source_projection_triggers.NAME, remove_source_projection_triggers.install,
+           remove_source_projection_triggers.validate),
+    Change(324, remove_album_work_triggers.NAME, remove_album_work_triggers.install,
+           remove_album_work_triggers.validate),
+    Change(325, remove_recommendation_publication_guards.NAME, remove_recommendation_publication_guards.install,
+           remove_recommendation_publication_guards.validate),
+    Change(326, remove_embedding_publication_guards.NAME, remove_embedding_publication_guards.install,
+           remove_embedding_publication_guards.validate),
+    Change(327, remove_vibe_calculation_guards.NAME, remove_vibe_calculation_guards.install,
+           remove_vibe_calculation_guards.validate),
+    Change(328, remove_served_impression_triggers.NAME, remove_served_impression_triggers.install,
+           remove_served_impression_triggers.validate),
+    Change(329, remove_classifier_retirement_triggers.NAME, remove_classifier_retirement_triggers.install,
+           remove_classifier_retirement_triggers.validate),
+    Change(330, remove_album_publication_guards.NAME, remove_album_publication_guards.install,
+           remove_album_publication_guards.validate),
+    Change(331, remove_action_recovery_guards.NAME, remove_action_recovery_guards.install,
+           remove_action_recovery_guards.validate),
+    Change(332, remove_paid_description_guards.NAME, remove_paid_description_guards.install,
+           remove_paid_description_guards.validate),
+    Change(333, remove_artist_credit_guards.NAME, remove_artist_credit_guards.install,
+           remove_artist_credit_guards.validate),
+    Change(334, remove_mix_choice_guards.NAME, remove_mix_choice_guards.install,
+           remove_mix_choice_guards.validate),
+    Change(335, local_album_primary.NAME, local_album_primary.install, local_album_primary.validate),
+    Change(336, managed_layout.NAME, managed_layout.install, managed_layout.validate),
+    Change(337, managed_layout.CLEANUP, managed_layout.cleanup, managed_layout.validate),
+    Change(338, retire_vibe_labels.NAME, retire_vibe_labels.install, retire_vibe_labels.validate),
+    Change(339, retire_credit_checkpoint.NAME, retire_credit_checkpoint.install, retire_credit_checkpoint.validate),
+    Change(340, choice_learning_files.NAME, choice_learning_files.install, choice_learning_files.validate),
+    Change(341, tv_state_files.NAME, tv_state_files.install, tv_state_files.validate),
+    Change(342, audio_annotation_files.NAME, audio_annotation_files.install, audio_annotation_files.validate),
+    Change(343, spotify_record_files.NAME, spotify_record_files.install, spotify_record_files.validate),
+    Change(344, worker_document_files.NAME, worker_document_files.install, worker_document_files.validate),
+    Change(345, model_state_files.NAME, model_state_files.install, model_state_files.validate),
+    Change(346, taste_control_files.NAME, taste_control_files.install, taste_control_files.validate),
+    Change(347, action_inventory_files.NAME, action_inventory_files.install, action_inventory_files.validate),
+    Change(348, playlist_undo_files.NAME, playlist_undo_files.install, playlist_undo_files.validate),
+    Change(349, model_run_files.NAME, model_run_files.install, model_run_files.validate),
+    Change(350, recipe_selection_files.NAME, recipe_selection_files.install, recipe_selection_files.validate),
+    Change(351, local_state_files.NAME, local_state_files.install, local_state_files.validate),
+    Change(352, provider_document_files.NAME, provider_document_files.install, provider_document_files.validate),
+    Change(353, playback_document_files.NAME, playback_document_files.install, playback_document_files.validate),
+    Change(354, home_demand_files.NAME, home_demand_files.install, home_demand_files.validate),
+    Change(355, clicked_selection_files.NAME, clicked_selection_files.install, clicked_selection_files.validate),
+    Change(356, background_document_files.NAME, background_document_files.install, background_document_files.validate),
+    Change(357, catalog_redirect_files.NAME, catalog_redirect_files.install, catalog_redirect_files.validate),
+    Change(358, listening_event_fields.NAME, listening_event_fields.install, listening_event_fields.validate),
+    Change(359, individual_rankings.NAME, individual_rankings.install, individual_rankings.validate),
+    Change(360, 'home_session_files', state_document_storage.install_home_sessions,
+           state_document_storage.validate_home_sessions),
+    Change(361, local_source_files.NAME, local_source_files.install, local_source_files.validate),
+    Change(362, content_and_exposure.NAME, content_and_exposure.install, content_and_exposure.validate),
+    Change(363, acousticbrainz_score_columns.NAME, acousticbrainz_score_columns.install, acousticbrainz_score_columns.validate),
+    Change(364, current_rankings.NAME, current_rankings.install, current_rankings.validate),
+    Change(365, retire_vibe_intervals.NAME, retire_vibe_intervals.install, retire_vibe_intervals.validate),
+    Change(366, remove_vibe_artist_snapshots.NAME, remove_vibe_artist_snapshots.install, remove_vibe_artist_snapshots.validate),
+    Change(367, acousticbrainz_classifier_columns.NAME, acousticbrainz_classifier_columns.install, acousticbrainz_classifier_columns.validate),
+    Change(368, playback_state_cutover.NAME, playback_state_cutover.install, playback_state_cutover.validate),
+    Change(369, playlist_scope_state_cutover.NAME, playlist_scope_state_cutover.install, playlist_scope_state_cutover.validate),
+    Change(370, remove_domain_integrity_guards.NAME, remove_domain_integrity_guards.install, remove_domain_integrity_guards.validate),
+    Change(371, recording_alias_index.NAME, recording_alias_index.install, recording_alias_index.validate),
+    Change(372, catalog_credits_and_relationships_cutover.NAME, catalog_credits_and_relationships_cutover.install,
+           catalog_credits_and_relationships_cutover.validate),
+    Change(373, catalog_metadata_storage_cutover.NAME, catalog_metadata_storage_cutover.install,
+           catalog_metadata_storage_cutover.validate),
+    Change(374, remove_remaining_schema_triggers.NAME, remove_remaining_schema_triggers.install,
+           remove_remaining_schema_triggers.validate),
+    Change(375, discovery_exposure_cutover.NAME, discovery_exposure_cutover.install,
+           discovery_exposure_cutover.validate),
+    Change(376, enrichment_results_and_musical_sources_cutover.NAME,
+           enrichment_results_and_musical_sources_cutover.install,
+           enrichment_results_and_musical_sources_cutover.validate),
+    Change(377, taste_group_and_graduation_cutover.NAME,
+           taste_group_and_graduation_cutover.install,
+           taste_group_and_graduation_cutover.validate),
+    Change(378, recheck_untyped_youtube_sources.NAME,
+           recheck_untyped_youtube_sources.install,
+           recheck_untyped_youtube_sources.validate),
+    Change(379, file_receipt_and_publication_cutover.NAME,
+           file_receipt_and_publication_cutover.install,
+           file_receipt_and_publication_cutover.validate),
+    Change(380, optimize_listening_and_playback_queries.NAME,
+           optimize_listening_and_playback_queries.install,
+           optimize_listening_and_playback_queries.validate),
+    Change(381, optimize_eligible_listening_evidence.NAME,
+           optimize_eligible_listening_evidence.install,
+           optimize_eligible_listening_evidence.validate),
+    Change(382, retire_settings_json_and_runtime_state.NAME,
+           retire_settings_json_and_runtime_state.install,
+           retire_settings_json_and_runtime_state.validate),
+    Change(383, optimize_charts_panel_indexes.NAME,
+           optimize_charts_panel_indexes.install,
+           optimize_charts_panel_indexes.validate),
+    Change(384, retire_orphan_settings_keys.NAME,
+           retire_orphan_settings_keys.install,
+           retire_orphan_settings_keys.validate),
+    Change(385, retire_enrichment_conflict_candidates_placeholder.NAME,
+           retire_enrichment_conflict_candidates_placeholder.install,
+           retire_enrichment_conflict_candidates_placeholder.validate),
+    Change(386, retire_playlist_item_source_choices.NAME,
+           retire_playlist_item_source_choices.install,
+           retire_playlist_item_source_choices.validate),
+    Change(387, pack_small_files_and_prune_history.NAME,
+           pack_small_files_and_prune_history.install,
+           pack_small_files_and_prune_history.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES
@@ -216,6 +426,7 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
     """Apply each pending change in its own transaction."""
     if conn.in_transaction:
         raise MigrationError('Cannot change schema with an outstanding caller transaction')
+    files_checked = False
     with reuse_tables(conn) as inspections:
         while True:
             try:
@@ -229,6 +440,18 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
                 if applied < destination_schema.RELEASE_CHANGE:
                     raise MigrationError('This database predates the v0.1.21 schema baseline')
                 conn.rollback()
+                # Some older changes prepare their input outside the SQL
+                # transaction. Normalize files before those readers run.
+                if not files_checked and any(c.name == managed_layout.NAME for c in CHANGES[applied:]):
+                    from . import plain_files
+                    conn.execute('BEGIN IMMEDIATE')
+                    if _release_changes(conn) != applied:
+                        conn.rollback()
+                        continue
+                    _validate_installed(conn, applied)
+                    plain_files.upgrade(conn)
+                    files_checked = True
+                    conn.rollback()
                 from ..db_revisions import Revisions
                 Revisions.unbind(conn)
 
@@ -244,6 +467,7 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
                     vibe_version_removal.NAME,
                     simplify_recommendation_publication.NAME,
                     retire_legacy_modes_and_mood_events.NAME,
+                    file_receipt_and_publication_cutover.NAME,
                 )
                 if retire_evidence:
                     conn.execute('PRAGMA foreign_keys=OFF')

@@ -4,7 +4,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 import json
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace

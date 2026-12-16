@@ -1,24 +1,18 @@
 """Library pools built only after clicking an unfilled Home mix."""
-from yt_playlist.rec import home_themes, home_vibe, mode_rules as mode_surfaces, pool_selection, rec_params, surfaces
+from yt_playlist.rec import home_themes, home_vibe, mode_rules as mode_surfaces, pool_selection, rec_params
 
 
 def _calculate(store, now, parameters):
     lane = parameters["lane"]
-    keys = store.rec_query.library_keys()
-    if lane == "temporal":
-        keys = sorted(keys)
-        meta = store.rec_query.tracks_by_keys(keys, include_local=True)
-        genres, years = store.rec_query.genres_for(keys), store.rec_query.years_for(keys)
-        tracks = [mode_surfaces._temporal_item(k, meta, genres, years) for k in keys]
-    else:
-        scorer = {"wheelhouse": surfaces.for_you, "explore": surfaces.explore_for_you,
-                  "comfort": surfaces.comfort_listening}[lane]
-        # Filter after ranking the whole library, rather than a small global head that may
-        # contain none of the requested genres. This work runs in the clicked background job.
-        tracks = [mode_surfaces._item_dict(t) for t in scorer(store, now, limit=max(300, len(keys)))]
-    if not home_vibe.current(store, now):
-        tracks = home_themes.matching_genres(store, tracks, include=parameters["include_genres"],
-                                            avoid=parameters["avoid_genres"])
+    # Date bands also draw from Explore. Filter all current placements before
+    # choosing a card so a less common genre can still fill it.
+    slot = ('home', 'all', 'explore' if lane == 'temporal' else lane)
+    ranked, _ = store.recommendations.complete_candidates([slot])
+    tracks = [track for track in ranked.get(slot, ()) if not track['_radio_fresh']]
+    tracks = home_themes.matching_genres(store, tracks, include=parameters["include_genres"],
+                                       avoid=parameters["avoid_genres"])
+    if tracks:
+        store.recommendations.explain_candidates(slot, tracks)
     return tracks
 
 

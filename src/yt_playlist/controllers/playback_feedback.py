@@ -14,6 +14,9 @@ class PlaybackFeedback:
     def pending(self):
         return self.queue.pending()
 
+    def has_pending_observations(self):
+        return self.queue.file.has_observations()
+
     def queued_rating(self, identity, video):
         return self.queue.rating(identity, video)
 

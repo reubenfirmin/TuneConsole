@@ -14,26 +14,21 @@ class PoolOutcome:
 
 
 class PoolBuilds:
-    def __init__(self, *, client, populate, prepare_fresh, head, prepare_library,
+    def __init__(self, *, client, populate, prepare_fresh, prepare_library,
                  now, logger):
         self.client, self.populate, self.prepare_fresh = client, populate, prepare_fresh
-        self.head, self.prepare_library = head, prepare_library
+        self.prepare_library = prepare_library
         self.now, self.logger = now, logger
 
     def fresh(self, parameters, progress):
-        result = None
         try:
             self.populate(self.client(), self.now(), **parameters, on_progress=progress)
             progress('Preparing your fresh mix…')
-            head = self.head('fresh')
-            result = {'generation': head['id'] if head else None, 'requested_at': self.now()}
-            waiting = self.prepare_fresh(self.now()) is None
-            if waiting:
-                progress('Your fresh mix is queued for the next music update.')
-            return PoolOutcome(result=result, outcome='waiting' if waiting else None)
+            self.prepare_fresh(self.now())
+            return PoolOutcome()
         except Exception as exc:
             self.logger.warning('Fresh pool build failed', exc_info=True)
-            return PoolOutcome(result=result, outcome='failed', error=str(exc) or type(exc).__name__,
+            return PoolOutcome(outcome='failed', error=str(exc) or type(exc).__name__,
                 validation_code=exc.code if isinstance(exc, ActionInputError) else None)
 
     def library(self, parameters, progress):
@@ -109,16 +104,13 @@ class LibraryPoolPreparation:
         if self.vibe(now):
             self.scheduled(now)
             return None
+        if not self.recommendations.available('home'):
+            self.scheduled(now)
         with self.snapshot() as capture:
             tracks = capture.calculate(now, parameters)
-            plan = capture.recommendations.prepare_clicked_pool('home_pool:' + parameters['lane'],
-                {'parameters': parameters, 'tracks': tracks}, now, input_revision=capture.serial())
             capture.release()
-            if plan is None:
-                # This job found nothing; retain the previous stored recording list.
+            if not tracks:
                 return {'empty': True}
-            with self.recommendations.build(plan) as build:
-                self.recommendations.remember_clicked_pool_parameters(build.generation_id, parameters, now)
-                self.recommendations.stage(plan, build)
-                capture.publish(lambda: self.recommendations.publish(plan, build, now), validate_inputs=False)
-            return {'empty': False}
+            saved = capture.publish(lambda: self.recommendations.save_clicked_pool('home_pool:' + parameters['lane'],
+                {'parameters': parameters, 'tracks': tracks}, now), validate_inputs=False)
+            return {'empty': not saved}

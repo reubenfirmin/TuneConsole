@@ -1,5 +1,5 @@
 """Completed Album calculations publish before incorporating later evidence."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

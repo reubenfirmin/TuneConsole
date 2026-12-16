@@ -5,7 +5,6 @@ import time
 import pytest
 
 from yt_playlist.core import db_handles, fao
-from yt_playlist.rec import mode_inputs as mode_surfaces
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 
@@ -27,7 +26,7 @@ def radio_costs(monkeypatch, record_property, request):
                 values[2] += time.thread_time() - cpu
         return call
 
-    for name in ('indexed', 'prepare', 'seed_catalog', 'catalog_track', 'prepare_profiles'):
+    for name in ('indexed', 'publish_bundles', 'prepare', 'seed_catalog', 'catalog_track', 'prepare_profiles'):
         if hasattr(request.module, name):
             monkeypatch.setattr(request.module, name, timed(name, getattr(request.module, name)))
     for owner, attribute, name in (
@@ -36,7 +35,6 @@ def radio_costs(monkeypatch, record_property, request):
             (RadioCandidates, 'direction_anchor', 'direction_anchor'),
             (RadioCandidates, '_read_vectors', 'vector_read'),
             (RadioDirections, 'update', 'directions'),
-            (mode_surfaces, '_publish_typed_bundles', 'publication'),
             (db_handles.Cursor, '_run', 'sql_cursor'),
             (db_handles.Connection, 'commit', 'commit'),
             (fao, '_write', 'artifact_write')):

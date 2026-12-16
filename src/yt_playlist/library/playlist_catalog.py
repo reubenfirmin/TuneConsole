@@ -63,9 +63,16 @@ def version_candidates(previous, results, *, kind, exclude, limit):
             continue
         duration = result.get("duration_seconds") or parse_duration(result.get("duration"))
         candidate = by_video.get(video)
+        tokens = result.get("feedbackTokens") or {}
+        add_token = tokens.get("add") if isinstance(tokens.get("add"), str) and tokens.get("add") else ""
+        remove_token = tokens.get("remove") if isinstance(tokens.get("remove"), str) and tokens.get("remove") else ""
         if candidate is not None:
             if candidate["duration"] is None and duration is not None:
                 candidate["duration"] = duration
+            if not candidate["add_token"] and add_token:
+                candidate["add_token"] = add_token
+            if not candidate["remove_token"] and remove_token:
+                candidate["remove_token"] = remove_token
             continue
         if len(out) >= limit:
             continue
@@ -79,7 +86,9 @@ def version_candidates(previous, results, *, kind, exclude, limit):
             "album": album.get("name") if isinstance(album, dict) else None,
             "album_browse": album.get("id") if isinstance(album, dict) else None,
             "duration": duration, "thumbnail": best_thumb(result.get("thumbnails")),
-            "kind": "video" if is_video else "song"}
+            "kind": "video" if is_video else "song",
+            "add_token": add_token,
+            "remove_token": remove_token}
         by_video[video] = candidate
         out.append(candidate)
     return out

@@ -18,6 +18,7 @@ import inspect
 import logging
 import threading
 import time
+from typing import Protocol
 
 from yt_playlist.core.domain_lock import require_unlocked
 
@@ -116,21 +117,166 @@ class Again:
     after: float
 
 
-@dataclass
-class _Turn:
+class CoordinatorWork(Protocol):
+    """Scheduling unit admitted to the coordinator: UI mutation, worker turn, or worker publication."""
+
     name: str
     target: object
     future: Future
     due: float
     priority: int
     order: int
-    interval: float | None = None
-    publication: bool = False
+    workers: tuple
+    is_reader_work: bool
+    discard_on_shutdown: bool
+    log_failures: bool
+
+    def ready(self, coordinator) -> bool: ...
+    def on_take(self, coordinator) -> None: ...
+    def on_release(self, coordinator) -> None: ...
+    def enter_execution(self, coordinator, phase: ExitStack) -> None: ...
+    def next_delay(self, result) -> float | None: ...
+    def error_delay(self) -> float | None: ...
+    def reschedule(self, due: float, order: int) -> 'CoordinatorWork | None': ...
+
+
+@dataclass
+class UIDrivenMutation:
+    """Foreground UI-driven mutation executed on the sole writer; never auto-repeats as a worker."""
+
+    name: str
+    target: object
+    future: Future
+    due: float
+    order: int
+    priority: int = URGENT
     workers: tuple = ()
-    parallel: bool = False
+    is_reader_work: bool = False
+    discard_on_shutdown: bool = False
+    log_failures: bool = False
+
+    def ready(self, coordinator) -> bool:
+        return True
+
+    def on_take(self, coordinator) -> None:
+        pass
+
+    def on_release(self, coordinator) -> None:
+        pass
+
+    def enter_execution(self, coordinator, phase: ExitStack) -> None:
+        pass
+
+    def next_delay(self, result) -> float | None:
+        return None
+
+    def error_delay(self) -> float | None:
+        return None
+
+    def reschedule(self, due: float, order: int) -> None:
+        return None
+
+
+@dataclass
+class WorkerPublication:
+    """One-shot worker finalizer queued by a reader turn onto the sole writer."""
+
+    name: str
+    target: object
+    future: Future
+    due: float
+    priority: int
+    order: int
+    workers: tuple = ()
     deadline: float | None = None
     cancellation: object = None
     current_work: object = None
+    is_reader_work: bool = False
+    discard_on_shutdown: bool = False
+
+    @property
+    def log_failures(self) -> bool:
+        return self.priority != URGENT
+
+    def ready(self, coordinator) -> bool:
+        return not any(coordinator._worker_readers[job] for job in self.workers)
+
+    def on_take(self, coordinator) -> None:
+        coordinator._worker_writers.update(self.workers)
+
+    def on_release(self, coordinator) -> None:
+        coordinator._worker_writers.difference_update(self.workers)
+
+    def enter_execution(self, coordinator, phase: ExitStack) -> None:
+        if self.deadline is not None or self.cancellation is not None or self.current_work is not None:
+            from yt_playlist.core.work_budget import _CANCELLATION, _CURRENT_WORK, _DEADLINE
+            for var, value in ((_CURRENT_WORK, self.current_work),
+                               (_DEADLINE, self.deadline),
+                               (_CANCELLATION, self.cancellation)):
+                if value is not None:
+                    phase.callback(var.reset, var.set(value))
+
+    def next_delay(self, result) -> float | None:
+        # Finalizers deliver the worker's scheduling result to its waiting reader
+        # without re-running the publication itself.
+        return None
+
+    def error_delay(self) -> float | None:
+        return None
+
+    def reschedule(self, due: float, order: int) -> None:
+        return None
+
+
+@dataclass
+class WorkerTurn:
+    """Scheduled or reactive background worker calculation executing on the reader pool."""
+
+    name: str
+    target: object
+    future: Future
+    due: float
+    order: int
+    priority: int = BACKGROUND
+    interval: float | None = None
+    parallel: bool = False
+    workers: tuple = ()
+    is_reader_work: bool = True
+    discard_on_shutdown: bool = True
+    log_failures: bool = True
+
+    def ready(self, coordinator) -> bool:
+        # Ordinary maintenance remains serial. Stream work opts into one extra
+        # calculation slot, so a held replacement cannot stop the active refill.
+        limit = 2 if self.priority == BACKGROUND and self.parallel else 1
+        return coordinator._reading[self.priority] < limit
+
+    def on_take(self, coordinator) -> None:
+        pass
+
+    def on_release(self, coordinator) -> None:
+        coordinator._reading[self.priority] -= 1
+
+    def enter_execution(self, coordinator, phase: ExitStack) -> None:
+        if coordinator.writer is not None:
+            from yt_playlist.core.db_context import RequestRead
+            from yt_playlist.core.read_role import background_reads
+            # Explicit user calculations use ordinary request reader capacity.
+            if self.priority != INTERACTIVE:
+                phase.enter_context(background_reads())
+            phase.enter_context(RequestRead(coordinator.writer).entered())
+
+    def next_delay(self, result) -> float | None:
+        return result.after if isinstance(result, Again) else self.interval
+
+    def error_delay(self) -> float | None:
+        return self.interval
+
+    def reschedule(self, due: float, order: int) -> 'WorkerTurn':
+        return WorkerTurn(
+            self.name, self.target, Future(), due, order,
+            priority=self.priority, interval=self.interval, parallel=self.parallel, workers=self.workers,
+        )
 
 
 class WorkerCoordinator:
@@ -145,6 +291,7 @@ class WorkerCoordinator:
         self._executor = None
         self._reading = Counter()
         self._running = set()
+        self._woken = set()
         self._worker_readers = Counter()
         self._worker_writers = set()
         self._stopping = False
@@ -177,9 +324,24 @@ class WorkerCoordinator:
             self._thread = threading.Thread(target=self._run, name='worker-coordinator', daemon=True)
             self._thread.start()
 
+    def submit_mutation(self, target, *, name='user command'):
+        """Queue a single foreground UI-driven mutation on the sole writer thread."""
+        with self._condition:
+            if self._stopping:
+                raise RuntimeError('Worker coordinator is closing')
+            future = Future()
+            self._turns[object()] = UIDrivenMutation(name, target, future, self.clock(), next(self._order))
+            self.start()
+            self._condition.notify_all()
+            return future
+
     def submit(self, target, *, name='worker', priority=BACKGROUND, delay=0,
                key=None, interval=None, parallel=False):
-        """Coalesce named scheduled work; one-shot commands keep their own result."""
+        """Coalesce named scheduled worker turns; URGENT priority submits a UI mutation."""
+        if priority == URGENT:
+            if interval is not None or parallel:
+                raise ValueError('UI mutations cannot configure worker intervals or parallel reader slots')
+            return self.submit_mutation(target, name=name)
         with self._condition:
             if self._stopping:
                 raise RuntimeError('Worker coordinator is closing')
@@ -191,23 +353,45 @@ class WorkerCoordinator:
                 self._condition.notify_all()
                 return existing.future
             future = Future()
-            self._turns[key] = _Turn(name, target, future, self.clock() + delay,
-                                     priority, next(self._order), interval, parallel=parallel)
+            self._turns[key] = WorkerTurn(
+                name, target, future, self.clock() + delay, next(self._order),
+                priority=priority, interval=interval, parallel=parallel,
+            )
             self.start()
             self._condition.notify_all()
             return future
+
+    def wake(self, key):
+        """Bring a scheduled repeating turn forward immediately, or record a rerun if running."""
+        with self._condition:
+            if key in self._cancelled:
+                return False
+            turn = self._turns.get(key)
+            if turn is not None:
+                turn.due = min(turn.due, self.clock())
+                self._condition.notify_all()
+                return True
+            if key in self._running:
+                self._woken.add(key)
+                return True
+            return False
 
     def cancel(self, key):
         with self._condition:
             if key in self._running:
                 self._cancelled.add(key)
+            self._woken.discard(key)
             turn = self._turns.pop(key, None)
             if turn is not None:
                 turn.future.cancel()
             self._condition.notify_all()
 
     def call(self, target, *, name='command', priority=URGENT):
-        if self.writing or self.current and priority != URGENT:
+        if priority == URGENT:
+            if self.writing:
+                return target()
+            return self.submit_mutation(target, name=name).result()
+        if self.current:
             return target()
         return self.submit(target, name=name, priority=priority).result()
 
@@ -258,12 +442,7 @@ class WorkerCoordinator:
     def _ready(self, key, turn):
         if key in self._running:
             return False
-        if turn.publication:
-            return not any(self._worker_readers[job] for job in turn.workers)
-        # Ordinary maintenance remains serial. Stream work opts into one extra
-        # calculation slot, so a held replacement cannot stop the active refill.
-        limit = 2 if turn.priority == BACKGROUND and turn.parallel else 1
-        return turn.priority == URGENT or self._reading[turn.priority] < limit
+        return turn.ready(self)
 
     def _take(self, *, urgent_only=False):
         now = self.clock()
@@ -275,8 +454,7 @@ class WorkerCoordinator:
         key, turn = min(eligible, key=lambda item: (item[1].priority, item[1].order))
         del self._turns[key]
         self._running.add(key)
-        if turn.publication:
-            self._worker_writers.update(turn.workers)
+        turn.on_take(self)
         return key, turn
 
     def checkpoint(self):
@@ -325,10 +503,11 @@ class WorkerCoordinator:
         future = Future()
         publish = worker_publication(lambda: self.finalize(target, *args, **kwargs))
         with self._condition:
-            self._turns[object()] = _Turn('worker finalize', publish, future,
-                self.clock(), _PRIORITY.get(), next(self._order), publication=True,
+            self._turns[object()] = WorkerPublication(
+                'worker finalize', publish, future, self.clock(), _PRIORITY.get(), next(self._order),
                 workers=_WORKERS.get(), deadline=deadline, cancellation=cancellation,
-                current_work=current_work)
+                current_work=current_work,
+            )
             self._condition.notify_all()
         return future
 
@@ -393,53 +572,27 @@ class WorkerCoordinator:
         if not turn.future.set_running_or_notify_cancel():
             with self._condition:
                 self._running.discard(key)
-                if turn.publication:
-                    self._worker_writers.difference_update(turn.workers)
-                elif turn.priority != URGENT:
-                    self._reading[turn.priority] -= 1
+                turn.on_release(self)
                 self._condition.notify_all()
             return
         token = _CURRENT.set(self)
         priority_token = _PRIORITY.set(turn.priority)
         workers_token = _WORKERS.set(turn.workers)
         scheduled_token = _SCHEDULED.set(isinstance(key, str))
-        budget_tokens = []
-        if turn.publication and (turn.deadline is not None or turn.cancellation is not None
-                                 or turn.current_work is not None):
-            from yt_playlist.core.work_budget import _CANCELLATION, _CURRENT_WORK, _DEADLINE
-            if turn.current_work is not None:
-                budget_tokens.append((_CURRENT_WORK, _CURRENT_WORK.set(turn.current_work)))
-            if turn.deadline is not None:
-                budget_tokens.append((_DEADLINE, _DEADLINE.set(turn.deadline)))
-            if turn.cancellation is not None:
-                budget_tokens.append((_CANCELLATION, _CANCELLATION.set(turn.cancellation)))
         try:
             with ExitStack() as phase:
-                if turn.priority != URGENT and not turn.publication and self.writer is not None:
-                    from yt_playlist.core.db_context import RequestRead
-                    from yt_playlist.core.read_role import background_reads
-                    # Explicit user calculations use ordinary request reader
-                    # capacity. Giving them a thread but charging the three
-                    # background DB readers would recreate the same starvation.
-                    if turn.priority != INTERACTIVE:
-                        phase.enter_context(background_reads())
-                    phase.enter_context(RequestRead(self.writer).entered())
+                turn.enter_execution(self, phase)
                 result = turn.target()
         except BaseException as exc:
             from yt_playlist.core.work_budget import WorkBudgetExceeded, WorkClosing
-            if turn.priority != URGENT and not isinstance(exc, (WorkBudgetExceeded, WorkClosing)):
+            if turn.log_failures and not isinstance(exc, (WorkBudgetExceeded, WorkClosing)):
                 logger.exception('Worker turn failed: %s', turn.name)
             turn.future.set_exception(exc)
-            repeat = turn.interval
+            repeat = turn.error_delay()
         else:
             turn.future.set_result(result)
-            # A finalizer returns the calculation's scheduling decision to its
-            # waiting reader. Replaying the publication itself would apply the
-            # same result again while the reader starts its next calculation.
-            repeat = result.after if isinstance(result, Again) and not turn.publication else turn.interval
+            repeat = turn.next_delay(result)
         finally:
-            for var, var_token in reversed(budget_tokens):
-                var.reset(var_token)
             _SCHEDULED.reset(scheduled_token)
             _WORKERS.reset(workers_token)
             _PRIORITY.reset(priority_token)
@@ -448,17 +601,14 @@ class WorkerCoordinator:
             self._running.discard(key)
             cancelled = key in self._cancelled
             self._cancelled.discard(key)
-            if turn.publication:
-                self._worker_writers.difference_update(turn.workers)
-            elif turn.priority != URGENT:
-                self._reading[turn.priority] -= 1
-            if repeat is not None:
-                # A trigger during execution may already have queued the next
-                # turn. Keep its earlier due time and its completion handle.
-                if not self._stopping and key not in self._turns and not cancelled:
-                    self._turns[key] = _Turn(turn.name, turn.target, Future(),
-                        self.clock() + max(0, repeat), turn.priority, next(self._order), turn.interval,
-                        parallel=turn.parallel)
+            woken = key in self._woken
+            self._woken.discard(key)
+            turn.on_release(self)
+            if repeat is not None and not self._stopping and key not in self._turns and not cancelled:
+                delay = 0 if woken else max(0, repeat)
+                next_turn = turn.reschedule(self.clock() + delay, next(self._order))
+                if next_turn is not None:
+                    self._turns[key] = next_turn
             self._condition.notify_all()
 
     def _run(self):
@@ -479,7 +629,7 @@ class WorkerCoordinator:
                     self._condition.wait(None if due is None else max(0, due - self.clock()))
                     continue
                 _, turn = selected
-                reading = turn.priority != URGENT and not turn.publication
+                reading = turn.is_reader_work
                 if reading:
                     self._reading[turn.priority] += 1
                     self._executor.submit(self._execute, *selected)
@@ -491,7 +641,7 @@ class WorkerCoordinator:
         with self._condition:
             self._stopping = True
             for key, turn in list(self._turns.items()):
-                if turn.priority != URGENT and not turn.publication:
+                if turn.discard_on_shutdown:
                     del self._turns[key]
                     turn.future.cancel()
                 else:

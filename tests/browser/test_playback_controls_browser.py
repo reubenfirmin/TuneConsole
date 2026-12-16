@@ -38,7 +38,6 @@ def test_album_space_and_media_actions_reach_the_connected_player(live_artist_ap
                 frame = json.loads(extension.recv(timeout=5))
             assert frame == {'type': 'playpause', 'action': action, 'videoId': 'v1'}
             heartbeat(paused)
-            page.evaluate('window.playbackStatus.refresh()')
             expect(player.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
             expect(page).to_have_url(base + '/album?browse=MPREb_x')
 
@@ -111,14 +110,8 @@ def test_space_toggles_reliably_within_poll_window_and_updates_dock(live_artist_
         player = page.locator('.global-now-playing')
         expect(player.get_by_role('button', name='Pause', exact=True)).to_be_visible()
 
-        # Freeze the tab's /bridge/status cache at the pre-command snapshot to simulate
-        # pressing Space / clicking dock inside the 2.5-3.0s poll window.
-        stale = {
-            'connected': True,
-            'now_playing': {'video_id': 'v1', 'title': 'SongA', 'artist': 'Artist X', 'paused': False},
-        }
-        stale_route = lambda route: route.fulfill(json=stale)
-        page.route('**/bridge/status', stale_route)
+        # Delay observations while the extension continues to update the backend.
+        page.evaluate('window.playbackStatus.stop()')
 
         # 1) Space pauses, extension reports pause over WS, and a second Space while
         # the tab snapshot is still stale (paused=false) must resume instead of re-pausing.
@@ -170,37 +163,16 @@ def test_space_toggles_reliably_within_poll_window_and_updates_dock(live_artist_
         wait_server_status(lambda d: (d.get('now_playing') or {}).get('video_id') == 'v2')
         assert page.evaluate("() => window.playbackStatus.snapshot.now_playing.video_id") == 'v1'
 
-        # 4) Unroute /bridge/status and stop the 2.5s periodic poll: the follow-up refresh
-        # (~250ms) updates the dock icon promptly without waiting for a periodic poll.
-        page.unroute('**/bridge/status', stale_route)
-        page.evaluate('() => window.playbackStatus.stop()')
-        released = False
-        held_status = []
-
-        def hold_status(route):
-            if released:
-                route.continue_()
-            else:
-                held_status.append(route)
-
-        page.route('**/bridge/status', hold_status)
-        try:
-            with page.expect_response('**/now-playing/toggle?*', timeout=5000) as advanced:
-                page.keyboard.press('Space')
-            assert advanced.value.json() == {'ok': True}
-            assert next_frame() == {'type': 'playpause', 'action': 'pause', 'videoId': 'v2'}
-            extension.send(json.dumps({
-                'type': 'pevent', 'kind': 'state', 'state': 'paused',
-                'videoId': 'v2', 'position': 1, 'duration': 200,
-            }))
-            wait_server_status(lambda d: (d.get('now_playing') or {}).get('paused') is True)
-            released = True
-            while held_status:
-                held_status.pop(0).continue_()
-            page.unroute('**/bridge/status', hold_status)
-        finally:
-            released = True
-            while held_status:
-                held_status.pop(0).abort()
-            page.unroute('**/bridge/status', hold_status)
+        with page.expect_response('**/now-playing/toggle?*', timeout=5000) as advanced:
+            page.keyboard.press('Space')
+        assert advanced.value.json() == {'ok': True}
+        assert next_frame() == {'type': 'playpause', 'action': 'pause', 'videoId': 'v2'}
+        extension.send(json.dumps({
+            'type': 'pevent', 'kind': 'state', 'state': 'paused',
+            'videoId': 'v2', 'position': 1, 'duration': 200,
+        }))
+        wait_server_status(lambda d: (d.get('now_playing') or {}).get('paused') is True)
+        page.evaluate('window.playbackStatus.start()')
+        expect(player).to_contain_text('SongB')
+        assert not page.evaluate("performance.getEntriesByType('resource').some(r => r.name.endsWith('/bridge/status'))")
         expect(player.get_by_role('button', name='Play', exact=True)).to_be_visible(timeout=5000)

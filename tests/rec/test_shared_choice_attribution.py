@@ -3,7 +3,7 @@ import pytest
 from yt_playlist.composition import playback_feedback
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
 from yt_playlist.rec import choice_attribution, choice_evidence, choice_learning, measurement
-from yt_playlist.rec import permanent_taste, rec_params, scoring
+from yt_playlist.rec import permanent_taste, rec_params, score_weights
 
 
 def drain(store):
@@ -130,10 +130,10 @@ def test_verified_choices_share_graduation_support_with_organic_playback(store, 
     assert ('genre:techno' in baseline['weights']) == close_at_midnight
     if format == 'mixes' and close_at_midnight:
         axis = 'genre:techno'
-        recent = scoring.facet_preferences(store, now + day)
+        recent = score_weights.facet_preferences(store, now + day)
         assert recent.recent[axis] > 0
         expired = now + (rec_params.get_param(store, 'recent_horizon_days') + 1) * day
-        permanent_only = scoring.facet_preferences(store, expired)
+        permanent_only = score_weights.facet_preferences(store, expired)
         assert permanent_only.weights[axis] == baseline['weights'][axis] > 1
         assert axis not in permanent_only.recent
 

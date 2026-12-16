@@ -33,7 +33,7 @@ def test_managed_file_deletion_requires_admission_and_sql_release(admitted, requ
     files = Mock()
     files.candidates.return_value = [('root', 'metadata-runtime', 'path', 'info')]
     files.collecting.side_effect = collecting
-    files.owner.side_effect = lambda *args: events.append('inspected') or ('receipt', 7)
+    files.owner.side_effect = lambda *args: events.append('inspected') or 7
     files.remove.side_effect = lambda *args: events.append('deleted') or 1
     repository = Mock()
     repository.reservation.side_effect = reservation
@@ -41,13 +41,15 @@ def test_managed_file_deletion_requires_admission_and_sql_release(admitted, requ
     database = SimpleNamespace(_managed_file_orphans=files)
     owner = ManagedFileRetention(database, repository, (), ())
     assert owner.maintain(100) == int(admitted and not required)
-    # Inspection decodes the file outside the writer reservation.
+    # Inspection extracts the file ID outside the writer reservation.
     expected = ['inspected', 'reserved', ('fence', 'root')]
     if admitted:
         expected += ['checked']
         if not required:
             expected += ['deleted']
-        repository.required.assert_called_once_with('metadata-runtime', 'path', ('receipt', 7))
+        repository.required.assert_called_once_with('metadata-runtime', 'path', 7)
+        if not required:
+            repository.delete_metadata_receipts.assert_called_once_with([7])
     else:
         repository.required.assert_not_called()
     assert events == expected + ['unfenced', 'released']
@@ -101,6 +103,7 @@ def test_collection_batch_remains_until_both_owners_admit_deletion(active, admit
     owner.files.close()
     owner.files = Mock()
     owner.files.batch = ['path']
+    owner.files.removed_ids = []
     owner.files.prepare.return_value = False
     owner.files.collecting.side_effect = lambda: nullcontext(admitted)
     owner.files.remove.return_value = 2

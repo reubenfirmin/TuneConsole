@@ -1,34 +1,19 @@
-// One status owner for the whole document. Subscribes to server push invalidations
-// over /live/ws and fetches authoritative snapshots on change so components consume
-// bridge-status and radio-live-update events without steady-state polling loops.
+// One ordered stream for the whole document. The server sends current state
+// on connection, On Air subscription and each subsequent change.
 (function () {
   if (window.playbackStatus) return;
-  let active = false, socket = null, reconnectTimer = null, reconnectDelay = 250, hadOpened = false;
-  let radioSubscribed = false, followUp = null, inFlight = null, pendingRefresh = false, queuedPromise = null, resolveQueued = null;
-  let progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
-  let lastPlaybackVersion = null, serverPlaybackVersion = null;
-  let lastRadioVersion = null, serverRadioVersion = null;
+  let active = false, socket = null, reconnectTimer = null, reconnectDelay = 250;
+  let radioSubscribed = false, maintenanceSubscribed = false, syncSubscribed = false, progressTimer = null, sample = null;
   const clock = () => window.performance?.now() ?? Date.now();
-  const number = value => typeof value === 'number' && Number.isFinite(value);
-  const parseVersion = header => {
-    if (header === null || header === undefined || header === '') return null;
-    const value = Number(header);
-    return Number.isSafeInteger(value) && value >= 0 ? value : null;
-  };
 
   function progress() {
     if (!sample) return null;
-    const age = sample.age + Math.max(0, clock() - sample.receivedAt) / 1000;
-    // Match the server's heartbeat expiry even if the next HTTP request hangs.
-    if (age >= 8) return null;
-    let position = sample.position;
-    if (position !== null && !sample.paused) position += age;
-    if (position !== null && sample.duration !== null) position = Math.min(position, sample.duration);
-    return {videoId: sample.videoId, position, duration: sample.duration};
-  }
-
-  function emitProgress() {
-    window.dispatchEvent(new CustomEvent('playback-progress', {detail: progress()}));
+    let {videoId, position, duration} = sample;
+    if (position !== null && !sample.paused) {
+      position += sample.age + Math.max(0, clock() - sample.receivedAt) / 1000;
+      if (duration !== null) position = Math.min(position, duration);
+    }
+    return {videoId, position, duration};
   }
 
   function stopProgressTimer() {
@@ -36,286 +21,201 @@
     progressTimer = null;
   }
 
-  function startProgressTimer() {
-    stopProgressTimer();
-    if (document.hidden || !sample || sample.paused || sample.position === null || !progress()) return;
-    progressTimer = setInterval(() => {
-      if (document.hidden) { stopProgressTimer(); return; }
-      const current = progress();
-      emitProgress();
-      if (!current || !sample || sample.paused || current.position === null ||
-          (current.duration !== null && current.position >= current.duration)) {
-        stopProgressTimer();
-      }
-    }, 100);
-  }
-
-  function publish(data, requestedAt = null, ratingVersion = data.ratingVersion ?? 0) {
-    data = {...data, ratingVersion};
-    bridgeSnapshot = data;
-    window.playbackStatus.audioSnapshot = data;
+  function refreshTvSample() {
     const tv = window.tvPlaybackControls;
-    if (requestedAt !== null) {
-      tv?.observeAudio?.(data, requestedAt);
-      window.playbackController?.observeYouTube(data, requestedAt);
-    }
-    if (tv?.active()) data = {...data, connected: true, now_playing: tv.snapshot(),
-      resumable_player: null, radio: false, radio_ready: false};
-    stopProgressTimer();
-    if (expiry !== null) clearTimeout(expiry);
-    expiry = null;
-    const playing = data.connected && data.now_playing;
+    if (!tv?.active()) return;
+    const playing = tv.snapshot();
     sample = playing?.video_id ? {
       videoId: playing.video_id,
-      position: number(playing.position) && playing.position >= 0 ? playing.position : null,
-      duration: number(playing.duration) && playing.duration > 0 ? playing.duration : null,
+      position: Number.isFinite(playing.position) && playing.position >= 0 ? playing.position : null,
+      duration: Number.isFinite(playing.duration) && playing.duration > 0 ? playing.duration : null,
       paused: playing.paused !== false || playing.advancing === false || playing.output_ready === false ||
         playing.ended === true || playing.muted || playing.tab_muted,
       receivedAt: clock(),
-      age: number(playing.snapshot_age) ? Math.max(0, playing.snapshot_age) : 0,
+      age: Number.isFinite(playing.snapshot_age) ? Math.max(0, playing.snapshot_age) : 0,
     } : null;
-    window.playbackStatus.snapshot = data;
+    if (status.snapshot) {
+      status.snapshot = {...status.snapshot, now_playing: playing};
+    }
+    emitProgress();
+  }
+  function emitProgress() {
+    const current = progress();
+    window.dispatchEvent(new CustomEvent('playback-progress', {detail: current}));
+    if (document.hidden || !sample || sample.paused || current.position === null ||
+        (current.duration !== null && current.position >= current.duration)) {
+      stopProgressTimer();
+    } else if (progressTimer === null) {
+      progressTimer = setInterval(emitProgress, 100);
+    }
+  }
+
+  function render() {
+    let data = status.audioSnapshot || {connected: false};
+    const tv = window.tvPlaybackControls;
+    if (tv?.active()) data = {...data, connected: true, now_playing: tv.snapshot(),
+      resumable_player: null, radio: false, radio_ready: false};
+    const playing = data.connected && data.now_playing;
+    sample = playing?.video_id ? {
+      videoId: playing.video_id,
+      position: Number.isFinite(playing.position) && playing.position >= 0 ? playing.position : null,
+      duration: Number.isFinite(playing.duration) && playing.duration > 0 ? playing.duration : null,
+      paused: playing.paused !== false || playing.advancing === false || playing.output_ready === false ||
+        playing.ended === true || playing.muted || playing.tab_muted,
+      receivedAt: clock(),
+      age: Number.isFinite(playing.snapshot_age) ? Math.max(0, playing.snapshot_age) : 0,
+    } : null;
+    status.snapshot = data;
     emitProgress();
     window.dispatchEvent(new CustomEvent('bridge-status', {detail: data}));
-    // Paused/ended tracks do not animate. Still expire their displayed timing
-    // if the next status request hangs, without adding another polling loop.
-    if (sample && progress()) {
-      expiry = setTimeout(() => {
-        expiry = null;
-        stopProgressTimer();
-        emitProgress();
-      }, Math.ceil((8 - sample.age) * 1000));
-    }
-    startProgressTimer();
   }
 
-  function fetchStatus() {
-    const request = {controller: new AbortController(), promise: null, startedAt: clock(),
-      ratingVersion: window.tcRatings?.version() ?? 0};
-    const deadline = setTimeout(() => request.controller.abort(), 7000);
-    inFlight = request;
-    request.promise = fetch('/bridge/status', {signal: request.controller.signal})
-      .then(response => {
-        if (!response.ok) throw new Error('Playback status unavailable');
-        request.liveVersion = parseVersion(response.headers?.get?.('x-live-version'));
-        return response.json();
-      })
-      .then(data => {
-        if (!data || typeof data.connected !== 'boolean') throw new Error('Invalid playback status');
-        if (inFlight === request) {
-          if (request.liveVersion !== null) {
-            lastPlaybackVersion = request.liveVersion;
-          }
-          publish(data, request.startedAt, request.ratingVersion);
-        }
-      })
-      .catch(() => {
-        if (inFlight !== request) return;
-        // Retain the song for the persistent card without publishing a live sample.
-        publish({connected: !!bridgeSnapshot?.connected,
-          last_known_player: bridgeSnapshot?.connected &&
-            (bridgeSnapshot.now_playing || bridgeSnapshot.last_known_player),
-          resumable_player: bridgeSnapshot?.resumable_player,
-          radio: !!bridgeSnapshot?.radio,
-          radio_ready: !!bridgeSnapshot?.radio_ready,
-          ratingVersion: bridgeSnapshot?.ratingVersion});
-        if (active) refreshSoon(2000);
-      })
-      .finally(() => {
-        clearTimeout(deadline);
-        if (inFlight === request) {
-          inFlight = null;
-          const stale = active && lastPlaybackVersion !== null && serverPlaybackVersion !== null &&
-              serverPlaybackVersion > lastPlaybackVersion;
-          const runNext = active && (pendingRefresh || stale);
-          pendingRefresh = false;
-          const done = resolveQueued;
-          resolveQueued = null;
-          queuedPromise = null;
-          if (runNext) {
-            const next = fetchStatus();
-            if (done) next.finally(done);
-          } else {
-            done?.();
-          }
-        }
-      });
-    return request.promise;
-  }
-
-  function cancelFollowUp() {
-    if (followUp !== null) clearTimeout(followUp);
-    followUp = null;
-  }
-
-  function cancelReconnect() {
-    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-
-  function sendSubscribe(ws, enabled) {
-    if (ws?.readyState === WebSocket.OPEN) {
-      try { ws.send(JSON.stringify({type: 'subscribe', radio: !!enabled})); } catch (_) {}
+  function sendSubscription() {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({type: 'subscribe', radio: radioSubscribed}));
     }
   }
 
-  function scheduleReconnect() {
+  function subscribeRadio(enabled) {
+    if (radioSubscribed === enabled) return;
+    radioSubscribed = enabled;
+    if (socket) sendSubscription();
+  }
+
+  function subscribeMaintenance(enabled) {
+    if (maintenanceSubscribed === enabled) return;
+    maintenanceSubscribed = enabled;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({type: 'subscribe', maintenance: maintenanceSubscribed}));
+    }
+  }
+
+  function subscribeSync(enabled) {
+    if (syncSubscribed === enabled) return;
+    syncSubscribed = enabled;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({type: 'subscribe', sync: syncSubscribed}));
+    }
+  }
+
+  function isConnected() {
+    return socket?.readyState === WebSocket.OPEN;
+  }
+
+  function sendHeartbeat(page) {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({type: 'heartbeat', page: page || ''}));
+      return true;
+    }
+    return false;
+  }
+
+  function reconnect() {
     if (!active || reconnectTimer !== null) return;
-    const delay = reconnectDelay;
+    reconnectTimer = setTimeout(connect, reconnectDelay);
     reconnectDelay = Math.min(5000, reconnectDelay * 2);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connectSocket();
-    }, delay);
   }
 
-  function connectSocket() {
-    if (!active || socket || typeof WebSocket !== 'function' || !location?.host) return;
-    cancelReconnect();
+  function connect() {
+    reconnectTimer = null;
+    if (!active || socket || typeof WebSocket !== 'function' || !location.host) return;
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    let current;
     try {
-      current = socket = new WebSocket(`${protocol}//${location.host}/live/ws`);
+      socket = new WebSocket(`${protocol}//${location.host}/live/ws`);
     } catch (_) {
-      socket = null;
-      scheduleReconnect();
+      reconnect();
       return;
     }
+    const current = socket;
     current.addEventListener('open', () => {
-      if (socket !== current) return;
-      const reconnecting = hadOpened || reconnectDelay > 250;
-      hadOpened = true;
-      reconnectDelay = 250;
-      if (radioSubscribed) sendSubscribe(current, true);
-      if (reconnecting) {
-        refresh();
-        if (radioSubscribed) window.dispatchEvent(new CustomEvent('radio-live-update'));
+      if (socket === current && radioSubscribed) sendSubscription();
+      if (socket === current && maintenanceSubscribed) {
+        socket.send(JSON.stringify({type: 'subscribe', maintenance: true}));
+      }
+      if (socket === current && syncSubscribed) {
+        socket.send(JSON.stringify({type: 'subscribe', sync: true}));
       }
     });
     current.addEventListener('message', event => {
       if (socket !== current) return;
       let message;
       try { message = JSON.parse(event.data); } catch (_) { return; }
-      if (message?.type === 'hello') {
-        const version = parseVersion(message.playback);
-        if (version !== null) {
-          serverPlaybackVersion = version;
-          if (lastPlaybackVersion !== null && version > lastPlaybackVersion) refresh();
-        }
-      } else if (message?.type === 'subscribed') {
-        const version = parseVersion(message.radio);
-        if (version !== null) {
-          serverRadioVersion = version;
-          if (radioSubscribed && lastRadioVersion !== null && version > lastRadioVersion) {
-            window.dispatchEvent(new CustomEvent('radio-live-update'));
-          }
-        }
-      } else if (message?.type === 'playback') {
-        refresh();
-      } else if (message?.type === 'radio') {
-        window.dispatchEvent(new CustomEvent('radio-live-update'));
+      const data = message?.state;
+      if (!data) return;
+      if (message.type === 'playback' && typeof data.connected === 'boolean') {
+        reconnectDelay = 250;
+        data.ratingVersion = window.tcRatings?.version() ?? 0;
+        status.audioSnapshot = data;
+        window.tvPlaybackControls?.observeAudio?.(data, clock());
+        window.playbackController?.observeYouTube(data, clock());
+        render();
+      } else if (message.type === 'radio' && radioSubscribed) {
+        window.dispatchEvent(new CustomEvent('radio-live-update', {detail: data}));
+      } else if (message.type === 'maintenance' && maintenanceSubscribed) {
+        window.dispatchEvent(new CustomEvent('maintenance-status', {detail: data}));
+      } else if (message.type === 'sync' && syncSubscribed) {
+        window.dispatchEvent(new CustomEvent('sync-status', {detail: data}));
       }
     });
     current.addEventListener('close', () => {
       if (socket !== current) return;
       socket = null;
-      if (active) scheduleReconnect();
-    });
-    current.addEventListener('error', () => {
-      if (socket === current && current.readyState !== WebSocket.CLOSED) {
-        try { current.close(); } catch (_) {}
+      const last = status.audioSnapshot;
+      if (last) {
+        status.audioSnapshot = {...last, now_playing: null,
+          last_known_player: last.now_playing || last.last_known_player};
+        render();
       }
+      reconnect();
     });
-  }
-
-  function subscribeRadio(enabled) {
-    const want = !!enabled;
-    if (radioSubscribed === want) return;
-    radioSubscribed = want;
-    if (!want) serverRadioVersion = null;
-    sendSubscribe(socket, want);
-  }
-
-  function noteRadioVersion(headerValue) {
-    const version = parseVersion(headerValue);
-    if (version === null) return;
-    lastRadioVersion = version;
-    if (active && radioSubscribed && serverRadioVersion !== null && serverRadioVersion > version) {
-      window.dispatchEvent(new CustomEvent('radio-live-update'));
-    }
-  }
-
-  function refresh() {
-    cancelFollowUp();
-    if (!inFlight) return fetchStatus();
-    pendingRefresh = true;
-    if (!queuedPromise) {
-      queuedPromise = new Promise(resolve => { resolveQueued = resolve; });
-    }
-    return queuedPromise;
-  }
-
-  function refreshSoon(delayMs = 250) {
-    cancelFollowUp();
-    followUp = setTimeout(() => {
-      followUp = null;
-      refresh();
-    }, delayMs);
   }
 
   function start() {
     if (active) return;
     active = true;
-    hadOpened = false;
-    reconnectDelay = 250;
-    connectSocket();
-    refresh();
+    connect();
   }
 
   function stop() {
     active = false;
-    cancelReconnect();
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     const current = socket;
     socket = null;
-    if (current) {
-      try { current.close(); } catch (_) {}
-    }
-    cancelFollowUp();
-    const request = inFlight;
-    inFlight = null;
-    pendingRefresh = false;
-    const done = resolveQueued;
-    resolveQueued = null;
-    queuedPromise = null;
-    done?.();
-    request?.controller.abort();
+    current?.close();
     stopProgressTimer();
-    if (expiry !== null) clearTimeout(expiry);
-    expiry = null;
     sample = null;
-    lastPlaybackVersion = null;
-    serverPlaybackVersion = null;
-    lastRadioVersion = null;
-    serverRadioVersion = null;
+    status.audioSnapshot = null;
     emitProgress();
   }
 
-  window.playbackStatus = {snapshot: null, start, refresh, refreshSoon, stop, progress, subscribeRadio, noteRadioVersion};
-  window.addEventListener('tv-playback-state', () => publish(bridgeSnapshot || {connected: false}));
+  // A click on a freshly opened page can precede the first socket frame.
+  function currentAudio() {
+    if (status.audioSnapshot) return status.audioSnapshot;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        window.removeEventListener('bridge-status', ready);
+        reject(new Error('Playback state unavailable'));
+      }, 3500);
+      function ready() {
+        if (!status.audioSnapshot) return;
+        clearTimeout(timeout);
+        window.removeEventListener('bridge-status', ready);
+        resolve(status.audioSnapshot);
+      }
+      window.addEventListener('bridge-status', ready);
+    });
+  }
+
+  const status = window.playbackStatus = {snapshot: null, audioSnapshot: null, currentAudio,
+    start, stop, progress, subscribeRadio, subscribeMaintenance, subscribeSync, isConnected, sendHeartbeat};
+  window.addEventListener('tv-playback-state', render);
+  window.addEventListener('tv-playback-progress', refreshTvSample);
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', start);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      stopProgressTimer();
-    } else if (active) {
-      if (!socket) {
-        cancelReconnect();
-        reconnectDelay = 250;
-        connectSocket();
-      }
-      refresh();
-      startProgressTimer();
-    }
+    if (document.hidden) stopProgressTimer();
+    else if (active) emitProgress();
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once: true});
   else start();

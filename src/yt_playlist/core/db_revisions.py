@@ -5,63 +5,50 @@ live in a memory database attached to this connection. Other connections are
 detected separately through SQLite's data_version.
 """
 from contextlib import closing, contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
-from yt_playlist.core.sqlite_workspaces import image
 from yt_playlist.core.connection import ConnectionRepo
 from yt_playlist.core.sqlite_lifecycle import begin_read, schema_version
 from yt_playlist.core.sql import chunked
 
 
 _REVISION_DB = 'tuneconsole_revisions'
+_SNAPSHOT_REVISIONS_DDL = (
+    f'CREATE TABLE IF NOT EXISTS {_REVISION_DB}.snapshot_revisions('
+    'table_name TEXT NOT NULL, record_key TEXT NOT NULL, revision INTEGER NOT NULL,'
+    'PRIMARY KEY(table_name,record_key)) WITHOUT ROWID'
+)
 
 # These built-in table-valued functions derive rows from their SQL arguments.
 # Actual tables with these names still have ordinary revision guards.
 DERIVED_TABLES = frozenset({'json_each', 'json_tree'})
 
 
-_KEY_COLUMNS = {"settings": "key", "player_events": "kind",
-                "recordings": "identity_key", "youtube_items": "video_id",
-                "catalog_entries": "recording_id", "track_sources": ("recording_id", "video_id", "id"),
-                "unresolved_items": "entry_id",
-                "entry_field_choices": "entry_id", "library_memberships": "entry_id",
-                "discovery_memberships": "recording_id", "discovery_sources": "recording_id",
-                "rec_content_pending": "identity_key", "prepared_recording_inputs": ("recording_id", "raw_key"),
-                "rec_musical_sources": "source_key", "rec_musical_links": ("source_key", "recording_id"),
-                "metadata_choice_heads": "entry_id",
-                "metadata_runtime_choices": "entry_id", "metadata_runtime_recording_sources": "recording_id",
-                "metadata_runtime_entry_sources": "entry_id", "metadata_runtime_recording_genres": "recording_id",
-                "metadata_file_writes": ("id", "owner_key"),
-                "published_metadata_head": "id", "published_metadata_destination_head": "id",
-                "published_metadata_destination_native": "source_key",
-                "published_metadata_destination_deliveries": "id",
-                "rec_musical_profiles": "identity_key", "entry_artists": "entry_id", "track_artists": "entry_id",
-                "recording_vibes": "recording_id", "sample_attributes": "recording_id",
-                "enrichment_provider_state": "recording_id",
-                "measurements": "recording_id",
-                "vibe_definitions": "vibe",
-                "choice_learning_heads": "surface", "choice_learning_publications": "id",
-                "choice_learning_parameters": "publication_id", "choice_learning_exclusions": "publication_id",
-                "choice_mode_estimates": "publication_id", "choice_group_estimates": "publication_id",
-                "choice_group_opportunities": "publication_id", "choice_interest_contexts": "publication_id",
-                "choice_interest_features": "publication_id", "choice_interest_tracks": "publication_id",
-                "choice_album_interests": "publication_id", "choice_album_track_days": "publication_id",
-                "choice_interest_mix_descriptors": "publication_id",
-                "taste_groups": "id", "group_members": "recording_id",
-                "recording_neighbor_edges": ("recording_a_id", "recording_b_id")}
-# Keep the applied durable preview trigger definitions on their original keys.
-_SNAPSHOT_KEY_COLUMNS = {**_KEY_COLUMNS, 'playlists': 'playlist_scope_id',
-                         'prepared_recording_inputs': 'recording_id',
-                         'unresolved_preparation_inputs': 'raw_key',
-                         'rec_musical_source_profiles': 'source_key',
-                         'metadata_file_references': 'owner_key',
-                         'collection_file_writes': ('metadata_owner_key', 'content_digest', 'file_address', 'display_key',
-                                                    'chunk_generation_id'),
-                         'playlist_scopes': 'provider_playlist_id',
-                         'playlist_items': 'playlist_id',
-                         'choice_learning_publications': 'surface'}
-# Chunk generations and file addresses can have the same numeric ID.
-_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'chunk_generation_id'): 'chunk-generation:'}
+_KEY_COLUMNS = {
+    "settings": "key",
+    "player_events": "kind",
+    "recordings": "identity_key",
+    "track_sources": ("recording_id", "video_id", "id"),
+    "discovery_sources": "recording_id",
+    "prepared_recording_inputs": ("recording_id", "raw_key"),
+    "rec_musical_sources": "id",
+    "rec_musical_links": ("source_id", "recording_id"),
+    "entry_artists": "entry_id",
+    "recording_vibes": "recording_id",
+    "sample_attributes": "recording_id",
+    "enrichment_provider_state": "recording_id",
+    "measurements": "recording_id",
+    "vibe_definitions": "vibe",
+    "taste_groups": "id",
+    "group_members": "recording_id",
+    "recording_neighbor_edges": ("recording_a_id", "recording_b_id"),
+    "playlists": "playlist_scope_id",
+    "collection_file_writes": ("owner_id", "metadata_owner_key", "content_digest", "file_address", "display_key"),
+    "playlist_scopes": "provider_playlist_id",
+    "playlist_items": "playlist_id",
+}
+_SNAPSHOT_KEY_NAMESPACES = {('collection_file_writes', 'owner_id'): 'owner:',
+                            ('rec_musical_links', 'source_id'): 'source:'}
 # Keyed musical-link readers consume membership and verified classifier values. The
 # delivery token fences incoming alternatives; changing it alone must not
 # discard a model calculation. Unannotated reads still guard the complete row.
@@ -71,43 +58,37 @@ _KEY_COLUMN_EXCLUSIONS = {"rec_musical_links": {"delivery_id"},
 # and the separately read AcousticBrainz estimates. Default reads guard the row.
 # Excluding only these fields also guards newly added catalog columns.
 _COLUMN_GROUP_EXCLUSIONS = {
-    "recordings": {"catalog": {"enrichment_run_history",
+    "recordings": {"catalog": {"first_enriched_at", "last_enriched_at",
                                 "musical_profile_prepared_at",
-                                "acousticbrainz_estimates", "content_pending_position", "content_pending_revision"}},
-    "rec_musical_profiles": {"definition": {"prepared_at"}},
+                                "acousticbrainz_cruise", "acousticbrainz_release", "acousticbrainz_relax",
+                                "acousticbrainz_uplift", "acousticbrainz_energize", "acousticbrainz_concentrate"}},
+    "playlists": {"membership": {"last_seen", "mirror_baseline_revision", "mirror_attempt_active"}},
 }
 _COLUMN_GROUP_INCLUSIONS = {
     "recordings": {
         "identity": {"id", "identity_key", "redirect_recording_id"},
         "enrichment_history": {"id", "has_saved_source", "has_eligible_listen", "in_collection_album",
-                               "discovery_entry_id", "redirect_recording_id", "enrichment_run_history"},
+                               "discovery_entry_id", "redirect_recording_id",
+                               "first_enriched_at", "last_enriched_at"},
+        "content_profile": {"id", "identity_key", "musical_profile_version", "musical_profile_digest",
+                            "musical_profile_publication", "musical_profile_size", "musical_profile_file_id"},
+        "vibe_evidence": {"id", "mb_recording_id", "effective_mb_recording_id",
+                          "acousticbrainz_cruise", "acousticbrainz_release", "acousticbrainz_relax",
+                          "acousticbrainz_uplift", "acousticbrainz_energize", "acousticbrainz_concentrate"},
     },
     "taste_axes": {
         "weights": {"id", "kind", "genre_key", "family_key", "value", "weight", "weight_updated_at"},
         "mix_controls": {"id", "kind", "genre_key", "family_key", "value", "home_hidden", "lean",
                          "lean_updated_at", "lean_last_graduated_day"},
     },
-    "metadata_runtime_state": {"format": {"id", "active"}},
-    "prepared_recording_inputs": {"grouping": {
-        "recording_id", "library_present", "library_genre", "library_year"}},
-}
-_SNAPSHOT_COLUMN_GROUP_INCLUSIONS = {
-    **_COLUMN_GROUP_INCLUSIONS,
-    'prepared_recording_inputs': {**_COLUMN_GROUP_INCLUSIONS['prepared_recording_inputs'],
-                                  'repair': {'recording_id'}},
-    'recommendation_generation_surfaces': {'selection': {'selected'}},
-    'metadata_runtime_state': {**_COLUMN_GROUP_INCLUSIONS['metadata_runtime_state'],
-                               'enrichment_queue': {'enrichment_caught_up_at'}},
-    'playlists': {'recap': {'id', 'account_id', 'title', 'track_count', 'created_at', 'created_at_source',
-                            'playlist_scope_id', 'is_current'}},
-    'playlist_scopes': {'recap': {'id', 'provider_playlist_id', 'origin', 'adopted', 'recipe_revision'}},
-    "artists": {"identity": {"id", "name", "provisional", "redirect_artist_id"}},
-    "recordings": {
-        **_COLUMN_GROUP_INCLUSIONS["recordings"],
-        "content_profile": {"id", "identity_key", "musical_profile_version", "musical_profile_digest",
-                            "musical_profile_publication", "musical_profile_size", "musical_profile_file_id"},
-        "vibe_evidence": {"id", "mb_recording_id", "effective_mb_recording_id", "acousticbrainz_estimates"},
+    "prepared_recording_inputs": {
+        "grouping": {"recording_id", "library_present", "library_genre", "library_year"},
+        "repair": {"recording_id"},
     },
+    "playlists": {"recap": {"id", "account_id", "title", "track_count", "created_at", "created_at_source",
+                            "playlist_scope_id", "is_current"}},
+    "playlist_scopes": {"recap": {"id", "provider_playlist_id", "origin", "adopted", "recipe_revision"}},
+    "artists": {"identity": {"id", "name", "provisional", "redirect_artist_id"}},
 }
 
 
@@ -121,6 +102,10 @@ def _literal(value):
 
 class Revisions(ConnectionRepo):
     @staticmethod
+    def _load_workspace(conn):
+        conn.execute(_SNAPSHOT_REVISIONS_DDL)
+
+    @staticmethod
     def attach_workspace(conn):
         with closing(conn.execute('PRAGMA database_list')) as cursor:
             attached = any(name == _REVISION_DB for _, name, _ in cursor.fetchall())
@@ -133,8 +118,8 @@ class Revisions(ConnectionRepo):
             )) as cursor:
                 if cursor.fetchall():
                     return
-        # A cancelled ATTACH or failed image load can leave an empty attachment.
-        conn.deserialize(image('snapshot_revisions'), name=_REVISION_DB)
+        # A cancelled ATTACH or failed schema load can leave an empty attachment.
+        Revisions._load_workspace(conn)
 
     @staticmethod
     def unbind(conn):
@@ -189,15 +174,11 @@ class Revisions(ConnectionRepo):
             groups = {group: [c for c in columns if c not in excluded]
                       for group, excluded in _COLUMN_GROUP_EXCLUSIONS.get(name, {}).items()}
             groups.update({group: [c for c in columns if c in included]
-                           for group, included in _SNAPSHOT_COLUMN_GROUP_INCLUSIONS.get(name, {}).items()})
+                           for group, included in _COLUMN_GROUP_INCLUSIONS.get(name, {}).items()})
             for operation in ("INSERT", "UPDATE", "DELETE"):
                 keys = ["''"]
-                if name in _SNAPSHOT_KEY_COLUMNS:
-                    columns_for_keys = (_KEY_COLUMNS[name] if name == 'prepared_recording_inputs'
-                                        else _SNAPSHOT_KEY_COLUMNS[name])
-                    if name == 'group_members' and 'group_version_id' not in columns:
-                        # Live grooming updates one recording's current placement.
-                        columns_for_keys = 'recording_id'
+                if name in _KEY_COLUMNS:
+                    columns_for_keys = _KEY_COLUMNS[name]
                     if isinstance(columns_for_keys, str):
                         columns_for_keys = (columns_for_keys,)
                     sides = ("OLD", "NEW") if operation == "UPDATE" else ("OLD",) if operation == "DELETE" else ("NEW",)
@@ -222,10 +203,6 @@ class Revisions(ConnectionRepo):
                 for group, group_columns in groups.items():
                     if not group_columns:
                         continue
-                    if name == 'recommendation_generation_surfaces' and group == 'selection':
-                        # Only an update can select or unselect an existing surface.
-                        if operation != 'UPDATE' or 'selected' not in columns:
-                            continue
                     group_changed = " OR ".join(
                         f"OLD.{_identifier(c)} IS NOT NEW.{_identifier(c)}"
                         for c in group_columns)
@@ -332,10 +309,6 @@ class Reads:
                     # A caller consuming bookkeeping needs its full guard;
                     # keyed membership counters deliberately omit it.
                     token = table, ''
-                elif table == 'metadata_runtime_state' and _column in ('id', 'active'):
-                    # Format detection reads this owner directly. File-GC cursor
-                    # changes must not invalidate model calculations or rankings.
-                    token = table, 'group:format'
                 else:
                     token = table, ''
                 # View expansion reports each column repeatedly. Avoid a
@@ -356,7 +329,7 @@ def setting_reads(store, keys):
 @contextmanager
 def keyed_reads(store, table, keys, *, column=None):
     """Track exact keys; the query must constrain every consumed row to these keys."""
-    if table not in _SNAPSHOT_KEY_COLUMNS:
+    if table not in _KEY_COLUMNS:
         raise ValueError(f"No keyed revision counter for {table}")
     namespace = _SNAPSHOT_KEY_NAMESPACES[table, column] if column is not None else ''
     reads = getattr(store, "_snapshot_reads", None)
@@ -376,7 +349,7 @@ def column_group_reads(store, table, group):
     Only callers which consume the declared fields may use this scope.
     """
     if (group not in _COLUMN_GROUP_EXCLUSIONS.get(table, {})
-            and group not in _SNAPSHOT_COLUMN_GROUP_INCLUSIONS.get(table, {})):
+            and group not in _COLUMN_GROUP_INCLUSIONS.get(table, {})):
         raise ValueError(f"Unknown snapshot column group: {table}.{group}")
     reads = getattr(store, "_snapshot_reads", None)
     if reads is None:

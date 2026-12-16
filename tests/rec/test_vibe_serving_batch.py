@@ -38,7 +38,7 @@ def test_group_vibe_refill_preserves_variety_when_possible(
 
     group = {'id': 1, 'group_id': 1, 'name': 'Group', 'display': True}
     data = {'by_version': {1: group}, 'meta': {}, 'vibe_rank': SimpleNamespace(preset='uplift'),
-            'preview': {'groups': [group]}, 'recommendation_generation': 1,
+            'preview': {'groups': [group]},
             'allocation': {1: 1.0}, 'adjacency': {}}
     selection = SimpleNamespace(
         preset='uplift',
@@ -244,7 +244,7 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
 
     store = file_backed_store
     lanes = vibe_menu_template.restore(store)
-    head = store.recommendations.head('home')['id']
+    head = store.recommendations.pool('home', 'all', 'wheelhouse')
     with store.read_view(pinned=True) as reader:
         assert vibe_readiness.ready(reader, 1000, 0)
         assert any(card['lane'] == 'comfort' for card in vibe_serving.assemble(reader, 1000, 'relax'))
@@ -262,7 +262,7 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
             actual = vibe_serving.assemble(reader, 1002, preset)
             assert actual == vibe_pools.assemble(reader, 1002, preset)
             assert all(card['lane'] != 'comfort' for card in actual)
-    assert store.recommendations.head('home')['id'] == head
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == head
 
 
 @pytest.mark.usefixtures('native_sql_calls')
@@ -295,7 +295,7 @@ def test_retained_menus_follow_current_fits_without_republication(file_consumer_
     publish_fits(inputs, 1000)
     publish_bundles(store, {'all': vibe_menus, '_meta': {'comfort_pool': 6}},
                     vibes=True, genre_reserves=False, retain_payload=False)
-    head = store.recommendations.head('home')['id']
+    head = store.recommendations.pool('home', 'all', 'wheelhouse')
     with store.read_view(pinned=True) as reader:
         assert vibe_readiness.ready(reader, 1000, 0)
         original = vibe_serving.assemble(reader, 1000, 'relax')
@@ -318,7 +318,7 @@ def test_retained_menus_follow_current_fits_without_republication(file_consumer_
             if preset == 'relax':
                 changed = actual != original
     assert changed
-    assert store.recommendations.head('home')['id'] == head
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == head
 
 
 @pytest.mark.parametrize('minimum', [0, .35])
@@ -353,6 +353,7 @@ def test_authorization_is_limited_to_the_guarded_operation_and_store(store, monk
         with home_vibe.natural():
             assert home_vibe.current(store, 1000) == ''
         other = SimpleNamespace(settings=store.settings, _read_only=True,
+                                conn=store.conn, _lock=store._lock,
                                 memoized_read=store.memoized_read, history=store.history,
                                 player_events=store.player_events)
         assert home_vibe.current(other, 1000) == ''
@@ -381,7 +382,7 @@ def test_republishing_provider_scores_preserves_retained_menu(file_backed_store,
 
     store = file_backed_store
     vibe_menu_template.restore(store)
-    head = store.recommendations.head('home')['id']
+    head = store.recommendations.pool('home', 'all', 'wheelhouse')
     estimates = store.vibe_predictions.acousticbrainz_estimate_page(0, store.tracks.repository.source_count())
     original = [(row['score'], row['recording_id'], row['vibe'])
                 for row in estimates if row['vibe'] == 'release']
@@ -407,7 +408,7 @@ def test_republishing_provider_scores_preserves_retained_menu(file_backed_store,
                 assert vibe_readiness.load(restored, (), ()) == saved
                 assert vibe_readiness.ready(obsolete, 1000, 0)
                 assert vibe_readiness.ready(before, 1000, 0)
-    assert store.recommendations.head('home')['id'] == head
+    assert store.recommendations.pool('home', 'all', 'wheelhouse') == head
 
 
 def test_explicit_selection_overrides_only_its_own_pinned_reader(store, monkeypatch):
@@ -421,6 +422,7 @@ def test_explicit_selection_overrides_only_its_own_pinned_reader(store, monkeypa
         with home_vibe.authorized(store, 'concentrate'):
             assert home_vibe.current(reader, 1000) == 'concentrate'
             other = SimpleNamespace(settings=reader.settings, _read_only=True,
+                                    conn=reader.conn, _lock=reader._lock,
                                     memoized_read=reader.memoized_read, history=reader.history,
                                     player_events=reader.player_events)
             assert home_vibe.current(other, 1000) == ''
@@ -630,6 +632,8 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_video(sto
     with store.conn:
         entry = store.conn.execute('INSERT INTO track_sources(source_type,video_id,recording_id,title,artist) '
                                    "VALUES ('youtube','discovery-video',?,'Shared','Artist')", (rid,)).lastrowid
+        from yt_playlist.repos import source_metadata
+        source_metadata.refresh_entries(store.conn, (entry,))
         store.conn.execute('UPDATE recordings SET discovery_entry_id=?,discovery_found_at=1 WHERE id=?',
                            (entry, rid))
         metadata.select(store.conn, entry, 'genre', 'Rock', 'fixture')

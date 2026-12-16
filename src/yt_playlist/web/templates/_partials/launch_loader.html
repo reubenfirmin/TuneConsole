@@ -5,7 +5,7 @@
        statuses: restoring ? ['Returning to your radio', 'Connecting to YouTube Music'] : [busyAction === 'start' ? 'Finding your frequency' : 'Connecting to YouTube Music', 'Tuning your radio'],
        detail: !restoring && launchSong?.title ? 'Starting with ' + launchSong.title + (launchSong.artist ? ' · ' + launchSong.artist : '') : ''})"{% elif loader_tv|default(false) %}
      x-data="launchLoaderView()"
-     x-effect="update({active: visible && generating, thumbs: [], statuses: ['Generating TV session']})"{% endif %}>
+     x-effect="update({active: visible && generating, thumbs: visible && generating ? launchThumbs : [], statuses: ['Generating TV session']})"{% endif %}>
   <div class="cluster-stars" aria-hidden="true"></div>
   <div class="gen-visual" aria-hidden="true">
     <canvas class="gen-fx"></canvas>

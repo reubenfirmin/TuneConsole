@@ -296,10 +296,11 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
       if (mutated) onReconciled(job.playlist);
       return;
     }
-    if (jobs.get(job.key) === job) finishJob(job);
+    const finished = jobs.get(job.key) === job;
+    if (finished) finishJob(job);
     await save();
     if (mutated) onReconciled(job.playlist);
-    else onSettled(job.playlist);
+    else if (finished) onSettled(job.playlist);
   }
 
   async function apply(job) {
@@ -369,9 +370,11 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
         warn('Playlist membership remains pending');
       }
     }
-    if (jobs.get(job.key) === job && !job.items.length) finishJob(job);
+    const finished = jobs.get(job.key) === job && !job.items.length;
+    if (finished) finishJob(job);
     await save();
     if (mutated) onReconciled(job.playlist);
+    else if (finished) onSettled(job.playlist);
   }
 
   function expired(job, now) {

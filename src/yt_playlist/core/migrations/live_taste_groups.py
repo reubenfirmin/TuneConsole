@@ -124,8 +124,7 @@ def install(conn, _context):
 
 
 def validate(conn):
-    owners = ('taste_groups', 'group_members', 'ix_group_members_group',
-              'immutable_recommendation_generation')
+    owners = ('taste_groups', 'group_members', 'ix_group_members_group')
     if set(definitions(conn, owners)) != set(owners):
         raise MigrationError('Current musical group storage is incomplete')
     if any(conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (name,)).fetchone()
@@ -138,6 +137,8 @@ def validate(conn):
     if 'group_generation_id' in {row[1] for row in
                                  conn.execute('PRAGMA table_info(recommendation_generations)')}:
         raise MigrationError('Recommendation generations still hold a group snapshot')
-    if conn.execute('SELECT 1 FROM group_members m JOIN taste_groups g ON g.id=m.group_id '
-                    'WHERE m.group_id IS NOT NULL AND g.current_definition IS NULL LIMIT 1').fetchone():
+    group_cols = {row[1] for row in conn.execute('PRAGMA table_info(taste_groups)')}
+    defined_col = 'name' if 'name' in group_cols else 'current_definition'
+    if conn.execute(f'SELECT 1 FROM group_members m JOIN taste_groups g ON g.id=m.group_id '
+                    f'WHERE m.group_id IS NOT NULL AND g.{defined_col} IS NULL LIMIT 1').fetchone():
         raise MigrationError('Current membership has no current group description')

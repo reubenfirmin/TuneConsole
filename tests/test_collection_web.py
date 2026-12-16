@@ -161,7 +161,7 @@ def deadline_routes(monkeypatch, without_metadata_providers):
 
 def test_home_card_deadline_preserves_the_board_and_recovers(deadline_library, deadline_routes,
                                                             monkeypatch, caplog):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     from tests.home_fixture_support import publish_menu, returning_listener
     from yt_playlist.core.activity import work_budget
     from yt_playlist.web.routes.home_views import HomeViews

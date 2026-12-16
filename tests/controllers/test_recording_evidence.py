@@ -242,7 +242,7 @@ def release_payload(title='Album', tracks=('One', 'Two')):
 
 
 def test_source_album_url_and_full_contents_resolve_different_wording_and_edition():
-    from yt_playlist.controllers.spotify_library import _resolve_album
+    from yt_playlist.controllers.spotify_library_albums import _resolve_album
     provider, youtube = metadata(), client()
     provider.linked_releases.return_value = ['release']
     provider.release_details.return_value = release_payload()
@@ -264,7 +264,7 @@ def test_source_album_url_and_full_contents_resolve_different_wording_and_editio
 
 
 def test_unidentified_or_incomplete_source_edition_cannot_choose_a_release():
-    from yt_playlist.controllers.spotify_library import resolve_album_evidence
+    from yt_playlist.controllers.spotify_library_albums import resolve_album_evidence
     provider, youtube = metadata(), client()
     candidate = {'browse_id': 'album', 'title': 'Album', 'artist_score': 1, 'confident': False}
     source = {'title': 'Album', 'artist': 'Canonical', 'uri': 'spotify:album:Source'}
@@ -278,7 +278,7 @@ def test_unidentified_or_incomplete_source_edition_cannot_choose_a_release():
 
 
 def test_album_evidence_reuses_ordinary_tracklist_reads_and_provider_failure_recovers():
-    from yt_playlist.controllers.spotify_library import _resolve_album
+    from yt_playlist.controllers.spotify_library_albums import _resolve_album
     provider, youtube = metadata(), client()
     provider.linked_releases.return_value = ['release']
     provider.release_details.side_effect = TimeoutError('offline')
@@ -304,7 +304,7 @@ def test_album_evidence_reuses_ordinary_tracklist_reads_and_provider_failure_rec
 def test_import_composes_the_search_iao_with_alias_and_annotation_proof_and_retains_the_result(store, monkeypatch):
     from tests.conftest import FakeClient
     from tests.test_spotify_library_import import _zip
-    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    from yt_playlist.controllers.youtube.music import YouTubeMusicAccess
     from yt_playlist.library.spotify_library import import_spotify_library
     from yt_playlist.providers import musicbrainz, spotify
 

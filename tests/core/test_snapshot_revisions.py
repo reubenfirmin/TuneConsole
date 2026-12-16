@@ -1,12 +1,14 @@
 """Publication follows consumed inputs, rather than all writes on a busy serving connection."""
 import gc
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import weakref
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog, track_sources
+from tests import catalog_write_support as catalog
+from yt_playlist.repos import track_sources
+from yt_playlist.core.db_diagnostics import DiagnosticCursor
 from yt_playlist.core.db_revisions import Revisions, column_group_reads
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -275,7 +277,7 @@ def test_declared_catalog_read_guards_data_but_not_enrichment_schedule(database,
                 store.conn.commit()
         else:
             with store.conn:
-                store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"first\",1,0],[\"repeat\",2,1]]'")
+                store.conn.execute('UPDATE recordings SET first_enriched_at=1,last_enriched_at=2')
         assert snapshot.publish(lambda: None, validate_inputs=True) is (change in ('timestamps', 'rollback'))
 
 
@@ -285,9 +287,9 @@ def test_catalog_scope_does_not_weaken_unannotated_reads(database):
     with store.read_snapshot() as snapshot:
         with column_group_reads(snapshot.store, 'recordings', 'catalog'):
             snapshot.store.rec_query.track_content()
-        snapshot.store.conn.execute('SELECT enrichment_run_history FROM recordings').fetchall()
+        snapshot.store.conn.execute('SELECT first_enriched_at,last_enriched_at FROM recordings').fetchall()
         with store.conn:
-            store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",2,0]]'")
+            store.conn.execute('UPDATE recordings SET first_enriched_at=2,last_enriched_at=2')
         assert not snapshot.publish(lambda: None, validate_inputs=True)
 
 
@@ -389,16 +391,23 @@ def test_declared_snapshot_rejects_undeclared_reads_and_does_not_reuse_memo(data
     assert not database.conn.in_transaction
 
 
-def test_revision_capture_batches_below_sqlite_parameter_limit(database):
+def test_revision_capture_batches_below_sqlite_parameter_limit(database, monkeypatch):
     with database.conn:
         database.conn.executemany('INSERT INTO settings VALUES (?,?)',
                                   [(f'input-{i}', 'value') for i in range(1200)])
     dependencies = {('settings', f'key:input-{i}') for i in range(1200)}
-    previous = database.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
-    try:
-        assert set(database._snapshot_revisions.capture(dependencies)) == dependencies
-    finally:
-        database.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+    param_counts = []
+    original_exec = DiagnosticCursor.execute
+
+    def counted_exec(cursor, sql, parameters=()):
+        if 'snapshot_revisions' in sql:
+            param_counts.append(len(parameters))
+        return original_exec(cursor, sql, parameters)
+
+    monkeypatch.setattr(DiagnosticCursor, 'execute', counted_exec)
+    assert set(database._snapshot_revisions.capture(dependencies)) == dependencies
+    assert len(param_counts) >= 2
+    assert all(count <= 999 for count in param_counts)
 
 
 def test_closed_snapshot_releases_memo_callback_without_waiting_for_cycle_collection(database):

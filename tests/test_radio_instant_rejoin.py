@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,18 @@ def saved_session(poc):
     controller, remote, frames, *_ = poc
     assert controller.start()['ok']
     play(controller, 'v2')
+    # The saved queue can finish before the original controller publishes it.
+    # Take the before/after baseline only once its last append is visible.
+    expected = [track['video_id'] for track in controller.session.tracks]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        mirror = next(iter(remote.playlists.values()), None)
+        if (mirror and [t['videoId'] for t in mirror['tracks']] == expected
+                and any(frame.get('videoIds') == expected for frame in frames)):
+            break
+        time.sleep(.01)
+    else:
+        pytest.fail('Original controller did not publish the saved queue')
     controller.work.command(controller.stop_workers)
     controller._persist(controller.session)
     return controller, remote, frames
@@ -61,8 +74,8 @@ def test_rejoin_and_saved_direction_selection_do_not_build_candidates(poc, monke
     restored = PlaylistRadio(controller.ctx)
     # Reattachment can request future reader work. Hold that independent job
     # here so this assertion isolates the saved menu and its command path.
-    monkeypatch.setattr(restored, '_schedule_recording_directions', lambda session: None)
-    monkeypatch.setattr(restored.direction_jobs, 'request', lambda *args, **kwargs: None)
+    monkeypatch.setattr(restored.queue, 'prepare', lambda session: None)
+    monkeypatch.setattr(restored.queue.directions, 'request', lambda *args, **kwargs: None)
     state = restored.join()
     assert state['active'] and not state['starting']
     assert history_identity(state) == history_identity(before)
@@ -212,8 +225,8 @@ def test_saved_view_controls_work_before_background_reattachment(poc, monkeypatc
 
     monkeypatch.setattr(radio_session, 'RadioCandidates', forbidden)
     restored = PlaylistRadio(controller.ctx)
-    monkeypatch.setattr(restored, '_schedule_recording_directions', lambda session: None)
-    monkeypatch.setattr(restored.direction_jobs, 'request', lambda *args, **kwargs: None)
+    monkeypatch.setattr(restored.queue, 'prepare', lambda session: None)
+    monkeypatch.setattr(restored.queue.directions, 'request', lambda *args, **kwargs: None)
     state = restored.bootstrap()['state']
     assert restored.session is None and state['active']
     branch = state['directions'][2]

@@ -53,6 +53,10 @@ def open_home(ctx, now, *, jobs, timing, defer, **options):
         def radio():
             return ctx.radio.bootstrap(reader=reader)
 
+        @cache
+        def progress():
+            return reader.onboarding_progress.read()
+
         visited_cards = ()
 
         def visit(panel):
@@ -62,14 +66,26 @@ def open_home(ctx, now, *, jobs, timing, defer, **options):
             visited_cards = {'directions': ('wheelhouse', 'explore', 'comfort', 'fresh', 'cards'),
                      'discover': ('discover', 'new_artists'), 'rediscover': ('rediscover',),
                      'recent': ('into_recently',)}.get(panel, ())
+        def spotify_history_job(*, status_only=False):
+            from yt_playlist.controllers.history_imports import spotify_history_job_state
+            job = ctx.jobs.latest('history_import', {'source': 'spotify'}) if hasattr(ctx, 'jobs') else None
+            active = job is not None and not job.done
+            progress = job.events[-1]['text'] if job and job.events else ''
+            state = spotify_history_job_state(reader.settings, active=active, progress=progress, include_dismissed=True)
+            if state and status_only:
+                return {k: state[k] for k in ('status', 'dismissed') if k in state}
+            return state
+
         query = HomeQuery(reader.settings, reader.accounts, reader.rec_model, commands,
-            artists_required=lambda: reader.onboarding_progress.read()['facts'].get('artists_required', False),
+            artists_required=lambda: progress()['facts'].get('artists_required', False),
             setup_completed=lambda: onboarding.setup_completed(reader),
             update=lambda: updatecheck.update_nudge(reader), recap=lambda now: home_prepared.recap_notice(reader, now),
             spotify=lambda *, status_only=False: (reader.settings.spotify_import_status()
                                                    if status_only else TransferReports(reader.settings, None, now=None).load()),
+            spotify_history=spotify_history_job,
             radio=lambda launch: home_prepared.with_launch_playlist(reader, radio(), launch),
             radio_tracks=lambda state: ctx.radio.history_tracks(state, reader=reader),
+            radio_active=getattr(ctx.radio, 'is_active', None),
             vibes_access=lambda: account_growth.retained_access(reader, 'vibes'),
             revisit=lambda now: home_prepared.revisit(reader, now),
             access=lambda panel: account_growth.retained_access(reader, panel),

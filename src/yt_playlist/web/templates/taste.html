@@ -15,15 +15,19 @@
                          ('patterns', 'listening patterns'), ('health', 'model health'), ('feedback', 'feedback'),
                          ('settings', 'settings'), ('experiment', 'experiments')] %}
   <div {{ tt.panel(key) }}>
-    <div class="taste-panel-content" hx-get="/taste/panels/{{ key }}" hx-trigger="intersect once, taste-retry" hx-swap="innerHTML settle:0ms"
+    <div class="taste-panel-content" hx-get="/taste/panels/{{ key }}" hx-trigger="{{ 'taste-retry' if key == initial_panel|default('') else 'intersect once, taste-retry' }}" hx-swap="innerHTML settle:0ms"
          hx-on::after-request="if(event.detail.elt === this &amp;&amp; (event.detail.xhr.status === 0 || event.detail.xhr.status >= 400)) {
            const loading = this.querySelector(':scope > [data-taste-loading]');
            const retry = this.querySelector(':scope > [data-taste-retry]');
            if(loading) loading.hidden = true;
            if(retry) retry.hidden = false;
          }">
+      {% if key == initial_panel|default('') %}
+      {% with panel = key %}{% include "_partials/taste_panel.html" %}{% endwith %}
+      {% else %}
       <p class="section-note" role="status" data-taste-loading>Loading {{ title }}…</p>
       <button type="button" class="btn-ghost btn-sm" data-taste-retry hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try again</button>
+      {% endif %}
     </div>
   </div>
   {% endfor %}

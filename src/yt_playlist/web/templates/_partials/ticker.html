@@ -3,7 +3,7 @@
    range whisker. ONLY when t.compare (genre/year/artist, broad buckets where "share of library"
    is intuitive): an over/under ratio column. Per-dimension color via .dim-<dim>.
    t = {"rows":[...], "compare":bool, "close_days":int, "span_days":int}. #}
-{% import "_partials/_viz_tip.html" as vt %}
+{% from "charts/bars.html" import ticker_bar %}
 {% from '_partials/thumbnails.html' import artist_thumbnail, album_thumbnail, playlist_thumbnail %}
 {% macro ticker_chart(t, dim, show_percentage=true) %}
 {% set heads = {'genre': 'Sub-genre', 'year': 'Decade', 'album': 'Album', 'playlist': 'Playlist', 'artist': 'Artist'} %}
@@ -21,7 +21,7 @@
     {% if cmp %}<th class="num">vs library</th>{% endif %}
   </tr></thead>
   <tbody>
-  {% for r in t.rows %}{% set g = r.geo %}
+  {% for r in t.rows %}
     <tr>
       <td class="rank">{{ loop.index }}</td>
       {% if has_art %}
@@ -31,11 +31,7 @@
       {% endif %}
       <td class="tklabel">{% set lbl = (r.cat ~ 's') if dim == 'year' else r.label|default(r.cat) %}{% if r.link %}<a class="alink" href="{{ r.link }}">{{ lbl }}</a>{% else %}{{ lbl }}{% endif %}</td>
       <td class="tkcell">
-        <span class="ticker-candle dim-{{ dim }}" tabindex="0" {{ vt.ticker_tip(r, dim, cd, sd, cmp) }}>
-          {% if r.high > r.low %}<i class="tk-whisker" style="left:{{ g.whisker_lo_pct|round(2) }}%;width:{{ (g.whisker_hi_pct - g.whisker_lo_pct)|round(2) }}%"></i>{% endif %}
-          <i class="tk-bar{% if cmp and g.over %} over{% endif %}" style="width:{{ g.bar_pct|round(2) }}%"></i>
-          {% if g.open_pct is not none %}<i class="tk-open" style="left:{{ g.open_pct|round(2) }}%"></i>{% endif %}
-        </span>
+        {{ ticker_bar(r, dim, cd, sd, cmp) }}
       </td>
       {% if show_percentage %}<td class="num mono">{{ (r.close * 100)|round(1) }}%</td>{% endif %}
       {% if cmp %}<td class="num mono tkratio">

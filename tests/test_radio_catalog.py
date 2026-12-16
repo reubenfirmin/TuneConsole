@@ -11,7 +11,8 @@ from yt_playlist.rec import embedding_vectors as embed, radio_catalog, radio_tun
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import DEPTH, RadioDirections
 from yt_playlist.rec.radio_genres import genre
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
+from yt_playlist.repos import track_sources
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.util.matching import identity_key
 from tests.radio_candidate_support import catalog_inputs, intensity_inputs
@@ -32,7 +33,7 @@ def test_radio_schema_keeps_real_sql_without_catalog_or_prepared_inputs(radio_sc
     assert radio_schema.execute('PRAGMA query_only').fetchone()[0] == 1
     assert radio_schema.execute('SELECT count(*) FROM recordings').fetchone()[0] == 0
     assert radio_schema.execute('SELECT count(*) FROM genre_catalog').fetchone()[0] == 0
-    assert radio_schema.execute('SELECT count(*) FROM recommendation_generations').fetchone()[0] == 0
+    assert radio_schema.execute('SELECT count(*) FROM recommendation_pools').fetchone()[0] == 0
     assert radio_schema._revision_script
     assert not radio_schema.execute('PRAGMA foreign_key_check').fetchone()
 
@@ -130,8 +131,7 @@ def test_current_rank_confidence_belongs_to_the_selected_intensity_axis(store, e
             conn.execute("UPDATE recording_vibes SET source='artist',support=.2,variance=.1,recordings=3,"
                 "prediction_id=?,measurement_id=NULL WHERE recording_id=? AND vibe=?",
                 (prediction, recording, INTENSITY_ENERGIZE))
-    generation = store.recommendations.head('home')['id']
-    row, = store.radio_catalog.tuning_ranks(generation, 'radio', 'membership', intensity=SOURCES)
+    row, = store.radio_catalog.tuning_ranks('radio', 'membership', intensity=SOURCES)
     assert row['intensity_evidence'] == max(value for value in (energize, release) if value is not None)
     assert row['intensity_confidence'] == pytest.approx(confidence)
     item = {**track, 'musical': musical_character.load(store, [track['key']])[track['key']]}
@@ -155,8 +155,7 @@ def test_live_query_and_profile_agree_on_chill_evidence(store, energize, release
     for vibe, value in ((INTENSITY_ENERGIZE, energize), (INTENSITY_RELEASE, release), ('relax', relax)):
         if value is not None:
             publish_measured_vibes(store, vibe, {track['key']: value}, now=2)
-    generation = store.recommendations.head('home')['id']
-    row, = store.radio_catalog.tuning_ranks(generation, 'radio', 'membership', intensity=SOURCES)
+    row, = store.radio_catalog.tuning_ranks('radio', 'membership', intensity=SOURCES)
     item = {**track, 'musical': musical_character.load(store, [track['key']])[track['key']]}
     assert row['chill_evidence'] == pytest.approx(musical_character.chill_evidence(item))
     from yt_playlist.rec import radio_intensity
@@ -188,52 +187,13 @@ def test_live_chill_query_does_not_promote_uncertain_low_scores(store, variance,
         conn.execute("UPDATE recording_vibes SET source='artist',support=.2,variance=?,recordings=1,"
                      'prediction_id=?,measurement_id=NULL WHERE recording_id=? AND vibe=?',
                      (variance, prediction, recording, INTENSITY_ENERGIZE))
-    generation = store.recommendations.head('home')['id']
-    row, = store.radio_catalog.tuning_ranks(generation, 'radio', 'membership', intensity=SOURCES)
+    row, = store.radio_catalog.tuning_ranks('radio', 'membership', intensity=SOURCES)
     item = {**track, 'musical': musical_character.load(store, [track['key']])[track['key']]}
     # Expected low evidence is confidence * (1 - score), with unknown confidence
     # staying unknown. A separate direct Relax score can still supply calmness.
     assert row['intensity_evidence'] == pytest.approx(.1)
     assert row['chill_evidence'] == pytest.approx(expected)
     assert musical_character.chill_evidence(item) == pytest.approx(expected)
-
-
-@pytest.mark.parametrize('reserve', [False, True])
-def test_initial_queue_uses_other_artists_before_relaxing_a_single_artist_group(store, reserve):
-    from yt_playlist.rec.radio_startup import prepared_launch_tracks
-
-    same_artist = [catalog_track(store, f'kula-{i}', artist='Kula Shaker')[0] for i in range(4)]
-    others = [catalog_track(store, f'other-{i}')[0] for i in range(8)] if reserve else []
-    publish_keyed(store, [('Downtempo', [track['key'] for track in same_artist], .5),
-                         *([('Indie Rock', [track['key'] for track in others], .5)] if others else [])])
-    publish_bundles(store, {'all': {'wheelhouse': [*same_artist, *others]},
-                            '_radio': {'members': {'all': [track['key'] for track in same_artist + others]}}})
-    seed = same_artist[0]
-    seed['artist_ids'] = sorted(store.artists.track_keys(keys=[seed['key']])[seed['key']])
-    picks = prepared_launch_tracks(store, [seed], 2, 100_000, 600)
-    assert len(picks) == 2
-    assert len({track['key'] for track in [seed, *picks]}) == 3
-    if reserve:
-        assert all(track['artist'] != 'Kula Shaker' for track in picks)
-        assert len({track['artist'] for track in picks}) == 2
-    else:
-        assert all(track['artist'] == 'Kula Shaker' for track in picks)
-
-
-def test_initial_queue_resolves_collaborators_before_comparing_artist_gaps(store):
-    from yt_playlist.rec.radio_startup import prepared_launch_tracks
-
-    rita = dict(name='Rita Payés', id='rita')
-    first, _ = catalog_track(store, 'first-duet', artist='Rita Payés, Elisabeth Roma',
-                             credits=[rita, dict(name='Elisabeth Roma', id='elisabeth')])
-    second, _ = catalog_track(store, 'second-duet', artist='Rita Payés, Lau Noah',
-                              credits=[rita, dict(name='Lau Noah', id='lau')])
-    other, _ = catalog_track(store, 'other-performer')
-    tracks = [first, second, other]
-    publish_keyed(store, [('Downtempo', [track['key'] for track in tracks], .5)])
-    publish_bundles(store, {'all': {'wheelhouse': tracks},
-                            '_radio': {'members': {'all': [track['key'] for track in tracks]}}})
-    assert prepared_launch_tracks(store, [first], 1, 100_000, 600)[0]['key'] == other['key']
 
 
 @pytest.fixture
@@ -280,8 +240,7 @@ def test_flat_groups_feed_on_air_from_current_membership(store, seed):
     recording = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',
                                    (seed['key'],)).fetchone()[0]
     assert MusicAPIRepo(store).metadata(recording)['groups'][0]['external_key'] == group
-    assert store.group_evidence.roots_complete()
-    assert store.recommendations.radio_group_pools_ready(('radio', 'home')) is True
+    assert store.recommendations.radio_group_pools_ready() is True
     prepared = PreparedRadio(store, 100_000)
     # The stream keeps its ranked publication while each planning pass reads
     # current membership. No historical group root is written for that read.
@@ -294,10 +253,6 @@ def test_flat_groups_feed_on_air_from_current_membership(store, seed):
     with prepared.planning_read():
         assert [track['key'] for track in prepared.tracks('radio', group, 'membership',
             allowed=lambda _track: True)] == [seed['key']]
-    launch = store.radio_catalog.launch_pools(seed['key'])
-    assert launch['radio']['mode_key'] == group
-    assert [track['key'] for track in store.radio_catalog.starting_group_tracks(
-        launch['radio']['id'], 0, 4, 0, group_key=group)] == [seed['key']]
     assert [row['mode_key'] for row in prepared.tuning_ranks('membership', energy=False)] == [group]
     prepared.close()
     assert not store.conn.execute("SELECT 1 FROM settings WHERE key GLOB "
@@ -315,9 +270,9 @@ def test_flat_groups_feed_on_air_from_current_membership(store, seed):
     finally:
         model.close()
     # A later rank publication has no group generation column to fill.
-    refreshed = publish_bundles(store, {'all': {'wheelhouse': [seed]},
+    publish_bundles(store, {'all': {'wheelhouse': [seed]},
         '_radio': {'members': {'all': [seed['key']]}}}, now=100_001)
-    assert refreshed == store.recommendations.head('home')['id']
+    assert store.recommendations.available('home')
     from yt_playlist.rec.group_roots import maintain_retention
     assert isinstance(maintain_retention(store)['pending'], bool)
     from yt_playlist.rec.measurement import maintain_storage
@@ -357,7 +312,7 @@ def test_flat_groups_feed_on_air_from_current_membership(store, seed):
     with atomic_write(store):
         store.conn.execute('UPDATE group_members SET group_id=NULL WHERE recording_id=?', (recording,))
     assert store._snapshot_revisions.capture((revision_key,)) != previous_revision
-    assert store.recommendations.radio_group_pools_ready(('radio', 'home')) is False
+    assert store.recommendations.radio_group_pools_ready() is False
     assert seed['key'] in [row['key'] for row in store.radio_catalog.gap_library_tracks()]
 
 
@@ -372,23 +327,23 @@ def test_ranked_group_reads_exclude_a_recording_that_left_the_library(store, see
         group_id = store.conn.execute('SELECT id FROM taste_groups WHERE external_key=?', (group,)).fetchone()[0]
         recording = store.tracks.catalog_subject(source)['recording_id']
         store.conn.execute('INSERT INTO group_members(recording_id,group_id) VALUES(?,?)', (recording, group_id))
-    generation = publish_bundles(store, {'all': {'wheelhouse': [seed, former]},
+    publish_bundles(store, {'all': {'wheelhouse': [seed, former]},
         '_radio': {'members': {'all': [seed['key'], former['key']]}}})
     # A strong measured score and the published rank both remain present after
     # Library removal; neither may admit an out-of-scope starter recording.
     publish_measured_vibes(store, 'energize', {former['key']: .99}, now=1000)
     assert [row['key'] for row in store.recommendations.page('radio', 'all', 'membership',
-        generation=generation, group_key=group)] == [seed['key'], former['key']]
+        group_key=group)] == [seed['key'], former['key']]
     grouped = store.radio_catalog.starter_group_tracks(16, 600)
     assert {row['key'] for row in grouped} == {seed['key'], former['key']}
     with atomic_write(store):
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL WHERE id=?', (source,))
+        track_sources.remove_from_library(store.conn, former['video_id'])
     # The old ranked publication and group row remain. The canonical Library
     # predicate must still remove the former member before applying the limit.
     assert [row['key'] for row in store.recommendations.page('radio', 'all', 'membership',
-        generation=generation, group_key=group, limit=1, after=0)] == []
+        group_key=group, limit=1, after=0)] == []
     assert [row['key'] for row in store.recommendations.page('radio', 'all', 'membership',
-        generation=generation, group_key=group)] == [seed['key']]
+        group_key=group)] == [seed['key']]
     assert [row['key'] for row in store.radio_catalog.starter_group_tracks(16, 600)] == [seed['key']]
     assert former['key'] not in {row['key'] for row in store.radio_catalog.starter_library_tracks(600)}
     assert [row['key'] for row in starter_tracks(store, 100_000)[0]] == [seed['key']]
@@ -465,8 +420,10 @@ def test_flat_on_air_traverses_weighted_current_crossings(store, seed):
                             '_radio': {'members': {'all': [seed['key'], nearby['key']]}}})
     with atomic_write(store):
         live_group_queries.ensure_scoped_rows(store.conn)
-        neighbor_id = store.conn.execute("INSERT INTO taste_groups(external_key,created_at,current_definition) "
-            "VALUES('neighbor-group',1000,'{\"name\":\"Neighbor group\"}')").lastrowid
+        neighbor_id = store.conn.execute(
+            "INSERT INTO taste_groups(external_key,created_at,name,display) "
+            "VALUES('neighbor-group',1000,'Neighbor group',1)"
+        ).lastrowid
         recording_id = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
         seed_id = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (seed_entry,)).fetchone()[0]
         store.conn.execute('UPDATE group_members SET group_id=? WHERE recording_id=?', (neighbor_id, recording_id))
@@ -480,7 +437,7 @@ def test_flat_on_air_traverses_weighted_current_crossings(store, seed):
         assert model.cluster_for(nearby) == 'neighbor-group'
         assert model._group_affinity(seed_group, 'neighbor-group') == pytest.approx(.37 * .8)
         assert model._neighbours(seed_group)[0] == 'neighbor-group'
-        rank_head = store.recommendations.head('home')['id']
+        rank_head = store.recommendations.pool('home', 'all', 'wheelhouse')['id']
         with atomic_write(store):
             store.conn.execute('UPDATE group_members SET group_id=? WHERE recording_id=?',
                                (store.conn.execute('SELECT id FROM taste_groups WHERE external_key=?',
@@ -494,7 +451,7 @@ def test_flat_on_air_traverses_weighted_current_crossings(store, seed):
             assert refreshed.cluster_for(nearby) == seed_group
         finally:
             refreshed.close()
-        assert store.recommendations.head('home')['id'] == rank_head
+        assert store.recommendations.pool('home', 'all', 'wheelhouse')['id'] == rank_head
     finally:
         model.close()
 
@@ -562,7 +519,7 @@ def test_midpoint_preview_and_append_space_artists_across_prepared_groups(store,
             assert all(track['artist'] != 'One Band' for track in preview)
         else:
             assert all(track['artist'] == 'One Band' for track in preview)
-        controller.work.start_worker(lambda: controller.recordings.fill_forward(session, session.position),
+        controller.work.start_worker(lambda: controller.queue.fill_forward(session, session.position),
                                      worker='radio_session').result(timeout=5)
         assert [track['key'] for track in session.tracks[2:]] == [track['key'] for track in preview[:2]]
         assert [entry['recordingKey'] for entry in controller.recordings.entries(session)] == [
@@ -665,7 +622,9 @@ def test_retained_alternative_rechecks_artist_spacing_after_history_changes(stor
                         lambda _context, group, _direction: group != membership[narrow[0]['key']])
     monkeypatch.setattr(RadioDirections, '_alternate_roles', lambda _, slots: dict.fromkeys(slots, 'adjacent'))
     directions = RadioDirections(model, heard)
-    directions.update([heard], [], 0)
+    # Leave Two Bands available to open an alternative. A competing active
+    # opening by the same artist would steer every alternative away from it.
+    directions.update([heard], [varied[0]], 0)
     slot = next(slot for slot in range(4) if slot != directions.active
                 and directions.slots[slot]['tracks'][0]['artist'] == 'Two Bands')
     before = directions.slots[slot]['tracks']
@@ -761,7 +720,7 @@ def test_midpoint_resume_repairs_uncommitted_fallback_preview(store, monkeypatch
                 assert len({track['artist'] for track in preview}) == DEPTH
             else:
                 assert {track['artist'] for track in preview} == {'One Band'}
-            controller.work.start_worker(lambda: controller.recordings.fill_forward(session, session.position),
+            controller.work.start_worker(lambda: controller.queue.fill_forward(session, session.position),
                                          worker='radio_session').result(timeout=5)
             assert [track['video_id'] for track in session.tracks[:3]] == committed_ids
             assert session.tracks[-1]['video_id'] == preview[1]['video_id']
@@ -775,9 +734,9 @@ def test_tuning_finds_latest_live_radio_offer_by_recording_identity(store):
     with store.conn:
         store.conn.executemany(
             'INSERT INTO rec_served_impressions '
-            '(request_id,surface,lane,identity_key,rank,provenance,served_at) '
+            '(request_id,surface,lane,identity_key,rank,policy_kind,served_at) '
             "VALUES (?,?,'radio',?,1,?,?)",
-            [(str(at), surface, key, json.dumps({'policy_kind': kind}), at)
+            [(str(at), surface, key, kind, at)
              for at, surface, key, kind in [
                  (10, 'radio_seed', offered['key'], 'live'),
                  (20, 'radio_directions', offered['key'], 'live'),
@@ -789,7 +748,7 @@ def test_tuning_finds_latest_live_radio_offer_by_recording_identity(store):
     with store.read_view() as reader:
         reader.conn.set_trace_callback(statements.append)
         try:
-            ranks = reader.radio_catalog.tuning_ranks(1, 'radio', 'membership', fresh_surface='home',
+            ranks = reader.radio_catalog.tuning_ranks('radio', 'membership', fresh_surface='home',
                                                      pinned_genre='downtempo')
         finally:
             reader.conn.set_trace_callback(None)
@@ -804,13 +763,12 @@ def test_prepared_pool_reuses_the_recordings_preferred_playable_video(store, see
     store.tracks.upsert_track('playable', seed['title'], seed['artist'], '', 200)
     store.tracks.remember_playback_source({**seed, 'duration': 200}, actual,
         evidence={'playlist': 'PL', 'set_video_id': 'owned'}, now=1)
-    selected = store.radio_catalog.launch_seed(seed['video_id'])
-    assert (selected['video_id'], selected['duration']) == ('playable', 200)
+    assert store.tracks.preferred_playback_sources([seed['video_id']])[seed['video_id']]['video_id'] == 'playable'
     c = candidates(store)
     assert [t['video_id'] for t in c._load(c.cluster_for(seed))] == ['playable']
     assert c.seed_offer(1)[0]['video_id'] == 'playable'
     store.tracks.upsert_track('playable', seed['title'], seed['artist'], '', 200, available=False)
-    assert store.radio_catalog.launch_seed(seed['video_id'])['video_id'] == seed['video_id']
+    assert store.tracks.preferred_playback_sources([seed['video_id']]) == {}
 
 
 def test_album_links_survive_prepared_and_catalog_hydration_and_metadata_refresh(store, seed):

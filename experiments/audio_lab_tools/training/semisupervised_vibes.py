@@ -18,7 +18,7 @@ import sqlite3
 
 from experiments.audio_lab_tools.training import robust_vibes as robust, train_vibes as trainer
 from yt_playlist.repos import audio_vibe_metadata
-from yt_playlist.repos.research_audio import sampled_videos
+from ..replay.research_audio import sampled_videos
 from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model, audio_vibe_prediction as heuristic
 

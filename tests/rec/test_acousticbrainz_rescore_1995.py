@@ -1,11 +1,13 @@
 """Regression tests for #1995: AcousticBrainz rescore pages under intervening evidence and concrete guards."""
 import json
+from types import SimpleNamespace
 import pytest
 
 from tests.musical_support import record_acousticbrainz
 from tests.rec.test_vibe_prediction import catalog_track, drain
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import acousticbrainz_vibe_preparation as prep, acousticbrainz_vibes as ab
+from yt_playlist.repos import acousticbrainz_projection
 
 
 def _seed_acousticbrainz_tracks(store, count=3):
@@ -38,8 +40,8 @@ def _install_shifted_model(store, shift, *, revision_tag):
 
 
 def _saved_estimates(store, rid):
-    raw = store.conn.execute('SELECT acousticbrainz_estimates FROM recordings WHERE id=?', (rid,)).fetchone()[0]
-    return json.loads(raw)
+    row = store.conn.execute('SELECT * FROM recordings WHERE id=?', (rid,)).fetchone()
+    return acousticbrainz_projection.values(row)
 
 
 def test_multipage_rescore_publishes_scores_and_cursor_across_intervening_metadata_and_listen(
@@ -140,16 +142,18 @@ def test_rescore_skips_changed_or_removed_recording_while_publishing_valid_peers
             try:
                 with external.conn.atomic():
                     if target_change == 'source_changed':
-                        updated = json.dumps([0.99] * len(ab.FIELDS))
-                        external.conn.execute(
-                            'UPDATE rec_musical_links SET acousticbrainz_classifiers=? '
-                            'WHERE recording_id=? AND acousticbrainz_classifiers IS NOT NULL',
-                            (updated, rids[0]))
+                        from yt_playlist.repos import acousticbrainz_vibes
+                        updated = (0.99,) * len(ab.FIELDS)
+                        source, mbid = external.conn.execute('SELECT l.source_id,s.entity_id '
+                            'FROM rec_musical_links l JOIN rec_musical_sources s ON s.id=l.source_id '
+                            'WHERE l.recording_id=? AND l.classifier_danceability IS NOT NULL',
+                            (rids[0],)).fetchone()
+                        acousticbrainz_vibes.publish(external.conn, SimpleNamespace(deleted_inputs=(),
+                            classifier_inputs=((rids[0], source, mbid.lower(), updated),),
+                            deleted_estimates=(), estimates=()))
                     else:
-                        external.conn.execute(
-                            "UPDATE recordings SET redirect_recording_id=?, redirect_source='test', "
-                            "redirect_evidence='test' WHERE id=?",
-                            (rids[1], rids[0]))
+                        from yt_playlist.repos.catalog_keys import redirect
+                        redirect(external.conn, rids[0], rids[1], 'test', 'test')
                 mutated.append(True)
             finally:
                 external.conn.close()

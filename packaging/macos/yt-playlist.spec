@@ -56,6 +56,7 @@ hiddenimports += [
 # extension endpoint). collect_submodules is a no-op if a package is absent, so this is safe.
 hiddenimports += collect_submodules("multipart")
 hiddenimports += collect_submodules("websockets")
+hiddenimports += collect_submodules("sqlean")
 hiddenimports += ["objc", "AppKit", "Foundation"]  # Cocoa event loop + dynamically loaded Sparkle
 
 icon = "TuneConsole.icns" if os.path.exists("TuneConsole.icns") else None

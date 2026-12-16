@@ -1,12 +1,14 @@
 """Artist seed rings, accessible seed editing, and readable multi-seed canvas cards."""
 import math
 import json
+import re
 
 import numpy as np
 import pytest
 from playwright.sync_api import expect
 
 from tests.prepared_fixture_support import prepared_template
+from tests.browser.chart_canvas import check_canvas_recolor
 from tests.browser.quiet_action_support import action_evidence  # noqa: F401
 from tests.visual_support import capture
 from yt_playlist.util.matching import identity_key
@@ -24,7 +26,7 @@ def seed_cluster_library(store):
         for i in range(12):
             title = SONG if a == 0 and i == 0 else f"Song {a}-{i}"
             store.tracks.upsert_track(f"v{a}-{i}", title, artist, f"Album {a}-{i // 2}", 180,
-                               thumbnail="/static/nag/intro.png")
+                               thumbnail="/static/nag/intro.webp")
             key = identity_key(title, artist)
             angle = math.radians(a * 65 + i)
             rows.append((key, np.array([math.cos(angle), math.sin(angle)], dtype=np.float32).tobytes()))
@@ -52,6 +54,205 @@ def _add(page, label, kind):
     page.get_by_role("textbox", name="Add artists, playlists, or songs to the central cluster").fill(label)
     page.locator(f".cluster-suggest li:has(.cs-kind.{kind})").filter(has_text=label).first.click()
     expect(page.locator(".cluster-center")).to_have_attribute("aria-busy", "false")
+
+
+@pytest.mark.parametrize("setup_complete", [False, True])
+def test_canvas_controls_fit_before_and_after_restore(page, cluster_library, store, setup_complete):
+    if setup_complete:
+        from yt_playlist.core.onboarding_progress import MAIN_PATH
+
+        store.onboarding_progress.record(1, usable=MAIN_PATH, setup_complete=True)
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    toolbar = page.locator(".cluster-search-row")
+    editor = page.get_by_role("region", name="Edit central cluster")
+    for width in (None, 1440, 1920):
+        if width:
+            page.set_viewport_size({"width": width, "height": 1050})
+            page.reload()
+        expect(page.locator(".setup-banner")).to_be_visible(visible=not setup_complete)
+        expect(page.locator(".cluster-center .cn-seed")).to_have_text(ARTISTS[0])
+        expect(page.locator(".cluster-search.docked")).to_be_visible()
+        # Check before any click can scroll an obscured control into view.
+        for control in (page.locator(".cluster-exit"), toolbar, page.locator(".cluster-savebar"),
+                        page.locator(".cluster-zoombar")):
+            expect(control).to_be_in_viewport(ratio=1)
+        assert page.evaluate("window.scrollY") == 0
+        toolbar.get_by_role("textbox", name="Add artists, playlists, or songs to the central cluster").click()
+        toolbar.get_by_role("button", name="Edit seeds").click()
+        expect(editor).to_be_visible()
+        editor.get_by_role("button", name="Done").click()
+        page.get_by_title("Fit / recenter").click()
+        page.locator(".cluster-journey .cj-toggle").click()
+        expect(page.locator(".cj-panel")).to_be_visible()
+        page.locator(".cluster-journey .cj-toggle").click()
+
+    toolbar.get_by_role("button", name="Trim").click()
+    expect(page.locator(".cluster-mode strong").first).to_have_text("0")
+    toolbar.get_by_role("button", name="Reset").click()
+    expect(page.locator(".cluster-center")).to_be_hidden()
+    page.locator(".cluster-exit").click()
+    expect(page.locator(".cluster-page")).to_have_count(0)
+
+
+@pytest.mark.parametrize("setup_complete", [False, True])
+def test_save_bar_leaves_zoom_controls_clickable(page, cluster_library, store, setup_complete):
+    if setup_complete:
+        from yt_playlist.core.onboarding_progress import MAIN_PATH
+
+        store.onboarding_progress.record(1, usable=MAIN_PATH, setup_complete=True)
+    page.set_viewport_size({"width": 1000, "height": 768})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    bar = page.locator(".cluster-savebar")
+    for restored in (False, True):
+        if restored:
+            page.reload()
+        expect(bar).to_be_visible()
+        for width in (1000, 960, 1024, 1280):
+            page.set_viewport_size({"width": width, "height": 768})
+            bounds = bar.bounding_box()
+            zoom = page.locator(".cluster-zoombar").bounding_box()
+            assert bounds["x"] + bounds["width"] < zoom["x"], (width, bounds, zoom)
+            assert abs(bounds["x"] * 2 + bounds["width"] - width) < 1
+            assert bar.evaluate("el => el.scrollWidth <= el.clientWidth")
+            for title in ("Zoom in", "Zoom out", "Fit / recenter"):
+                page.get_by_title(title, exact=True).click()
+            bar.get_by_role("button", name="Save playlist").click(trial=True)
+
+
+@pytest.mark.parametrize("setup_complete", [False, True])
+def test_empty_cluster_save_reason_stays_above_save_bar(page, cluster_library, store, setup_complete):
+    if setup_complete:
+        from yt_playlist.core.onboarding_progress import MAIN_PATH
+
+        store.onboarding_progress.record(1, usable=MAIN_PATH, setup_complete=True)
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    bar = page.locator(".cluster-savebar")
+    bar.locator('input[name="name"]').fill("Orchestra")
+    page.get_by_role("button", name="Trim").click()
+    expect(bar.locator(".cluster-mode strong").first).to_have_text("0")
+    save = bar.get_by_role("button", name="Save playlist")
+    save.click()
+    result = page.locator("#cluster-save-result")
+    reason = result.get_by_text("Keep at least one track to create a playlist.", exact=True)
+    expect(reason).to_be_visible()
+    for width, height in [(1440, 1050), (1000, 768), (800, 768)]:
+        page.set_viewport_size({"width": width, "height": height})
+        expect(result).to_be_in_viewport(ratio=1)
+        bounds = result.bounding_box()
+        assert bounds["y"] + bounds["height"] <= bar.bounding_box()["y"]
+        assert reason.evaluate("""element => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const end = Array.from(range.getClientRects()).at(-1);
+            return element.contains(document.elementFromPoint(end.right - 6, end.y + end.height / 2));
+        }""")
+        save.click(trial=True)
+
+    page.get_by_role("button", name="Reset", exact=True).click()
+    _add(page, ARTISTS[1], "artist")
+    bar.locator('input[name="name"]').fill("Hemisphere")
+    page.get_by_title("Fit / recenter").click()
+    expect(bar.locator(".cluster-mode strong").first).to_have_text("6")
+    expect(result).to_be_empty()
+    save.click()
+    page.wait_for_url("**/playlist/*")
+    expect(page).to_have_title(re.compile("Hemisphere"))
+
+
+@pytest.mark.parametrize("trim", [True, False], ids=["rejected", "saved"])
+def test_late_save_reply_cannot_change_the_canvas_after_reset(page, cluster_library, trim):
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    bar = page.locator(".cluster-savebar")
+    name = bar.locator('input[name="name"]')
+    name.fill("Orchestra")
+    if trim:
+        page.get_by_role("button", name="Trim").click()
+        expect(bar.locator(".cluster-mode strong").first).to_have_text("0")
+
+    pending = []
+    page.route("**/clusters/save", lambda route: pending.append(route), times=1)
+    save = bar.get_by_role("button", name="Save playlist")
+    with page.expect_request("**/clusters/save"):
+        save.click()
+    route, = pending
+    response = route.fetch()
+    assert response.ok
+    assert (response.headers.get("hx-trigger") == "cluster-saved") == (not trim)
+    page.get_by_role("button", name="Reset", exact=True).click()
+    _add(page, ARTISTS[1], "artist")
+    name.fill("Hemisphere")
+    page.get_by_title("Fit / recenter").click()
+    expect(bar.locator(".cluster-mode strong").first).to_have_text("6")
+    route.fulfill(response=response)
+    expect(save).to_be_enabled()
+    expect(page.locator("#cluster-save-result")).to_be_empty()
+    expect(name).to_have_value("Hemisphere")
+    expect(page.locator(".cluster-center .cn-seed")).to_have_text(ARTISTS[1])
+    save.click()
+    page.wait_for_url("**/playlist/*")
+    expect(page).to_have_title(re.compile("Hemisphere"))
+
+
+def test_leaving_restored_track_menu_closes_without_errors(page, cluster_library):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    page.get_by_role("button", name="Trim").click()
+    count = page.locator(".cluster-mode strong").first
+    expect(count).to_have_text("0")
+    page.get_by_title("Fit / recenter").click()
+    # Pick the top song once the graph and its animated camera have settled.
+    page.wait_for_function(f"!{DATA}._autofit")
+    point = page.evaluate(f"""async () => {{
+        const app = {DATA};
+        const song = app.nodes.filter(n => n.state === 'pruned').sort((a, b) => a.y - b.y)[0];
+        const project = () => app._fg.graph2ScreenCoords(song.x, song.y);
+        let before, after = project();
+        do {{
+            before = after;
+            await new Promise(requestAnimationFrame);
+            after = project();
+        }} while (before.x !== after.x || before.y !== after.y);
+        const canvas = document.querySelector('.cluster-graph canvas').getBoundingClientRect();
+        return {{x: canvas.left + after.x, y: canvas.top + after.y}};
+    }}""")
+    page.mouse.move(point["x"], point["y"])
+    page.get_by_title("Restore this track").click()
+    expect(count).to_have_text("1")
+    expect(page.locator(".cluster-actions .play")).to_be_visible()
+    page.mouse.move(10, 10)
+    expect(page.locator(".cluster-actions")).to_be_hidden()
+    expect(count).to_have_text("1")
+    assert not errors
+
+
+def test_cluster_save_opens_playlist_without_a_generation_window(page, cluster_library):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[0], "artist")
+    bar = page.locator(".cluster-savebar")
+    bar.locator('input[name="name"]').fill("Orchestra")
+    assert page.evaluate("typeof window.genComplete") == "undefined"
+    page.evaluate("""window.addEventListener('app-page-changed', () => {
+        window.playlistOpened = true;
+    }, {once: true})""")
+    with page.expect_response("**/clusters/save") as saved:
+        bar.get_by_role("button", name="Save playlist").click()
+    assert saved.value.ok
+    page.wait_for_url("**/playlist/*")
+    expect(page).to_have_title(re.compile("Orchestra"))
+    page.wait_for_function("window.playlistOpened")
+    assert not errors
 
 
 def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence, store):
@@ -123,6 +324,14 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence,
         assert 0 <= bounds["x"] and bounds["x"] + bounds["width"] <= width
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         capture(page, path=f'build/test-reports/home-discovery-browser/clusters-{width}.png')
+    check_canvas_recolor(page.locator('.cluster-graph canvas'), '--graph-node')
+    page.go_back()
+    expect(page.locator('.cluster-graph')).to_have_count(0)
+    page.go_forward()
+    expect(page.locator('.cluster-graph canvas')).to_have_count(1)
+    expect(page.locator('.cluster-center .cn-seed')).to_have_count(3)
+    assert page.evaluate(seed_identity) == seeds
+    check_canvas_recolor(page.locator('.cluster-graph canvas'), '--graph-node')
     assert not errors
 
 
@@ -592,6 +801,44 @@ def test_failed_saved_playlist_link_preserves_active_local_canvas(
     page.reload()
     expect(name).to_have_value('Curated canvas')
     assert page.evaluate(f"{DATA}.centralSeeds().map(s => s.label)") == ['A', 'B']
+
+
+@pytest.mark.parametrize("expansion", ["success", "failure"])
+def test_explore_link_preserves_the_previous_draft_and_its_songs(page, cluster_library, expansion):
+    from urllib.parse import urlencode
+
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.goto(f"{cluster_library}/clusters")
+    _add(page, ARTISTS[1], "artist")
+    name = page.locator('.cluster-savebar input[name="name"]')
+    name.fill("Hemisphere")
+    page.wait_for_function("""() => JSON.parse(localStorage.getItem('tc:canvases'))?.some(
+        row => row.label === 'Hemisphere')""")
+    original = page.evaluate(f"{DATA}.saveKeys()")
+    assert len(original) == 6
+    page.goto(f"{cluster_library}/")
+    params = urlencode({"seed": ARTISTS[0], "depth": 1, "label": "Orchestra"})
+    if expansion == "failure":
+        page.route("**/clusters/expand", lambda route: route.abort(), times=1)
+    page.goto(f"{cluster_library}/clusters?{params}")
+    if expansion == "failure":
+        expect(page.locator(".cluster-error")).to_be_visible()
+        page.reload()
+        expect(name).to_have_value("Hemisphere")
+        assert page.evaluate(f"{DATA}.saveKeys()") == original
+        return
+    expect(page.locator(".cluster-center .cn-seed")).to_have_text(ARTISTS[0])
+    expect(page.locator(".cluster-mode strong").first).to_have_text("6")
+    chips = page.locator(".canvas-chip")
+    expect(chips).to_have_text(["Hemisphere", "Orchestra"])
+    chips.filter(has_text="Hemisphere").click()
+    expect(name).to_have_value("Hemisphere")
+    assert page.evaluate(f"{DATA}.saveKeys()") == original
+    page.reload()
+    expect(name).to_have_value("Hemisphere")
+    chips.filter(has_text="Orchestra").click()
+    expect(name).to_have_value("Orchestra")
+    expect(page.locator(".cluster-center .cn-seed")).to_have_text(ARTISTS[0])
 
 
 def test_linked_artist_and_genre_seed_together_without_competing_requests(page, cluster_library):

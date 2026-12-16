@@ -2,7 +2,7 @@
 import fcntl
 import json
 import os
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +14,7 @@ from tests.web_support import make_client
 from yt_playlist.core import paths
 from yt_playlist.core.action_policy import UNDO_RETENTION_SECONDS
 from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
-from yt_playlist.library import executor, playlist_backups, playlist_undo
+from yt_playlist.library import playlist_backups, playlist_commands, playlist_undo
 from yt_playlist.library.action_claim import claim_action
 from yt_playlist.repos import recording_relationships
 from yt_playlist.util.action_kinds import COPY_PLAYLIST
@@ -24,9 +24,9 @@ DAY = 86400
 BASE_NOW = 1_750_000_000.0
 
 
-def test_action_history_delete_trigger_allows_settled_and_blocks_live_actions(store):
+def test_action_history_repository_allows_settled_and_blocks_live_actions(store):
     active_id = store.actions.record_action(COPY_PLAYLIST, '{}', '{}', 'pending', '{}', BASE_NOW)
-    with pytest.raises(sqlite3.IntegrityError, match='Action history is retained'):
+    with pytest.raises(ValueError, match='Action history is retained'):
         store.actions.delete_action(active_id)
 
     settled_id = store.actions.record_action(COPY_PLAYLIST, '{}', '{}', 'executed', '{}', BASE_NOW)
@@ -137,7 +137,7 @@ def test_actions_backups_collections_and_undo_locks_trim_after_seven_days(store,
     # 1. Expired executed delete_playlist action (with backup + lock file).
     pid_old = store.playlists.upsert_playlist(iid, 'PL_OLD', 'Old Deleted', 1, 'h1', t0)
     store.playlists.set_playlist_tracks(pid_old, [t1])
-    executor.delete_playlist(store, pid_old, client, t0)
+    playlist_commands.delete_playlist(store, pid_old, client, t0)
     old_action = store.actions.get_actions()[0]
     old_retained_path = Path(json.loads(old_action.undo_json)['backup'])
     old_capture_path = Path(store.actions.repository.backups(old_action.id)[0]['filename'])
@@ -150,7 +150,7 @@ def test_actions_backups_collections_and_undo_locks_trim_after_seven_days(store,
     # 2. Expired undone + undo action pair (tests undo_of_action_id leaf-first pruning).
     pid_undone = store.playlists.upsert_playlist(iid, 'PL_UNDONE', 'Undone List', 1, 'h2', t0)
     store.playlists.set_playlist_tracks(pid_undone, [t1])
-    executor.delete_playlist(store, pid_undone, client, t0)
+    playlist_commands.delete_playlist(store, pid_undone, client, t0)
     undone_action = store.actions.get_actions()[0]
     playlist_undo.undo_action(store, undone_action.id, {iid: client}, t0 + 10)
     undo_record = next(a for a in store.actions.get_actions() if a.kind == 'undo')
@@ -159,7 +159,7 @@ def test_actions_backups_collections_and_undo_locks_trim_after_seven_days(store,
     t_recent = t_after - DAY
     pid_new = store.playlists.upsert_playlist(iid, 'PL_NEW', 'Recent Deleted', 1, 'h3', t_recent)
     store.playlists.set_playlist_tracks(pid_new, [t1])
-    executor.delete_playlist(store, pid_new, client, t_recent)
+    playlist_commands.delete_playlist(store, pid_new, client, t_recent)
     recent_action = store.actions.get_actions()[0]
     recent_retained_path = Path(json.loads(recent_action.undo_json)['backup'])
     recent_capture_path = Path(store.actions.repository.backups(recent_action.id)[0]['filename'])
@@ -253,7 +253,7 @@ def test_recent_undo_action_keeps_older_original_action_until_undo_expires(store
     )
     pid = store.playlists.upsert_playlist(iid, 'PL1', 'Original', 1, 'h', t0)
     store.playlists.set_playlist_tracks(pid, [t1])
-    executor.delete_playlist(store, pid, client, t0)
+    playlist_commands.delete_playlist(store, pid, client, t0)
     original_id = store.actions.get_actions()[0].id
     # Undone on day 6; at day 9 original is >7d old, but undo record is only 3d old.
     playlist_undo.undo_action(store, original_id, {iid: client}, t0 + 6 * DAY)

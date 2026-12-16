@@ -6,7 +6,8 @@ import pytest
 
 from tests.core.test_vibe_provenance import evidence, shared_receipt
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import fao, vibe_history, vibe_model_files
+from yt_playlist.core import fao, vibe_model_files
+from yt_playlist.repos import vibe_predictions
 from yt_playlist.composition import vibe_provenance
 from yt_playlist.composition import vibe_models
 from yt_playlist.core.db_writes import atomic_write
@@ -38,6 +39,7 @@ def test_2227_superseded_prediction_models_retire_while_current_model_survives(s
     now = time.time()
     pid, mids, artist, rid = evidence(store)
     old_receipt, old_value = shared_receipt(store, mids, artist)
+    first_id = store.vibe_models.repository.file_reference(old_receipt['generation'])
     new_value = {**old_value, 'diagnostics': {**old_value['diagnostics'], 'generation': 'current'}}
     new_gen, staged = store.vibe_models.stage(new_value)
     try:
@@ -46,7 +48,7 @@ def test_2227_superseded_prediction_models_retire_while_current_model_survives(s
         staged.close()
     new_receipt = vibe_model_files.receipt(new_gen, [artist], 0.01, 0.1)
 
-    # Also stage & publish the old model as a reserved by-id file.
+    # Publish a second copy of the old model under its own ID.
     old_gen, old_staged = store.vibe_models.stage(old_value)
     try:
         store.vibe_models.publish(old_staged)
@@ -63,15 +65,15 @@ def test_2227_superseded_prediction_models_retire_while_current_model_survives(s
         # Only new_pid is current in recording_vibes; pid is superseded.
         store.conn.execute(
             'INSERT INTO recording_vibes '
-            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
-            "VALUES (?,'relax',.6,1,'artist',NULL,?,NULL,NULL,NULL,NULL)",
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance) '
+            "VALUES (?,'relax',.6,1,'artist',NULL,?,NULL,NULL,NULL)",
             (rid, new_pid))
 
     root = vibe_models.directory(store.conn)
     old_by_id = root / vibe_model_files.relative(old_staged.file_id)
-    old_legacy = root / vibe_model_files.relative(old_gen)
+    first_copy = root / vibe_model_files.relative(first_id)
     current_by_id = root / vibe_model_files.relative(staged.file_id)
-    for path in (old_by_id, old_legacy, current_by_id):
+    for path in (old_by_id, first_copy, current_by_id):
         _set_times(path, mtime_s=now - 20 * 60, ctime_s=now)
 
     # Superseded prediction's model is no longer considered referenced, even though
@@ -80,9 +82,9 @@ def test_2227_superseded_prediction_models_retire_while_current_model_survives(s
     assert store.vibe_models.repository.referenced(staged.file_id)
 
     removed = store.vibe_models.collect(now)
-    assert removed == 2  # old_by_id and old_legacy both removed
+    assert removed == 2
     assert not old_by_id.exists()
-    assert not old_legacy.exists()
+    assert not first_copy.exists()
     assert current_by_id.is_file()
     # Dead vibe-model receipt row for old_staged was deleted from collection_file_writes.
     assert store.conn.execute(
@@ -135,7 +137,7 @@ def test_2227_vibe_models_drain_more_than_16_files_by_mtime(store):
 
 
 def test_2227_superseded_predictions_retire_after_7_days_keeping_current_and_originals(store):
-    assert vibe_history.RETAIN_SECONDS == 7 * 86400
+    assert vibe_predictions.RETAIN_SECONDS == 7 * 86400
     now = 30 * 86400.0
     pid, mids, artist, rid = evidence(store)
     with atomic_write(store):
@@ -158,8 +160,8 @@ def test_2227_superseded_predictions_retire_after_7_days_keeping_current_and_ori
         vibe_provenance.publish_many(store.conn, [(current_old, mids, [artist])])
         store.conn.execute(
             'INSERT INTO recording_vibes '
-            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
-            "VALUES (?,'relax',.7,1,'artist',NULL,?,NULL,NULL,NULL,NULL)",
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,subgenre_key,recordings,variance) '
+            "VALUES (?,'relax',.7,1,'artist',NULL,?,NULL,NULL,NULL)",
             (rid, current_old))
         # Add an unknown-age prediction (must be kept).
         unknown_age = vibe_provenance.next_id(store.conn)
@@ -180,7 +182,8 @@ def test_2227_active_fao_lease_prevents_vibe_model_receipt_deletion(store):
     from yt_playlist.core import fao
 
     now = time.time()
-    payload = {'kind': 'joint', 'vibe': 'relax', 'weights': [0.5]}
+    from tests.core.test_vibe_model_record_files import model
+    payload = model()
     _, staged = store.vibe_models.stage(payload)
     try:
         store.vibe_models.publish(staged)

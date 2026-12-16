@@ -1,6 +1,6 @@
 """EnrichWorker drain logic, exercised synchronously via drain_once with a fake waterfall."""
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from tests.enrichment_support import complete_entries, seed_enrichment
 from functools import partial
 from types import SimpleNamespace
@@ -323,12 +323,12 @@ def test_enrichment_fills_via_waterfall_are_persisted(store):
 
 
 def test_library_enrichment_records_changes_without_waking_recommendations(store, monkeypatch):
-    from yt_playlist.rec import model_refresh
+    from yt_playlist.controllers.model_preparation import ModelPreparation
     _unprocessed(store)
     worker = make_worker(store)
     worker.ctx.rec_worker = SimpleNamespace(trigger_content_update=Mock())
     rebuild = Mock()
-    monkeypatch.setattr(model_refresh, "rebuild", rebuild)
+    monkeypatch.setattr(ModelPreparation, "rebuild", rebuild)
     assert worker.drain_once() == 1
     worker.ctx.rec_worker.trigger_content_update.assert_not_called()
     assert store.rec_refresh.has_pending_changes()

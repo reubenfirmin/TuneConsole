@@ -4,7 +4,7 @@ Mirrors collaborative track training at the artist level; the vocabulary uses ca
 Names are resolved only at display and provider boundaries. Collaborative vectors reduce the track
 model's baskets to distinct-artist sets and use the same sparse PPMI and truncated SVD.
 Content vectors and provider evidence contribute to the shared artist ranking.
-The background model_refresh lifecycle owns fitting and coherent publication.
+The background model preparation controller coordinates fitting and publication.
 """
 from dataclasses import dataclass
 import heapq
@@ -341,14 +341,21 @@ def artist_track_candidates(store, seed_artists, topn=24, include_out_of_corpus=
         return []
     out = list(store.rec_query.tracks_by_artists(scores))
     discovered_keys = store.discovery.discovered_track_keys() if include_out_of_corpus else ()
-    needed_keys = [*(row['key'] for row in out), *discovered_keys]
-    refs = (store.artists.track_keys(keys=needed_keys) if needed_keys else {}) if artist_refs is None else artist_refs
+    if artist_refs is not None:
+        refs = artist_refs
+    elif hasattr(store.artists, 'track_keys_for_artists'):
+        refs = store.artists.track_keys_for_artists(scores)
+    else:
+        needed_keys = [*(row['key'] for row in out), *discovered_keys]
+        refs = store.artists.track_keys(keys=needed_keys) if needed_keys else {}
     for row in out:
         row["artist_score"] = max((scores.get(a,0) for a in refs.get(row['key'],())),default=0)
     if include_out_of_corpus:
         discovery_scores = {}
         for key in discovered_keys:
-            matches = [scores[artist] for artist in refs.get(key, ()) if artist in scores]
+            if key not in refs:
+                continue
+            matches = [scores[artist] for artist in refs[key] if artist in scores]
             if matches:
                 discovery_scores[key] = max(matches)
         for key, row in store.discovery.playable_discoveries_by_keys(discovery_scores).items():

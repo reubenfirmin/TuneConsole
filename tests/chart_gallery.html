@@ -1,0 +1,302 @@
+{% import "charts/bars.html" as bars %}
+{% import "charts/meters.html" as meters %}
+{% import "charts/radial.html" as radial %}
+{% import "charts/comparisons.html" as comparisons %}
+{% import "charts/series.html" as series %}
+{% import "charts/distributions.html" as distributions %}
+{% import "charts/listening.html" as listening_charts %}
+{% from "_partials/taste_viz.html" import ROSE_PALETTE %}
+{% from "_partials/thumbnails.html" import track_thumbnail %}
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>TuneConsole · Live chart gallery</title>
+<style>
+{{ css|safe }}
+.gallery {max-width: 78rem; margin:auto; padding:2rem}
+.gallery header {display:flex; align-items:center; justify-content:space-between}
+.gallery h1 {font:700 2rem var(--font-brand); margin:0}
+.gallery h2 {margin:1.8rem 0 .65rem; color:var(--accent-2); font-size:1.1rem}
+.samples {display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:1rem}
+.sample {display:grid; align-content:start; gap:1rem; padding:1.25rem; border:1px solid var(--border-subtle);
+  border-radius:.75rem; background:var(--surface-card)}
+.sample h3 {margin:0; font-size:1rem}
+.sample-row {display:grid; grid-template-columns:7rem 1fr 5rem; align-items:center; gap:.75rem; font-size:var(--type-sm)}
+.sample-row strong {text-align:right; font:500 var(--type-xs) var(--font-mono)}
+.sample-label {font-size:var(--type-sm); color:var(--dim)}
+.sample-label[x-data] {display:grid; gap:.45rem}
+.sample .taste-eclecticism-scale {margin-top:1rem}
+.sample-wide {grid-column:1 / -1}
+.sample-roses {display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:.75rem}
+.sample-rings {display:grid; grid-template-columns:repeat(3,1fr); gap:1rem; justify-items:center; align-items:start; text-align:center}
+.sample-rings > div {display:grid; width:100%; gap:.75rem; justify-items:center; align-items:center}
+.sample-rings .taste-choice-dial, .sample-rings .enrich-support-ring {margin-top:1.5rem; width:12rem}
+.sample .playlist-influence-row {grid-template-columns:1fr auto; padding:.6rem}
+.sample .playlist-blend-chart {width:14rem; margin:auto}
+.sample .playlist-blend-center {text-align:center}
+.sample .sample-pair {grid-template-columns:5rem 1fr 7.25rem}
+.sample .sample-weight {display:grid; grid-template-columns:5rem repeat(3,1fr); gap:.8rem; align-items:center}
+</style>
+<div class="gallery">
+  <header>
+    <h1>Live chart gallery</h1>
+    {% if baseline %}<a href="index.html">Screenshot baseline</a>{% endif %}
+  </header>
+  <h2>Bars</h2>
+  <div class="samples">
+    <article class="sample">
+      <h3>Share of total</h3>
+      {% for genre, share in [('Electronic', 0.45), ('House', 0.35), ('Jazz', 0.20)] %}
+      <div class="taste-genre-bar" style="--petal-c:var(--rose-{{ loop.index0 }})">
+        <span>{{ genre }}</span>{{ bars.share_bar(share) }}<strong>{{ '%.1f'|format(100*share) }}%</strong>
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample page-charts">
+      <h3>Ranked by days heard</h3>
+      {% for song, days in [('Song A', 40), ('Song B', 20), ('Song C', 7)] %}
+      <div class="sample-row">
+        <span>{{ song }}</span>{{ bars.ranked_bar(days, 40, 'ticker-candle top-song-candle', 'tk-bar', precision=1) }}
+        <strong>{{ days }} days</strong>
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample page-charts">
+      <h3>Period range and starting share</h3>
+      <div class="sample-row"><span>Jazz</span>{{ bars.ticker_bar(ticker, 'genre', 7, 90, true) }}<strong>25.0%</strong></div>
+    </article>
+    <article class="sample">
+      <h3>Group composition</h3>
+      {{ bars.mode_ribbon([
+        dict(label='Trip hop', share=0.50, color_idx=0, other=false),
+        dict(label='Soul', share=0.32, color_idx=1, other=false),
+        dict(label='Jazz', share=0.18, color_idx=2, other=false)
+      ], ['var(--rose-0)', 'var(--rose-1)', 'var(--rose-2)'], 'Today', 'Observed listening', 'Share of matched listening') }}
+    </article>
+  </div>
+  <h2>Rates and changes</h2>
+  <div class="samples">
+    <article class="sample">
+      <h3>Mix selection</h3>
+      <div>{{ bars.paired_rates(28.40, 33.89, 56.8, 67.78) }}</div>
+    </article>
+    <article class="sample">
+      <h3>Provider rates</h3>
+      {% for period, pct, count, total in [('All', 72.5, 290, 400), ('Current run', 60, 12, 20)] %}
+      <div><div class="sample-label">{{ period }}</div>
+        <div class="enrich-provider-metric" style="--provider-color:var(--ov-{{ loop.index }})">
+          {{ bars.provider_rate(pct, count, total) }}
+        </div>
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample">
+      <h3>Related groups</h3>
+      {% for name, fill, opacity in [('Soul', '80%', 1), ('Jazz', '72%', 0.55)] %}
+      <div class="sample-label" x-data='{ "group": {{ dict(fill=fill, opacity=opacity)|tojson }} }'>
+        {{ name }} · {{ fill }}{{ bars.comparison_bar() }}
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample">
+      <h3>Preference changes</h3>
+      {% for name, direction, color in [('Rising', 'boost', 'teal'), ('Falling', 'reduction', 'warn'), ('Unchanged', 'steady', 'dim')] %}
+      <div class="sample-row" style="--change-color:var(--{{ color }})">
+        <span>{{ name }}</span>{{ meters.transition_curve(direction) }}
+      </div>
+      {% endfor %}
+    </article>
+  </div>
+  <h2>Rings and dials</h2>
+  <div class="samples">
+    <article class="sample sample-wide sample-rings">
+      <div><h3>Stream changes</h3>{{ radial.percentage_ring(50, 'percent of On Air selections changed streams') }}</div>
+      <div><h3>Source agreement</h3>{{ radial.support_donut([
+        dict(color='var(--rose-0)', start=0, end=55),
+        dict(color='var(--rose-1)', start=55, end=90),
+        dict(color='var(--rose-2)', start=90, end=100)], 'Source agreement') }}</div>
+      <div><h3>Preference activity</h3>
+        <div style="--learning-color:var(--teal);width:15rem" x-data="learningCard([{name:'House',facet:'house',score:10,support_capacity:16,support_percent:62.5}])">
+          {{ radial.learning_dial() }}
+        </div>
+      </div>
+    </article>
+    {% set sources = [
+      dict(title='After hours', percent=52, percent_label='52%', offset=0, is_other=false),
+      dict(title='Late breakfast', percent=33, percent_label='33%', offset=52, is_other=false),
+      dict(title='Other', percent=15, percent_label='15%', offset=85, is_other=true)] %}
+    <article class="sample" {{ radial.influence_state(sources) }}>
+      <h3>Influence by source</h3>
+      {{ radial.influence_donut(sources, 'Recommendation influence by source') }}
+      <ol class="playlist-influence-list">
+        {% for source in sources %}
+        <li style="--playlist-c:{{ radial.influence_color(source, loop.index0) }}">
+          <button type="button" class="playlist-influence-row" {{ radial.influence_button(loop.index0) }}>
+            <span class="playlist-influence-identity"><span class="playlist-influence-swatch"></span>{{ source.title }}</span>
+            <span>{{ source.percent_label }}</span>
+          </button>
+        </li>
+        {% endfor %}
+      </ol>
+    </article>
+    <article class="sample">{{ radial.fingerprint_radar(fingerprint) }}</article>
+  </div>
+  <h2>Preference comparisons</h2>
+  <div class="samples">
+    <article class="sample sample-wide">
+      <h3>Genre families</h3>
+      <div class="sample-roses">
+        {% for key, name in [('petal','Plays'), ('petal_perm','Saved'), ('petal_tran','Recent'), ('petal_eff','Combined')] %}
+        <figure class="rose"><figcaption class="rose-cap">{{ name }}</figcaption>
+          {{ radial.rose(petals, key, name, ROSE_PALETTE, signed=key != 'petal') }}
+        </figure>
+        {% endfor %}
+      </div>
+    </article>
+    <article class="sample">
+      <h3>Signed weights</h3>
+      <div class="sample-weight sample-label"><span></span><span>Saved</span><span>Recent</span><span>Combined</span></div>
+      {% for row in weights[:4] %}
+      <div class="sample-weight sample-label">
+        <span>{{ row.name }}</span>
+        {% for fraction in [row.frac_perm, row.frac_tran, row.frac_eff] %}{{ comparisons.signed_bar(fraction) }}{% endfor %}
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample">
+      <h3>Library and today</h3>
+      {% for name, library, today in [('House',0.30,0.65), ('Jazz',0.42,0.25), ('Soul',0.06,0.06)] %}
+      <div class="sample-row sample-pair" style="--petal-c:var(--rose-{{ loop.index0 }})">
+        {{ name }}{{ comparisons.paired_shares(library, today, today-library) }}
+        <strong>{{ '%.0f'|format(library*100) }}% · {{ '%.0f'|format(today*100) }}%</strong>
+      </div>
+      {% endfor %}
+    </article>
+    <article class="sample">
+      <h3>Sound match · today and recent</h3>
+      <div class="sample-row sample-pair">House{{ comparisons.signed_pair(30, 85) }}<strong>−0.4 · +0.7</strong></div>
+      <div class="sample-row sample-pair">Jazz{{ comparisons.signed_pair(50, none) }}<strong>0 · —</strong></div>
+    </article>
+    <article class="sample">
+      <h3>Choice estimates</h3>
+      {% for name, score, low, high in [('House', 0.65, 0.4, 0.8), ('Jazz', 0.3, 0.24, 0.36)] %}
+      <div class="sample-row sample-pair" style="--petal-c:var(--rose-{{ loop.index0 }})">
+        {{ name }}{{ comparisons.interval_dot(score, low, high) }}<strong>{{ '%.0f'|format(score*100) }} / 100</strong>
+      </div>
+      {% endfor %}
+    </article>
+  </div>
+  <h2>Meters and scales</h2>
+  <div class="samples">
+    <article class="sample taste-layer-permanent">
+      <h3>Weight and neutral marker</h3>
+      {{ meters.layer_meter('Weight remaining', 0.67) }}
+      {{ meters.layer_meter('Recent adjustment', 1.25, maximum=2, neutral=1, color='var(--ov-2)') }}
+    </article>
+    <article class="sample taste-vibes">
+      <h3>Coverage and support</h3>
+      <div class="sample-label">Genre coverage · 81%{{ meters.coverage_meter(0.81) }}</div>
+      <div class="sample-label">Measured fits · 12 of 20{{ meters.fit_meter(0.6, 'sampled') }}</div>
+      <div class="sample-label">Listening evidence · 7 days<div class="listening-pattern-meter">{{ meters.meter_fill(70, 'listening-pattern-meter-fill') }}</div></div>
+    </article>
+    <article class="sample">
+      <h3>Range and position</h3>
+      {{ meters.range_marker('Focused', 'Eclectic', 68) }}
+      {{ meters.bipolar_scale('Calm', 'Charged', 0.8) }}
+    </article>
+    <article class="sample">
+      <h3>Fractional rating</h3>
+      <div class="sample-row"><span>4.3 of 5</span>{{ meters.fractional_stars(4.3, 5) }}</div>
+    </article>
+  </div>
+  <h2>Listening over time</h2>
+  <div class="samples listening-portrait"
+       x-data='Object.assign(listeningAnalytics("charts"), {overlay:"genre", result:{{ listening|tojson }}, init(){ this.draw() }})'>
+    <article class="sample sample-wide lp-card">
+      <h3>Genres and total plays</h3>
+      {{ listening_charts.listening_history() }}
+    </article>
+    <article class="sample sample-wide lp-card" x-data='listeningFeedback({{ listening|tojson }})'>
+      <h3>Ratings at playback and later choices</h3>
+      {{ listening_charts.rating_history() }}
+    </article>
+    <article class="sample sample-wide lp-card">
+      <h3>Discovery</h3>
+      {{ listening_charts.discovery_history() }}
+    </article>
+  </div>
+  <h2>Listening stories</h2>
+  <div class="samples">
+    {% for visual in ['formats', 'score', 'returns', 'decisions', 'discovery', 'rating_actions', 'rating_genres', 'rating_share'] %}
+    {% for story in stories if story.visual == visual %}
+    <article class="sample le-{{ visual }}">
+      <h3>{{ story.title }}</h3>
+      <div class="le-composition" data-sample='{{ story|tojson }}'></div>
+    </article>
+    {% endfor %}
+    {% endfor %}
+  </div>
+  <h2>Timelines</h2>
+  <div class="samples">
+    <article class="sample sample-wide track-history-chart" x-data='trackListeningHistory({{ track_times|tojson }})'>
+      <h3>Listens per day</h3>
+      <div x-html="markup"></div>
+    </article>
+    <article class="sample learning-source">
+      <h3>Influence of recent plays</h3>
+      {{ series.learning_trend(dict(title='Plays', trend=[0.12,0.18,0.26,0.37,0.48,0.72,1]), 30) }}
+    </article>
+    <article class="sample">
+      {{ series.model_comparison(comparison, 'Oct 1', false) }}
+    </article>
+    <article class="sample sample-wide">
+      <h3>Enrichment runs</h3>
+      {{ series.run_timeline(enrichment.chart_series, enrichment.chart_height, enrichment.chart_bottom,
+                             enrichment.run_ticks, enrichment.time_ticks, enrichment.selected_series, enrichment.latest_run_id) }}
+    </article>
+  </div>
+  <h2>Distributions</h2>
+  <div class="samples">
+    <article class="sample taste-vibes">
+      <h3>Vibe scores</h3>
+      {{ distributions.distribution_figure(dict(key='focus', label='Focus'), polygon) }}
+    </article>
+    <article class="sample">
+      <h3>Mix Tapes picked</h3>
+      {{ distributions.choice_tiles([dict(name='Focus', percent=60, count=12),
+          dict(name='Explore', percent=35, count=7), dict(name='Relax', percent=5, count=1)]) }}
+    </article>
+    <article class="sample taste-vibe-accuracy">
+      <h3>Prediction coverage</h3>
+      {{ distributions.prediction_coverage(dict(key='focus', unit='week', coverage_span=4, coverage_max=12, periods=[
+          dict(date='2026-10-19', label='Oct 19', offset=3, eligible=12, count=8, single=3, missing=1),
+          dict(date='2026-10-05', label='Oct 5', offset=1, eligible=9, count=3, single=2, missing=4),
+          dict(date='2026-09-28', label='Sep 28', offset=0, eligible=5, count=0, single=1, missing=4)])) }}
+    </article>
+    <article class="sample taste-vibe-accuracy">
+      <h3>Earlier and latest prediction errors</h3>
+      {{ distributions.error_pair(dict(label='Oct 19', count=8, mean_errors=[22.5, 8.5],
+          errors=[[1,1,2,2,1,1], [3,3,1,1,0,0]]), ['0–5','5–10','10–20','20–30','30–50','50+']) }}
+    </article>
+  </div>
+</div>
+<script>{{ tooltips|safe }}</script>
+{% for script in series_scripts %}<script>{{ script|safe }}</script>{% endfor %}
+{% for key, image in covers.items() %}
+<template id="cover-{{ key }}">{{ track_thumbnail(image, key) }}</template>
+{% endfor %}
+<script>
+function galleryThumbnail(row, css) {
+    const art = document.getElementById('cover-' + row.video_id).content.firstElementChild.cloneNode(true);
+    art.classList.add(css);
+    art.querySelector('img').loading = 'eager';
+    return art.outerHTML;
+}
+for (const sample of document.querySelectorAll('[data-sample]')) {
+    sample.innerHTML = listeningStory(JSON.parse(sample.dataset.sample), galleryThumbnail);
+}
+</script>
+<script>{{ taste|safe }}</script>
+<script>{{ radar|safe }}</script>
+<script>{{ alpine|safe }}</script>
+</html>

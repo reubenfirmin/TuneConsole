@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import asyncio
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -66,6 +66,26 @@ def library(file_backed_store):
 def playing(video='known'):
     return _now_playing_snapshot({'videoId': video, 'title': 'Song', 'artist': 'Artist',
         'playlist': 'PLplaying', 'position': 15, 'duration': 180, 'brandKnown': True, 'brandId': ''})
+
+
+def test_native_rating_refresh_reads_only_committed_choices(library):
+    store, main, _, _, _ = library
+    observed = []
+
+    def refresh():
+        with store.read_view() as reader:
+            observed.append(reader.tracks.item_rating(main, 'known')['status'])
+
+    for at, (action, success) in enumerate([
+        ('like', False), ('like', True), ('removelike', True), ('dislike', True),
+    ], start=100):
+        playback_feedback.capture(store, 'player', main, {
+            'kind': 'rate', 'url': f'https://music.youtube.com/youtubei/v1/like/{action}',
+            'body': json.dumps({'target': {'videoId': 'known'}}),
+            'phase': 'settled', 'success': success, 'httpStatus': 200 if success else 500,
+        }, at)
+    assert playback_feedback.drain(store, rating_confirmed=refresh) == 4
+    assert observed == ['LIKE', 'INDIFFERENT', 'DISLIKE']
 
 
 def test_late_confirmed_like_uses_the_original_verified_choice(library):
@@ -153,7 +173,7 @@ def test_native_like_keeps_its_requested_playback_through_confirmation_and_repla
 
 
 def test_playback_binding_handoff_clears_when_response_is_selected(library):
-    from yt_playlist.repos import playback_bindings, worker_settings
+    from yt_playlist.repos import playback_bindings
     from yt_playlist.rec import choice_evidence
 
     store, main, _, _, _ = library
@@ -161,12 +181,12 @@ def test_playback_binding_handoff_clears_when_response_is_selected(library):
     assert playback_feedback.drain(store) == 1
     store.rec_ledger.bind_choice_playback(main, 'PLplaying', 'known', offer, 'song', 100, 3600,
                                           response_id='pending-onset')
-    pending = worker_settings.read(store.conn, playback_bindings.KEY)
-    assert json.loads(pending)[0]['opportunity_id'] == offer
+    pending = playback_bindings.pending(store.conn)
+    assert pending[0]['opportunity_id'] == offer
     assert store.rec_ledger.choice_playback(main, 'PLplaying', 'known', 100, 0)['opportunity_id'] == offer
     choice_evidence.respond(store, offer, 'experience', 100, option_id='song', action_id='pending-onset',
         details={'account_id': main, 'playlist': 'PLplaying', 'video_id': 'known'}, synchronous=True)
-    assert worker_settings.read(store.conn, playback_bindings.KEY) is None
+    assert playback_bindings.pending(store.conn) == []
     receipt = playback_bindings.lookup(store.conn, main, 'PLplaying', 'known', before=100, through=100)
     assert receipt['response_id'] == 'pending-onset'
     assert store.rec_ledger.choice_playback(main, 'PLplaying', 'known', 100, 0)['opportunity_id'] == offer
@@ -434,7 +454,7 @@ def test_exit_attribution_resumes_after_receipt_commit(library, monkeypatch):
     capture = playback_feedback.capture(store, 'player', main, {
         'kind': 'ended', 'videoId': 'known', 'position': 180, 'duration': 180, 'playlist': 'PL'}, 275)
 
-    def interrupted(*_):
+    def interrupted(*_, rating_confirmed):
         raise RuntimeError('interrupted before exit attribution')
 
     with monkeypatch.context() as failure:
@@ -609,7 +629,7 @@ def test_deferred_playback_freezes_neutral_or_missing_readout_at_original_start(
     assert playback_feedback.drain(store) == 1
     start, = store.player_events.player_events_since(0, 'listen_start')
     assert (start['account_id'], start['at']) == (main, 100)
-    assert json.loads(start['payload'])['rating'] == expected
+    assert json.loads(start['payload']).get('rating') == expected
     assert store.tracks.item_rating(main, 'known') is None
 
 
@@ -858,3 +878,26 @@ def test_sync_record_observations_lists_inbox_once_across_many_videos(library, m
     assert len(listings) == 1
     assert reads == []
     assert store.tracks.item_rating(main, 'v-99')['status'] == 'LIKE'
+
+
+def test_live_like_notifies_open_ui_even_after_deduplicated_play_and_resolves_brand_rating(library):
+    from yt_playlist.library import live_plays
+
+    store, main, other, _, _ = library
+    store.tracks.upsert_track('known', 'Known', 'Artist', '', None)
+    # Use `other` ('other') with an untracked video id to test both brand main_rating fallback
+    # and live rating_confirmed() notification when result is False (deduplicated play).
+    ctx = SimpleNamespace(store=store)
+    play_frame = dict(videoId='untracked-brand', title='Brand Song', artist='Brand Artist',
+                      brandId='other', brandKnown=True, metadataVerified=True, videoVerified=True)
+    assert live_plays.handle_play_event(ctx, {**play_frame, 'likeStatus': 'INDIFFERENT'}, 1000.)
+    assert playback_feedback.drain(store) == 1
+
+    notified = []
+    assert live_plays.handle_play_event(ctx, {**play_frame, 'likeStatus': 'LIKE'}, 1005.)
+    assert playback_feedback.drain(store, rating_confirmed=lambda: notified.append('playback')) == 1
+    assert notified == ['playback']
+    assert store.tracks.item_rating(other, 'untracked-brand')['status'] == 'LIKE'
+    store.tracks.record_item_ratings(other, {'untracked-only': 'LIKE'}, source='api', now=1010.)
+    assert ratings.main_rating(store, 'untracked-only', brand_id='other')['status'] == 'LIKE'
+    assert ratings.main_rating(store, 'untracked-only', brand_id='') is None

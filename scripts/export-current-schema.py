@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from tempfile import TemporaryDirectory
 import zlib
 
@@ -27,11 +27,14 @@ def compile_workspaces():
 
     workspaces = {}
     for name, statements in SCHEMAS.items():
-        with closing(sqlite3.connect(':memory:')) as conn:
-            conn.execute('PRAGMA page_size=1024')
-            for sql in statements:
-                conn.execute(sql)
-            workspaces[name] = b85encode(zlib.compress(conn.serialize(), level=9)).decode('ascii')
+        with TemporaryDirectory(prefix=f'tuneconsole-workspace-{name}-') as root:
+            path = Path(root) / f'{name}.db'
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute('PRAGMA page_size=1024')
+                for sql in statements:
+                    conn.execute(sql)
+                conn.commit()
+            workspaces[name] = b85encode(zlib.compress(path.read_bytes(), level=9)).decode('ascii')
     return json.dumps(workspaces, sort_keys=True, indent=2) + '\n'
 
 
@@ -103,6 +106,10 @@ def compile_definition():
                     change.apply(conn, Context(0.))
                     change.validate(conn)
                     conn.execute('INSERT INTO schema_changes VALUES (?,?,?)', (change.version, change.name, 0.))
+                    if change.name == rebuild_history.NUMBERED_RETIREMENT:
+                        # The compiler's synthetic numbered history is not an
+                        # installed user's archive and must never create files.
+                        conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
                 # A new database has no previous installation to archive.
                 conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
                 if conn.execute('PRAGMA foreign_key_check').fetchone():

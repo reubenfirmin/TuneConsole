@@ -1,224 +1,93 @@
-"""Small committed heads, bounded rank pages and directly owned opaque chunks."""
+"""Current recommendation lists, ranking progress and selection queries."""
 from contextlib import ExitStack
-import json
 from operator import itemgetter
 
 from yt_playlist.core import vibe_confidence
-from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import recording_selection
+from yt_playlist.repos.recording_library import ENRICHMENT_SQL
+from yt_playlist.repos.state_document_files import PREPARATION, WORKERS
 from yt_playlist.repos.recording_library import library_playback_sources_sql, local_playable_sql
-from yt_playlist.repos import recommendation_chunks, recommendation_pool_membership
-from yt_playlist.repos.catalog_query import IS_PLAYABLE_SQL, LIBRARY_RECORDINGS_SQL
-from yt_playlist.core.db_revisions import column_group_reads
+from yt_playlist.repos import recommendation_pool_membership, individual_rankings
+from yt_playlist.repos.catalog_query import IS_PLAYABLE_SQL, LIBRARY_RECORDINGS_SQL, playable_source_sql
+from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.rating_queries import liked_music_selection, LIKED, RATING_JOIN
-from .base import Repo, lookup_read, snapshot_read, synchronized
-from . import recommendation_publication as publication, recommendation_file_writes
-from yt_playlist.core.sql import in_placeholders
+from .base import Repo, lookup_read, snapshot_read
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class RecommendationPublicationsRepo(Repo):
-    @finalizer
-    def reserve_file(self, build, surface, chunk_key, integrity):
-        with publication.staging_write(self) as conn:
-            return recommendation_file_writes.reserve(conn, recommendation_chunks.OWNER, surface, chunk_key, integrity)
-
-    @finalizer
-    def discard_pending_files(self, identities):
-        with publication.staging_write(self) as conn:
-            return recommendation_file_writes.discard_pending(conn, identities)
-
     @snapshot_read
     def clicked_pool_header(self, surface):
-        from yt_playlist.repos import library_pool_state
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            parameters = library_pool_state.read_parameters(self.conn, surface)
-        if parameters is None:
-            return None
-        generation = self._generation(surface, None)
-        return {'generation': generation, 'parameters': parameters}
+        return PREPARATION.read(self.conn, 'clicked:' + surface.removeprefix('home_pool:'))
 
-    @finalizer
-    @synchronized
+    def save_clicked_pool(self, parameters, tracks, now):
+        lane = parameters['lane']
+        surface = 'home_pool:' + lane
+        with atomic_write(self._store):
+            ids = self.recording_ids([row['key'] for row in tracks])
+            rows = {ids[t['key']]: t for t in tracks if t['key'] in ids}
+            if not rows:
+                return False
+            pool = individual_rankings.ensure(self.conn, surface, 'all', lane)
+            self.conn.execute('DELETE FROM recommendation_candidates WHERE pool_id=?', (pool,))
+            self.conn.executemany('''INSERT INTO recommendation_candidates
+                (pool_id,recording_id,order_key,score,reason,lane,evaluated_at) VALUES (?,?,?,?,?,?,?)''',
+                ((pool, rid, pos, row.get('score'), row.get('reason'), row.get('lane'), now)
+                 for pos, (rid, row) in enumerate(rows.items())))
+            self.conn.execute('UPDATE recommendation_pools SET eligible_count=? WHERE id=?', (len(rows), pool))
+            PREPARATION.write(self.conn, 'clicked:' + lane, parameters)
+            return True
+
     def clear_surface(self, surface):
-        with self.conn.atomic():
-            self.conn.execute('UPDATE recommendation_generation_surfaces SET selected=0 WHERE selected=1 AND surface=?',
-                              (surface,))
+        with atomic_write(self._store):
+            for pool, in self.conn.execute('SELECT id FROM recommendation_pools WHERE surface=?', (surface,)).fetchall():
+                individual_rankings.remove(self.conn, pool)
+            if surface.startswith('home_pool:'):
+                PREPARATION.clear(self.conn, 'clicked:' + surface.split(':')[1])
 
-    @finalizer
-    @synchronized
-    def remember_clicked_pool_parameters(self, generation, parameters, at):
-        from yt_playlist.repos import library_pool_state
-        with self.conn.atomic():
-            library_pool_state.parameters(self.conn, generation, parameters, at)
-
-    def is_private_reader(self):
-        return bool(getattr(self._store, '_read_only', False))
+    @lookup_read
+    def available(self, surface):
+        return self.conn.execute('SELECT 1 FROM recommendation_pools WHERE surface=? AND eligible_count>0 LIMIT 1',
+                                 (surface,)).fetchone() is not None
 
     @snapshot_read
     def recording_ids(self, keys):
-        from .bundle_storage import BundleInputs
-        return BundleInputs(self.conn).recording_ids(keys)
-
-    @snapshot_read
-    def recent_pools(self, *, generations, limit):
-        from .bundle_storage import BundleInputs
-        return BundleInputs(self.conn).recent_pools(generations=generations, limit=limit)
-
-    @snapshot_read
-    def pool_matches(self, identity, prepared):
-        from .bundle_storage import BundleInputs
-        return BundleInputs(self.conn).pool_matches(identity, prepared)
-
-    @finalizer
-    def start_build(self, plan, digest):
-        return publication.start_build(self, plan, digest)
-
-    def release_build(self, build):
-        return publication.release_build(self, build)
-
-    @finalizer
-    def begin_pool(self, build, prepared):
-        return publication.begin_pool(self, build, prepared)
-
-    @finalizer
-    def append_pool(self, build, identity, candidates, start):
-        if len(candidates) > publication.BATCH_ROWS:
-            raise ValueError('Recommendation pool append exceeds its batch budget')
-        with publication.staging_write(self) as conn:
-            recommendation_pool_membership.append(conn, identity, candidates, start)
+        result = {}
+        for batch in chunked(keys):
+            marks = in_placeholders(batch)
+            result.update(self.conn.execute(
+                f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', batch))
+        return result
 
     @lookup_read
-    def verify_pool(self, identity, prepared):
-        return recommendation_pool_membership.verify(self.conn, identity, prepared)
-
-    @finalizer
-    def attach_pool(self, build, slot, identity, content_digest):
-        return publication.attach_pool(self, build, slot, identity, content_digest)
-
-    @finalizer
-    def record_outputs(self, plan, build, files):
-        if len(files) > publication.OUTPUT_BATCH_ROWS:
-            raise ValueError('Recommendation manifest write exceeds its batch budget')
-        with publication.staging_write(self) as conn:
-            for output, file, identity in files:
-                recommendation_file_writes.complete(conn, identity, recommendation_chunks.OWNER, output.surface, output.chunk_key, file)
-                publication._output(conn, plan, build.generation_id, output, file[0], identity)
-
-    @finalizer
-    @synchronized
-    def publish(self, plan, build, at, *, retire_surfaces=()):
-        with self.conn.atomic():
-            result = publication.finish(self.conn, plan, build, at)
-            if retire_surfaces:
-                self.conn.execute('UPDATE recommendation_generation_surfaces SET selected=0 WHERE selected=1 AND surface IN (' +
-                                  in_placeholders(retire_surfaces) + ')', tuple(retire_surfaces))
-            return result
-
-    @finalizer
-    def cleanup(self):
-        return publication.cleanup(self)
-
-    @finalizer
-    def cleanup_generations(self, **options):
-        return publication.cleanup_generations(self, **options)
-
-    @finalizer
-    def cleanup_pools(self, **options):
-        return publication.cleanup_pools(self, **options)
-
-    @snapshot_read
-    def retirement_pending(self):
-        return publication.retirement_pending(self.conn, store=self._store)
-
-    def checkpoint_retirement(self):
-        """Best-effort WAL copy after a bounded turn has released its writer."""
-        from yt_playlist.core.db_checkpoint import checkpoint_wal
-        if self._store._db_path is not None:
-            checkpoint_wal(self._store._db_path)
-
-    @lookup_read
-    def head(self, surface):
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            row = self.conn.execute('SELECT g.* FROM recommendation_generation_surfaces h JOIN recommendation_generations g '
-                                    'ON g.id=h.generation_id WHERE h.selected=1 AND h.surface=?', (surface,)).fetchone()
-        return dict(row) if row else None
-
-    @lookup_read
-    def mix_head_ids(self):
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            return dict(self.conn.execute("SELECT surface,generation_id FROM recommendation_generation_surfaces "
-                                          "WHERE selected=1 AND surface IN ('home','fresh')"))
-
-    @snapshot_read
-    def heads(self):
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            rows = self.conn.execute('SELECT h.surface,g.id,g.output_digest FROM recommendation_generation_surfaces h '
-                'JOIN recommendation_generations g ON g.id=h.generation_id '
-                'WHERE h.selected=1 ORDER BY h.surface LIMIT 129').fetchall()
-        if len(rows) > 128:
-            raise WorkBudgetExceeded('Recommendation head inventory exceeds its read budget')
-        return [dict(row) for row in rows]
-
-    @lookup_read
-    def radio_group_pools_ready(self, surfaces):
+    def radio_group_pools_ready(self):
         """Check whether current likeness groups intersect the shared Radio ranks."""
         row = self.conn.execute(f'''
-                WITH selected AS (
-                    SELECT h.generation_id FROM json_each(?) AS priority
-                    JOIN recommendation_generation_surfaces h
-                      ON h.selected=1 AND h.surface=priority.value
-                    ORDER BY priority.key LIMIT 1
-                )
                 SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM group_members m
                     JOIN taste_groups g ON g.id=m.group_id
-                    JOIN recommendation_surface_pools s
-                      ON s.generation_id=selected.generation_id
-                     AND s.surface='radio' AND s.mode_key='all' AND s.purpose='membership'
-                    JOIN recommendation_candidates c
-                      ON c.pool_id=s.pool_id AND c.recording_id=m.recording_id
-                    WHERE g.current_definition IS NOT NULL
+                    JOIN recommendation_pools s ON s.surface='radio' AND s.mode_key='all' AND s.pool_key='membership'
+                    JOIN recommendation_candidates c ON c.pool_id=s.id AND c.recording_id=m.recording_id
+                    WHERE g.name IS NOT NULL
                       AND m.recording_id IN (SELECT recording_id FROM ({LIBRARY_RECORDINGS_SQL}))
                 ) THEN 1 WHEN EXISTS (
-                    SELECT 1 FROM recommendation_generation_surfaces
-                    WHERE selected=1 AND surface='home'
-                ) THEN 0 END FROM selected
-            ''', (json.dumps(surfaces),)).fetchone()
-        # Missing heads can prompt preparation. A shared-only publication can
-        # already be serving fallback and just needs its successor to publish.
+                    SELECT 1 FROM recommendation_pools WHERE surface='home'
+                ) THEN 0 END
+            ''').fetchone()
         return bool(row[0]) if row is not None and row[0] is not None else None
 
-    def _generation(self, surface, generation):
-        if generation is None:
-            with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-                row = self.conn.execute('SELECT generation_id FROM recommendation_generation_surfaces '
-                                        'WHERE selected=1 AND surface=?', (surface,)).fetchone()
-        else:
-            row = self.conn.execute('SELECT s.generation_id FROM recommendation_generation_surfaces s '
-                'JOIN recommendation_generations g ON g.id=s.generation_id '
-                "WHERE s.surface=? AND s.generation_id=? AND g.status='published'", (surface, generation)).fetchone()
-        return row[0] if row else None
-
     @lookup_read
-    def pool(self, surface, mode_key, purpose, *, generation=None):
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return None
-        row = self.conn.execute('SELECT p.* FROM recommendation_surface_pools m '
-            'JOIN recommendation_pools p ON p.id=m.pool_id '
-            'WHERE m.generation_id=? AND m.surface=? '
-            'AND m.mode_key=? AND m.purpose=?', (generation, surface, mode_key, purpose)).fetchone()
-        if row is None:
-            return None
-        return dict(row)
+    def pool(self, surface, mode_key, purpose):
+        row = self.conn.execute('SELECT * FROM recommendation_pools WHERE surface=? AND mode_key=? AND pool_key=?',
+                                (surface, mode_key, purpose)).fetchone()
+        return dict(row) if row else None
 
     @snapshot_read
-    def page(self, surface, mode_key, purpose, *, generation=None, after=-1, limit=None, band=None, genres=None,
+    def page(self, surface, mode_key, purpose, *, after=-1, limit=None, band=None, genres=None,
              group_key=None):
-        pool = self.pool(surface, mode_key, purpose, generation=generation)
+        pool = self.pool(surface, mode_key, purpose)
         if pool is None:
             return []
         rows = recommendation_pool_membership.page(self.conn, pool['id'], after=after, limit=limit,
@@ -231,13 +100,121 @@ class RecommendationPublicationsRepo(Repo):
         return rows
 
     @snapshot_read
+    def ranking_batch(self, limit, *, allow_new_sweep=True):
+        """A forward pass over changed inputs and a descending, finite catalog sweep."""
+        if not 2 <= limit <= 128:
+            raise ValueError('Invalid recording batch size')
+        state = WORKERS.read(self.conn, 'recording_rank_progress')
+        revision, before, *frontier = state or (0, 0)
+        # While the sweep moves down, imports arrive above its starting point.
+        # Give them a first score even if metadata preparation is far behind.
+        # The shared scope below still decides which IDs can receive a rank.
+        latest = frontier[0] if frontier else self.conn.execute(
+            'SELECT coalesce(max(id), 0) FROM recordings').fetchone()[0]
+        added = [row[0] for row in self.conn.execute(
+            'SELECT id FROM recordings WHERE id>? ORDER BY id LIMIT ?', (latest, max(1, limit // 4)))]
+        if added:
+            latest = added[-1]
+        # On first use take the latest changes. The sweep handles older imports.
+        direction = 'ASC' if state else 'DESC'
+        changed = self.conn.execute(f'''
+            SELECT recording_id,input_revision FROM prepared_recording_inputs
+            WHERE input_revision>? ORDER BY input_revision {direction} LIMIT ?''',
+            (revision, limit // 2 - len(added))).fetchall()
+        revision = max((row[1] for row in changed), default=revision)
+        ids = set(added)
+        ids.update(row[0] for row in changed if row[0] is not None)
+        remaining = limit - len(ids)
+        # Descending IDs let the sweep finish even if new IDs arrive on every turn.
+        if before or allow_new_sweep or not state:
+            sweep = self.conn.execute(f'''SELECT recording_id FROM ({ENRICHMENT_SQL})
+                WHERE recording_id<? ORDER BY recording_id DESC LIMIT ?''',
+                (before or 2**63 - 1, remaining + 1)).fetchall()
+            before = sweep[remaining - 1][0] if len(sweep) > remaining else 0
+            ids.update(row[0] for row in sweep[:remaining])
+        current = {row['recording_id']: dict(row) for row in self.conn.execute(
+            f'SELECT * FROM ({ENRICHMENT_SQL}) WHERE recording_id IN ({in_placeholders(ids)})', tuple(ids))}
+        progress = [revision, before, latest] if before else [revision, 0]
+        if not ids and not changed and (not state or state == progress):
+            return {}, None, False
+        return {rid: current.get(rid) for rid in sorted(ids)}, progress, bool(added or changed)
+
+    @snapshot_read
+    def ranking_counts(self):
+        radio = self.pool('radio', 'all', 'membership')
+        fresh = self.pool('fresh', 'all', 'fresh')
+        scored = self.conn.execute('SELECT count(score) FROM recommendation_candidates WHERE pool_id=?',
+                                   (fresh['id'],)).fetchone()[0] if fresh else 0
+        return {'radio_candidates': radio['eligible_count'] if radio else 0, 'fresh_count': scored}
+
+    @snapshot_read
+    def vibe_index(self):
+        return PREPARATION.read(self.conn, 'vibe-readiness:current')
+
+    def save_vibe_index(self, encoded):
+        with atomic_write(self._store):
+            conn = self.conn
+            PREPARATION.write(conn, 'vibe-readiness:current', encoded)
+
+    @snapshot_read
+    def sweep_underway(self):
+        return bool((WORKERS.read(self.conn, 'recording_rank_progress') or (0, 0))[1])
+
+    def apply_ranking_batch(self, placements, progress, now, cuts=None):
+        """A restart sees either the completed changes and cursor or the preceding turn."""
+        with atomic_write(self._store):
+            conn = self.conn
+            current = individual_rankings.current_ids(conn, {change.recording_id for changes in placements.values()
+                                                            for change in changes}) if placements else set()
+            for slot, changes in placements.items():
+                if len(changes) > 128:
+                    raise ValueError('Recommendation update exceeds its batch budget')
+                if changes:
+                    individual_rankings.revise(conn, *slot, changes, now, current)
+            if not self.sweep_underway():
+                conn.execute("""UPDATE recommendation_pools SET year_low=?,year_high=?
+                    WHERE surface='home' AND mode_key='all' AND pool_key='explore'
+                    AND (year_low IS NOT ? OR year_high IS NOT ?)""", (cuts or [None, None]) * 2)
+            if WORKERS.read(conn, 'recording_rank_progress') != progress:
+                WORKERS.write(conn, 'recording_rank_progress', progress)
+
+    @snapshot_read
+    def ranking_groups(self):
+        """New groups first, then the least recently refreshed, including after restart."""
+        return [row[0] for row in self.conn.execute('''
+            SELECT g.external_key FROM taste_groups g
+            LEFT JOIN recommendation_pools m ON m.surface='radio' AND m.pool_key='ppr' AND m.mode_key=g.external_key
+            WHERE g.name IS NOT NULL
+            ORDER BY (SELECT evaluated_at FROM recommendation_candidates WHERE pool_id=m.id LIMIT 1),
+                     g.id''')]
+
+    def update_group_ranking(self, group, keys, now):
+        with atomic_write(self._store):
+            conn = self.conn
+            individual_rankings.replace_group(conn, group, keys, now)
+
+    def revise_rankings(self, surface, mode_key, purpose, changes, *, evaluated_at):
+        changes = tuple(changes)
+        if len(changes) > 128:
+            raise ValueError('Recommendation update exceeds its batch budget')
+        if not changes:
+            return
+        with atomic_write(self._store):
+            conn = self.conn
+            current = individual_rankings.current_ids(conn, {change.recording_id for change in changes})
+            individual_rankings.revise(conn, surface, mode_key, purpose, changes, evaluated_at, current)
+
+    @snapshot_read
     def complete_rank_rows(self, slots, *, group_key=None, after=-1,
-                           include_metadata=False, fresh_start=None, vibe=None, scored_only=False):
+                           include_metadata=False, fresh_start=None, vibe=None, scored_only=False,
+                           per_pool_limit=None):
         """Read published ranks, optionally with selection facts joined once per recording."""
+        if per_pool_limit is not None and (type(per_pool_limit) is not int or per_pool_limit < 0):
+            raise ValueError('Invalid per-pool limit')
         slots = tuple(slots)
         if not slots:
             return ([], {}) if include_metadata else []
-        selectors = ','.join('(?,?,?,?,?)' for _ in slots)
+        selectors = ','.join('(?,?,?,?)' for _ in slots)
         params = tuple(value for index, slot in enumerate(slots) for value in (index, *slot))
         rank_params = (after,)
         source_order = ("ROW_NUMBER() OVER (ORDER BY s.slot, m.mode_key<>'all', m.mode_key) AS source_order, "
@@ -258,11 +235,11 @@ class RecommendationPublicationsRepo(Repo):
                     SELECT gm.recording_id FROM taste_groups g
                     JOIN group_members gm ON gm.group_id=g.id
                     JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=gm.recording_id
-                    WHERE g.external_key=? AND g.current_definition IS NOT NULL
+                    WHERE g.external_key=? AND g.name IS NOT NULL
                 )'''
                 rank_params += (group_key,)
             scores = ''
-            ranked_source = f'pools p {candidate_join} resolved_recommendation_candidates c ON c.pool_id=p.pool_id'
+            ranked_source = f'pools p {candidate_join} positions c ON c.pool_id=p.pool_id'
             if scored_only:
                 scores = f''', vibe_scores AS MATERIALIZED (
                     SELECT fit.recording_id, max({vibe_confidence.ranking_sql()}) AS effective_fit
@@ -271,27 +248,33 @@ class RecommendationPublicationsRepo(Repo):
                     GROUP BY fit.recording_id
                 )'''
                 ranked_source = '''vibe_scores v CROSS JOIN pools p
-                    CROSS JOIN recommendation_candidates c ON c.pool_id=p.pool_id AND c.recording_id=v.recording_id'''
+                    JOIN positions c ON c.pool_id=p.pool_id AND c.recording_id=v.recording_id'''
                 params += vibe
+            position_cap = 'AND rank<?' if per_pool_limit is not None else ''
+            if per_pool_limit is not None:
+                params += (per_pool_limit,)
             params += rank_params
             pools = f'''
-                WITH requested(slot,surface,generation_id,mode_key,purpose) AS (
+                WITH requested(slot,surface,mode_key,purpose) AS (
                     VALUES {selectors}
                 ), pools AS MATERIALIZED (
-                    SELECT {source_order}s.slot, m.generation_id, m.mode_key, m.purpose, m.pool_id
-                    FROM requested s
-                    LEFT JOIN recommendation_generation_surfaces h
-                      ON h.selected=1 AND h.surface=s.surface AND s.generation_id IS NULL
-                    JOIN recommendation_surface_pools m ON m.generation_id=COALESCE(s.generation_id, h.generation_id)
-                     AND m.surface=s.surface AND m.purpose=s.purpose AND (s.mode_key IS NULL OR m.mode_key=s.mode_key)
-                    JOIN recommendation_generations g ON g.id=m.generation_id AND g.status='published'
-                ){scores}, ranked AS NOT MATERIALIZED (
+                    SELECT {source_order}s.slot,m.mode_key,m.pool_key AS purpose,m.id AS pool_id
+                    FROM requested s JOIN recommendation_pools m
+                    ON m.surface=s.surface AND m.pool_key=s.purpose AND (s.mode_key IS NULL OR m.mode_key=s.mode_key)
+                ){scores}, positions AS MATERIALIZED (
+                    SELECT pool_id, recording_id, score, rank FROM (
+                        SELECT c.pool_id, c.recording_id, c.score,
+                               row_number() OVER (PARTITION BY c.pool_id ORDER BY c.order_key, c.recording_id)-1 AS rank
+                        FROM (SELECT DISTINCT pool_id FROM pools) p
+                        CROSS JOIN recommendation_candidates c ON c.pool_id=p.pool_id
+                    ) WHERE recording_id IS NOT NULL {position_cap}
+                ), ranked AS NOT MATERIALIZED (
                     SELECT p.*, c.recording_id, c.rank, c.score
                     FROM {ranked_source}
                     WHERE c.rank>? {members}
                 )'''
             ranks = '''
-                SELECT p.slot,p.generation_id,p.mode_key,p.purpose,p.pool_id,
+                SELECT p.slot,p.mode_key,p.purpose,p.pool_id,
                        p.recording_id,r.identity_key AS key,p.rank,p.score
                 FROM ranked p JOIN recordings r ON r.id=p.recording_id'''
             order = "ORDER BY slot, mode_key<>'all', mode_key, rank"
@@ -301,99 +284,74 @@ class RecommendationPublicationsRepo(Repo):
             return [dict(row) for row in rows]
 
     @snapshot_read
-    def output_reference(self, surface, chunk_key, *, generation=None):
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return None
-        with recommendation_chunks.generation_reads(self.conn, (generation,)):
-            row = self.conn.execute(f'SELECT filename,content_digest,byte_size FROM {recommendation_chunks.VIEW} '
-                'WHERE generation_id=? AND surface=? AND chunk_key=?', (generation, surface, chunk_key)).fetchone()
-        if row is None:
-            return None
-        return dict(row)
-
-    @snapshot_read
-    def display_references(self, surface, mode_key, purpose, ranks, *, generation=None):
-        """Capture bounded file owners without reading or decoding their content."""
+    def display(self, surface, mode_key, purpose, ranks):
+        """Inspect the current positions, including unresolved historical entries."""
         if (not isinstance(ranks, (list, tuple)) or len(ranks) > 512
                 or any(type(rank) is not int or rank < 0 for rank in ranks)):
             raise ValueError('Invalid bounded display ranks')
-        if not ranks:
-            return []
-        generation = self._generation(surface, generation)
-        pool = self.pool(surface, mode_key, purpose, generation=generation) if generation is not None else None
-        if pool is None:
-            return []
-        wanted = set(ranks)
-        # A predecessor seek per requested rank uses the composite rank index;
-        # sparse explanation ranges do not cause a scan over unrelated chunks.
-        values = ','.join('(?)' for _ in wanted)
-        with recommendation_chunks.generation_reads(self.conn, (generation,)):
-            chunks = self.conn.execute('WITH wanted(rank) AS (VALUES ' + values + ') '
-                'SELECT DISTINCT o.chunk_key,o.filename,o.content_digest,o.byte_size FROM wanted w '
-                f'JOIN {recommendation_chunks.VIEW} o ON o.id=(SELECT id FROM {recommendation_chunks.VIEW} '
-                'WHERE generation_id=? AND surface=? AND pool_id=? AND first_rank<=w.rank '
-                'ORDER BY first_rank DESC LIMIT 1) WHERE o.last_rank>=w.rank',
-                (*wanted, generation, surface, pool['id'])).fetchall()
-        if sum(row['byte_size'] for row in chunks) > 4 * recommendation_outputs.MAX_BYTES:
-            raise WorkBudgetExceeded('Prepared display lookahead exceeds its read budget')
-        return [dict(row) for row in chunks]
+        pool = self.pool(surface, mode_key, purpose)
+        if not pool or not ranks:
+            return {}
+        from .state_document_files import PREPARATION
+        rows = self.conn.execute(f'''SELECT * FROM (
+            SELECT row_number() OVER (ORDER BY order_key,recording_id)-1 AS position,
+                   recording_id,raw_key,reason,lane FROM recommendation_candidates WHERE pool_id=?
+            ) WHERE position IN ({in_placeholders(ranks)})''', (pool['id'], *ranks))
+        result = {}
+        missing = None
+        for rank, recording, key, reason, lane in rows:
+            if key is not None:
+                if missing is None:
+                    missing = PREPARATION.read(self.conn, f"unresolved:{pool['id']}") or {}
+                result[rank] = {'owner': ['unresolved', key], 'reason': 'missing_recording'}
+                if key in missing:
+                    result[rank]['unresolved_candidate'] = missing[key]
+            elif reason or lane:
+                result[rank] = {'owner': ['recording', recording]}
+                if reason:
+                    result[rank]['reason'] = reason
+                if lane:
+                    result[rank]['lane'] = lane
+        return result
 
     @snapshot_read
-    def mix_display_references(self, selections):
-        """Read the explanation file owners for the selected tracks in one statement."""
-        requested = [(surface, generation, pool, rank)
-                     for (surface, generation, pool), ranks in selections.items()
-                     for rank in ranks]
-        if not requested:
-            return []
-        values = ','.join('(?,?,?,?)' for _ in requested)
-        with recommendation_chunks.generation_reads(self.conn, {entry[1] for entry in requested}):
-            rows = self.conn.execute(f'''
-                WITH wanted(surface,generation,pool,rank) AS (VALUES {values})
-                SELECT DISTINCT o.surface,o.generation_id,o.pool_id,o.chunk_key,
-                                o.filename,o.content_digest,o.byte_size
-                FROM wanted w
-                JOIN {recommendation_chunks.VIEW} o ON o.id=(
-                    SELECT id FROM {recommendation_chunks.VIEW}
-                    WHERE generation_id=w.generation AND surface=w.surface AND pool_id=w.pool
-                      AND first_rank<=w.rank
-                    ORDER BY first_rank DESC LIMIT 1
-                ) WHERE o.last_rank>=w.rank
-            ''', tuple(value for entry in requested for value in entry))
-        references = []
-        sizes = {}
-        for row in rows:
-            source = row['surface'], row['generation_id'], row['pool_id']
-            sizes[source] = sizes.get(source, 0) + row['byte_size']
-            if sizes[source] > 4 * recommendation_outputs.MAX_BYTES:
-                raise WorkBudgetExceeded('Prepared display lookahead exceeds its read budget')
-            references.append(dict(row))
-        return references
-
+    def explanations(self, pairs):
+        """Selections can outlive their position. Only match the captured song and list."""
+        if not pairs:
+            return {}
+        values = ','.join('(?,?)' for _ in pairs)
+        rows = self.conn.execute(f'''WITH wanted(pool_id,recording_id) AS (VALUES {values})
+            SELECT c.pool_id,c.recording_id,c.reason,c.lane FROM wanted w
+            CROSS JOIN recommendation_candidates c USING(pool_id,recording_id)
+            WHERE c.reason IS NOT NULL OR c.lane IS NOT NULL''', tuple(i for pair in pairs for i in pair))
+        return {(pool, recording): (reason, lane) for pool, recording, reason, lane in rows}
 
     @lookup_read
-    def framing(self, surface, *, generation=None):
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return None
-        row = self.conn.execute(f'SELECT id AS generation_id,{publication.FRAMING_COLUMNS} FROM recommendation_generations '
-                                'WHERE id=? AND presence IS NOT NULL',
-                                (generation,)).fetchone()
-        return dict(row) if row else None
-
-    @lookup_read
-    def selections(self, surface, purpose, *, generation=None):
-        """List small mode/genre headers without materializing pool members."""
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return []
-        rows = self.conn.execute('SELECT m.mode_key,p.id,p.eligible_count FROM recommendation_surface_pools m '
-            'JOIN recommendation_pools p ON p.id=m.pool_id WHERE m.generation_id=? AND m.surface=? '
-            'AND m.purpose=? ORDER BY m.mode_key LIMIT 513', (generation, surface, purpose)).fetchall()
+    def selections(self, surface, purpose):
+        rows = self.conn.execute('SELECT mode_key,id,eligible_count FROM recommendation_pools '
+            'WHERE surface=? AND pool_key=? ORDER BY mode_key LIMIT 513', (surface, purpose)).fetchall()
         if len(rows) > 512:
             raise WorkBudgetExceeded('Recommendation selection headers exceed their read budget')
         return [dict(row) for row in rows]
+
+    @snapshot_read
+    def vibe_reserve_page(self, surface, lane, offset, limit):
+        """Read only credits and genre until the artist reserve is full."""
+        pool = self.pool(surface, '', lane)
+        if not pool:
+            return []
+        return [dict(row) for row in self.conn.execute(f'''
+            SELECT r.identity_key AS key,r.effective_artist AS artist,c.score,
+                   COALESCE(g.name,r.effective_unresolved_genre) AS genre
+            FROM recommendation_candidates c
+            CROSS JOIN recordings r ON r.id=c.recording_id
+            CROSS JOIN ({ENRICHMENT_SQL}) e ON e.recording_id=r.id
+            LEFT JOIN genre_catalog d ON d.key=r.effective_genre_key
+            LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,r.effective_genre_key)
+            WHERE c.pool_id=? AND e.in_library=?
+              AND EXISTS (SELECT 1 FROM track_sources s WHERE s.recording_id=r.id AND {playable_source_sql('s')})
+            ORDER BY c.order_key,coalesce(c.score,0) DESC,c.recording_id LIMIT ? OFFSET ?''',
+            (pool['id'], lane != 'fresh', limit, offset))]
 
     @snapshot_read
     def home_genre_candidates(self):
@@ -404,11 +362,7 @@ class RecommendationPublicationsRepo(Repo):
                 SELECT DISTINCT recording_id
                 FROM recommendation_candidates
                 WHERE pool_id IN (
-                    SELECT m.pool_id
-                    FROM recommendation_generation_surfaces h
-                    JOIN recommendation_surface_pools m
-                      ON m.generation_id=h.generation_id AND m.surface=h.surface
-                    WHERE h.selected=1 AND h.surface='home'
+                    SELECT id FROM recommendation_pools WHERE surface='home'
                 )
             ), library AS ({library})
             SELECT track.artist, (
@@ -426,7 +380,7 @@ class RecommendationPublicationsRepo(Repo):
         ''')]
 
     @snapshot_read
-    def recording_metadata_rows(self, surface, *, generation=None, after=0, limit=128, mode_key=None):
+    def recording_metadata_rows(self, surface, *, after=0, limit=128, mode_key=None):
         """Current metadata for distinct selected recordings, without pool copies.
 
         The recording index drives the keyset seek. The reverse candidate and
@@ -436,34 +390,31 @@ class RecommendationPublicationsRepo(Repo):
         if (type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 512
                 or mode_key is not None and not isinstance(mode_key, str)):
             raise ValueError('Invalid bounded recommendation metadata page')
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return None, []
         mode_clause = ' AND m.mode_key=?' if mode_key is not None else ''
         rows = self.conn.execute('SELECT r.id,r.identity_key FROM recordings r WHERE r.id>? AND EXISTS('
-            'SELECT 1 FROM recommendation_candidates c JOIN recommendation_surface_pools m ON m.pool_id=c.pool_id '
-            'WHERE c.recording_id=r.id AND m.generation_id=? AND m.surface=?' + mode_clause + ') '
-            'ORDER BY r.id LIMIT ?', (after, generation, surface,
+            'SELECT 1 FROM recommendation_candidates c JOIN recommendation_pools m ON m.id=c.pool_id '
+            'WHERE c.recording_id=r.id AND m.surface=?' + mode_clause + ') '
+            'ORDER BY r.id LIMIT ?', (after, surface,
                                      *((mode_key,) if mode_key is not None else ()), limit)).fetchall()
-        return generation, [dict(row) for row in rows]
+        return [dict(row) for row in rows]
 
     @snapshot_read
-    def ranks(self, surface, mode_key, purpose, keys, *, generation=None):
+    def ranks(self, surface, mode_key, purpose, keys):
         """Resolve a bounded lookahead against its complete PPR/score ranking."""
         if (not isinstance(keys, (list, tuple)) or len(keys) > 512
                 or any(not isinstance(key, str) or not key for key in keys)):
             raise ValueError('Invalid bounded recommendation rank lookup')
-        pool = self.pool(surface, mode_key, purpose, generation=generation)
+        pool = self.pool(surface, mode_key, purpose)
         if pool is None or not keys:
             return {}
         marks = in_placeholders(keys)
         return {row['key']: dict(row) for row in self.conn.execute(
             'SELECT r.identity_key AS key,c.rank,c.score FROM recordings r '
-            'JOIN recommendation_candidates c ON c.recording_id=r.id '
+            'JOIN resolved_recommendation_candidates c ON c.recording_id=r.id '
             f'WHERE c.pool_id=? AND r.identity_key IN ({marks})', (pool['id'], *keys))}
 
     @snapshot_read
-    def band_page(self, surface, mode_key, purpose, *, generation=None, after=None, limit=128, band=None):
+    def band_page(self, surface, mode_key, purpose, *, after=None, limit=128, band=None):
         """Traverse band/genre headings without restoring their member arrays."""
         if (type(limit) is not int or not 1 <= limit <= 512 or after is not None and
                 (not isinstance(after, (list, tuple)) or len(after) != 2 or type(after[0]) is not int
@@ -471,58 +422,53 @@ class RecommendationPublicationsRepo(Repo):
             raise ValueError('Invalid bounded radio band page')
         if band is not None and (type(band) is not int or not 0 <= band <= 50):
             raise ValueError('Invalid radio intensity band')
-        pool = self.pool(surface, mode_key, purpose, generation=generation)
+        pool = self.pool(surface, mode_key, purpose)
         if pool is None:
             return []
         predicate = ' AND (intensity_band,genre_key)>(?,?)' if after is not None else ''
         predicate += ' AND intensity_band=?' if band is not None else ''
         return [dict(row) for row in self.conn.execute(
-            'SELECT DISTINCT intensity_band,genre_key FROM resolved_recommendation_candidates '
+            'SELECT DISTINCT intensity_band,genre_key FROM recommendation_candidates '
             'WHERE pool_id=? AND intensity_band IS NOT NULL' + predicate + ' ORDER BY intensity_band,genre_key LIMIT ?',
             (pool['id'], *(after or ()), *((band,) if band is not None else ()), limit))]
 
     @snapshot_read
-    def intensity_bands(self, surface, mode_key, purpose, *, generation=None):
-        pool = self.pool(surface, mode_key, purpose, generation=generation)
+    def intensity_bands(self, surface, mode_key, purpose):
+        pool = self.pool(surface, mode_key, purpose)
         if pool is None:
             return []
         return [row[0] for row in self.conn.execute('SELECT DISTINCT intensity_band '
-            'FROM resolved_recommendation_candidates WHERE pool_id=? AND intensity_band IS NOT NULL '
+            'FROM recommendation_candidates WHERE pool_id=? AND intensity_band IS NOT NULL '
             'ORDER BY intensity_band LIMIT 51', (pool['id'],))]
 
     @snapshot_read
-    def intensity_headings(self, surface, *, generation=None):
+    def intensity_headings(self, surface):
         """Read the immutable band/genre headings for all published Radio styles."""
-        generation = self._generation(surface, generation)
-        if generation is None:
-            return {}
         rows = self.conn.execute(
-            'SELECT DISTINCT m.mode_key,b.intensity_band,b.genre_key FROM recommendation_surface_pools m '
-            'CROSS JOIN resolved_recommendation_candidates b WHERE m.generation_id=? AND m.surface=? '
-            "AND m.purpose='membership' AND b.pool_id=m.pool_id AND b.intensity_band IS NOT NULL "
-            'ORDER BY m.mode_key,b.intensity_band,b.genre_key',
-            (generation, surface))
+            'SELECT DISTINCT m.mode_key,b.intensity_band,b.genre_key FROM recommendation_pools m '
+            'JOIN recommendation_candidates b ON b.pool_id=m.id WHERE m.surface=? '
+            "AND m.pool_key='membership' AND b.intensity_band IS NOT NULL "
+            'ORDER BY m.mode_key,b.intensity_band,b.genre_key', (surface,))
         headings = {}
         for mode, band, genre in rows:
             headings.setdefault(mode, {}).setdefault(band, []).append(genre)
         return headings
 
     @snapshot_read
-    def candidate_rows(self, surface, selections, *, generation=None, limit=None,
+    def candidate_rows(self, surface, selections, *, limit=None,
                        band=None, genres=None, group_key=None):
         """Capture selected pool owners and rank rows without catalog composition."""
         if len(selections) > 16:
             raise ValueError('Candidate batch exceeds 16 pages')
-        generation = self._generation(surface, generation)
         pages = []
         for mode_key, purpose, after in selections:
-            pool = self.pool(surface, mode_key, purpose, generation=generation) if generation is not None else None
-            rows = (self.page(surface, mode_key, purpose, generation=generation, after=after,
+            pool = self.pool(surface, mode_key, purpose)
+            rows = (self.page(surface, mode_key, purpose, after=after,
                              limit=limit, band=band, genres=genres,
                              group_key=group_key)
                     if pool else [])
             pages.append((mode_key, purpose, pool, rows))
-        return generation, pages
+        return pages
 
     @snapshot_read
     def candidate_play_counts(self, keys):
@@ -550,11 +496,11 @@ class RecommendationPublicationsRepo(Repo):
         for index in range(lane_count):
             pool, rank = f'p{index}', f'c{index}'
             offset = len(metadata_columns) + len(rank_columns)
-            _, generation, mode, _ = slots[index]
+            _, mode, _ = slots[index]
             # Pinned slots already supply their source. The combined Fresh lane
             # may choose a different slot or mode for each recording.
-            if index != fresh_start and type(generation) is int and type(mode) is str:
-                source = (index, generation, mode)
+            if index != fresh_start and type(mode) is str:
+                source = (index, mode)
                 for field in ('pool_id', 'rank', 'score'):
                     alias = f'{field}_{index}'
                     rank_sources.append(f'MAX({field}) FILTER (WHERE slot={index}) AS {alias}')
@@ -563,9 +509,9 @@ class RecommendationPublicationsRepo(Repo):
                 source = None
                 rank_sources.append(f'MIN(source_order) FILTER (WHERE {lane}={index}) AS source_{index}')
                 rank_columns.extend((f'{pool}.pool_id', f'{rank}.rank', f'{rank}.score',
-                                     f'{pool}.slot', f'{pool}.generation_id', f'{pool}.mode_key'))
+                                     f'{pool}.slot', f'{pool}.mode_key'))
                 rank_joins.append(f'LEFT JOIN pools {pool} ON {pool}.source_order=q.source_{index}')
-                rank_joins.append(f'LEFT JOIN recommendation_candidates {rank} '
+                rank_joins.append(f'LEFT JOIN positions {rank} '
                                   f'ON {rank}.pool_id={pool}.pool_id AND {rank}.recording_id=q.recording_id')
             rank_offsets.append((offset, source))
         ranked_recordings = f'''{pools},
@@ -573,8 +519,7 @@ class RecommendationPublicationsRepo(Repo):
                 SELECT recording_id, {', '.join(rank_sources)}
                 FROM ranked GROUP BY recording_id
             )'''
-        ready = recording_selection.ready(self.conn)
-        use_cached = ready and not vibe
+        use_cached = not vibe
         has_local = use_cached and self.conn.execute(
             f'SELECT 1 FROM track_sources s WHERE {local_playable_sql("s")} LIMIT 1').fetchone() is not None
         # The compact partial index covers YouTube sources. A local-only recording can
@@ -603,7 +548,8 @@ class RecommendationPublicationsRepo(Repo):
         if has_local:
             ranked_recordings += f''', local_sources AS MATERIALIZED (
                     SELECT MIN(s.id) AS id,s.recording_id
-                    FROM track_sources s WHERE {local_playable_sql('s')} GROUP BY s.recording_id
+                    FROM track_sources s INDEXED BY ix_track_source_local_id
+                    WHERE {local_playable_sql('s')} GROUP BY +s.recording_id
                 )'''
             source_joins += ''' LEFT JOIN local_sources available_local ON available_local.recording_id=r.id
                 LEFT JOIN track_sources local ON local.id=available_local.id AND NOT r.has_playable_source'''
@@ -661,19 +607,22 @@ class RecommendationPublicationsRepo(Repo):
             facts[recording_id] = dict(zip(metadata_columns, row))
             for offset, source in rank_offsets:
                 if (pool_id := row[offset]) is not None:
-                    slot, generation, mode = source if source is not None else row[offset + 3:offset + 6]
-                    ranks_by_slot[slot].append((generation, mode, pool_id, row[offset + 1],
+                    slot, mode = source if source is not None else row[offset + 3:offset + 5]
+                    ranks_by_slot[slot].append((mode, pool_id, row[offset + 1],
                                                 row[offset + 2], recording_id))
         if facts:
-            credits = self.conn.execute('SELECT recording_id,artist_id FROM recording_additional_artists')
-            credits.row_factory = None
-            for recording_id, artist_id in credits.fetchall():
-                if (track := facts.get(recording_id)) is not None:
-                    track.setdefault('additional_credits', []).append(artist_id)
-        rank_key = itemgetter(3)
+            for batch in chunked(tuple(facts)):
+                marks = in_placeholders(batch)
+                credits = self.conn.execute(
+                    f'SELECT recording_id,artist_id FROM recording_additional_artists WHERE recording_id IN ({marks})',
+                    batch)
+                credits.row_factory = None
+                for recording_id, artist_id in credits.fetchall():
+                    facts[recording_id].setdefault('additional_credits', []).append(artist_id)
+        rank_key = itemgetter(2)
         for slot, ranks in zip(slots, ranks_by_slot, strict=True):
-            if slot[2] is None:
-                ranks.sort(key=lambda row: (row[1] != 'all', row[1], row[3]))
+            if slot[1] is None:
+                ranks.sort(key=lambda row: (row[0] != 'all', row[0], row[2]))
             else:
                 ranks.sort(key=rank_key)
         return ranks_by_slot, facts
@@ -725,66 +674,20 @@ class RecommendationPublicationsRepo(Repo):
         return self.conn.execute('PRAGMA data_version').fetchone()[0]
 
     @snapshot_read
-    def vibe_fresh_candidates(self, surface, generation, *, include, avoid, limit):
-        """Read the selected Fresh reserves and their current Discovery entries in one query."""
-        params = [generation, surface]
-        modes = "AND m.mode_key=''"
-        rank = 'AND c.rank<?'
-        if include or avoid:
-            families = []
-            for values, predicate in ((include, 'IN'), (avoid, 'NOT IN')):
-                if values:
-                    families.append(f'm.mode_key {predicate} ({in_placeholders(values)})')
-                    params.extend(sorted(values))
-            modes = "AND (m.mode_key='' OR (" + ' AND '.join(families) + '))'
-            rank = ''
-        else:
-            params.append(limit)
-        with liked_music_selection(self._store) as (ratings, rating_params):
-            rows = self.conn.execute(f'''
-                WITH {ratings}
-                SELECT c.recording_id,c.rank,c.score,m.pool_id,r.identity_key AS key,
-                       t.title,t.artist,t.album,t.video_id,t.thumbnail,t.genre,t.mb_year AS year,
-                       t.duration_s AS duration,t.orig_title,t.artist_browse_id,
-                       t.album_browse_id,t.bpm,t.danceability,t.available,
-                       {LIKED} AS liked
-                FROM recommendation_surface_pools m
-                CROSS JOIN recommendation_candidates c ON c.pool_id=m.pool_id
-                CROSS JOIN recordings r ON r.id=c.recording_id
-                JOIN discovered_tracks t ON t.recording_id=r.id
-                {RATING_JOIN}
-                WHERE m.generation_id=? AND m.surface=? AND m.purpose='fresh' {modes} {rank}
-                    AND r.redirect_recording_id IS NULL AND t.video_id IS NOT NULL AND t.available IS NOT 0
-                    AND NOT (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)
-                ORDER BY m.mode_key<>'',m.mode_key,c.rank
-            ''', (*rating_params, *params)).fetchall()
-        return [dict(row) for row in rows]
-
     @snapshot_read
-    def selected_rows(self, surface, selections, *, generation=None):
+    def selected_rows(self, surface, selections):
         """Capture exact bounded selections from committed rank pools."""
         if len(selections) > 16 or any(len(keys) > 512 for _, _, keys in selections):
             raise ValueError('Candidate selection exceeds its read budget')
-        generation = self._generation(surface, generation)
         pages = []
         for mode, purpose, keys in selections:
-            pool = self.pool(surface, mode, purpose, generation=generation) if generation is not None else None
+            pool = self.pool(surface, mode, purpose)
             rows = []
             if pool and keys:
                 marks = in_placeholders(keys)
                 rows = [dict(row) for row in self.conn.execute(
-                    'SELECT r.identity_key AS key,c.recording_id,c.rank,c.score FROM recommendation_candidates c '
+                    'SELECT r.identity_key AS key,c.recording_id,c.rank,c.score FROM resolved_recommendation_candidates c '
                     'JOIN recordings r ON r.id=c.recording_id '
                     f'WHERE c.pool_id=? AND r.identity_key IN ({marks}) ORDER BY c.rank', (pool['id'], *keys))]
             pages.append((mode, purpose, pool, rows))
-        return generation, pages
-
-    @finalizer
-    @synchronized
-    def retain(self, kind, external_key, generation_id):
-        return publication.retain(self.conn, kind, external_key, generation_id)
-
-    @finalizer
-    @synchronized
-    def release(self, kind, external_key):
-        return publication.release(self.conn, kind, external_key)
+        return pages

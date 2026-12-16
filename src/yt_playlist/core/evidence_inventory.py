@@ -5,10 +5,12 @@ each turn, so continuing publications and renewed preparation leases are seen
 before deletion. The cache contains no captured model arrays or deletion intent.
 """
 import json
+import time
 
 from . import fao
 from .activity import check_cancellable_work
 from .evidence_contract import artifact_components, canonical
+from .evidence_paths import maintenance_path
 
 SAVE_EVERY = 256
 YIELD_CHECK_EVERY = 64
@@ -38,10 +40,10 @@ def _metadata(kind, value):
 
 
 class Inventory:
-    def __init__(self, ledger, *, progress=None, path=None):
+    def __init__(self, ledger, *, progress=None):
         self.ledger = ledger
         self.progress = progress if progress is not None else {}
-        self.path = path or getattr(ledger, 'inventory_path', ledger.directory / '.retention-inventory')
+        self.path = maintenance_path(ledger.directory, 1, 'inventory')
         try:
             saved = json.loads(fao.read(self.path).bytes)
             if not isinstance(saved, dict) or not isinstance(saved.get('entries'), dict):
@@ -88,6 +90,8 @@ class Inventory:
                 self._save()
                 return None
             check_cancellable_work()
+            if index and index % YIELD_CHECK_EVERY == 0:
+                time.sleep(0)
             key = str(path.relative_to(self.ledger.directory))
             try:
                 st = path.stat()
@@ -119,3 +123,39 @@ class Inventory:
         self.dirty += bool(stale)
         self._save()
         return found
+
+
+class RetentionInventory:
+    """Index an already scanned set of files without rereading the evidence."""
+
+    def __init__(self, ledger, entries):
+        self.entries = entries
+        self.path, self.kind = ledger._path, ledger.path_kind
+        self.sizes = {path: entry['size'] for path, entry in entries.items()}
+        self.offers, self.events, self.responses, self.edges = {}, [], {}, {}
+        for path, entry in entries.items():
+            kind = self.kind(path)
+            if kind == 'opportunity':
+                offer = ledger.project_opportunity(entry['data'])
+                if offer is not None:
+                    self.offers[offer['id']] = offer
+            elif kind == 'response':
+                event = entry['data']
+                self.events.append(event)
+                self.responses.setdefault(event['opportunity_id'], []).append(path)
+            elif kind == 'artifact':
+                self.edges[path] = entry['data']
+
+    def offer_paths(self, identity):
+        path = self.path('opportunity', identity)
+        return ([] if path is None else [path]) + list(self.responses.get(identity, ()))
+
+    def closure(self, roots):
+        """Find all components of shared model and album artifacts."""
+        pending, seen = list(roots), set()
+        while pending:
+            identity = pending.pop()
+            if identity not in seen:
+                seen.add(identity)
+                pending.extend(self.edges.get(self.path('artifact', identity), ()))
+        return {path for identity in seen if (path := self.path('artifact', identity)) is not None}

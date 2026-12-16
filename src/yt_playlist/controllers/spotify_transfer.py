@@ -1,6 +1,7 @@
 """Run the selected Spotify import and retain its actual results."""
 from contextlib import contextmanager
 
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library import spotify_transfer_policy as policy
 from yt_playlist.repos.spotify_job_state import TOKEN
 
@@ -36,20 +37,24 @@ class TransferReports:
             return self.completed_report(job) if job else None
         return job if self.running else policy.recovered(job, self.now())
 
-    def recover(self):
-        """Startup coordinator turn; an admitted import keeps its own report."""
-        if not self.lock.acquire(blocking=False):
+    @finalizer
+    def _recover_active(self):
+        if self.running:
             return
-        try:
-            if self.running:
-                return
-            job = self.load()
-            if job and job.get('status') in policy.ACTIVE_STATUSES:
-                job = policy.recovered(job, self.now())
-                self.save(job)
+        job = self.settings.spotify_import_header()
+        if job and job['status'] in policy.ACTIVE_STATUSES:
+            job = policy.recovered(job, self.now())
+            self.settings.save_spotify_import_header(job)
+        return job
+
+    def recover(self):
+        """Check on a reader first; mark an interrupted job on the writer that admits Start."""
+        if self.running:
+            return
+        job = self.settings.spotify_import_header()
+        if not job or job['status'] not in policy.ACTIVE_STATUSES:
             return job
-        finally:
-            self.lock.release()
+        return self._recover_active()
 
     def delete(self):
         self.settings.delete_setting(policy.JOB_KEY)
@@ -88,7 +93,7 @@ class SpotifyTransfer:
                 'account_id': identity.id, 'identity_label': identity.label,
                 'report_schema': self.report_schema, **policy.source_counts(parsed)}
 
-    def _start(self, token, job, target, name):
+    def _launch(self, job, target, name, *, token=None):
         def run():
             try:
                 return target(job)
@@ -96,7 +101,8 @@ class SpotifyTransfer:
                 with self.reports.lock:
                     self.reports.running = False
         with self.operation():
-            self.snapshot(token, consume=True)
+            if token is not None:
+                self.snapshot(token, consume=True)
             self.reports.save(job)
             # This is ownership of one import, not a lock held across provider
             # waits. Other urgent commands must be able to run at handoffs.
@@ -112,16 +118,10 @@ class SpotifyTransfer:
                     self.logger.warning('Could not record Spotify import startup failure', exc_info=True)
                 raise
 
-    def start(self, token, account_id, indices, include_albums):
-        snapshot = self.snapshot(token)
-        identity, client = self.destination(account_id)
-        try:
-            selected = policy.selection(snapshot['parsed'], indices, include_albums)
-        except (ValueError, TypeError) as exc:
-            raise TransferRejected('invalid', str(exc) or 'Invalid playlist selection') from exc
+    def _run_import(self, selected, client, identity_id):
         def run(job):
             try:
-                report = self.execute(selected, client, identity.id, self.now())
+                report = self.execute(selected, client, identity_id, self.now())
                 if report['tracks_imported'] or report['albums_imported']:
                     self.imported(self.now())
                 self.reports.save({**job, 'status': 'done', 'finished_at': self.now(), 'report': report})
@@ -137,8 +137,46 @@ class SpotifyTransfer:
                 self.reports.save({**job, 'status': 'error', 'finished_at': self.now(),
                     'error': 'The import stopped. Open the same ZIP to resume recorded transfers.'})
                 return {'status': 'failed'}
+        return run
+
+    def start(self, token, account_id, indices, include_albums):
+        snapshot = self.snapshot(token)
+        identity, client = self.destination(account_id)
+        try:
+            selected = policy.selection(snapshot['parsed'], indices, include_albums)
+        except (ValueError, TypeError) as exc:
+            raise TransferRejected('invalid', str(exc) or 'Invalid playlist selection') from exc
         job = {**self._job('import', identity, selected), 'source': selected}
-        self._start(token, job, run, 'spotify-library-import')
+        self._launch(job, self._run_import(selected, client, identity.id), 'spotify-library-import', token=token)
+        return self.reports.current()
+
+    def retry_unfinished(self):
+        job = self.reports.current()
+        if not job or job.get('status') != 'done' or not isinstance(job.get('source'), dict):
+            raise TransferRejected('missing', 'Open the export again to retry unfinished items.')
+        report = job.get('report') if isinstance(job.get('report'), dict) else {}
+        details = report.get('details') if isinstance(report.get('details'), dict) else {}
+        retry_playlists = {
+            item['name']
+            for item in details.get('playlists', ())
+            if item.get('status') == 'failed' or item.get('tracks_unmatched')
+        }
+        retry_albums = {
+            (item.get('title', ''), item.get('artist', ''))
+            for item in details.get('albums', ())
+            if item.get('status') == 'unmatched'
+        }
+        source = job['source']
+        selected = {
+            'playlists': [item for item in source.get('playlists', ()) if item.get('name') in retry_playlists],
+            'albums': [item for item in source.get('albums', ())
+                       if (item.get('title', ''), item.get('artist', '')) in retry_albums],
+        }
+        if not selected['playlists'] and not selected['albums']:
+            raise TransferRejected('resolved', 'Nothing left to retry.')
+        identity, client = self.destination(job.get('account_id'))
+        retry_job = {**self._job('import', identity, selected), 'source': selected}
+        self._launch(retry_job, self._run_import(selected, client, identity.id), 'spotify-library-retry')
         return self.reports.current()
 
     def dismiss(self):

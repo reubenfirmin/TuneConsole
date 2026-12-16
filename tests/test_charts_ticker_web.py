@@ -65,23 +65,27 @@ def test_charts_ticker_tabs_render(store):
     r = c.get("/charts")
     assert r.status_code == 200
     body = r.text
-    # Each ranking has a navigation button and its own table. Selection goes
-    # through choose() so prepared listening views can load rankings on demand.
-    for view, dimension in (("genres", "genre"), ("years", "year"),
-                            ("albums", "album"), ("playlists", "playlist")):
+    assert body.count('data-chart-panel=') == 1
+    assert 'data-chart-panel="songs"' in body and 'Alpha' in body
+    assert 'data-dimension=' not in body
+    for view, dimension, label in (("genres", "genre", "Techno"), ("years", "year", "1990"),
+                                   ("albums", "album", "Album A"), ("playlists", "playlist", "Mix"),
+                                   ("artists", "artist", "Artist A")):
         assert f'@click="choose(\'{view}\')"' in body, f"missing {view} tab button"
-        assert f'data-dimension="{dimension}"' in body
+        direct = c.get(f'/charts?view={view}')
+        panel = c.get(f'/charts/panel?view={view}')
+        assert direct.status_code == panel.status_code == 200
+        assert direct.text.count('data-chart-panel=') == 1
+        assert panel.text.strip() in direct.text
+        assert re.findall('data-dimension="(.*?)"', panel.text) == [dimension]
+        assert label in panel.text and 'ticker-candle' in panel.text
+        assert 'top-song-candle' not in direct.text
+    assert c.get('/charts/panel?view=home').status_code == 404
+    assert c.get('/charts/panel?view=unknown').status_code == 404
     assert "chart-toolbar" not in body
     assert 'class="chart-context-actions"' in body
     assert 'class="modal chart-key-popup"' in body
     assert 'class="key-window"' in body
-    # category labels from each dimension show up in their tables
-    assert "Techno" in body          # canonical display label
-    assert "1990" in body            # year decade bucket
-    assert "Album A" in body         # album
-    assert "Mix" in body             # playlist
-    # the candle SVG class is present (the ticker row visual)
-    assert "ticker-candle" in body
 
 
 def test_charts_ticker_handles_no_history(store):

@@ -42,3 +42,11 @@ class HomeNavigation:
             return False
         self.respond(opportunity, kind, now, option_id=option, visible=[option] if kind == 'visible' else ())
         return True
+
+    def response_batch(self, items, now):
+        for _opportunity, _option, kind in items:
+            if kind not in {'visible', 'open', 'choice'}:
+                return False
+        for opportunity, option, kind in items:
+            self.response(opportunity, option, kind, now)
+        return True

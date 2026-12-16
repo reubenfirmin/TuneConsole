@@ -16,9 +16,11 @@ def _track(store, title="Hyperballad", artist="Bjork", genre=None, year=None):
 def test_log_enrichment_rows(store):
     tid = _track(store)
     recording = store.tracks.catalog_subject(tid)['recording_id']
-    ingestion = list(map(tuple, store.conn.execute('SELECT source,field,value FROM recording_metadata_history '
-                                                   'WHERE recording_id=? ORDER BY id', (recording,))))
-    assert {('youtube', 'title', 'Hyperballad'), ('youtube', 'artist', 'Bjork')} <= set(ingestion)
+    assert tuple(store.conn.execute('SELECT title,artist FROM catalog_tracks WHERE id=?', (tid,)).fetchone()) == (
+        'Hyperballad', 'Bjork')
+    ingestion = {tuple(row) for row in store.conn.execute(
+        'SELECT source,field FROM item_field_sources WHERE entry_id=?', (tid,)).fetchall()}
+    assert {('youtube', 'title'), ('youtube', 'artist')} <= ingestion
     other = _track(store, title='Other')
     provider_result(store, tid, 'musicbrainz', {'genre': 'Electronic'}, run_id='run1')
     provider_result(store, tid, 'discogs', {'genre': 'Art Pop'}, run_id='run1')
@@ -30,8 +32,9 @@ def test_log_enrichment_rows(store):
     assert states['musicbrainz']['run_id'] == states['discogs']['run_id'] == 'run1'
     assert states['lastfm']['run_id'] == 'another-run'
     assert states['musicbrainz']['at'] == 1 and states['lastfm']['at'] == 2
-    assert list(map(tuple, store.conn.execute('SELECT source,field,value FROM recording_metadata_history '
-        "WHERE recording_id=? AND source='youtube' ORDER BY id", (recording,)))) == ingestion
+    assert {tuple(row) for row in store.conn.execute(
+        'SELECT source,field FROM item_field_sources WHERE entry_id=?', (tid,)).fetchall()} >= {
+        ('youtube', 'title'), ('youtube', 'artist')}
 
 
 def test_genre_provenance_returns_latest_value_per_provider_and_current(store):

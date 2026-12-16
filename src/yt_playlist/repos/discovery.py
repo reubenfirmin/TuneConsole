@@ -10,8 +10,6 @@ from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, LIBRARY_TRAC
 from yt_playlist.repos import album_queries
 from yt_playlist.repos.artist_reconciliation import move_image_retry, move_scan_time
 from yt_playlist.core.db_revisions import column_group_reads
-from yt_playlist.core.worker_coordinator import finalizer
-
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos import artist_keys, catalog_keys, genre_classifications
 from . import discovery_candidates as candidates, discovery_checkpoints, discovery_provenance as provenance
@@ -31,7 +29,6 @@ _STARTER_ORIGINS = "(SELECT id FROM discovery_origins WHERE kind='artist_start')
 
 
 class DiscoveryRepo(Repo):
-    @finalizer
     @synchronized
     def reserve_explanation_file(self, artist_id, integrity):
         from yt_playlist.repos import collection_file_writes
@@ -46,7 +43,6 @@ class DiscoveryRepo(Repo):
         return dict(previous=previous, target=target, video=video, merge_recordings=merge_recordings,
                     member=dict(member) if member else None, sources=sources)
 
-    @finalizer
     @synchronized
     def finish_track_reassociation(self, inputs, *, retain_member, membership_found, association=None):
         previous, target, video = inputs['previous'], inputs['target'], inputs['video']
@@ -109,7 +105,6 @@ class DiscoveryRepo(Repo):
             for row in item['artists']:
                 provenance.invalidate_explanation(self.conn, row['artist_id'])
 
-    @finalizer
     @synchronized
     def apply_artist_reconciliation(self, previous, target, inputs, origins, candidate):
         with self.conn.atomic(join=True):
@@ -130,16 +125,19 @@ class DiscoveryRepo(Repo):
             'SELECT discovery_found_at AS found_at FROM albums WHERE id IN (?,?) '
             'AND discovery_found_at IS NOT NULL', (previous, target))]
 
-    @finalizer
     @synchronized
     def apply_album_merge(self, previous, target, origins, member):
         with self.conn.atomic():
-            self.conn.execute('UPDATE albums SET discovery_found_at=NULL WHERE id=?', (previous,))
+            self.conn.execute(
+                'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+                'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=?',
+                (previous,),
+            )
             self.conn.execute('UPDATE albums SET discovery_found_at=? WHERE id=?', (member, target))
             self._move_origins('album_id', target, origins)
             provenance.merge_subject(self.conn, 'album', previous, target)
 
-    @synchronized
+    @lookup_read
     def spotify_origin_accounts(self):
         return {row[0] for row in self.conn.execute(
             'SELECT DISTINCT o.account_id FROM discovery_artist_sources s JOIN discovery_origins o ON o.id=s.origin_id '
@@ -150,7 +148,6 @@ class DiscoveryRepo(Repo):
         """Detach retained fetch checkpoints without borrowing another writer's transaction."""
         return discovery_checkpoints.fetched(self.conn, browse_ids)
 
-    @finalizer
     @synchronized
     def remember_album_fetch(self, browse):
         with self.conn.atomic():
@@ -275,14 +272,18 @@ class DiscoveryRepo(Repo):
         return {r["browse_id"]: (r["offered_count"] or 0) for r in self.conn.execute(
             'SELECT browse_id,offered_count FROM discovered_albums WHERE artist_id=?', (aid,))}
 
-    @finalizer
     @synchronized
     def delete_discovered_albums(self, browse_ids) -> int:
         """Delete the given pooled albums (rotation / bounds enforcement). Returns the count removed."""
         ids = list(dict.fromkeys(album_queries.primary_ids(self.conn, browse_ids).values()))
         if not ids:
             return 0
-        self.conn.executemany("DELETE FROM discovered_albums WHERE browse_id=?", [(b,) for b in ids])
+        self.conn.executemany(
+            'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+            'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=(SELECT album_id '
+            "FROM album_provider_ids WHERE provider='youtube' AND provider_id=?)",
+            [(b,) for b in ids],
+        )
         self.conn.commit()
         return len(ids)
 
@@ -299,7 +300,6 @@ class DiscoveryRepo(Repo):
             'OR o.album_id IN (SELECT id FROM albums WHERE discovery_found_at IS NOT NULL)))')
         return {row['identity_key'] for row in rows}
 
-    @finalizer
     @synchronized
     def mark_scanned(self, aid, now) -> None:
         with self.conn:
@@ -308,12 +308,12 @@ class DiscoveryRepo(Repo):
                 raise ValueError('Unknown artist for discography scan')
 
     # --- the accumulating pools ---
-    @finalizer
     @synchronized
     def add_album_membership(self, album_id, now):
         with self.conn:
             self.conn.execute('UPDATE albums SET discovery_found_at=? WHERE id=? AND discovery_found_at IS NULL',
                               (now, album_id))
+            provenance.refresh_counts(self.conn, 'album', album_id)
 
     @snapshot_read
     def origin_inputs(self, value, account):
@@ -324,7 +324,6 @@ class DiscoveryRepo(Repo):
             artists={artist_keys.canonical_id(self.conn, row[0]) for row in self.conn.execute(
                 "SELECT artist_id FROM artist_provider_ids WHERE provider='youtube' AND provider_id=?", (value,))})
 
-    @finalizer
     @synchronized
     def store_discovered_artist(self, aid, score, thumbnail, now, genre, *, reference, file_id, origin, genre_key):
         from yt_playlist.repos import collection_file_writes
@@ -351,7 +350,6 @@ class DiscoveryRepo(Repo):
             f"WHERE d.artist_id IN ({qs}) AND COALESCE(d.thumbnail,'')='' "
             'AND COALESCE(a.discovery_image_retry_at,0)<=? ORDER BY d.artist_id', (*ids, now))]
 
-    @finalizer
     @synchronized
     def record_artist_image(self, artist_id, thumbnail, *, retry_at):
         """An image lookup cannot overwrite rankings, provenance or exposure counts."""
@@ -361,7 +359,6 @@ class DiscoveryRepo(Repo):
                 self.conn.execute("UPDATE artists SET discovery_thumbnail=? WHERE id=? AND discovery_candidate=1 "
                                   "AND COALESCE(discovery_thumbnail,'')=''", (thumbnail, artist_id))
 
-    @finalizer
     @synchronized
     def retain_discovered_artist(self, aid, score, *, origin, excluded_kinds):
         """Retain independent interest without overwriting an existing suggestion's metadata."""
@@ -381,13 +378,11 @@ class DiscoveryRepo(Repo):
     def _store_artist_source(self, aid, score, origin):
         provenance.retain_artist(self.conn, aid, provenance.store_origin(self.conn, origin), score)
 
-    @finalizer
     @synchronized
     def retain_artist_import_origin(self, origin):
         with self.conn:
             provenance.store_origin(self.conn, origin)
 
-    @finalizer
     @synchronized
     def seed_spotify_artists(self, rows, now, *, origin, excluded_kinds):
         """Retain import provenance even when an artist was independently discovered."""
@@ -415,18 +410,9 @@ class DiscoveryRepo(Repo):
                     f'WHERE id IN ({marks}) AND discovery_candidate=1 '
                     'AND NOT EXISTS (SELECT 1 FROM discovery_artist_sources WHERE artist_id=artists.id '
                     f'AND {independent})', (*page, *excluded_kinds))
-                updates = []
-                for aid, raw_views in self.conn.execute(
-                        f'SELECT id,discovery_views FROM artists WHERE id IN ({marks}) '
-                        'AND discovery_candidate=1', page):
-                    views = json.loads(raw_views) if raw_views else {}
-                    times = views.values()
-                    updates.append((sum(not view.startswith('play:') for view in views),
-                                    min(times, default=None), max(times, default=None), aid))
-                if updates:
-                    self.conn.executemany(
-                        'UPDATE artists SET discovery_offered_count=?,discovery_first_shown=?,'
-                        'discovery_last_shown=? WHERE id=? AND discovery_candidate=1', updates)
+                for (aid,) in self.conn.execute(
+                        f'SELECT id FROM artists WHERE id IN ({marks}) AND discovery_candidate=1', page):
+                    provenance.refresh_counts(self.conn, 'artist', aid)
         return seeded
 
     def _discovered_album_genres(self, browse_ids=()):
@@ -508,7 +494,6 @@ class DiscoveryRepo(Repo):
         from yt_playlist.repos import genre_contract
         return genre_contract.expression('d')
 
-    @finalizer
     @synchronized
     def add_track_membership(self, rid, entry_id, now):
         with self.conn:
@@ -520,7 +505,6 @@ class DiscoveryRepo(Repo):
         return self.conn.execute('SELECT 1 FROM discovered_albums WHERE browse_id=?',
             (album_queries.primary_id(self.conn, browse),)).fetchone() is not None
 
-    @finalizer
     @synchronized
     def retain_track_source(self, rid, video, now, origin):
         with self.conn:
@@ -553,16 +537,13 @@ class DiscoveryRepo(Repo):
         with ExitStack() as stack:
             with self._lock:
                 dependencies = {(table, '') for table in self._store._snapshot_revisions.tables}
-                dependencies.add(('recommendation_generation_surfaces', 'group:selection'))
             snapshot = stack.enter_context(self._store.read_snapshot(dependencies=dependencies))
             yield snapshot
 
     @snapshot_read
     def cleanup_head_rows(self, *, limit):
-        with column_group_reads(self._store, 'recommendation_generation_surfaces', 'selection'):
-            return [dict(row) for row in self.conn.execute(
-                'SELECT surface,generation_id FROM recommendation_generation_surfaces '
-                'WHERE selected=1 ORDER BY surface LIMIT ?', (limit,))]
+        return [dict(row) for row in self.conn.execute(
+            'SELECT DISTINCT surface FROM recommendation_pools ORDER BY surface LIMIT ?', (limit,))]
 
     @staticmethod
     def _dtrack_row(r) -> dict:
@@ -570,7 +551,6 @@ class DiscoveryRepo(Repo):
         d["audio"] = {c: r[c] for c in _DTRACK_AUDIO if r[c] is not None}
         return d
 
-    @finalizer
     @synchronized
     def record_discovery_impressions(self, kind, ids, view_id, now, *, recording_ids=()):
         """Retain each actual presentation once, including retries and playback replays."""
@@ -585,7 +565,7 @@ class DiscoveryRepo(Repo):
                     added += provenance.impression(self.conn,kind,identifier,view_id,now)
         return added
 
-    @synchronized
+    @lookup_read
     def track_view_count(self):
         return self.conn.execute('SELECT COALESCE(SUM(discovery_offered_count),0) FROM recordings').fetchone()[0]
 
@@ -665,15 +645,26 @@ class DiscoveryRepo(Repo):
         return {row['identity_key']: dict(row) for row in rows}
 
     @snapshot_read
+    def discovery_counts(self) -> dict:
+        return {
+            'tracks': self.conn.execute('SELECT COUNT(*) FROM discovered_tracks').fetchone()[0],
+            'albums': self.conn.execute('SELECT COUNT(*) FROM discovered_albums').fetchone()[0],
+            'artists': self.conn.execute('SELECT COUNT(*) FROM discovered_artists').fetchone()[0],
+        }
+
+    @snapshot_read
     def discovery_track_rows(self) -> list:
         """Discovered tracks with actual play count, library-playlist membership count, offered
         count, saved metadata, and the first presentation used for expiry. Newest first."""
         rows = self.conn.execute(
-            "WITH plays AS MATERIALIZED (SELECT identity_key,COUNT(*) n FROM play_event_subjects "
-            "                            GROUP BY identity_key), "
+            "WITH pooled AS MATERIALIZED (SELECT * FROM discovered_tracks), "
+            "     plays AS MATERIALIZED (SELECT s.identity_key,COUNT(*) n FROM play_event_subjects s "
+            "                            WHERE s.identity_key IN (SELECT identity_key FROM pooled) "
+            "                            GROUP BY s.identity_key), "
             "     memberships AS MATERIALIZED (SELECT t.identity_key,COUNT(DISTINCT pt.playlist_id) n "
-            "         FROM catalog_tracks t JOIN playlist_tracks pt ON pt.track_id=t.id GROUP BY t.identity_key) "
-            'SELECT dt.*,COALESCE(p.n,0) plays,COALESCE(m.n,0) playlists FROM discovered_tracks dt '
+            "         FROM catalog_tracks t JOIN playlist_tracks pt ON pt.track_id=t.id "
+            "         WHERE t.identity_key IN (SELECT identity_key FROM pooled) GROUP BY t.identity_key) "
+            'SELECT dt.*,COALESCE(p.n,0) plays,COALESCE(m.n,0) playlists FROM pooled dt '
             "LEFT JOIN plays p ON p.identity_key=dt.identity_key "
             "LEFT JOIN memberships m ON m.identity_key=dt.identity_key ORDER BY dt.found_at DESC").fetchall()
         out = []
@@ -686,17 +677,22 @@ class DiscoveryRepo(Repo):
     @snapshot_read
     def discovery_album_rows(self) -> list:
         """Album pool rows with song totals and actual plays of their recordings."""
-        rows = self.conn.execute('''WITH totals AS MATERIALIZED (
-                SELECT album_id,expected_count,
-                       ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY fetched_at DESC,id DESC) position
-                FROM album_tracklists WHERE status IN ('complete','partial') AND expected_count IS NOT NULL
-            ), pooled AS MATERIALIZED (
-                SELECT d.*,a.id album_id,a.current_tracklist_id,COALESCE(t.expected_count,totals.expected_count) songs
+        rows = self.conn.execute('''WITH raw_pooled AS MATERIALIZED (
+                SELECT d.*,a.id album_id,a.current_tracklist_id
                 FROM discovered_albums d
                 JOIN album_provider_ids p ON p.provider='youtube' AND p.provider_id=d.browse_id
                 JOIN albums a ON a.id=p.album_id
-                LEFT JOIN album_tracklists t ON t.id=a.current_tracklist_id
-                LEFT JOIN totals ON totals.album_id=a.id AND totals.position=1
+            ), totals AS MATERIALIZED (
+                SELECT album_id,expected_count,
+                       ROW_NUMBER() OVER (PARTITION BY album_id ORDER BY fetched_at DESC,id DESC) position
+                FROM album_tracklists
+                WHERE album_id IN (SELECT album_id FROM raw_pooled)
+                  AND status IN ('complete','partial') AND expected_count IS NOT NULL
+            ), pooled AS MATERIALIZED (
+                SELECT p.*,COALESCE(t.expected_count,totals.expected_count) songs
+                FROM raw_pooled p
+                LEFT JOIN album_tracklists t ON t.id=p.current_tracklist_id
+                LEFT JOIN totals ON totals.album_id=p.album_id AND totals.position=1
             ), occurrences AS MATERIALIZED (
                 SELECT p.album_id,o.recording_id FROM pooled p
                 JOIN album_track_occurrences o ON o.tracklist_id=p.current_tracklist_id
@@ -709,9 +705,12 @@ class DiscoveryRepo(Repo):
                 FROM pooled p JOIN album_item_observations i ON i.album_id=p.album_id
                 LEFT JOIN track_sources s ON s.id=i.entry_id
                 WHERE p.current_tracklist_id IS NULL
+            ), member_keys AS MATERIALIZED (
+                SELECT DISTINCT r.identity_key FROM members m JOIN recordings r ON r.id=m.recording_id
             ), listening AS MATERIALIZED (
-                SELECT identity_key,COUNT(*) n FROM play_event_subjects
-                GROUP BY identity_key
+                SELECT s.identity_key,COUNT(*) n FROM play_event_subjects s
+                WHERE s.identity_key IN (SELECT identity_key FROM member_keys)
+                GROUP BY s.identity_key
             ), plays AS (
                 SELECT m.album_id,SUM(d.n) n FROM members m
                 JOIN recordings r ON r.id=m.recording_id
@@ -772,21 +771,26 @@ class DiscoveryRepo(Repo):
                 "t.kind IN ('album','radio','genre','artist')", page))
         return sources
 
-    @finalizer
     @synchronized
     def remember_source_tokens(self, tokens):
         with self.conn.atomic():
             discovery_checkpoints.remember(self.conn, tokens)
 
-    @finalizer
     @synchronized
     def delete_pool_entries(self, albums, artists, tracks):
         with self.conn.atomic():
-            self.conn.executemany('DELETE FROM main.discovered_albums WHERE browse_id=?', [(bid,) for bid in albums])
-            self.conn.executemany(f'UPDATE artists SET {candidates.CLEAR_ARTIST} '
-                                  'WHERE id=? AND discovery_candidate=1', [(aid,) for aid in artists])
-            self.conn.executemany(f'UPDATE recordings SET {candidates.CLEAR_TRACK} '
-                                  'WHERE identity_key=? AND discovery_entry_id IS NOT NULL', [(key,) for key in tracks])
+            self.conn.executemany(
+                'UPDATE albums SET discovery_found_at=NULL,discovery_offered_count=0,'
+                'discovery_first_shown=NULL,discovery_last_shown=NULL WHERE id=(SELECT album_id '
+                "FROM album_provider_ids WHERE provider='youtube' AND provider_id=?)",
+                [(bid,) for bid in albums],
+            )
+            for artist in artists:
+                candidates.clear_artist(self.conn, artist)
+            for key in tracks:
+                row = self.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
+                if row:
+                    candidates.clear_track(self.conn, row[0])
 
     @snapshot_read
     def prunable_album_rows(self):

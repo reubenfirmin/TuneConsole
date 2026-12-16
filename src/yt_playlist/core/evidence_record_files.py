@@ -3,7 +3,7 @@ import hashlib
 from . import fao
 from .file_collection import retained_reader
 from .evidence_ledger import EvidenceLedger
-from .evidence_paths import record_id, record_key, record_path, MAX_BYTES
+from .evidence_paths import record_key, record_path, MAX_BYTES
 
 
 class EvidenceRecordFiles(EvidenceLedger):
@@ -32,12 +32,12 @@ class EvidenceRecordFiles(EvidenceLedger):
 
     def _path(self, kind, identity):
         reference = self.references.get(record_key(kind, identity))
-        return record_path(self.directory, kind, reference[0]) if reference else super()._path(kind, identity)
+        return record_path(self.directory, kind, reference[0]) if reference else None
 
     def _read_bytes(self, path):
         reference = self.owned_paths.get(path)
         if reference is None:
-            return fao.read(path, max_bytes=MAX_BYTES).bytes
+            raise FileNotFoundError('Listening evidence has no SQL receipt')
         with fao.read(path, max_bytes=MAX_BYTES, digest=reference[1]) as stream:
             encoded = stream.read(reference[2] + 1)
         if len(encoded) != reference[2]:
@@ -46,12 +46,12 @@ class EvidenceRecordFiles(EvidenceLedger):
 
     def _publish(self, path, encoded, kind, identity, *, age=None):
         reference = self.owned_paths.get(path)
-        if reference is not None and (hashlib.sha256(encoded).hexdigest(), len(encoded)) != reference[1:]:
+        if reference is None or (hashlib.sha256(encoded).hexdigest(), len(encoded)) != reference[1:]:
             raise ValueError('Listening evidence changed after reservation')
         return super()._publish(path, encoded, kind, identity, age=age)
 
     def path_kind(self, path):
-        if record_id(path) is not None and path not in self.owned_paths:
+        if path not in self.owned_paths:
             return 'orphan'
         return super().path_kind(path)
 

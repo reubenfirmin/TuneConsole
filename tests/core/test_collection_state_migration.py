@@ -1,8 +1,9 @@
 """Collection cutover, independent edits and restart through actual owner APIs."""
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -136,6 +137,33 @@ def test_collection_reader_fences_cleanup_of_owned_files(store):
     assert store.rec_model.recording_encoder() == '{"ncat":0,"cont":[]}'
 
 
+def test_album_genres_reopen_with_one_catalog_lookup_without_json(tmp_path):
+    path = tmp_path / 'album-controls.db'
+    store = Store(path)
+    with closing(store.conn):
+        store.init_schema()
+        store.genres.configure_catalog()
+        album_tuning.apply(store, 100, {'novelty': .85}, ['rock', 'jazz', 'offline genre'])
+
+    reopened = Store(path)
+    with closing(reopened.conn):
+        reopened.init_schema()
+        statements = []
+        with reopened.read_view() as reader:
+            reader.conn.set_trace_callback(statements.append)
+            try:
+                state = album_tuning.state(reader, 112)
+            finally:
+                reader.conn.set_trace_callback(None)
+        assert state == {'genres': ['jazz', 'offline genre', 'rock'], 'values': {'novelty': .85},
+                         'remaining': album_tuning.DURATION_S - 12}
+        lookup, = [sql.lower() for sql in statements if 'genre_catalog' in sql.lower()]
+        assert "'jazz'" in lookup and "'rock'" in lookup
+        assert 'json_' not in lookup and 'offline genre' not in lookup
+        album_tuning.reset(reopened)
+        assert album_tuning.state(reopened, 113)['genres'] == []
+
+
 def test_temporary_genre_choices_keep_identity_after_alias_edit_and_merge(store):
     store.genres.configure_catalog()
     with store.conn:
@@ -180,15 +208,14 @@ def test_collection_sql_rejects_cross_account_scope_and_incomplete_draft(store):
     recipe = store.road_trip.save_road_trip_recipe(None,'Trip',50,[],[],60,1)
     store.road_trip.save_road_trip_draft(recipe,{'revision':'held','picks':['first-video']},2)
     with pytest.raises(sqlite3.IntegrityError,match='CHECK constraint'),store.conn:
-        store.conn.execute('UPDATE road_trip_recipes SET draft_selections=NULL WHERE id=?',(recipe,))
+        store.conn.execute('UPDATE road_trip_recipes SET draft_revision=NULL WHERE id=?',(recipe,))
     assert store.road_trip.get_road_trip_draft(recipe)['picks']==['first-video']
     with store.conn:
         album_playback_context.put(store.conn,{'opportunity_id':'choice','browse':'release','playlist':'LM',
-                                              'identity_id':first,'at':3,'videos':['first-video','first-video']})
+                                              'account_id':first,'at':3,'videos':['first-video','first-video']})
         wrong_scope = playlist_scopes.ensure(store.conn,'LM',second)
-    with pytest.raises(sqlite3.IntegrityError,match='another account'),store.conn:
-        store.conn.execute('UPDATE albums SET playback_playlist_scope_id=? WHERE playback_revision IS NOT NULL',
-                           (wrong_scope,))
+    with pytest.raises(sqlite3.IntegrityError,match='another account'):
+        album_playback_context.require_playback_scope(store.conn, first, wrong_scope)
     assert album_playback_context.load(store.conn)['videos']==['first-video','first-video']
-    with pytest.raises(sqlite3.IntegrityError,match='domain owner'),store.conn:
-        store.conn.execute("INSERT INTO settings VALUES ('radio_current_session','{}')")
+    with pytest.raises(sqlite3.IntegrityError,match='domain owner'):
+        store.settings.repository.set_setting('radio_current_session','{}')

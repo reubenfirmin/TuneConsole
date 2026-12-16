@@ -44,14 +44,8 @@ class RecommendationModel:
             return {**permanent['weights'], **{axis: 0. for axis, row in records.items()
                     if axis.startswith('genre:') and row['weight'] == 0.}}
         now = time.time() if now is None else now
-        events = self.repository.legacy_dislike_weight_events() if records else {}
-        weights = {}
-        for axis, row in records.items():
-            history = events.get((axis, row['weight'], row['updated_at']))
-            if history:
-                row = {**row, 'weight': rec_model_policy.startup_weight(history, revert_halflife_d)}
-            weights[axis] = rec_model_policy.effective(axis, row, now, revert_halflife_d)
-        return weights
+        return {axis: rec_model_policy.effective(axis, row, now, revert_halflife_d)
+                for axis, row in records.items()}
 
     def get_session_weights(self, now=None):
         if not (raw := self.settings.get_setting(rec_model_policy.SESSION_WEIGHTS)):
@@ -99,7 +93,7 @@ class RecommendationModel:
             return value
 
     def set_weight(self, axis, weight, lo=WEIGHT_MIN, hi=WEIGHT_MAX, now=None):
-        self.repository.put_weight(axis, max(lo, min(hi, float(weight))), time.time() if now is None else now)
+        finalize(self.repository.put_weight, axis, max(lo, min(hi, float(weight))), time.time() if now is None else now)
 
     def reset_weights(self):
         return self.repository.reset_weights()
@@ -111,9 +105,9 @@ class RecommendationModel:
             params = self.repository.parameter_values(param_keys)
             weights = list(self.weight_records().values())
             integrity = self.recovery.describe('taste-checkpoint', 1, params)
-            file_id = self.repository.reserve_checkpoint_file(integrity)
+            file_id = finalize(self.repository.reserve_checkpoint_file, integrity)
             reference = self.recovery.publish_reserved(file_id, 'taste-checkpoint', 1, params, expected=integrity)
-            self.repository.publish_checkpoint(uuid.uuid4().hex, now, weights, reference, file_id=file_id)
+            finalize(self.repository.publish_checkpoint, uuid.uuid4().hex, now, weights, reference, file_id=file_id)
 
     def restore_taste_settings(self, param_keys):
         with self.recovery.retained():
@@ -125,7 +119,7 @@ class RecommendationModel:
             params = self.recovery.read(reference, kind='taste-checkpoint', owner=1)
             accepted = [row['position'] for row in facts['weights']
                         if not row['captured_axis'].startswith('lane:') or row['captured_axis'][5:] in LANE_NAMES]
-            weights = self.repository.checkpoint_axes(accepted)
+            weights = finalize(self.repository.checkpoint_axes, accepted)
             if len({row[0] for row in weights}) != len(weights):
                 raise ValueError('Merged checkpoint axes require an explicit choice before restoring')
             filtered = {key: value for key, value in params.items() if key in param_keys}
@@ -177,7 +171,7 @@ class RecommendationModel:
     def reassociate_rating_feedback(self, states, prior_feedback, *, association=None):
         rows = self.repository.rating_rows(list(states))
         changes = rating_feedback.association_changes(states, rows, prior_feedback)
-        self.repository.publish_association_ratings(*changes, association=association)
+        finalize(self.repository.publish_association_ratings, *changes, association=association)
 
     @finalizer
     def unban(self, identity_key, now):
@@ -198,9 +192,10 @@ class RecommendationModel:
         if reference is not None:
             return self.recovery.read(reference, kind='taste-settings', owner=owner)
 
-    def recording_encoder(self) -> str | None:
+    def recording_encoder(self, *, state: RecordingModelState | None = None) -> str | None:
         with self.recovery.retained():
-            return self._encoder(self.recording_state().reference, 'recording')
+            resolved = self.recording_state() if state is None else state
+            return self._encoder(resolved.reference, 'recording')
 
     def artist_encoder(self) -> str | None:
         with self.recovery.retained():
@@ -216,7 +211,7 @@ class RecommendationModel:
             files = []
             recording_write = self._prepare_model_write('recording', recording, files)
             artist_write = self._prepare_model_write('artist', artist, files)
-            self.repository.publish_model_state(recording_write, artist_write,
+            finalize(self.repository.publish_model_state, recording_write, artist_write,
                 file_writes=files, related_settings=related_settings)
 
     def _prepare_model_write(self, owner, update, files):
@@ -227,7 +222,7 @@ class RecommendationModel:
         if not update.encoder:
             return update, None
         integrity = self.recovery.describe('taste-settings', owner, update.encoder)
-        identity = self.repository.reserve_encoder(owner, integrity)
+        identity = finalize(self.repository.reserve_encoder, owner, integrity)
         reference = self.recovery.publish_reserved(identity, 'taste-settings', owner, update.encoder,
                                                    expected=integrity)
         files.append((identity, owner, reference))
@@ -283,10 +278,10 @@ class RecommendationModel:
     def collaborative_basis(self):
         return self.vectors.head('rec_vectors')
 
-    def content_generation(self, *, keys=None):
+    def content_generation(self, *, keys=None, state=None, encoder=...):
         with self.guard(), self.vectors.retained(), self.recovery.retained():
-            state = self.recording_state()
-            encoder = self._encoder(state.reference, 'recording')
+            state = self.recording_state() if state is None else state
+            encoder = self._encoder(state.reference, 'recording') if encoder is ... else encoder
             result = {'generation': state.generation or '', 'model': encoder,
                 'revision': state.genre_revision, 'inputs': state.input_fingerprint,
                 'library_basis': self.vectors.head('rec_content_vectors'),
@@ -322,15 +317,14 @@ class RecommendationModel:
     def vectors_by_keys(self, keys, *, content=False):
         if content:
             return self.content_vector_pools(keys)['library']
-        keys, result = list(dict.fromkeys(keys)), {}
-        for start in range(0, len(keys), 500):
-            result.update(self.vectors.rows('rec_vectors', keys=keys[start:start + 500]))
-        return result
+        keys = list(dict.fromkeys(keys))
+        return dict(self.vectors.rows('rec_vectors', keys=keys)) if keys else {}
 
-    def content_vector_pools(self, keys):
+    def content_vector_pools(self, keys, *, encoder=...):
         keys, pools = list(dict.fromkeys(keys)), {'library': {}, 'discovered': {}}
         with self.guard(), self.vectors.retained():
-            expected = embeddings.version('rec_content_vectors', {'rec_content_model': self.recording_encoder()})
+            resolved_encoder = self.recording_encoder() if encoder is ... else encoder
+            expected = embeddings.version('rec_content_vectors', {'rec_content_model': resolved_encoder})
             tables = {'library': 'rec_content_vectors', 'discovered': 'rec_discovered_content_vectors'}
             heads = {scope: self.vectors.head(table) for scope, table in tables.items()}
             for scope, table in tables.items():
@@ -339,8 +333,8 @@ class RecommendationModel:
                     continue
                 if not expected and scope == 'discovered' and heads['library'] and basis != heads['library']:
                     continue
-                for start in range(0, len(keys), 500):
-                    pools[scope].update(self.vectors.rows(table, keys=keys[start:start + 500]))
+                if keys:
+                    pools[scope] = dict(self.vectors.rows(table, keys=keys))
         return pools
 
     def content_vectors_by_keys(self, keys):
@@ -395,8 +389,11 @@ class RecommendationModel:
     def disliked_key_page(self, *, after=None, limit=128):
         return self.repository.disliked_key_page(after=after, limit=limit)
 
-    def list_dislikes(self):
-        return self.repository.list_dislikes()
+    def list_dislikes(self, *, limit=None, offset=0):
+        return self.repository.list_dislikes(limit=limit, offset=offset)
+
+    def dislike_count(self):
+        return self.repository.dislike_count()
 
     def recent_liked_keys(self, limit=None):
         return self.repository.recent_liked_keys(limit)
@@ -407,12 +404,14 @@ class RecommendationModel:
     def like_provenance(self, identity_key):
         return self.repository.like_provenance(identity_key)
 
+    @finalizer
     def mark_graduated_once(self, identity_key, kind, now):
         return self.repository.mark_graduated_once(identity_key, kind, now)
 
     def disliked_with_ts(self):
         return self.repository.disliked_with_ts()
 
+    @finalizer
     def set_lean(self, axis, value, now):
         return self.repository.set_lean(axis, value, now)
 
@@ -425,6 +424,7 @@ class RecommendationModel:
     def lean_rows(self):
         return self.repository.lean_rows()
 
+    @finalizer
     def set_lean_graduated_day(self, axis, day):
         return self.repository.set_lean_graduated_day(axis, day)
 

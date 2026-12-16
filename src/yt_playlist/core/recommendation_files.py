@@ -1,6 +1,5 @@
 """Opaque recommendation output access, independent of SQLite owners."""
 from pathlib import Path
-import hashlib
 
 from . import fao, recommendation_content
 from .file_collection import retained_reader
@@ -38,12 +37,3 @@ class RecommendationFiles:
     def read(self, reference, *, surface, chunk_key):
         return recommendation_content.read(reference['filename'], reference['content_digest'],
             reference['byte_size'], surface=surface, chunk_key=chunk_key)
-
-    def display(self, chunks, ranks, surface):
-        wanted, result = set(ranks), {}
-        for row in chunks:
-            value = self.read(row, surface=surface, chunk_key=row['chunk_key'])
-            for rank, owner, explanation in value['rows']:
-                if rank in wanted:
-                    result[rank] = {**explanation, 'owner': owner}
-        return result

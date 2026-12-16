@@ -1,4 +1,5 @@
 """Spotify source selection and retained results."""
+from collections import defaultdict
 import csv
 import io
 
@@ -48,28 +49,133 @@ REASONS = {
 }
 
 
+def reason_label(kind, reason):
+    if kind == 'Album' and reason == 'ambiguous':
+        return 'Several different albums match'
+    return REASONS.get(reason, 'Import unfinished')
+
+
 def result_rows(report):
     details = report.get('details') or {}
     rows = []
     for item in details.get('playlists', ()):
         if not item.get('tracks_unmatched') and item.get('status') != 'failed':
             continue
+        missing = item.get('tracks_unmatched', 0)
         rows.append({'kind': 'Playlist', 'name': item['name'], 'artist': '',
-                     'result': REASONS.get(item.get('reason'), 'Import unfinished'),
-                     'missing': item.get('tracks_unmatched', 0)})
+                     'result': reason_label('Playlist', item.get('reason')),
+                     'missing': None if item.get('status') == 'failed' and not missing else missing})
     for item in details.get('albums', ()):
         if item.get('status') != 'unmatched':
             continue
         rows.append({'kind': 'Album', 'name': item['title'], 'artist': item['artist'],
-                     'result': REASONS.get(item.get('reason'), 'Import unfinished'),
+                     'result': reason_label('Album', item.get('reason')),
                      'missing': 1})
     return rows
 
 
 def failure_rows(report):
     details = report.get('details') or {}
-    return [dict(kind='Track', **item) for item in details.get('unmatched_tracks', ())] + [
-        dict(kind='Album', **item) for item in details.get('albums', ()) if item.get('status') == 'unmatched']
+    tracks = [dict(kind='Track', **item) for item in details.get('unmatched_tracks', ())]
+    track_playlists = {item.get('playlist') for item in tracks}
+    failed_playlists = [
+        {'kind': 'Playlist', 'title': item['name'], 'artist': '', 'album': '',
+         'playlist': item['name'], 'spotify_url': '', 'reason': item.get('reason')}
+        for item in details.get('playlists', ())
+        if item.get('status') == 'failed' and item['name'] not in track_playlists
+    ]
+    albums = [dict(kind='Album', **item) for item in details.get('albums', ()) if item.get('status') == 'unmatched']
+    return tracks + failed_playlists + albums
+
+
+def _missing_label(count):
+    if count is None:
+        return 'Whole playlist'
+    return f"{count} track{'' if count == 1 else 's'}"
+
+
+def report_view(report, *, playlist_links=None):
+    """Build summary-first sections separating retryable items from unmatched items."""
+    playlist_links = playlist_links or {}
+    details = report.get('details') or {}
+    playlists = details.get('playlists', ())
+    albums = details.get('albums', ())
+    tracks_by_playlist = defaultdict(list)
+    for item in details.get('unmatched_tracks', ()):
+        tracks_by_playlist[item.get('playlist', '')].append({
+            **item,
+            'reason_label': reason_label('Track', item.get('reason')),
+        })
+
+    retryable = []
+    unmatched_playlists = []
+    for item in playlists:
+        name = item['name']
+        tracks = tracks_by_playlist.get(name, ())
+        href = playlist_links.get(name)
+        if item.get('status') == 'failed':
+            missing = len(tracks) if tracks else None
+            retryable.append({
+                'kind': 'Playlist', 'name': name, 'artist': '',
+                'result': reason_label('Playlist', item.get('reason')),
+                'missing_label': _missing_label(missing),
+                'href': href, 'tracks': tracks,
+            })
+            continue
+        if not item.get('tracks_unmatched'):
+            continue
+        transient = [track for track in tracks if track.get('reason') == 'lookup_failed']
+        permanent = [track for track in tracks if track.get('reason') != 'lookup_failed']
+        if transient:
+            retryable.append({
+                'kind': 'Playlist', 'name': name, 'artist': '',
+                'result': reason_label('Playlist', 'lookup_failed'),
+                'missing_label': _missing_label(len(transient)),
+                'href': href, 'tracks': transient,
+            })
+        if permanent or not transient:
+            shown = permanent or tracks
+            missing = len(permanent) if permanent else item.get('tracks_unmatched', 0)
+            unmatched_playlists.append({
+                'kind': 'Playlist', 'name': name,
+                'result': reason_label('Playlist', item.get('reason')),
+                'missing': missing,
+                'missing_label': _missing_label(missing),
+                'href': href, 'tracks': shown,
+            })
+
+    unmatched_albums = []
+    for item in albums:
+        if item.get('status') != 'unmatched':
+            continue
+        entry = {
+            'kind': 'Album', 'name': item['title'], 'artist': item.get('artist', ''),
+            'result': reason_label('Album', item.get('reason')),
+            'missing_label': 'Album',
+        }
+        if item.get('reason') == 'lookup_or_save_failed':
+            retryable.append(entry)
+        else:
+            unmatched_albums.append(entry)
+
+    has_issues = bool(retryable or unmatched_playlists or unmatched_albums or failure_rows(report))
+    return {
+        'summary': {
+            'playlists_imported': report.get('playlists_imported', 0),
+            'playlists_partial': sum(1 for item in playlists if item.get('status') == 'partial'),
+            'playlists_failed': report.get('playlists_failed', 0),
+            'playlists_skipped': report.get('playlists_skipped', 0),
+            'tracks_imported': report.get('tracks_imported', 0),
+            'tracks_unmatched': report.get('tracks_unmatched', 0),
+            'albums_imported': report.get('albums_imported', 0),
+            'albums_unmatched': report.get('albums_unmatched', 0),
+            'has_issues': has_issues,
+            'has_retryable': bool(retryable),
+        },
+        'retryable': retryable,
+        'unmatched_playlists': unmatched_playlists,
+        'unmatched_albums': unmatched_albums,
+    }
 
 
 def failure_spreadsheet(report):
@@ -82,5 +188,5 @@ def failure_spreadsheet(report):
     for item in failure_rows(report):
         writer.writerow([cell(value) for value in (item['kind'], item.get('title'), item.get('artist'),
             item.get('album'), item.get('playlist'), item.get('spotify_url'),
-            REASONS.get(item.get('reason'), 'Import unfinished'))])
+            reason_label(item['kind'], item.get('reason')))])
     return ('\ufeff' + stream.getvalue()).encode('utf-8')

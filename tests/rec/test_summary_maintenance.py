@@ -3,7 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -89,7 +89,7 @@ def test_cold_jobs_coalesce_with_learning_and_publish_recap_route_and_cleanup(
     worker = worker_for(store, monkeypatch, now)
     rebuilds = []
     monkeypatch.setattr(worker, '_prepare_content', lambda: False)
-    monkeypatch.setattr(worker, '_do_rebuild', lambda: rebuilds.append(True))
+    monkeypatch.setattr(worker, '_rebuild', lambda: rebuilds.append(True))
     worker._schedule(full=True)
     worker.projections.poll()
     worker.projections.poll()
@@ -111,7 +111,7 @@ def test_cold_jobs_coalesce_with_learning_and_publish_recap_route_and_cleanup(
         assert response.status_code == 200
         assert 'September' in response.text
     # Reading the recap updates a display stamp, not a new source generation.
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     worker.projections.poll()
     assert not worker.busy
 
@@ -121,7 +121,7 @@ def test_source_changes_refresh_only_relevant_jobs_and_month_rollover(store, mon
     now = [timestamp('2026-10')]
     worker = worker_for(store, monkeypatch, now)
     tick(worker)
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     before = worker.projections.completed.copy()
     recording = store.tracks.track_detail('video')['recording_id']
     store.enrichment_queue.mark_recordings_enriched([recording], 2)
@@ -138,11 +138,11 @@ def test_source_changes_refresh_only_relevant_jobs_and_month_rollover(store, mon
     assert worker.projections.completed['trends'] != before['trends']
     assert worker.projections.completed['cleanup'] == before['cleanup']
     assert store.rec_proposals.library_taste_summary()['genre_plays'] == {'Techno': 5}
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     store.playlists.upsert_playlist(iid, 'new-empty', 'Synced empty playlist', 0, '', now[0])
     tick(worker)
     assert store.rec_proposals.get_proposals('cleanup')['count'] == 1
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     now[0] = timestamp('2026-11')
     worker.projections.poll()
     assert worker.jobs.has('trends') and not worker.jobs.has('cleanup')
@@ -170,7 +170,7 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
             account, 'playlist', 'Playlist', tracks, at, expected_revision=revision) == playlist
         assert store.playlists.playlist_revision(account, 'playlist') == revision
 
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     store.playlists.upsert_playlist(account, 'playlist', 'Playlist', 1, 'original', now + 1)
     worker.projections.poll(kinds=('trends',))
     assert not worker.jobs.has('trends')
@@ -190,13 +190,13 @@ def test_recap_skips_unchanged_playlist_sync_and_refreshes_for_changed_membershi
     saved = store.playlists.device_playlist(playlist)
     recording = store.tracks.catalog_subject(second)['recording_id']
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
-                                         added=[(second, recording, None, 'local', None)])
-    assert store.playlists.playlist_revision(account, 'playlist') > revision
+                                         added=[(second, recording, None)])
+    assert store.playlists.playlist_revision(account, 'playlist') != revision
     worker.projections.poll(kinds=('trends',))
     assert worker.jobs.has('trends')
     run_pending(worker)
     assert store.playlists.get_playlist_track_ids(playlist) == [second]
-    assert worker.projections.failures['trends'] == 0
+    assert worker.projections.retry['trends'].failures == 0
     assert store.rec_proposals.get_proposals('trend_rollups')['story']['month'] == '2026-09'
 
 
@@ -209,7 +209,7 @@ def test_conflicting_publication_retries_with_backoff_and_keeps_last_good(store,
     surface = maintenance.SURFACES[kind]
     saved = store.rec_proposals.get_proposals(surface)
     worker.projections.completed.pop(kind)
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     from yt_playlist.rec import actions
     owner, name = (trend_preparation, 'calculate') if kind == 'trends' else (actions, 'prepare_cleanup')
     original = getattr(owner, name)
@@ -225,15 +225,15 @@ def test_conflicting_publication_retries_with_backoff_and_keeps_last_good(store,
     tick(worker)
     assert len(conflicts) == 1
     assert store.rec_proposals.get_proposals(surface) == saved
-    assert worker.projections.failures[kind] == 1
-    assert worker.projections.retry_at[kind] > maintenance.time.monotonic()
+    assert worker.projections.retry[kind].failures == 1
+    assert worker.projections.retry[kind].retry_at > maintenance.time.monotonic()
     worker.projections.poll()
     assert kind not in worker.projections.active
     monkeypatch.setattr(owner, name, original)
     store.playlists.upsert_playlist(iid, 'race', 'Changed during calculation', 0, '', now[0])
-    worker.projections.retry_at.clear()
+    worker.projections.retry.clear()
     tick(worker)
-    assert worker.projections.failures[kind] == 0
+    assert worker.projections.retry[kind].failures == 0
     if kind == 'cleanup':
         assert store.rec_proposals.get_proposals('cleanup')['count'] == 1
 
@@ -247,10 +247,13 @@ def test_restart_and_external_import_are_not_lost_and_shutdown_stops_admission(s
         now = [timestamp('2026-10')]
         worker = worker_for(store, monkeypatch, now)
         tick(worker)
-        with sqlite3.connect(path) as writer:
-            writer.execute("INSERT INTO settings(key,value) VALUES ('takeout_imported_at','123') "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        worker.projections.retry_at.clear()
+        external = Store(path)
+        try:
+            external._bind_repositories()
+            external.settings.set_setting('takeout_imported_at', '123')
+        finally:
+            external.conn.close()
+        worker.projections.retry.clear()
         worker.projections.poll()
         assert worker.jobs.has('trends') and worker.jobs.has('cleanup')
         run_pending(worker)
@@ -279,7 +282,7 @@ def test_full_rebuild_failure_does_not_swallow_summary_jobs(store, monkeypatch):
     def fail():
         raise RuntimeError('learning temporarily unavailable')
 
-    monkeypatch.setattr(worker, '_do_rebuild', fail)
+    monkeypatch.setattr(worker, '_rebuild', fail)
     worker._schedule(full=True)
     tick(worker)
     assert store.rec_proposals.get_proposals('trend_rollups')['story']

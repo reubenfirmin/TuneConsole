@@ -8,10 +8,6 @@
 data-tip='{{ {"title": title, "accent": accent, "dot": dot, "desc": desc, "rows": rows}|tojson }}'
 {%- endmacro %}
 
-{% macro tip(title, rows, accent='', desc='', dot='') -%}
-{{ _attr(title, rows, accent, dot, desc) }}
-{%- endmacro %}
-
 {# The full multiplier chain for one facet (genre family / decade / artist), shown identically on
    every layer's rose and on the artist bars. Hovering ANY layer tells you the whole story, because a
    single layer's number is meaningless without the ones it multiplies against:

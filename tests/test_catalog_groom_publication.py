@@ -126,14 +126,18 @@ def test_checkpoint_invalidation_cannot_be_overwritten_by_a_prepared_batch(store
 def test_failed_checkpoint_commit_rolls_back_the_relationships(store, monkeypatch):
     official(store, 'version', 'Song (Mixed)')
     official(store, 'original', 'Song')
-    save = worker_settings.save
+    orig = catalog_grooming.WORKERS
 
-    def fail(conn, key, value):
-        if key == catalog_grooming.STATE:
-            raise RuntimeError('Interrupted cursor write')
-        return save(conn, key, value)
+    class FailWorkers:
+        def write(self, conn, key, value, *args, **kwargs):
+            if key == catalog_grooming.STATE:
+                raise RuntimeError('Interrupted cursor write')
+            return orig.write(conn, key, value, *args, **kwargs)
 
-    monkeypatch.setattr(worker_settings, 'save', fail)
+        def __getattr__(self, name):
+            return getattr(orig, name)
+
+    monkeypatch.setattr(catalog_grooming, 'WORKERS', FailWorkers())
     with pytest.raises(RuntimeError, match='Interrupted cursor write'):
         store.tracks.groom_catalog_batch(100)
     assert catalog_grooming._state(store.conn) == {}

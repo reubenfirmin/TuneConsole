@@ -21,9 +21,14 @@ window.performance = {now: () => now};
 document.readyState = 'loading';
 document.getElementById = () => null;
 document.querySelector = () => null;
-let status;
+let status, socket;
+class WebSocket extends EventTarget {
+  constructor() { super(); socket = this; }
+  push(state) { this.dispatchEvent(Object.assign(new Event('message'), {data: JSON.stringify({type:'playback',state})})); }
+  close() {}
+}
 const context = vm.createContext({window, document, CustomEvent, AbortController,
-  location: new URL('http://localhost/artists'), URL,
+  location: new URL('http://localhost/artists'), URL, WebSocket,
   requestAnimationFrame: fn => { frames.set(++next, fn); return next; },
   cancelAnimationFrame: id => frames.delete(id),
   setInterval: (fn, ms) => {
@@ -60,24 +65,24 @@ const tick = ms => {
 async function snapshot(changes={}, connected=true) {
   status = {connected,now_playing: {video_id:'one',title:'Song',position:10,duration:200,
     paused:false,snapshot_age:0,...changes}};
-  await owner.refresh();
+  socket.push(status);
 }
 (async () => {
+  owner.start();
   await snapshot({snapshot_age:2});
   assert.equal(dock.timing.position,12,'account for an already aged sensor snapshot');
   tick(500); assert.equal(dock.timing.position,12.5);
-  assert.equal(calls,1,'animation does not poll HTTP');
+  assert.equal(calls,0,'animation does not poll HTTP');
   const replacement = vm.runInContext('playerStatus()',context);
   replacement.init();
   assert.equal(replacement.timing.position,12.5,'navigation mounts from the current shared position');
-  await owner.refresh(); // Finish the initial start refresh before publishing a seek.
   await snapshot({position:90});
   assert.equal(dock.timing.position,90,'forward seek replaces the anchor');
   await snapshot({position:4,paused:true});
   tick(500); assert.equal(dock.timing.position,4,'pause freezes progress');
   assert.equal(progressTimers.size,0);
-  tick(7600); assert.equal(dock.timing.position,null,'paused timing also expires during a hanging request');
-  assert.equal(dock.timing.duration,null); assert.equal(deadlines.size,0);
+  tick(7600); assert.equal(dock.timing.position,4,'paused timing stays until the server expires it');
+  assert.equal(dock.timing.duration,200); assert.equal(deadlines.size,0);
   await snapshot({position:4}); tick(1000); assert.equal(dock.timing.position,5);
   await snapshot({video_id:'two',position:0,duration:60});
   assert.equal(dock.timing.position,0,'new video does not borrow the previous position');
@@ -94,7 +99,9 @@ async function snapshot(changes={}, connected=true) {
     assert.equal(dock.timing.position,null); assert.equal(progressTimers.size,0);
   }
   await snapshot(); tick(8100);
-  assert.equal(dock.timing.position,null,'a hanging request cannot animate expired playback');
+  assert.equal(dock.timing.position,18.1,'ordinary playback needs no periodic refresh');
+  socket.push({connected:true,now_playing:null});
+  assert.equal(dock.timing.position,null,'server expiry stops progress');
   assert.equal(progressTimers.size,0);
   await snapshot({position:30});
   assert.equal(dock.timing.position,30,'fresh reconnect restores authoritative position');
@@ -106,7 +113,7 @@ async function snapshot(changes={}, connected=true) {
   await snapshot({},false); tick(1000);
   assert.equal(dock.timing.position,null); assert.equal(progressTimers.size,0);
   status = {connected:true,now_playing:null};
-  await owner.refresh(); tick(1000);
+  socket.push(status); tick(1000);
   assert.equal(dock.timing.position,null,'a removed track leaves a usable unknown timing object');
   assert.equal(dock.timing.duration,null); assert.equal(progressTimers.size,0);
   await snapshot(); owner.stop(); tick(1000);

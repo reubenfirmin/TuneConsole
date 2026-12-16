@@ -9,6 +9,7 @@ import pytest
 @pytest.mark.parametrize("scenario", [
     "tab_setup", "cookie", "digest", "injection", "missing_receiver", "lost_reply", "success",
     "dispatch", "replacement", "malformed",
+    "browse_navigation", "browse_twice", "browse_offline", "browse_form",
 ])
 def test_request_completion_and_receiving_socket_ownership(scenario):
     node = shutil.which("node")
@@ -31,14 +32,19 @@ const ctx = vm.createContext({WebSocket: Socket, URL, TextEncoder, Date,
   }}},
   chrome: {
     cookies: {get: async () => { if (scenario === 'cookie') fail(); return {value: secret}; }},
-    tabs: {sendMessage: async () => {
-      sends++;
-      if (['missing_receiver', 'injection'].includes(scenario) && sends === 1)
-        throw Error('missing receiver');
-      if (scenario === 'lost_reply') fail();
-      return {status: 200, body: '{}', timeZone: 'America/Costa_Rica',
-        headers: {'retry-after': '120', 'set-cookie': secret, authorization: secret}};
-    }},
+    tabs: {
+      get: async () => ({id: 1, url: scenario === 'browse_offline'
+        ? 'https://music.youtube.com/' : 'https://music.youtube.com/watch?v=next'}),
+      sendMessage: async () => {
+        sends++;
+        if (['missing_receiver', 'injection'].includes(scenario) && sends === 1)
+          throw Error('missing receiver');
+        if (scenario === 'lost_reply') fail();
+        if (scenario.startsWith('browse_') && (sends === 1 || scenario === 'browse_twice')) fail();
+        return {status: 200, body: '{}', timeZone: 'America/Costa_Rica',
+          headers: {'retry-after': '120', 'set-cookie': secret, authorization: secret}};
+      },
+    },
   },
   setTimeout() {},
 });
@@ -48,7 +54,10 @@ for (const name of ['requests', 'transport'])
   vm.runInContext(fs.readFileSync(`extension/worker/${name}.js`, 'utf8'), ctx);
 const requests = vm.runInContext('createRequestForwarder', ctx)({
   origin: 'https://music.youtube.com',
-  tabs: {ensure: async () => { if (scenario === 'tab_setup') fail(); return {id: 1}; }},
+  tabs: {ensure: async () => {
+    if (scenario === 'tab_setup') fail();
+    return {id: 1, url: 'https://music.youtube.com/'};
+  }},
   sensors: {inject: async () => { injections++; if (scenario === 'injection') fail(); return {ok: true}; }},
 });
 const transport = vm.runInContext('createBridgeTransport', ctx)({
@@ -61,6 +70,8 @@ const transport = vm.runInContext('createBridgeTransport', ctx)({
   },
 });
 const request = {id: 42, method: 'POST', url: 'https://music.youtube.com/youtubei/v1/edit_playlist', body: {}};
+if (scenario.startsWith('browse_')) request.url = 'https://music.youtube.com/youtubei/v1/browse?continuation=page';
+if (scenario === 'browse_form') request.body.formData = {};
 (async () => {
   transport.connect();
   const first = sockets[0];
@@ -82,18 +93,19 @@ const request = {id: 42, method: 'POST', url: 'https://music.youtube.com/youtube
   assert.equal(first.frames.length, 1);
   const reply = first.frames[0], body = JSON.parse(reply.body);
   assert.equal(reply.id, 42);
-  if (['success', 'replacement', 'missing_receiver'].includes(scenario)) {
+  if (['success', 'replacement', 'missing_receiver', 'browse_navigation'].includes(scenario)) {
     assert.equal(reply.status, 200);
     assert.equal(reply.timeZone, 'America/Costa_Rica');
     assert.deepEqual(reply.headers, {'retry-after': '120'});
   } else {
     assert.equal(reply.status, 0);
-    assert.equal(body.outcome, ['lost_reply', 'dispatch'].includes(scenario) ? 'uncertain' : 'not-dispatched');
+    const uncertain = ['lost_reply', 'dispatch'].includes(scenario) || scenario.startsWith('browse_');
+    assert.equal(body.outcome, uncertain ? 'uncertain' : 'not-dispatched');
     assert(!reply.body.includes('private-cookie') && !reply.body.includes('token=secret'));
     assert(reply.body.length < 300);
   }
-  assert.equal(sends, scenario === 'missing_receiver' ? 2
-    : ['success','replacement','lost_reply','injection'].includes(scenario) ? 1 : 0);
+  assert.equal(sends, ['missing_receiver', 'browse_navigation', 'browse_twice'].includes(scenario) ? 2
+    : ['success','replacement','lost_reply','injection','browse_offline','browse_form'].includes(scenario) ? 1 : 0);
   assert.equal(injections, ['missing_receiver','injection'].includes(scenario) ? 1 : 0);
   if (scenario === 'replacement') assert.equal(sockets[1].frames.length, 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });

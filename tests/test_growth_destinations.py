@@ -18,7 +18,6 @@ from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import account_growth, growth_access, choice_evidence, home_prepared, tv
 from yt_playlist.composition import into_recently
 from yt_playlist.library import onboarding_evidence
-from yt_playlist.composition import vibes_access_composition
 
 
 def project_observations(store):
@@ -351,7 +350,7 @@ def assert_vibe_access_agrees(store, monkeypatch, expected, now=1000, radio=None
         patch.setattr(into_recently, 'load', lambda *a, **k: pytest.fail('Vibe access loaded articles'))
         from yt_playlist.providers import deepseek
         patch.setattr(deepseek, 'settings', lambda *a, **k: pytest.fail('Vibe access loaded bonuses'))
-        assert vibes_access_composition.allowed(store, now) is expected
+        assert account_growth.vibes_allowed(store, now) is expected
 
 
 @pytest.mark.parametrize('radio_case', ['prepared', 'empty-offer', 'short-offer', 'no-offer'])
@@ -413,7 +412,7 @@ def test_direct_recent_links_follow_vibe_progression(recent_growth_store, monkey
         assert account_growth.retained_access(store, 'vibes')
     _, client = _client(store)
     with client:
-        assert vibes_access_composition.allowed(store, 1000) is expected
+        assert account_growth.vibes_allowed(store, 1000) is expected
         for query in ('', '?navigation=true'):
             assert client.get('/home/growth' + query).json()['ready_areas']['recent'] is expected
         status = 200 if expected else 409

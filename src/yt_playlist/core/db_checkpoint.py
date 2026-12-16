@@ -1,15 +1,12 @@
-"""Keep maintenance WAL checkpoints outside the serving connection lock.
-
-The commit keeps SQLite's configured durability. Only the automatic copy of committed WAL
-pages back into the database is deferred; a private connection checkpoints them passively.
-"""
-from contextlib import closing, contextmanager
+"""Honor SQLite's WAL page threshold outside the serving connection lock."""
+from contextlib import closing, contextmanager, nullcontext
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.sqlite_lifecycle import (
     JOURNAL_SIZE_LIMIT_BYTES,
+    WAL_AUTOCHECKPOINT_PAGES,
     WAL_TRUNCATE_THRESHOLD_BYTES,
     passive_wal_checkpoint,
     set_wal_autocheckpoint,
@@ -22,18 +19,18 @@ log = logging.getLogger(__name__)
 
 @contextmanager
 def deferred_autocheckpoint(conn, enabled):
-    """Yield whether to checkpoint later; restore policy before releasing the serving lock."""
+    """Yield the deferred page threshold and restore it before releasing the serving lock."""
     if not enabled:
-        yield False
+        yield 0
         return
     threshold = wal_autocheckpoint(conn)
     if not threshold:
         # An explicitly disabled automatic policy also opts out of our replacement checkpoint.
-        yield False
+        yield 0
         return
     set_wal_autocheckpoint(conn, 0)
     try:
-        yield True
+        yield threshold
     finally:
         try:
             set_wal_autocheckpoint(conn, threshold)
@@ -45,16 +42,41 @@ def deferred_autocheckpoint(conn, enabled):
             set_wal_autocheckpoint(conn, threshold)
 
 
-def checkpoint_wal(path):
+def _wal_checkpoint_due(path, pages):
+    """Check whether the threshold frame belongs to the current WAL cycle.
+
+    SQLite reuses the file after a checkpoint. On restart it changes the two
+    salts that it copies into each new frame. File length alone counts old pages.
+    See https://sqlite.org/fileformat2.html#walformat
+    """
+    try:
+        with path.with_name(path.name + '-wal').open('rb', buffering=0) as wal:
+            header = wal.read(32)
+            if len(header) < 32:
+                return False
+            page_size = int.from_bytes(header[8:12], 'big')
+            wal.seek(32 + (pages - 1) * (24 + page_size) + 8)
+            return wal.read(8) == header[16:24]
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Let SQLite decide if a checkpoint is possible.
+        return True
+
+
+def checkpoint_wal(path, pages=WAL_AUTOCHECKPOINT_PAGES, *, timings=None):
     """Best effort after publication. A failure cannot undo or discredit a durable commit.
 
     PASSIVE does not wait for readers/writers. When all frames checkpoint cleanly and the
     on-disk WAL exceeds WAL_TRUNCATE_THRESHOLD_BYTES, attempt a non-blocking TRUNCATE
     so the WAL file does not remain permanently pinned at its high-water mark.
     """
+    if not _wal_checkpoint_due(path, pages):
+        return
     try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0,
-                                     factory=DiagnosticConnection)) as conn:
+        measure = timings.measure('checkpoint') if timings is not None else nullcontext()
+        with measure, closing(sqlite3.connect(
+                path.as_uri() + '?mode=rw', uri=True, timeout=0, factory=DiagnosticConnection)) as conn:
             conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
             result = passive_wal_checkpoint(conn)
             if result is not None:

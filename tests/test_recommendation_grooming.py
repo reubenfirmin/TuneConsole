@@ -19,7 +19,7 @@ def test_observation_application_does_not_schedule_recommendations(monkeypatch):
     ctx = SimpleNamespace(store=object(), work=work, rec_worker=UnexpectedWorker(),
                           logger=logging.getLogger(__name__))
 
-    def drain(store):
+    def drain(store, *, rating_confirmed):
         drained.append(store)
         return 8
 
@@ -38,7 +38,7 @@ def test_observation_application_does_not_schedule_recommendations(monkeypatch):
 
 
 def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeypatch):
-    from yt_playlist.composition import worker_composition
+    from yt_playlist.rec import rec_worker
     from yt_playlist.rec.worker_queue import Job
 
     store, clock, observations = file_backed_store, [0.], []
@@ -57,7 +57,7 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
     commands = SimpleNamespace(full_due=lambda dirty: store.rec_refresh.has_pending_changes(),
         groups_due=lambda *args, **kwargs: False, bundles_due=lambda: False,
         choices_due=lambda: False, tv_due=lambda dirty: False)
-    monkeypatch.setattr(worker_composition, 'maintenance_commands', lambda worker: commands)
+    monkeypatch.setattr(rec_worker, 'MaintenanceCommands', lambda *args, **kwargs: commands)
 
     def consume():
         observations.append((clock[0], set(worker.jobs.drain())))
@@ -80,6 +80,7 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
     try:
         monkeypatch.setattr(work.coordinator, 'start', start)
         start()
+        clock[0] = 3
         run_due()  # Startup pass.
         assert len(observations) == 1
         for seconds in (10, 60, 180, 899):
@@ -87,7 +88,7 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
             store.rec_refresh.enqueue()
             run_due()
         assert len(observations) == 1
-        clock[0] = 900
+        clock[0] = 903
         run_due()
         assert len(observations) == 2
         assert Job.FULL in observations[-1][1]

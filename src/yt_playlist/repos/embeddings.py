@@ -3,6 +3,7 @@
 Text keys are accepted at the repository boundary. They are resolved before a
 write; stored relationships and joins always use recording or artist IDs.
 """
+from contextlib import nullcontext
 import math
 import time
 import uuid
@@ -67,6 +68,10 @@ def publish(conn, name, upserts, removed=(), *, replace=False, model_version=Non
                                   replace=replace, model_version=model_version, now=now))
 
 
+from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.db_context import request_view
+from yt_playlist.core.db_diagnostics import database_operation
+from yt_playlist.core.db_reads import read_view
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.sql import chunked, in_placeholders
 from yt_playlist.repos import artist_catalog as _artists
@@ -78,15 +83,35 @@ class EmbeddingRepo(_Repo):
     @lookup_read
     def rows(self, name, keys=None):
         with column_group_reads(self._store, 'recordings', 'identity'):
-            return _references.row_facts(self.conn, name, keys=keys)
+            if keys is None:
+                return _references.row_facts(self.conn, name, keys=None)
+            unique = list(dict.fromkeys(keys))
+            if not unique:
+                return []
+            if len(unique) <= 500:
+                return _references.row_facts(self.conn, name, keys=unique)
+            rows = []
+            for batch in chunked(unique):
+                rows.extend(_references.row_facts(self.conn, name, keys=batch))
+            return rows
 
     @lookup_read
     def head(self, name):
         return _references.head(self.conn, name)
 
-    @lookup_read
     def count(self, name):
-        return _references.count(self.conn, name)
+        # Counting references never opens vector files. Keep any enclosing
+        # request snapshot or transaction, including its uncommitted changes.
+        with database_operation('EmbeddingRepo.count'):
+            source = request_view(self._store) or self._store
+            if source._read_only or source._lock.held_by_current_thread:
+                with source._lock:
+                    check_cancellable_work()
+                    return _references.count(source.conn, name)
+            # One SELECT needs no pinned transaction. Use the ordinary pool
+            # even when a concurrent request has borrowed its last reader.
+            with read_view(source, source._make_reader, retain_files=nullcontext) as reader:
+                return _references.count(reader.conn, name)
 
     @lookup_read
     def subjects(self, kind, keys, *, retired=False):
@@ -134,8 +159,7 @@ class EmbeddingRepo(_Repo):
     def file_required(self, kind, reference):
         if kind not in ('recording', 'artist'):
             raise ValueError('Invalid embedding owner')
-        clause = 'file_id=?' if type(reference) is int else 'publication=? AND file_id IS NULL'
-        return self.conn.execute(f'SELECT 1 FROM {kind}_embedding_files WHERE {clause} LIMIT 1',
+        return self.conn.execute(f'SELECT 1 FROM {kind}_embedding_files WHERE publication=? LIMIT 1',
                                  (reference,)).fetchone() is not None
 
     def assert_reader(self):

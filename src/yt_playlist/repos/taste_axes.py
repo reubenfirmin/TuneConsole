@@ -1,9 +1,10 @@
 """Store taste axes and translate legacy tokens at the API boundary."""
-from yt_playlist.repos import genre_identity, worker_settings
+import math
+
+from yt_playlist.repos import genre_identity
 from yt_playlist.util import genre_catalog
 
 GRADUATIONS = 'taste_axis_graduations'
-GRADUATION_HISTORY = 'graduation_history'
 GRADUATION_SERIAL = 'taste_axis_graduation_high_water'
 
 def identity(conn, token, *, create=False):
@@ -54,15 +55,15 @@ def token_expression():
             "WHEN 'unresolved_genre' THEN 'genre:'||a.value ELSE a.value END")
 
 
-def graduation_event_sql(identity, source, score, factor, weight, at):
-    numbers = ','.join(f"json(printf('%!0.26g',{column}))" for column in (score, factor, weight, at))
-    return f'json_array({identity},{source},{numbers})'
-
-
 def record_graduation(conn, axis, source, score, factor, weight, at):
+    if not isinstance(source, str) or not source:
+        raise ValueError('A graduation event requires a nonempty source')
+    for number in (score, factor, weight, at):
+        if type(number) not in (int, float) or not math.isfinite(number):
+            raise ValueError('A graduation event requires finite numeric values')
     reference = identity(conn, axis, create=True)
-    serial = int(worker_settings.read(conn, GRADUATION_SERIAL, '0')) + 1
-    event = graduation_event_sql('?', '?', '?', '?', '?', '?')
-    conn.execute(f"UPDATE taste_axes SET {GRADUATION_HISTORY}=json_insert({GRADUATION_HISTORY},'$[#]',{event}) "
-                 'WHERE id=?', (serial, source, score, factor, weight, at, reference))
-    worker_settings.save(conn, GRADUATION_SERIAL, str(serial))
+    conn.execute(
+        f'INSERT INTO {GRADUATIONS}(axis_id,source,score,factor,new_weight,created_at) '
+        'VALUES (?,?,?,?,?,?)',
+        (reference, source, float(score), float(factor), float(weight), float(at)),
+    )

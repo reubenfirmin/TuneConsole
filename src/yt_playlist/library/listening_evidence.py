@@ -1,6 +1,5 @@
 """Select exact listening evidence using playback provenance and verified progress."""
 from dataclasses import dataclass, field
-import json
 
 from yt_playlist.core.history_policy import EXACT_TOLERANCE_S
 from yt_playlist.library.listen_derive import COMPLETION_RATIO, classify_exit
@@ -37,12 +36,7 @@ class _PlaybackProgress:
                 self.spans.append((self.position, end))
         self.at, self.position = at, position
         if event['kind'] == 'state':
-            try:
-                state = json.loads(event['payload'] or '{}')
-            except (TypeError, ValueError):
-                state = {}
-            if isinstance(state, dict):
-                self.paused = state.get('state') == 'paused' or state.get('paused') is True
+            self.paused = event.get('playback_state') == 'paused' or event.get('paused') == 1
 
     def reached_end(self, duration):
         duration = self.play['track_duration'] or duration

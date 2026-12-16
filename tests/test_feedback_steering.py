@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from tests.enrichment_support import seed_audio
 from tests.repository_mock_support import no_database, transient_store
 
-from yt_playlist.rec import rec_params, recommendation_feedback, scoring
+from yt_playlist.rec import rec_params, recommendation_feedback, score_weights
 from yt_playlist.util import genre_map
 from yt_playlist.web.app import create_app
 
@@ -86,7 +86,7 @@ def test_pop_band_scorer_downweights_mainstream_tracks(transient_store):
     store.rec_query.track_popularity.return_value = {'hot|a': thresh + 1000, 'cold|b': 1}
     store.rec_query.track_artists.return_value = {'hot|a': 'A', 'cold|b': 'B'}
     store.rec_model.get_weights.return_value = {'pop:mainstream': 0.5}
-    mult = scoring._axis_weights_for(store, ["hot|a", "cold|b"])
+    mult = score_weights._axis_weights_for(store, ["hot|a", "cold|b"])
     assert mult is not None
     assert mult["hot|a"] < mult["cold|b"]                          # the mainstream track ranks lower
 

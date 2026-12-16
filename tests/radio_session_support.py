@@ -21,8 +21,7 @@ def wait_for_preparation(controller, timeout=10):
         if controller.work.wait(.02):
             controller.work.command(lambda: None)
             if session is None or (not session.directions_worker_active
-                    and id(session) not in controller._recording_fills
-                    and id(session) not in controller._recording_fill_pending):
+                    and not controller.queue.filling(session)):
                 return
         time.sleep(.005)
     raise AssertionError('App-owned Radio preparation did not finish')
@@ -247,6 +246,8 @@ def radio_controller(monkeypatch, store, pool):
 
     monkeypatch.setattr(radio_session, "RadioCandidates", Candidates)
     monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', Candidates)
+    # Scripted stream selections and decay deadlines assume an initial slot.
+    monkeypatch.setattr(radio_recording_playback, 'randrange', lambda count: 0)
     app = create_app(store, lambda: {identity: remote}, bridge=bridge,
                      now_fn=lambda: 1234., background_work=False)
     controller = app.state.ctx.radio

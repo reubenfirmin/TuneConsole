@@ -1,8 +1,4 @@
-"""Worker-prepared cross-genre opportunities, before ordinary mode truncation.
-
-The existing ranked full-depth pools supply taste scores and eligible catalog
-coverage. Controls only assemble these bounded prepared opportunities.
-"""
+"""Read current Vibe rankings and assemble cards from eligible songs."""
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -10,9 +6,9 @@ from yt_playlist.core import json_cache
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.util.version_policy import VersionSelection
-from yt_playlist.rec import home_vibe, musical_character, musical_profiles, radio_intensity, rec_params
+from yt_playlist.rec import home_vibe, musical_character, rec_params
 from yt_playlist.rec.eligibility import home_exclusions
-from yt_playlist.rec.vibe_pool_contract import GENRE_RESERVE, POOL_LIMIT
+from yt_playlist.rec.vibe_readiness_index import POOL_LIMIT
 from yt_playlist.util.matching import normalize
 
 _LABELS = {'wheelhouse': 'More in your wheelhouse', 'explore': 'From your catalog',
@@ -36,42 +32,13 @@ class _Catalog:
         return self
 
 
-def _reserve(items, limit=POOL_LIMIT):
-    """Cap ranked items, reserving room beyond one prolific artist's discography."""
-    from yt_playlist.rec.artist_variety import Selection
-    selected = Selection(8, limit, limit=limit)
-    for item in items:
-        check_cancellable_work()
-        if selected.add(item):
-            break
-    return selected.finish()
-
-
-def prepare(store, bundles, now):
-    """Use the complete prepared inputs, never the forty-track mode heads."""
-    pools = bundles.get('all', {})
-    unique = {item['key']: item for mid, bucket in bundles.items() if not mid.startswith('_')
-              for items in bucket.values() for item in items if item.get('key')}
-    identities = store.artists.track_keys(keys=unique)
-    for mid, bucket in bundles.items():
-        if not mid.startswith('_'):
-            for lane, items in bucket.items():
-                bucket[lane] = [{**item, 'artist_ids': sorted(identities.get(item['key'], ()))} for item in items]
-    profiles = musical_character.load(store, list(unique))
-    labels = {item.get('genre') for mid, bucket in bundles.items() if not mid.startswith('_')
-              for items in bucket.values() for item in items}
-    axes = store.genres.feature_axes(labels)
-    prepare_values(bundles, profiles, axes)
-    if bundles.get('_radio'):
-        radio_intensity.prepare(store, bundles['_radio'], profiles, unique)
-    bundles.setdefault('_meta', {})['musical_generation'] = musical_profiles.digest(
-        sorted((key, (profile or {}).get('digest')) for key, profile in profiles.items()))
+def attach_readiness(store, bundles, now, *, profile_state=None):
     from yt_playlist.rec import mix_tuning, vibe_readiness_index
     request = mix_tuning.genre_request(store, now)
     filters = ((request.get('include_genres', ()), request.get('avoid_genres', ()))
                if mix_tuning.genre_active(store, request) else ((), ()))
     readiness = vibe_readiness_index.prepare(bundles, include_genres=any(filters), genre_request=filters)
-    readiness['profile_state'] = store.musical_profiles.readiness_fingerprint(
+    readiness['profile_state'] = profile_state or store.musical_profiles.readiness_fingerprint(
         item['key'] for item in readiness['tracks'])
     encoded = json_cache.encode(readiness)
     bundles['_meta'].pop('vibe_readiness', None)
@@ -80,81 +47,38 @@ def prepare(store, bundles, now):
     return bundles
 
 
-def prepare_values(bundles, profiles, axes):
-    """Build the complete ranked reserves from detached pools and profile values."""
-    labels = set()
-    for mid, bucket in bundles.items():
-        if mid.startswith('_'):
-            continue
-        for lane, items in bucket.items():
-            labels.update(item.get('genre') for item in items)
-            bucket[lane] = [{**item, 'musical': profiles.get(item['key'])} for item in items]
-    pools = bundles.get('all', {})
-    library = {item['key']: item for lane in ('explore', 'wheelhouse') for item in pools.get(lane, [])}
-    menus, genre_menus = {}, {}
-    # Every preset/lane sees the same taxonomy on this preparation snapshot.
-    # A recording can have different provider labels across lanes; resolve them all.
-    cuts = bundles.get('_meta', {}).get('year_cuts')
-    band_pools = {}
-    if cuts:
-        for band in range(3):
-            band_pools[f'temporal:{band}'] = [item for item in pools.get('temporal', [])
-                if item.get('year') and (0 if int(item['year']) <= cuts[0]
-                                        else 1 if int(item['year']) <= cuts[1] else 2) == band]
-    for preset in home_vibe.PRESETS:
-        menus[preset] = {}
-        genre_menus[preset] = {}
-        def priority(item):
-            check_cancellable_work()
-            return home_vibe.order_key(item, preset)
-        for lane in (*_LABELS, *band_pools):
-            candidates = {item['key']: item for item in band_pools.get(lane, pools.get(lane, []))}
-            if lane in ('wheelhouse', 'explore'):
-                # A strong musical match remains reachable when ordinary taste
-                # neighborhoods did not admit it to this particular lane.
-                candidates = {**{key: {**item, 'score': None} for key, item in library.items()}, **candidates}
-            ranked = sorted(candidates.values(), key=priority)
-            menus[preset][lane] = _reserve(ranked)
-            # Keep the input's family encounter order for stable selection ties.
-            families = {family: [] for item in candidates.values()
-                        if (family := axes.get(item.get('genre'), ('', None))[0])}
-            # Each family's order is the same stable order as the whole lane.
-            # Retain all ranked candidates before applying either reserve cap.
-            for item in ranked:
-                check_cancellable_work()
-                genre = item.get('genre')
-                family = axes.get(genre, ('', None))[0]
-                if family:
-                    families[family].append(item)
-            genre_menus[preset][lane] = {family: _reserve(items, GENRE_RESERVE) for family, items in families.items()}
-    bundles['_vibes'] = {'version': home_vibe.VERSION, 'profile_version': musical_character.VERSION,
-                         'pools': menus, 'genres': genre_menus}
-    return bundles
-
-
-def candidates(store, preset, lane, *, bundles=None, include_genres=(), avoid_genres=()):
-    if bundles is None:
-        return _stored_candidates(store, preset, lane, include_genres, avoid_genres)
-    prepared = bundles.get('_vibes') or {}
-    if prepared.get('version') not in home_vibe.READABLE_POOL_VERSIONS:
-        return []
-    pool = list(prepared.get('pools', {}).get(preset, {}).get(lane, []))
-    if include_genres or avoid_genres:
-        groups = prepared.get('genres', {}).get(preset, {}).get(lane, {})
-        pool += [item for family, items in groups.items() if family not in avoid_genres
-                 and (not include_genres or family in include_genres) for item in items]
-        axes = store.genres.feature_axes(item.get('genre') for item in pool)
-        pool = [item for item in pool if axes.get(item.get('genre'), ('', None))[0] not in avoid_genres
-                and (not include_genres or axes.get(item.get('genre'), ('', None))[0] in include_genres)]
-        pool = list({item['key']: item for item in pool}.values())
-    if include_genres or avoid_genres or prepared['version'] != home_vibe.VERSION:
-        pool.sort(key=lambda item: home_vibe.order_key(item, preset))
-    return pool[:POOL_LIMIT]
-
-
-def _stored_candidates(store, preset, lane, include_genres, avoid_genres):
-    """Read selected bounded vibe pools without opening the old mode bundle."""
+def candidates(store, preset, lane, *, include_genres=(), avoid_genres=()):
     return _stored_pools(store, preset, [lane], include_genres, avoid_genres)[lane]
+
+
+def live_reserves(store, surface, lanes, include, avoid):
+    """Read through holes and prolific artists until each requested reserve is full."""
+    from yt_playlist.rec.artist_variety import Selection
+    selections = {lane: Selection(8, POOL_LIMIT, limit=POOL_LIMIT) for lane in lanes}
+    pending = list(lanes)
+    offset = 0
+    while pending:
+        check_cancellable_work()
+        pages = {lane: store.recommendations.repository.vibe_reserve_page(surface, lane, offset, POOL_LIMIT)
+                 for lane in pending}
+        axes = (store.genres.feature_axes(t['genre'] for page in pages.values() for t in page)
+                if include or avoid else {})
+        credits = store.artists.track_keys(keys={t['key'] for page in pages.values() for t in page})
+        more = []
+        for lane, page in pages.items():
+            for track in page:
+                family = axes.get(track.get('genre'), ('', None))[0]
+                if family in avoid or include and family not in include:
+                    continue
+                track['artist_ids'] = credits.get(track['key'])
+                if selections[lane].add(track):
+                    break
+            else:
+                if len(page) == POOL_LIMIT:
+                    more.append(lane)
+        pending = more
+        offset += POOL_LIMIT
+    return {lane: selection.finish() for lane, selection in selections.items()}
 
 
 def _stored_pools(store, preset, lanes, include_genres, avoid_genres, *, ranking_only=False):
@@ -162,58 +86,21 @@ def _stored_pools(store, preset, lanes, include_genres, avoid_genres, *, ranking
     if not getattr(store, '_read_only', False):
         with store.read_view() as reader:
             return _stored_pools(reader, preset, lanes, include_genres, avoid_genres, ranking_only=ranking_only)
-    pools = {lane: {} for lane in lanes}
     surface = 'vibe:' + preset
-    head = store.recommendations.head(surface)
-    if head is None:
-        return {lane: [] for lane in lanes}
-    generation = head['id']
-    framing = store.recommendations.framing(surface, generation=generation) or {}
-    if framing.get('vibe_version') not in home_vibe.READABLE_POOL_VERSIONS:
-        return {lane: [] for lane in lanes}
-    pending = []
-    for lane in lanes:
-        modes = ['']
-        if include_genres or avoid_genres:
-            modes.extend(row['mode_key'] for row in store.recommendations.selections(surface, lane, generation=generation)
-                         if row['mode_key'] and row['mode_key'] not in avoid_genres
-                         and (not include_genres or row['mode_key'] in include_genres))
-        pending.extend((mode, lane, -1) for mode in modes)
-    profiles = {}
-    while pending:
-        check_cancellable_work()
-        selected, pending = pending[:16], pending[16:]
-        pages = store.recommendations.candidate_pages(surface, selected, generation=generation, limit=POOL_LIMIT)
-        keys = list(dict.fromkeys(item['key'] for page in pages for item in page['tracks']
-                                 if item['key'] not in profiles))
-        fits = store.vibe_predictions.ranking_fits(keys, preset) if ranking_only else {}
-        profiles.update(musical_character.load(store, [key for key in keys if key not in fits]))
-        profiles.update({key: {'_rank_only': True, 'vibes': {'fits': {preset: fit}}}
-                         for key, fit in fits.items()})
-        axes = (store.genres.feature_axes(item.get('genre') for page in pages for item in page['tracks'])
-                if include_genres or avoid_genres else {})
-        for (mode, lane, _), page in zip(selected, pages):
-            pool = pools[lane]
-            for item in page['tracks']:
-                family = axes.get(item.get('genre'), ('', None))[0]
-                if family in avoid_genres or include_genres and family not in include_genres:
-                    continue
-                pool[item['key']] = {**item, 'musical': profiles.get(item['key'])}
-            # Filters can reject a full page. Continue through this selected
-            # pool while retaining only the best bounded result in memory.
-            if len(pool) > POOL_LIMIT:
-                pools[lane] = {item['key']: item for item in sorted(pool.values(), key=lambda item: home_vibe.order_key(item, preset))[:POOL_LIMIT]}
-            if not page['exhausted'] and (include_genres or avoid_genres):
-                pending.append((mode, lane, page['after']))
-        retained = {key for pool in pools.values() for key in pool}
-        profiles = {key: value for key, value in profiles.items() if key in retained}
-    result = {}
-    for lane, pool in pools.items():
-        rows = list(pool.values())
-        if include_genres or avoid_genres:
-            rows.sort(key=lambda item: home_vibe.order_key(item, preset))
-        result[lane] = rows[:POOL_LIMIT]
-    return result
+    reserves = live_reserves(store, surface, lanes, include_genres, avoid_genres)
+    wanted = [('', lane, [item['key'] for item in items]) for lane, items in reserves.items()]
+    rows = dict(zip(lanes, store.recommendations.selected_candidates(surface, wanted), strict=True))
+    keys = {track['key'] for items in rows.values() for track in items}
+    fits = store.vibe_predictions.ranking_fits(list(keys), preset) if ranking_only else {}
+    profiles = musical_character.load(store, list(keys - fits.keys()))
+    profiles.update({key: {'_rank_only': True, 'vibes': {'fits': {preset: fit}}}
+                     for key, fit in fits.items()})
+    for items in rows.values():
+        for track in items:
+            track['musical'] = profiles.get(track['key'])
+        items.sort(key=lambda track: home_vibe.order_key(track, preset))
+    return rows
+
 
 
 def eligibility_inputs(store, items, now, *, include_discoveries=True, hydrated=False, check_genres=True):
@@ -309,62 +196,15 @@ def diversify(items, artist_cap, album_cap, *, size=12, version_policy=None):
     return select(distinct_edits(items), artist_cap, album_cap, limit=size, minimum=size, version_policy=version_policy)
 
 
-def _stored_fresh(store, preset, include_genres, avoid_genres):
-    surface = 'vibe:' + preset
-    framing = store.recommendations.framing(surface) or {}
-    version = framing.get('vibe_version')
-    if version not in home_vibe.READABLE_POOL_VERSIONS:
-        return [], False
-    return (store.recommendations.vibe_fresh_candidates(surface, framing['generation_id'],
-        include=include_genres, avoid=avoid_genres, limit=POOL_LIMIT), version == home_vibe.VERSION)
-
-
-def pick(store, now, preset, lane, excluded=(), *, bundles=None, size=12,
+def pick(store, now, preset, lane, excluded=(), *, size=12,
          include_genres=(), avoid_genres=(), version_policy=None):
     filters = {'include_genres': include_genres, 'avoid_genres': avoid_genres}
-    if bundles is None and lane == 'fresh':
-        if not getattr(store, '_read_only', False):
-            with store.read_view() as reader:
-                return pick(reader, now, preset, lane, excluded, size=size, version_policy=version_policy, **filters)
-        items, current_order = _stored_fresh(store, preset, include_genres, avoid_genres)
-        inputs = eligibility_inputs(store, items, now, hydrated=True, check_genres=False)
-        if current_order and not (include_genres or avoid_genres):
-            # The worker already sorted this entire lane for the selected Vibe.
-            # Current eligibility can remove rows without re-ranking the rest.
-            pool = iter_eligible(store, items, now, lane, excluded, inputs=inputs)
-            tracks = diversify(pool, int(rec_params.get_param(store, 'modes_artist_cap')),
-                               int(rec_params.get_param(store, 'modes_album_cap')), size=size, version_policy=version_policy)
-            store.recommendations.explain_mix(tracks)
-            profiles = musical_character.load(store, [track['key'] for track in tracks])
-            for track in tracks:
-                track.pop('_mix_selection')
-                track['musical'] = profiles.get(track['key'])
-            return tracks
-        axes = inputs[-1]
-        items = list({item['key']: item for item in items
-                     if (family := axes.get(item.get('genre'), ('', None))[0]) not in avoid_genres
-                     and (not include_genres or family in include_genres)}.values())
-        fits = store.vibe_predictions.ranking_fits([item['key'] for item in items], preset)
-        profiles = musical_character.load(store, [item['key'] for item in items
-                                                   if item['key'] not in fits])
-        for item in items:
-            key = item['key']
-            item['musical'] = ({'_rank_only': True, 'vibes': {'fits': {preset: fits[key]}}}
-                               if key in fits else profiles.get(key))
-        items.sort(key=lambda item: home_vibe.order_key(item, preset))
-        items = items[:POOL_LIMIT]
-    else:
-        items = candidates(store, preset, lane, bundles=bundles, **filters)
-        inputs = None
-    pool = eligible(store, items, now, lane.split(':')[0], excluded, inputs=inputs, **filters)
+    items = _stored_pools(store, preset, [lane], include_genres, avoid_genres, ranking_only=True)[lane]
+    pool = eligible(store, items, now, lane.split(':')[0], excluded, **filters)
     # Explicit genre restrictions apply before fit; automatic style heads do not.
     pool.sort(key=lambda item: home_vibe.order_key(item, preset))
     tracks = diversify(pool, int(rec_params.get_param(store, 'modes_artist_cap')),
                        int(rec_params.get_param(store, 'modes_album_cap')), size=size, version_policy=version_policy)
-    if bundles is None and lane == 'fresh':
-        store.recommendations.explain_mix(tracks)
-        for track in tracks:
-            track.pop('_mix_selection')
     return _restore_selected_profiles(store, tracks)
 
 
@@ -378,42 +218,41 @@ def _restore_selected_profiles(store, tracks):
     return tracks
 
 
-def assemble(store, now, preset, epoch=0, *, bundles=None, include_genres=(), avoid_genres=(), version_policy=None):
-    selected = None
-    if bundles is None:
-        if not getattr(store, '_read_only', False):
-            with store.read_view() as reader:
-                return assemble(reader, now, preset, epoch, include_genres=include_genres, avoid_genres=avoid_genres,
-                                version_policy=version_policy)
-        meta = store.recommendations.framing('vibe:' + preset) or {}
-        meta = {**meta, 'comfort_pool': meta.get('comfort_pool') or 0,
-                'year_cuts': ([meta['year_low'], meta['year_high']]
-                                     if meta.get('year_low') is not None else None)}
-        lanes = list(_LABELS)
-        if meta.get('year_cuts'):
-            lanes.append(f'temporal:{epoch % 3}')
-        selected = _stored_pools(store, preset, lanes, include_genres, avoid_genres, ranking_only=True)
-        inputs = eligibility_inputs(store, [item for pool in selected.values() for item in pool], now, hydrated=True)
-        artist_cap = int(rec_params.get_param(store, 'modes_artist_cap'))
-        album_cap = int(rec_params.get_param(store, 'modes_album_cap'))
-    else:
-        meta = bundles.get('_meta', {})
+def card_metadata(store, preset):
+    surface = 'vibe:' + preset
+    meta = store.recommendations.pool('home', 'all', 'explore') or {}
+    comfort = store.recommendations.pool(surface, '', 'comfort')
+    count = comfort['eligible_count'] if comfort else 0
+    cuts = [meta['year_low'], meta['year_high']] if meta.get('year_low') is not None else None
+    return {'comfort_pool': count or 0, 'year_cuts': cuts}
+
+
+def assemble(store, now, preset, epoch=0, *, include_genres=(), avoid_genres=(), version_policy=None):
+    if not getattr(store, '_read_only', False):
+        with store.read_view() as reader:
+            return assemble(reader, now, preset, epoch, include_genres=include_genres, avoid_genres=avoid_genres,
+                            version_policy=version_policy)
+    meta = card_metadata(store, preset)
+    lanes = list(_LABELS)
+    if meta.get('year_cuts'):
+        lanes.append(f'temporal:{epoch % 3}')
+    selected = _stored_pools(store, preset, lanes, include_genres, avoid_genres, ranking_only=True)
+    inputs = eligibility_inputs(store, [item for pool in selected.values() for item in pool], now, hydrated=True)
+    artist_cap = int(rec_params.get_param(store, 'modes_artist_cap'))
+    album_cap = int(rec_params.get_param(store, 'modes_album_cap'))
     shortened = set()
 
     def select(lane, seen):
-        if selected is not None:
-            pool = eligible(store, selected[lane], now, lane.split(':')[0], seen,
-                            include_genres=include_genres, avoid_genres=avoid_genres, inputs=inputs)
-            pool.sort(key=lambda item: home_vibe.order_key(item, preset))
-            tracks = diversify(pool, artist_cap, album_cap, version_policy=version_policy)
-            if len(tracks) < 12 and (version_policy or {}).get('confirmed_memberships'):
-                chosen = {track['key'] for track in tracks}
-                versions = VersionSelection(version_policy, existing=chosen)
-                if any(track['key'] not in chosen and not versions.permits(track['key']) for track in pool):
-                    shortened.add(lane)
-            return tracks
-        return pick(store, now, preset, lane, seen, bundles=bundles,
-                    include_genres=include_genres, avoid_genres=avoid_genres, version_policy=version_policy)
+        pool = eligible(store, selected[lane], now, lane.split(':')[0], seen,
+                        include_genres=include_genres, avoid_genres=avoid_genres, inputs=inputs)
+        pool.sort(key=lambda item: home_vibe.order_key(item, preset))
+        tracks = diversify(pool, artist_cap, album_cap, version_policy=version_policy)
+        if len(tracks) < 12 and (version_policy or {}).get('confirmed_memberships'):
+            chosen = {track['key'] for track in tracks}
+            versions = VersionSelection(version_policy, existing=chosen)
+            if any(track['key'] not in chosen and not versions.permits(track['key']) for track in pool):
+                shortened.add(lane)
+        return tracks
     cards = assemble_lanes(meta, epoch, rec_params.get_param(store, 'comfort_min_pool'), select)
     for card in cards:
         if card['pool_lane'] in shortened:

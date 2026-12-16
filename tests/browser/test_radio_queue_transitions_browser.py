@@ -10,11 +10,11 @@ import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
+from tests.playback_script_support import load_playback_controller
 from yt_playlist.library.local_music import file_revision
 
 
 pytestmark = pytest.mark.browser
-CONTROLLER = Path('src/yt_playlist/web/static/playback-controller.js')
 
 
 def _wait_for_song(page, video_id, *, timeout=20000):
@@ -313,8 +313,6 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
             route.fulfill(content_type='text/html', body='<title>On Air continuation</title>')
         elif path.startswith('/local-audio/'):
             route.fulfill(content_type='audio/wav', body=wav)
-        elif path == '/bridge/track-end':
-            route.fulfill(json={'connected': False, 'seen_at': 0, 'playing': None, 'last_end': None})
         elif path == '/radio/continue':
             assert route.request.post_data_json['occurrence_id'] == 1
             remote['attempts'] += 1
@@ -332,7 +330,7 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
 
     page.route('http://localhost:18773/**', respond)
     page.goto('http://localhost:18773/')
-    page.add_script_tag(content=CONTROLLER.read_text())
+    load_playback_controller(page)
     page.evaluate('''() => {
         window.__continueFinished = 0;
         const nativeFetch = window.fetch;
@@ -368,7 +366,7 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
         page.evaluate("() => { void window.playbackController.command('play'); }")
     elif recovery == 'after-navigation':
         page.reload()
-        page.add_script_tag(content=CONTROLLER.read_text())
+        load_playback_controller(page)
         assert page.evaluate('window.playbackController.state()?.entry.occurrenceId') == 1
         # A restored local queue intentionally pauses until the listener resumes
         # it; clicking Play immediately advances the saved pending continuation.
@@ -385,7 +383,7 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
     ('next-button', 2),
 ], ids=['end-event', 'next-button-paused'])
 def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transition, pause_at):
-    remote = {'playing': None, 'sequence': 0, 'last_end': None, 'hold_takeover': False}
+    remote = {'playing': None, 'last_end': None, 'hold_takeover': False}
     stops, continuations, starts = [], [], []
     wav = _wav_bytes(2)
     entries = [
@@ -413,10 +411,6 @@ def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transitio
             remote['playing'] = {'video_id': video, 'playback_id': f'play-{len(starts)}',
                                  'paused': False, 'output_ready': True}
             route.fulfill(json={'ok': True, 'playback_id': remote['playing']['playback_id']})
-        elif path == '/bridge/track-end':
-            remote['sequence'] += 1
-            route.fulfill(json={'connected': True, 'seen_at': remote['sequence'],
-                                'playing': remote['playing'], 'last_end': remote['last_end']})
         elif path == '/radio/continue':
             occurrence = route.request.post_data_json['occurrence_id']
             continuations.append(occurrence)
@@ -436,9 +430,11 @@ def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transitio
 
     page.route('http://localhost:18773/**', respond)
     page.goto('http://localhost:18773/')
-    page.add_script_tag(content=CONTROLLER.read_text())
-    # Pass the first two entries so the YouTube -> Local boundary monitor is active.
-    page.evaluate('entries => { void window.playbackController.play(entries); }', entries[:2])
+    load_playback_controller(page)
+    # The controller already knows the first local successor.
+    page.evaluate('entries => window.playbackController.play(entries)', entries[:2])
+    page.evaluate('''playing => window.playbackController.observeYouTube({connected: true,
+        now_playing: {...playing, snapshot_age: 0}}, performance.now())''', remote['playing'])
     page.wait_for_function('window.playbackController.state()?.paused === false')
 
     for index in range(4):
@@ -458,6 +454,10 @@ def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transitio
                     remote['playing'].update(ended=True, paused=True, output_ready=False)
                 else:
                     page.evaluate("() => { void window.playbackController.command('next'); }")
+                if transition != 'next-button':
+                    page.evaluate('''data => window.playbackController.observeYouTube(
+                        data, performance.now())''', {'connected': True, 'now_playing': remote['playing'],
+                                                     'last_end': remote['last_end']})
             page.evaluate('''playing => window.playbackController.observeYouTube({connected: true,
                 now_playing: {...playing, paused: true, snapshot_age: 0}}, performance.now())''', remote['playing'])
             if index == pause_at:

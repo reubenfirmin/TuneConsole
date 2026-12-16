@@ -5,17 +5,17 @@ import pytest
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import spotify_job_state
-from yt_playlist.web.spotify_import import load_job, save_job
+from tests.spotify_import_support import load_job, save_job
 
 
 def test_stale_import_completion_cannot_replace_report_or_change_account(store):
     first = store.accounts.upsert_account('First',None,True)
     second = store.accounts.upsert_account('Second',None,False)
-    job = {'status':'running','identity_id':first}
+    job = {'status':'running','account_id':first}
     save_job(store,job)
     stale = dict(job)
     with pytest.raises(ValueError,match='account cannot change'):
-        save_job(store,{**job,'identity_id':second})
+        save_job(store,{**job,'account_id':second})
     save_job(store,{**job,'status':'done','report':{'complete':True}})
     with pytest.raises(ValueError,match='replaced or updated'):
         save_job(store,{**stale,'status':'error'})
@@ -24,7 +24,7 @@ def test_stale_import_completion_cannot_replace_report_or_change_account(store):
         save_job(store,stale)
     assert load_job(store) is None
     with pytest.raises(ValueError,match='requires its account'):
-        save_job(store,{'status':'running','identity_id':999})
+        save_job(store,{'status':'running','account_id':999})
 
 
 def test_current_recipe_facets_follow_merge_while_capture_remains(store):
@@ -56,7 +56,7 @@ def test_explicit_null_recipe_fields_and_empty_canvas_remain_distinct(store):
 
 
 def test_recording_alias_rekeys_saved_documents_and_preserves_unknown_formats(store):
-    from yt_playlist.repos import catalog_writes as catalog
+    from tests import catalog_write_support as catalog
     first = store.tracks.upsert_track('one','One','Artist',None,100)
     second = store.tracks.upsert_track('two','Two','Artist',None,100)
     old = store.tracks.catalog_subject(first)['identity_key']

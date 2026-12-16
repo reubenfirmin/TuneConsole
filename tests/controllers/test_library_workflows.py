@@ -16,7 +16,7 @@ from yt_playlist.controllers.transfer_commands import TransferCommands
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.library.playlist_policy import (copy_memberships, generated_memberships, tv_continuation, occurrence_order,
     missing_occurrences, excess_occurrences, placement_moves, collection_targets, permission_fallback)
-from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
 pytestmark = pytest.mark.usefixtures('no_database')
 
@@ -165,24 +165,26 @@ def test_transfer_rejects_a_stale_batch_before_moving_any_playlist():
     refresh.assert_called_once_with('remote-one')
 
 
-def test_merge_keeps_distinct_videos_and_reviewed_draft_when_write_is_uncertain():
+def test_merge_collapses_same_recording_and_keeps_reviewed_draft_when_write_is_uncertain():
     playlists = Mock(spec_set=['get_playlist', 'get_playlist_tracks_with_meta'])
     playlists.get_playlist.side_effect = lambda pid: NS(id=pid, account_id=7,
         title=str(pid), provider_playlist_id='remote-' + str(pid))
     playlists.get_playlist_tracks_with_meta.side_effect = lambda pid: [
-        ('same-recording', 'video-' + str(pid), 'Song', 'Artist', 120, True)]
+        ('same-recording', 'video-' + str(pid), 'Song', 'Artist', 120, True),
+        ('recording-' + str(pid), 'other-' + str(pid), 'Other ' + str(pid), 'Artist', 120, True),
+    ]
     accounts = Mock(spec_set=['get_accounts'])
     accounts.get_accounts.return_value = [NS(id=7, label='Owner')]
     actions = Mock(spec_set=['get_draft', 'delete_action', 'merge_attempt'])
     actions.merge_attempt.return_value = None
     actions.get_draft.return_value = NS(id=11, revision=4, params_json=json.dumps(dict(
         excluded=[], pick={}, sort='playlist', mode='interleaved', keep='1')))
-    apply = Mock(side_effect=PlaylistAddUncertain('remote-1', ['video-1'], [], ['video-2']))
+    apply = Mock(side_effect=PlaylistAddUncertain('remote-1', ['video-1', 'other-1'], [], ['other-2']))
     command = MergeDrafts(playlists, accounts, actions, apply=apply, now=lambda: 20)
     with pytest.raises(PlaylistAddUncertain):
         command.apply([1, 2])
     apply.assert_called_once_with(
-        [1, 2], ['video-1', 'video-2'], '1',
-        reviewed_draft=(11, 4), ordered_tids=['v:video-1', 'v:video-2'],
+        [1, 2], ['video-1', 'other-1', 'other-2'], '1',
+        reviewed_draft=(11, 4), ordered_tids=['k:same-recording', 'k:recording-1', 'k:recording-2'],
     )
     actions.delete_action.assert_not_called()

@@ -336,9 +336,9 @@ def test_lastfm_connection_tracks_configuration_without_waiting_for_coverage(sto
     store.settings.set_setting('lastfm_api_key', 'controlled-key')
     assert music_details()['connected']
     assert not music_details()['ready']
-    store.settings.set_setting('enrichment_order', '[{"name":"lastfm","enabled":false}]')
+    enrichment.save_config(store, [{'name': 'lastfm', 'enabled': False}])
     assert not music_details()['connected']
-    store.settings.set_setting('enrichment_order', '[]')
+    enrichment.save_config(store, [])
     assert music_details()['connected']
     store.settings.set_setting('lastfm_api_key', '')
     assert not music_details()['connected']

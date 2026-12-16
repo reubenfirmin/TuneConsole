@@ -3,7 +3,7 @@ from contextlib import closing, ExitStack
 import json
 from pathlib import Path
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import stat
 import time
 
@@ -41,12 +41,11 @@ def copy_database(source, target):
 
 
 def rebase(connection, source, logical):
-    from tests.library_image.file_references import (action_backup_references, description_access_in_provider_row, description_access_receipts,
-                                                     publication_file_references, quote, setting_file_references)
-    from yt_playlist.repos import paid_description_access
-    from yt_playlist.repos import action_backup_inventory
+    from tests.library_image.file_references import (_ACCESS_BACKUP_PREFIX, action_backup_references,
+                                                     description_access_in_provider_row, description_access_receipts,
+                                                     document_file_references, publication_file_references, quote, setting_file_references)
     from yt_playlist.repos import publication_files
-    from yt_playlist.core.sqlite_lifecycle import coordinate_updates
+    from yt_playlist.core.migrations.repair_compaction_file_paths import coordinate_updates
 
     fields = [(table, column) for table, column in connection.execute(
         "SELECT s.name,p.name FROM sqlite_schema s JOIN pragma_table_info(s.name) p "
@@ -79,7 +78,14 @@ def rebase(connection, source, logical):
                 paths.add(path)
                 replacement = str(relocate(path, source, logical))
                 if provider_row:
-                    paid_description_access.rebase_receipt(connection, key, replacement)
+                    access_key = key.removeprefix(_ACCESS_BACKUP_PREFIX)
+                    connection.execute("""
+                        UPDATE enrichment_provider_config SET description_access=
+                            json_patch(description_access,json_object(:key,json_object('evidence_filename',:filename)))
+                        WHERE provider='deepseek' AND EXISTS (
+                            SELECT 1 FROM json_each(description_access) AS access WHERE access.key=:key
+                        )
+                    """, {'key': access_key, 'filename': replacement})
                 else:
                     connection.execute("UPDATE settings SET value=json_set(value,'$.evidence_filename',?) "
                                        "WHERE key=?", (replacement, key))
@@ -91,7 +97,19 @@ def rebase(connection, source, logical):
         for action, position, path in list(action_backup_references(connection)):
             if path.is_relative_to(source.parent):
                 paths.add(path)
-                action_backup_inventory.relocate(connection, action, position, str(relocate(path, source, logical)))
+                connection.execute("UPDATE actions SET backup_inventory=json_set(backup_inventory,?,?) WHERE id=?",
+                                   (f'$[{position}].retained_filename', str(relocate(path, source, logical)), action))
+        changed_documents = {}
+        for owner, name, document, index, field in document_file_references(connection):
+            value = document if index is None else document[index]
+            path = Path(value[field])
+            if path.is_relative_to(source.parent):
+                paths.add(path)
+                key = (owner, name)
+                updated = changed_documents.setdefault(key, document)
+                (updated if index is None else updated[index])[field] = str(relocate(path, source, logical))
+        for (owner, name), document in changed_documents.items():
+            owner.write(connection, name, document)
         for table, replacements in publications.items():
             publication_files.relocate(connection, table, replacements)
     return paths
@@ -126,6 +144,7 @@ def capture(source, target):
     from tests.library_image import file_references as references
     from tests.library_image.schema_coordinates import read_schema
     from yt_playlist.core import fao, playback_inbox_file, wiki_cache
+    from yt_playlist.core.migrations.playback_action_formats import decode_inbox
     from yt_playlist.core.evidence_paths import record_id
 
     started = time.monotonic()
@@ -137,27 +156,28 @@ def capture(source, target):
     paths = set()
     # Copy the queue before SQL. A capture acknowledged in between can be
     # present in both snapshots, where its SQL receipt makes replay safe.
+    # The donor can predate compression. Only the private copy gets rewritten.
     try:
-        fao.write(copied_inbox, fao.read(inbox))
+        fao.write(copied_inbox, fao.read_asset(inbox))
     except FileNotFoundError:
         records = sorted((inbox.parent / 'records').glob('*.json'))
         for record in records:
             try:
-                fao.write(copied_inbox.parent / 'records' / record.name, fao.read(record))
+                fao.write(copied_inbox.parent / 'records' / record.name, fao.read_asset(record))
             except FileNotFoundError:
                 continue  # Already applied before SQL is captured below.
         try:
-            fao.write(copied_inbox.parent / 'sequence', fao.read(inbox.parent / 'sequence'))
+            fao.write(copied_inbox.parent / 'sequence', fao.read_asset(inbox.parent / 'sequence'))
         except FileNotFoundError:
             pass
         try:
-            fao.write(copied_inbox.parent / 'format', fao.read(inbox.parent / 'format'))
+            fao.write(copied_inbox.parent / 'format', fao.read_asset(inbox.parent / 'format'))
         except FileNotFoundError:
             pass
         if records:
             inbox_rows = len(playback_inbox_file.read(copied_inbox)['captures'])
     else:
-        inbox_rows = len(playback_inbox_file.read(copied_inbox)['captures'])
+        inbox_rows = len(decode_inbox(fao.read(copied_inbox).bytes)['captures'])
 
     copy_database(source, database)
     with closing(sqlite3.connect(database)) as connection:
@@ -174,19 +194,34 @@ def capture(source, target):
                     # with the first new receipt issued by the private database.
                     root = relocate(item.root, database, source)
                     for path in root.glob('*/*/*.json'):
-                        identity = record_id(path)
-                        if identity is None or identity in item.owned:
+                        if record_id(path) in item.owned or path.parent.parent.name == 'maintenance':
                             paths.add(path)
+                    if item.before_layout:
+                        from yt_playlist.core.migrations.evidence_file_layout import installed_records
+                        paths.update(path for _, path in installed_records(root))
+                        journal = root / '.retention-retirements'
+                        if journal.exists():
+                            paths.add(journal)
                     paths.update(root.glob('*/*/*.bin'))
                     paths.add(root / '.budget')
                 else:
                     paths.add(relocate(item.path, database, source))
-        paths.update(rebase(connection, source, logical))
+        # Rebase reads complete documents, so their immutable files must be
+        # present beside the private SQL copy before changing nested locators.
+        copied, skipped = copy_paths(paths, source, database)
+        additional = rebase(connection, source, logical) - paths
     wiki_cards = wiki_cache.path_for(source)
     if wiki_cards.is_file():
-        paths.add(wiki_cards)
+        additional.add(wiki_cards)
     sql_seconds = time.monotonic() - started
+    added, omitted = copy_paths(additional, source, database)
+    return dict(**schema, capture_format=2, files=copied + added, skipped_files=skipped + omitted,
+                expired_vibe_predictions=expired_predictions, playback_inbox_rows=inbox_rows,
+                sql_seconds=sql_seconds,
+                file_seconds=time.monotonic() - started - sql_seconds)
 
+
+def copy_paths(paths, source, database):
     copied = skipped = 0
     directories = {}
     for path in sorted(paths):
@@ -222,10 +257,7 @@ def capture(source, target):
             skipped += 1
             continue
         copied += 1
-    return dict(**schema, capture_format=2, files=copied, skipped_files=skipped,
-                expired_vibe_predictions=expired_predictions, playback_inbox_rows=inbox_rows,
-                sql_seconds=sql_seconds,
-                file_seconds=time.monotonic() - started - sql_seconds)
+    return copied, skipped
 
 
 def relocate(path, old, new):

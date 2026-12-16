@@ -1,4 +1,4 @@
-from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos import recording_library
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
 
 
@@ -14,7 +14,16 @@ def _flags(store, entry):
 
 
 def _existing_members(store):
-    return {row[0] for row in store.conn.execute(LIBRARY_RECORDINGS_SQL)}
+    # Read source evidence, independently of the maintained recording flags.
+    return {row[0] for row in store.conn.execute('''
+        SELECT r.id FROM recordings r WHERE r.redirect_recording_id IS NULL AND (
+          EXISTS(SELECT 1 FROM track_sources s WHERE s.recording_id=r.id AND s.library_origin IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM eligible_listening_evidence e WHERE e.recording_id=r.id)
+          OR EXISTS(SELECT 1 FROM albums a JOIN album_track_occurrences o ON o.tracklist_id=a.current_tracklist_id
+              WHERE o.recording_id=r.id AND (
+                EXISTS(SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id)
+                OR EXISTS(SELECT 1 FROM album_tracks t JOIN playlist_tracks p ON p.track_id=t.entry_id
+                          WHERE t.album_id=a.id))))''')}
 
 
 def _is_discovery(store, entry):
@@ -66,9 +75,9 @@ def test_generated_play_can_disqualify_coarse_history_until_removed(store):
     assert _flags(store, entry) == (0, 0, 0)
     with store.conn:
         store.conn.execute('DELETE FROM play_events')
+        recording_library.refresh(store.conn, keys=(key,))
     assert _flags(store, entry) == (0, 1, 0)
-    with store.conn:
-        store.conn.execute('DELETE FROM listening_observations')
+    store.history.reset_play_history()
     assert _flags(store, entry) == (0, 0, 0)
 
 
@@ -92,6 +101,9 @@ def test_unresolved_evidence_shadows_and_restores_only_the_matching_account_and_
             played_at,is_generated,day) VALUES (?,?,?,?,?,?)''', (main, key, key, stamp, generated, day)).lastrowid
 
     def check(eligible):
+        # These deliberately malformed captures exercise evidence corrections
+        # below the controller. Their writer must publish the affected subject.
+        recording_library.refresh(conn, keys=(key,))
         assert _flags(store, entry) == (0, eligible, 0)
         evidence = conn.execute('SELECT 1 FROM eligible_listening_evidence WHERE recording_id=? LIMIT 1',
                                 (recording,)).fetchone()
@@ -102,7 +114,7 @@ def test_unresolved_evidence_shadows_and_restores_only_the_matching_account_and_
         check(0)
         history = observe(main, 'ytm_history', True)
         check(1)
-        conn.execute("UPDATE play_events SET sources='[\"live\"]' WHERE id=?", (generated,))
+        conn.execute("INSERT INTO play_event_sources VALUES (?,'live')", (generated,))
         check(0)
 
         independent = observe(other, 'independent', False)
@@ -114,7 +126,7 @@ def test_unresolved_evidence_shadows_and_restores_only_the_matching_account_and_
 
         organic = play(None, 2)
         check(0)
-        conn.execute("UPDATE play_events SET sources='[\"live\"]' WHERE id=?", (organic,))
+        conn.execute("INSERT INTO play_event_sources VALUES (?,'live')", (organic,))
         check(1)
         conn.execute('DELETE FROM play_events WHERE id=?', (organic,))
         check(0)
@@ -145,15 +157,12 @@ def test_collection_tracks_follow_playlist_evidence_and_album_publication(store)
     store.playlists.set_playlist_tracks(playlist, [])
     assert _flags(store, second)[2] == 0
     assert _is_discovery(store, second) == 1
-    album = store.collection.album_id('album')
-    with store.conn:
-        store.conn.execute("INSERT INTO account_albums(account_id,album_id,source) VALUES(1,?,'test')", (album,))
+    store.collection.add_saved_album({'browse': 'album'}, account_id=1)
     assert _flags(store, second)[2] == 1
     publish(first)
     assert _flags(store, second)[2] == 0
     assert _flags(store, first)[2] == 1
-    with store.conn:
-        store.conn.execute('DELETE FROM account_albums WHERE album_id=?', (album,))
+    store.collection.remove_saved_album('album', account_id=1)
     assert _flags(store, first)[2] == 0
 
 

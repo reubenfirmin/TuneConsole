@@ -1,6 +1,6 @@
 """Fresh grouping retains flat, current identities and leaves unknown songs open."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 from yt_playlist.rec import live_group_seed
@@ -29,7 +29,7 @@ def test_first_partition_keeps_only_leaves_and_reuses_no_parent(monkeypatch):
 
     conn = sqlite3.connect(':memory:')
     conn.execute('''CREATE TABLE taste_groups(id INTEGER PRIMARY KEY,external_key TEXT UNIQUE,
-        created_at REAL,current_definition TEXT)''')
+        created_at REAL,name TEXT,display INTEGER)''')
     conn.execute('CREATE TABLE group_members(recording_id INTEGER PRIMARY KEY,group_id INTEGER)')
     conn.executemany('INSERT INTO group_members(recording_id) VALUES(?)',
                      [(1,), (2,), (3,), (4,)])
@@ -38,5 +38,5 @@ def test_first_partition_keeps_only_leaves_and_reuses_no_parent(monkeypatch):
     assert not live_group_seed.publish(conn, prepared, library, 2.)
     assert conn.execute('SELECT count(*) FROM taste_groups').fetchone()[0] == 2
     assert conn.execute('SELECT group_id FROM group_members WHERE recording_id=4').fetchone()[0] is None
-    assert [json.loads(row[0])['name'] for row in conn.execute(
-        'SELECT current_definition FROM taste_groups ORDER BY id')] == ['Rock', 'Rock (Artist B)']
+    assert [row[0] for row in conn.execute(
+        'SELECT name FROM taste_groups ORDER BY id')] == ['Rock', 'Rock (Artist B)']

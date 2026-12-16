@@ -4,17 +4,16 @@ from contextlib import contextmanager
 from functools import wraps
 from tests.derived_rating_support import seed_dislike
 import json
-import sqlite3
 import time
 
 import pytest
 
-from yt_playlist.core import bundle_plan, fao, json_cache
+from yt_playlist.core import fao, json_cache
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_pools
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 
 
 @pytest.fixture(scope='module')
@@ -163,17 +162,17 @@ def selected_vibe_inputs(store, monkeypatch, vibe_read_costs):
         item['reason'] = 'Prepared context for ' + item['key']
     with measured(vibe_read_costs, 'subject_seed'):
         seed_publication_subjects(store, [*value['all']['fresh'], *items],
-                                  discoveries=[item['key'] for item in items])
+                                  discoveries=[item['key'] for item in items if ':fresh:' in item['key']])
     profiles = {item['key']: item['musical'] for item in items}
     with measured(vibe_read_costs, 'profile_publication'):
         store.musical_profiles.publish_recordings([
             (key, musical_profiles.canonical(profile), profile['version'], musical_profiles.digest(profile))
             for key, profile in profiles.items()], 1)
     monkeypatch.setattr(vibe_pools, 'POOL_LIMIT', 2)
-    monkeypatch.setattr(bundle_plan, 'EXPLANATION_BYTES', 128)
     with measured(vibe_read_costs, 'typed_publication'):
         publish_bundles(store, value, 1)
-    assert store.conn.execute('SELECT count(*) FROM recommendation_chunks WHERE first_rank>0').fetchone()[0] > 0
+    assert store.conn.execute('SELECT count(*) FROM recommendation_candidates WHERE reason IS NOT NULL').fetchone()[0] > 0
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='recommendation_chunks'").fetchone()
     return value
 
 
@@ -183,13 +182,12 @@ def full_decode(store, *, page_size=128):
     with store.read_view() as reader:
         for preset in ('energize', 'relax'):
             surface = 'vibe:' + preset
-            head = reader.recommendations.head(surface)
             for lane in ('fresh', 'explore'):
-                for slot in reader.recommendations.selections(surface, lane, generation=head['id']):
+                for slot in reader.recommendations.selections(surface, lane):
                     mode, after, rows = slot['mode_key'], -1, []
                     while True:
                         page = reader.recommendations.candidate_page(surface, mode, lane,
-                            generation=head['id'], after=after, limit=page_size)
+                            after=after, limit=page_size)
                         profiles = musical_character.load(reader, [item['key'] for item in page['tracks']])
                         rows.extend({**item, 'musical': profiles[item['key']]} for item in page['tracks'])
                         after = page['after']
@@ -227,7 +225,8 @@ def test_preparation_preserves_raw_genre_groups_and_refreshes_taxonomy(store):
 
     def prepare(now):
         with store.read_snapshot() as snapshot:
-            return vibe_pools.prepare(snapshot.store, deepcopy(original), now)
+            from tests import vibe_ranking_support
+            return vibe_ranking_support.prepare(snapshot.store, deepcopy(original), now)
 
     def assert_groups(value, expected):
         prepared = value['_vibes']
@@ -277,8 +276,12 @@ def test_selected_vibe_read_matches_full_decode_and_skips_unrelated_profiles(
         for include, avoid in [((), ()), (('techno',), ()), ((), ('jazz',)),
                                (('jazz', 'techno'), ('techno',))]:
             with measured(vibe_read_costs, 'full_decode_selection'):
-                expected = vibe_pools.candidates(store, 'energize', lane, bundles=decoded,
-                                                include_genres=include, avoid_genres=avoid)
+                rows = decoded['_vibes']['pools']['energize'][lane]
+                families = store.genres.feature_axes(item['genre'] for item in rows)
+                eligible = [item for item in rows if families[item['genre']][0] not in avoid
+                            and (not include or families[item['genre']][0] in include)]
+                expected = sorted(eligible[:vibe_pools.POOL_LIMIT],
+                                  key=lambda item: home_vibe.order_key(item, 'energize'))
             visited = []
 
             def selected(reader, keys):
@@ -345,10 +348,8 @@ def test_vibe_candidate_retry_is_detached_invalidated_and_rechecks_dislikes(stor
     replacement = deepcopy(value)
     replacement['_vibes']['pools']['energize']['fresh'].reverse()
     expected = replacement['_vibes']['pools']['energize']['fresh'][0]['key']
-    previous_head = store.recommendations.head('vibe:energize')['id']
     with measured(vibe_read_costs, 'retry_replacement_publication'):
         publish(store, replacement, costs=vibe_read_costs)
-    assert store.recommendations.head('vibe:energize')['id'] != previous_head
     with measured(vibe_read_costs, 'retry_replacement_read'), store.read_snapshot() as snapshot:
         assert vibe_pools.candidates(snapshot.store, 'energize', 'fresh')[0]['key'] == expected
 

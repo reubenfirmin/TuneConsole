@@ -1,5 +1,5 @@
 """Compact choice menus keep the identity of the group shown to the listener."""
-from yt_playlist.core import group_evidence, mix_choice_policy
+from yt_playlist.core import mix_choice_policy
 from yt_playlist.rec import choice_bandit
 from yt_playlist.rec.home_card_values import experiment_id
 
@@ -37,8 +37,3 @@ def test_same_genre_groups_remain_distinct_visible_alternatives():
 def test_same_genre_cards_from_different_groups_have_distinct_option_ids():
     card = {'lane': 'explore', 'label': 'Explore', 'note': '', 'genres': ['House']}
     assert experiment_id({**card, 'group_id': 'a'}) != experiment_id({**card, 'group_id': 'b'})
-
-
-def test_current_group_descriptor_does_not_create_a_historical_group_root():
-    context = {'musical_groups': [{'group_id': 'a', 'name': 'A', 'size': 3}]}
-    assert group_evidence.references(context) == (None, [])

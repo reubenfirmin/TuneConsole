@@ -7,7 +7,7 @@ from tests.enrichment_support import complete_entries
 from tests.store_fixture_support import file_consumer_store
 from tests.test_music_api import song
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import group_graph, group_similarity, live_group_worker
+from yt_playlist.rec import group_graph, group_grooming, group_similarity, live_group_worker
 from yt_playlist.repos import group_neighbor_inputs
 
 
@@ -20,7 +20,7 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
     complete_entries(store, [source for _recording, source in songs], now=1.)
     selected = songs[0][0]
     with store.conn.atomic():
-        store.conn.execute('UPDATE recordings SET content_pending_position=NULL')
+        store.conn.execute('DELETE FROM content_refresh_queue')
         store.conn.execute("INSERT INTO enrichment_provider_config(provider,fingerprint,status) "
                            "VALUES ('musicbrainz','configured','available') "
                            "ON CONFLICT(provider) DO UPDATE SET status='available'")
@@ -62,7 +62,7 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
                 store.conn.execute("UPDATE enrichment_provider_config SET status='disabled' "
                                    "WHERE provider='musicbrainz'")
 
-    original_revisions = live_group_worker._revisions
+    original_revisions = group_grooming.plan_batch
 
     def revisions(*args, **kwargs):
         result = original_revisions(*args, **kwargs)
@@ -78,7 +78,7 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
         return original_descriptions(*args, **kwargs)
 
     monkeypatch.setattr(group_graph, '_evidence', evidence)
-    monkeypatch.setattr(live_group_worker, '_revisions', revisions)
+    monkeypatch.setattr(group_grooming, 'plan_batch', revisions)
     monkeypatch.setattr(live_group_worker.group_names, 'refreshed_live', descriptions)
     assert live_group_worker._groom_batch(store, 700.)
     assert changed

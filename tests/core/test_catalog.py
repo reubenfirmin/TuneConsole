@@ -77,13 +77,14 @@ def test_missing_video_entries_are_repeatable_album_scoped_and_unplayable(store)
 
 def test_catalog_constraints_and_current_schema_are_checked(store):
     from yt_playlist.core.schema_contract import MigrationError
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     with pytest.raises(sqlite3.IntegrityError):
         store.conn.execute("INSERT INTO track_sources(video_id,recording_id) VALUES ('',1)")
     store.conn.rollback()
-    store.conn.execute('DROP TRIGGER playlist_items_active_owner_insert')
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger'").fetchall()
+    store.conn.execute('DROP VIEW content_refreshes')
     store.conn.commit()
-    with pytest.raises(MigrationError,match='playlist_items_active_owner_insert'):
+    with pytest.raises(MigrationError,match='content_refreshes'):
         store.init_schema()
 
 
@@ -173,12 +174,12 @@ def test_video_correction_invalidates_both_derived_owners_and_resumes(store, mon
             store.tracks.associate_youtube_item('old-video', target['recording_id'],
                                                 source='fixture', evidence={'corrected': True}, now=203)
     assert store.tracks.catalog_subject(old_entry)['recording_id'] == target['recording_id']
-    assert store.conn.execute('SELECT 1 FROM track_sources WHERE association_work IS NOT NULL').fetchone()
+    assert store.conn.execute('SELECT 1 FROM track_sources WHERE association_work_id IS NOT NULL').fetchone()
     store.tracks.associate_youtube_item('old-video', target['recording_id'],
                                         source='fixture', evidence={'corrected': True}, now=203)
     assert store.rec_model.get_rec_vectors() == []
     assert not store.conn.execute('SELECT 1 FROM prepared_recording_inputs').fetchone()
-    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE association_work IS NOT NULL').fetchone()
+    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE association_work_id IS NOT NULL').fetchone()
     assert store.tracks.catalog_subject(old_entry)['recording_id'] == target['recording_id']
     assert store.tracks.resolve_identity_key(old['identity_key']) == old['identity_key']
     if keep_sibling:

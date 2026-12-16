@@ -1,5 +1,5 @@
 """Completion clocks migrate once and do not reset when feature outputs refresh."""
-from yt_playlist.library.onboarding_upgrade import prior_story_unlock_at
+from yt_playlist.core.migrations.onboarding_upgrade import prior_story_unlock_at
 from yt_playlist.rec.account_growth import MAIN_PATH, MAIN_UNLOCKS_GRACE_S
 
 

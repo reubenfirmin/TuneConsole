@@ -35,11 +35,11 @@ def test_mirror_read_handoff_keeps_new_user_order(store, loop):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     clients = {account: client}
-    assert settle_mirror(store.playlists, playlist, clients) == 'confirmed'
+    assert settle_mirror(store.youtube, playlist, clients) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append', added=[_video(store, 'two')])
     client.delay = True
-    waiting = coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, clients))
+    waiting = coordinator.submit(lambda: store.youtube.reconcile_mirror(playlist, clients))
     try:
         assert sent.wait(2)
 
@@ -50,16 +50,16 @@ def test_mirror_read_handoff_keeps_new_user_order(store, loop):
             saved = store.playlists.device_playlist(playlist)
             store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
                                                  added=[_video(store, 'three')])
-            assert store.playlists.reconcile_mirror(playlist, clients) == 'pending_update'
+            assert store.youtube.reconcile_mirror(playlist, clients) == 'pending_update'
 
         coordinator.submit(urgent_edit, priority=URGENT).result(2)
         assert not waiting.done() and len(frames) == 1
         bridge.resolve(frames[0]['id'], 200, '{}')
         assert waiting.result(2) in {'changed', 'pending_update'}
-        state = store.playlists.mirror_state(playlist)
+        state = store.youtube.mirror_state(playlist)
         remote = state['provider_playlist_id']
         assert [track['videoId'] for track in client.playlists[remote]['tracks']] == ['one']
-        outcome = coordinator.submit(lambda: settle_mirror(store.playlists, playlist, clients)).result(2)
+        outcome = coordinator.submit(lambda: settle_mirror(store.youtube, playlist, clients)).result(2)
         assert outcome == 'confirmed'
         assert [track['videoId'] for track in client.playlists[remote]['tracks']] == ['one', 'three']
         assert len(frames) == 1

@@ -207,7 +207,7 @@
           requestUrl.searchParams.set('panel', anchor.startsWith('gen-') ? 'directions' : anchor);
       }
       const response = await fetch(requestUrl, {
-        signal: event.signal, headers: {Accept: 'text/html'},
+        signal: event.signal, cache: 'no-store', headers: {Accept: 'text/html', 'X-App-Nav': '1'},
         ...(event.formData ? {method: 'POST', body: event.formData} : {}),
       });
       if (!response.ok) throw Object.assign(new Error('Page unavailable'), {httpStatus: response.status});

@@ -338,6 +338,8 @@ def validate(conn):
         raise MigrationError('Retired recommendation publication index remains')
     if definitions(conn, DROPPED_TRIGGERS):
         raise MigrationError('Retired recommendation publication trigger remains')
+    if not gen_cols and conn.execute("SELECT 1 FROM schema_changes WHERE name='current_recommendation_lists'").fetchone():
+        return
     if set(ADDED_INDEXES) != definitions(conn, ADDED_INDEXES).keys():
         raise MigrationError('Required sealed recommendation pool unique index is missing')
     if conn.execute("SELECT 1 FROM recommendation_generations WHERE status='ready' LIMIT 1").fetchone():

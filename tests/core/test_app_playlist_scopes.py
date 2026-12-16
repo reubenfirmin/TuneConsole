@@ -1,10 +1,11 @@
 """App-owned playlists retain their members and use the normal playlist metadata."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from tests.genre_catalog_support import bound_catalog
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
@@ -19,7 +20,7 @@ def test_installed_app_playlist_gets_scope_without_changing_members(tmp_path, mo
         with monkeypatch.context() as previous:
             previous.setattr(regular, 'CHANGES', regular.CHANGES[:244])
             database.init_schema()
-        source = database.tracks.upsert_track('video', 'Song', 'Artist', None, 180)
+        source = seed_entry(conn, 'video', 'Song', 'Artist', duration_s=180)
         recording = database.tracks.track_detail('video')['recording_id']
         with conn.atomic():
             playlist = conn.execute(
@@ -41,13 +42,12 @@ def test_installed_app_playlist_gets_scope_without_changing_members(tmp_path, mo
         assert conn.execute('SELECT kind,provider_playlist_id FROM playlist_scopes '
                             'WHERE id=?', (saved.playlist_scope_id,)).fetchone()[:] == ('app', None)
         assert 'allow_multiple_versions' not in {row[1] for row in conn.execute('PRAGMA table_info(playlists)')}
-        # App playlists have no account revision key. Their ordinary edits must
-        # not make the per-account JSON revision triggers reject the write.
+        # App playlists have no account revision key. Their ordinary edits
+        # succeed with playlist sync revisions retired from playlist_scopes.
         with conn.atomic():
             conn.execute('UPDATE playlists SET title=? WHERE id=?', ('Renamed playlist', playlist))
             conn.execute('UPDATE playlist_items SET position=position WHERE playlist_id=?', (playlist,))
-        assert conn.execute('SELECT library_revisions FROM playlist_scopes WHERE id=?',
-                            (saved.playlist_scope_id,)).fetchone()[0] == '{}'
+        assert 'library_revisions' not in {row[1] for row in conn.execute('PRAGMA table_info(playlist_scopes)')}
         database.playlists.set_playlist_group(saved.playlist_scope_id, 'Favourites')
         database.playlist_recipes.set_recipe(saved.playlist_scope_id, {'model': 'cluster'}, 2)
         database.playlist_recipes.set_cluster_canvas(saved.playlist_scope_id, '{"v":1,"nodes":[]}', 2)
@@ -58,9 +58,9 @@ def test_installed_app_playlist_gets_scope_without_changing_members(tmp_path, mo
         # Retain the guard against assigning an unrelated playlist owner later.
         with conn.atomic():
             conn.execute("INSERT INTO playlist_scopes(id,kind) VALUES ('other','app')")
+        from yt_playlist.repos.playlist_scopes import require_membership_update
         with pytest.raises(sqlite3.IntegrityError, match='immutable'):
-            with conn.atomic():
-                conn.execute("UPDATE playlists SET playlist_scope_id='other' WHERE id=?", (playlist,))
+            require_membership_update(conn, playlist, new_scope_id='other')
 
     with closing(Store(tmp_path / 'installed.db').conn) as restarted:
         regular.validate(restarted)

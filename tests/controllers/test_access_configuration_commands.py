@@ -10,9 +10,9 @@ from yt_playlist.providers.access_configuration import AccessConfiguration, prec
 from yt_playlist.controllers.account_configuration import AccountConfiguration, LastIdentity
 from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.settings import Settings
-from yt_playlist.core.accounts import AccountAccess
+from yt_playlist.controllers.youtube.accounts import AccountAccess
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.core.config_files import ConfigFiles
+from yt_playlist.core.config import ConfigFiles
 from yt_playlist.rec import access, account_growth, artist_start, home_preferences, onboarding
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -100,7 +100,7 @@ def test_detached_starter_completion_and_defaults():
     assert not artist_start.requires_artists(owned=True, imported=True)
     assert onboarding.select_starter(preference='radio', bootstrap={
         'seeds': [], 'state': {}, 'seedMenu': None}) == {'kind': 'library', 'radio_fallback': True}
-    from yt_playlist.library.onboarding_upgrade_outputs import presented_offer
+    from yt_playlist.core.migrations.onboarding_upgrade_outputs import presented_offer
     assert not presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
     assert home_preferences.select_format(override='albums', usage={'scores': {'mixes': 10}}) == 'albums'
 

@@ -18,6 +18,11 @@ def playing(h):
     return h.radio.session
 
 
+def heard_recordings(session):
+    # Background work can fill in artist and music metadata on the same played track.
+    return [(track['recording_id'], track['key'], track['video_id']) for track in session.heard]
+
+
 def select(h, slot, index=None):
     s = h.radio.session
     branch = s.directions.slots[slot]
@@ -29,17 +34,20 @@ def select(h, slot, index=None):
     return response.json()
 
 
-def prepared(h, position):
+def prepared(h, position, slot):
     # Song selection returns the occurrence to the shared player. Its next
     # explicit Play owns a new dispatch intent; this backend check exercises
     # saved queue/stream work without pretending that selection played audio.
     def ready():
         s = h.radio.session
-        return (s.position == position and len(_saved(h)['entries']) == position + 3
-                and not s.directions_worker_active and not s.directions.pending
-                and all(branch and len(branch['tracks']) == 6 for branch in s.directions.slots))
+        if (s.position != position or s.directions.active != slot or h.radio.queue.filling(s)
+                or s.directions_worker_active or s.directions.pending
+                or len(s.directions.slots) != 4
+                or not all(branch and len(branch['tracks']) == 6 for branch in s.directions.slots)):
+            return False
+        saved = [entry['identity_key'] for entry in _saved(h)['entries']]
+        return len(saved) == position + 3 and saved == [track['key'] for track in s.tracks]
     _wait_for(ready, 'Selected source did not replenish its saved queue and streams')
-    assert h.radio.work.wait(5)
 
 
 @pytest.mark.parametrize('slot,index', [(0, 0), (0, 2), (1, 1), (3, 5)])
@@ -49,7 +57,8 @@ def test_song_choice_returns_saved_occurrence_and_rotation_refills_its_stream(qu
     branch = deepcopy(s.directions.slots[slot])
     target = branch['tracks'][index]
     skipped = {track['key'] for track in branch['tracks'][:index]}
-    history = deepcopy(s.heard)
+    history = heard_recordings(s)
+    assert len(history) == 1
     before = deepcopy(_saved(h)['entries'][0])
 
     result = select(h, slot, index)
@@ -60,13 +69,15 @@ def test_song_choice_returns_saved_occurrence_and_rotation_refills_its_stream(qu
     saved = _saved(h)
     occurrence = next(row for row in saved['entries'] if row['id'] == entry['occurrenceId'])
     assert occurrence['identity_key'] == target['key']
-    assert saved['entries'][0] == before and s.heard == history
+    assert saved['entries'][0] == before
+    assert heard_recordings(s) == history
     assert s.position == 0, 'Selecting an entry cannot manufacture a playing-slot rotation'
     assert s.directions.active == slot and s.directions.slots[slot]['id'] == branch['id']
 
     position = next(i for i, row in enumerate(saved['entries']) if row['id'] == entry['occurrenceId'])
     _rotate(h, position)
-    prepared(h, position)
+    prepared(h, position, slot)
+    assert heard_recordings(s) == history + [(target['recording_id'], target['key'], target['video_id'])]
     assert s.directions.slots[slot]['id'] == branch['id']
     future = s.directions.slots[slot]['tracks']
     assert len(future) == 6
@@ -82,14 +93,14 @@ def test_heading_choice_saves_visible_head_next_without_changing_current_slot(qu
     s = playing(h)
     branch = deepcopy(s.directions.slots[slot])
     current = deepcopy(_saved(h)['entries'][0])
-    history = deepcopy(s.heard)
+    history = heard_recordings(s)
     result = select(h, slot)
     assert result['ok'] and not result.get('entries')
-    prepared(h, 0)
+    prepared(h, 0, slot)
     saved = _saved(h)['entries']
     assert saved[0] == current
     assert saved[1]['identity_key'] == branch['tracks'][0]['key']
-    assert s.position == 0 and s.heard == history
+    assert s.position == 0 and heard_recordings(s) == history
     assert s.directions.active == slot
     assert not any(frame.get('type') == 'navigate' for frame in h.frames)
 
@@ -115,7 +126,12 @@ def test_checkpoint_restores_selected_queue_without_replaying_song_choice(queue_
     s = playing(h)
     selected = select(h, 2, 3)
     assert selected['ok']
-    prepared(h, 0)
+    # Queue readiness must remain observable while other app work is outstanding.
+    release = h.radio.work.admit('unrelated activity')
+    try:
+        prepared(h, 0, 2)
+    finally:
+        release()
     before = deepcopy(h.frames)
     saved = radio_persistence.encode(s)
     restored = radio_persistence.restore(json.loads(saved), s.candidates)
@@ -170,13 +186,14 @@ def test_switching_streams_discards_old_queued_tail_even_when_target_overlaps(qu
     h = queue_radio
     s = playing(h)
     # Parallel active/alternative planning can produce opposite ordering with distinct
-    # heads: active queued [seed, target, skipped] while slot 1 offers [skipped, target, ...].
+    # heads: active queued [seed, target, skipped] while another slot offers [skipped, target, ...].
     target, skipped = s.tracks[1], s.tracks[2]
-    branch = s.directions.slots[1]
+    slot = (s.directions.active + 1) % 4
+    branch = s.directions.slots[slot]
     tail = [track for track in branch['tracks'] if track['key'] not in {skipped['key'], target['key']}]
     branch['tracks'] = [skipped, target, *tail[:4]]
 
-    result = select(h, 1, 1)
+    result = select(h, slot, 1)
     assert result['ok'], result
     entry, = result['entries']
     assert entry['recordingKey'] == target['key']
@@ -186,8 +203,8 @@ def test_switching_streams_discards_old_queued_tail_even_when_target_overlaps(qu
     assert skipped['key'] in s.directions.continuation_excluded
 
     _rotate(h, 1)
-    prepared(h, 1)
-    future = s.directions.slots[1]['tracks']
+    prepared(h, 1, slot)
+    future = s.directions.slots[slot]['tracks']
     assert len(future) == 6
     assert skipped['key'] not in {track['key'] for track in future}
     assert skipped['key'] not in {row['identity_key'] for row in _saved(h)['entries'][2:]}

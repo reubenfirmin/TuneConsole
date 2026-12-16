@@ -1,7 +1,7 @@
 {% if job.status in ('queued', 'running') %}
 <div class="alert-card card card--featured alert-nudge" id="spotify-library-notice"
-     hx-get="/import/spotify-library/notice" hx-trigger="every 10s" hx-target="this" hx-swap="outerHTML">
-  <span class="alert-cover"><img src="/static/nag/spotify-import.png" alt="" loading="lazy"
+     hx-get="/import/spotify-library/notice" hx-trigger="every 10s [document.visibilityState === 'visible' && document.getElementById('spotify-library-notice')?.offsetParent !== null]" hx-target="this" hx-swap="outerHTML">
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
        onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
   <div class="alert-body">
     <span class="alert-title"><strong>Spotify import is running.</strong> You can keep using TuneConsole while it checks your library.</span>
@@ -13,7 +13,7 @@
   <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
           hx-post="/import/spotify-library/dismiss" hx-target="#spotify-library-notice"
           hx-swap="outerHTML swap:200ms">×</button>
-  <span class="alert-cover"><img src="/static/nag/spotify-import.png" alt="" loading="lazy"
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
        onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
   <div class="alert-body">
     <span class="alert-title"><strong>Spotify import complete.</strong> Review what was added, skipped, and unmatched.
@@ -26,7 +26,7 @@
   <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
           hx-post="/import/spotify-library/dismiss" hx-target="#spotify-library-notice"
           hx-swap="outerHTML swap:200ms">×</button>
-  <span class="alert-cover"><img src="/static/nag/spotify-import.png" alt="" loading="lazy"
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
        onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
   <div class="alert-body">
     <span class="alert-title"><strong>Spotify import stopped.</strong> Partial work is safe; review the status before retrying.</span>

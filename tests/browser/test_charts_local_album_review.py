@@ -18,9 +18,9 @@ def test_local_only_album_chart_keeps_artwork_label_and_play_control(song_app, p
     assert local_album is not None
     store.conn.execute(
         'UPDATE albums SET thumbnail=? WHERE id=?',
-        ('/static/road-trip-hero.png', local_album['id']))
+        ('/static/road-trip-hero.webp', local_album['id']))
     store.conn.commit()
-    source = store.tracks.repository.local_playback_sources()[0]
+    source = store.tracks.local_sources.local_playback_sources()[0]
     assert store.conn.execute(
         'SELECT 1 FROM album_tracks WHERE album_id=? AND entry_id=?',
         (local_album['id'], source['id'])).fetchone() is not None
@@ -54,5 +54,5 @@ def test_local_only_album_chart_keeps_artwork_label_and_play_control(song_app, p
     assert not song_app['app'].state.ctx.bridge.connected
     dialog = page.get_by_role('dialog', name='Album', exact=True)
     expect(dialog).to_be_visible()
-    expect(dialog.locator('.album-listening-cover')).to_have_attribute('src', '/static/road-trip-hero.png')
+    expect(dialog.locator('.album-listening-cover')).to_have_attribute('src', '/static/road-trip-hero.webp')
     page.screenshot(path=Path(request.config.getoption('output')) / 'local-album-playing.png', full_page=True)

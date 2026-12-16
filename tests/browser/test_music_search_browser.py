@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 from urllib.parse import parse_qs
-from time import monotonic
+from tests.browser.playback_socket import mock_playback
 from unittest.mock import Mock
 
 import pytest
@@ -33,21 +33,22 @@ def music_app(store, without_metadata_providers, request):
         yield f'http://127.0.0.1:{port}', catalog
 
 
-def prepare_page(page, width):
+def prepare_page(page, width, *, mock_song=True):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1080 if width == 1920 else 1000})
     page.route('https://example.com/**', lambda route: route.fulfill(
         path='tests/browser/fixtures/tiny.png', content_type='image/png'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True,
-        'now_playing': {'video_id': 'still-playing', 'title': 'Still playing', 'artist': 'Artist', 'paused': False}}))
+    if mock_song:
+        mock_playback(page, {'connected': True, 'now_playing': {
+            'video_id': 'still-playing', 'title': 'Still playing', 'artist': 'Artist', 'paused': False}})
     return errors
 
 
 def test_sources_and_catalog_sections_finish_independently(music_app, store, page):
     base, _ = music_app
     store.tracks.upsert_track('local-song', 'A local favorite', 'Favorite artist')
-    errors = prepare_page(page, 1440)
+    errors = prepare_page(page, 1440, mock_song=False)
     held = []
     page.route('**/search/catalog/sections?*', lambda route: held.append(route))
     page.goto(base + '/playlists')
@@ -199,6 +200,41 @@ def test_song_bookmark_uses_the_query_that_found_it(music_app, page, outcome):
     assert not errors
 
 
+def test_add_to_library_refreshes_the_current_search_after_the_song_row_is_gone(music_app, page):
+    base, catalog = music_app
+    search = catalog.search
+    catalog.search = lambda query, **options: search(query, **options) if query == 'favorite' else []
+    errors = prepare_page(page, 1440)
+    held = []
+    page.route('**/search/songs/save', lambda route: held.append(route), times=1)
+    page.goto(base + '/playlists')
+    page.keyboard.press('Control+k')
+    dialog = page.locator('#music-search')
+    field = dialog.get_by_role('searchbox', name='Search music')
+    field.fill('favorite')
+    dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
+    add = dialog.get_by_role('button', name='Add to library: A favorite song', exact=True)
+    with page.expect_request('**/search/songs/save') as save:
+        add.click()
+    assert save.value.post_data_json['query'] == 'favorite'
+
+    # The new search matches the song locally only once the save completes.
+    field.fill('favorite artist song')
+    expect(dialog.locator('#music-catalog-count')).to_be_visible()
+    expect(dialog.locator('#music-catalog-count')).to_have_text('0')
+    expect(dialog.locator('[data-video-id="exact-song"]')).to_have_count(0)
+    dialog.get_by_role('tab', name='My library', exact=True).click()
+    expect(dialog.locator('#music-library-count')).to_be_visible()
+    expect(dialog.locator('#music-library-count')).to_have_text('0')
+    with page.expect_response('**/search/songs/save') as response:
+        held.pop().continue_()
+    assert response.value.json()['state'] == 'saved'
+    expect(dialog.locator('[data-library-video="exact-song"]')).to_be_visible()
+    expect(field).to_have_value('favorite artist song')
+    assert catalog.writes == [['private-add-token']]
+    assert not errors
+
+
 @pytest.mark.parametrize('reload_saved_set', [True])
 def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_app, store, page, reload_saved_set):
     from tests.browser.welcome_support import dismiss_welcome
@@ -216,16 +252,11 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
                     'paused': False, 'output_ready': True, 'snapshot_age': 0,
                     **({'playlist_ytm_id': catalog.created[0][0]} if catalog.created else {})}
 
-    def video_state(route):
-        route.fulfill(json={'connected': True, 'seen_at': monotonic(),
-                            'playing': playing()})
 
     # Only the external YouTube connection is controlled. Playlist selection,
     # the music API, and its browser-player websocket all run normally.
     page.route(f'{base}/play', start_video)
-    page.route('**/bridge/status', lambda route: route.fulfill(
-        json={'connected': True, 'now_playing': playing()}))
-    page.route('**/bridge/track-end', video_state)
+    push = mock_playback(page, lambda: {'connected': True, 'now_playing': playing()})
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.goto(base)
     dismiss_welcome(page)
@@ -277,7 +308,7 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
         page.evaluate('(state) => window.dispatchEvent(new CustomEvent("playback-state", {detail: state}))', state)
         expect(page.locator('[data-onboarding-artists]')).to_have_count(1)
     remote['confirmed'] = True
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('[data-onboarding-artists]')).to_have_count(0)
     state = page.evaluate('window.playbackController.state()')
     assert state['entry']['playlistId'] == playlist
@@ -318,11 +349,11 @@ def test_playlist_control_uses_shared_dialog_and_preserves_search(
     # and wakes mirror work; run that queued reconciliation with the fake client.
     assert catalog.added == []
     wake.assert_called()
-    assert playlist in store.playlists.repository.mirror_batch()
-    assert settle_mirror(store.playlists, playlist, {1: catalog}) == 'confirmed'
+    assert playlist in store.youtube.mirror_batch()
+    assert settle_mirror(store.youtube, playlist, {1: catalog}) == 'confirmed'
     assert catalog.added == [('DEST', ['exact-song'])]
     assert [row['videoId'] for row in catalog.get_playlist('DEST')['tracks']] == ['exact-song']
-    assert store.playlists.playback_plan(playlist) == {
+    assert store.youtube.playback_plan(playlist) == {
         'kind': 'provider', 'provider_id': 'DEST', 'first_video_id': 'exact-song'}
     assert store.charts.playlist_tracks_detail(playlist) == saved
     if source == 'catalog':
@@ -408,10 +439,12 @@ def test_existing_membership_and_sticky_source_tabs(music_app, store, page, widt
     expect(album).to_be_disabled()
     expect(dialog.get_by_role('button', name='Add to library: Cached favorite album', exact=True)).to_have_attribute(
         'aria-pressed', 'false')
-    dialog.evaluate('el => { el.scrollTop = el.scrollHeight; }')
+    results = dialog.locator('[data-music-results]')
+    results.evaluate('el => { el.scrollTop = el.scrollHeight; }')
     tabs = dialog.get_by_role('tablist', name='Search source')
     expect(tabs).to_be_in_viewport()
-    assert dialog.evaluate('el => el.scrollTop > 1000')
+    assert dialog.evaluate('el => el.scrollTop === 0')
+    assert results.evaluate('el => el.scrollTop > 1000')
     assert tabs.evaluate('el => el.getBoundingClientRect().top') >= dialog.evaluate('el => el.getBoundingClientRect().top')
     dialog.get_by_role('tab', name='My library', exact=True).click()
     expect(dialog.locator('#music-library-results')).to_be_visible()
@@ -621,4 +654,46 @@ def test_artist_song_and_playlist_queries_keep_the_same_section_order_in_both_ta
             expect(native.locator('[data-catalog-kind="playlist"]')).to_have_count(1)
         assert native.locator('.music-search-entity, .music-search-song').evaluate_all(
             'rows => rows.map(row => row.dataset.catalogKind || "song")') == expected
+    assert not errors
+
+
+def test_long_results_scroll_inside_rounded_dialog(music_app, page):
+    base, catalog = music_app
+    rows = [dict(videoId=f'long-song-{i:02d}', title=f'Favorite song {i}',
+                 artists=[{'name': 'Favorite artist', 'id': 'UCfav'}])
+            for i in range(25)]
+    catalog.search = lambda query, filter='songs', **kwargs: rows if filter == 'songs' else []
+    errors = prepare_page(page, 1440)
+    page.goto(base + '/playlists')
+    page.keyboard.press('Control+k')
+    dialog = page.locator('#music-search')
+    page.get_by_role('searchbox', name='Search music').fill('favorite')
+    dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
+    results = dialog.locator('[data-music-results]')
+    expect(results.locator('[data-video-id="long-song-19"]')).to_be_attached()
+    metrics = dialog.evaluate('''el => {
+      const results = el.querySelector('[data-music-results]');
+      const header = el.querySelector('.music-search-header');
+      const tabs = el.querySelector('.music-search-sources');
+      const before = tabs.getBoundingClientRect().top;
+      results.scrollTop = 240;
+      return {
+        dialogOverflow: getComputedStyle(el).overflowY,
+        dialogScroll: el.scrollHeight <= el.clientHeight + 1,
+        resultsOverflow: getComputedStyle(results).overflowY,
+        resultsScrolls: results.scrollHeight > results.clientHeight,
+        scrolled: results.scrollTop > 0,
+        headerVisible: header.getBoundingClientRect().top >= el.getBoundingClientRect().top,
+        tabsPinned: Math.abs(tabs.getBoundingClientRect().top - before) < 1,
+      };
+    }''')
+    assert metrics == {
+        'dialogOverflow': 'hidden',
+        'dialogScroll': True,
+        'resultsOverflow': 'auto',
+        'resultsScrolls': True,
+        'scrolled': True,
+        'headerVisible': True,
+        'tabsPinned': True,
+    }
     assert not errors

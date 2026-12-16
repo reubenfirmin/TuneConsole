@@ -1,6 +1,5 @@
 """Publication order and maintenance decisions without SQLite or managed files."""
 from contextlib import nullcontext
-import json
 import time
 from unittest.mock import create_autospec
 
@@ -26,7 +25,7 @@ def impressions():
 
 
 def event(trace=None):
-    return ('request', 'home', 'lane', None, 'song', 1, .5, json.dumps(trace or {}), 100)
+    return ('request', 'home', 'lane', None, 'song', 1, .5, trace or {}, 100)
 
 
 def test_ids_commit_before_files_and_reporting_owners_commit_last(impressions):
@@ -40,7 +39,7 @@ def test_ids_commit_before_files_and_reporting_owners_commit_last(impressions):
     assert order == ['ids', 'files', 'owners']
     impressions.files.publish_many.assert_called_once_with([(7, 100, trace)])
     prepared = impressions.repository.insert_reserved_impressions.call_args.args[0]
-    assert prepared[0][0] == 7 and json.loads(prepared[0][1][7]) == {}
+    assert prepared[0][:2] == (7, (*row[:7], 100))
     assert prepared[0][2] == served_facts.extract(trace)
 
 
@@ -62,20 +61,18 @@ def test_report_keeps_frozen_typed_facts_after_diagnostic_expiry(impressions):
     trace = {'policy_kind': 'live', 'candidate': {'artist': 'Captured', 'last_played': None}}
     fact = dict(zip(served_facts.FIELDS, served_facts.extract(trace))) | {'diagnostic_expired': 1}
     impressions.repository.served_recommendation_facts.return_value = {
-        'id': 1, 'served_at': 100, 'provenance': '{"pool_policy":"old"}', 'facts': fact}
+        'id': 1, 'served_at': 100, 'facts': fact}
     impressions.files.diagnostic.return_value = None
     result = impressions.facts(1)
     assert result['diagnostic_status'] == 'expired'
     assert result['provenance']['candidate']['artist'] == 'Captured'
-    assert result['provenance']['pool_policy'] == 'old'
+    assert result['provenance']['policy_kind'] == 'live'
     assert result['provenance']['candidate']['last_played'] is None
 
 
-def test_legacy_or_missing_report_does_not_open_a_diagnostic(impressions):
+def test_missing_report_does_not_open_a_diagnostic(impressions):
     impressions.repository.served_recommendation_facts.return_value = None
     assert impressions.facts(1) is None
-    impressions.repository.served_recommendation_facts.return_value = {'id': 2, 'provenance': '{"old":true}', 'facts': None}
-    assert impressions.facts(2)['provenance'] == {'old': True}
     impressions.files.diagnostic.assert_not_called()
 
 

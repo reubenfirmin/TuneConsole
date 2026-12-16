@@ -1,12 +1,14 @@
 """Verified playback on response receipts and the bounded publication handoff."""
-import json
 import math
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
-from yt_playlist.repos import playlist_scopes, worker_settings
+from yt_playlist.core.sql import in_placeholders
+from yt_playlist.repos import playlist_scopes
+from yt_playlist.repos.state_document_files import PLAYBACK
 
 
 KEY = 'choice_playback_pending'
+DOCUMENT = 'choice-playback-pending'
 ORDER = ('account_id', 'playlist_scope_id', 'video_id')
 SELECTED = "kind='listening-evidence' AND selected=1 AND playback_account_id IS NOT NULL"
 COORDINATES = ('playback_account_id', 'playback_scope_id', 'playback_video_id', 'playback_at')
@@ -18,8 +20,17 @@ def _scope_account(playlist, account_id):
     return None if playlist.startswith('@playlist:') else account_id
 
 
+def pending(conn):
+    if not PLAYBACK.available(conn):
+        return []
+    return list(PLAYBACK.read(conn, DOCUMENT) or [])
+
+
 def save(conn, rows):
-    worker_settings.save(conn, KEY, json.dumps(rows, separators=(',', ':')) if rows else None)
+    if rows:
+        PLAYBACK.write(conn, DOCUMENT, list(rows))
+    else:
+        PLAYBACK.clear(conn, DOCUMENT)
 
 
 def coordinates(record):
@@ -39,16 +50,16 @@ def attach(conn, identity, record):
         return
     scope = playlist_scopes.ensure(conn, playlist, _scope_account(playlist, account))
     changed = conn.execute(f"""UPDATE collection_file_writes SET ({','.join(COORDINATES)})=(?,?,?,?)
-        WHERE kind='listening-evidence' AND selected=1 AND file_address=? AND owner_id->>0='response'""",
+        WHERE kind='listening-evidence' AND selected=1 AND file_address=? AND receipt_subkind='response'""",
         (account, scope, video, at, identity)).rowcount
     if changed != 1:
         return
-    pending = json.loads(worker_settings.read(conn, KEY, '[]'))
-    remaining = [row for row in pending if (
+    current = pending(conn)
+    remaining = [row for row in current if (
         row['account_id'], row['playlist_scope_id'], row['video_id'], row['bound_at'],
         row['opportunity_id'], row['option_id']
     ) != (account, scope, video, at, record['opportunity_id'], record['option_id'])]
-    if remaining != pending:
+    if remaining != current:
         save(conn, remaining)
 
 
@@ -60,11 +71,11 @@ def insert(conn, account_id, playlist, video, opportunity, option, now, *, befor
     if owner is None or opportunity is None or option is None or not math.isfinite(now):
         raise sqlite3.IntegrityError('Playback binding requires an account, playlist scope, YouTube source and choice')
     if response_id is not None and conn.execute(f"""SELECT 1 FROM collection_file_writes WHERE {SELECTED}
-        AND owner_id=json_array('response',?) AND playback_account_id=? AND playback_scope_id=?
-        AND playback_video_id=? AND playback_at=?""", (response_id, account_id, scope, video, now)).fetchone():
+        AND receipt_subkind='response' AND owner_id=? AND playback_account_id=? AND playback_scope_id=?
+        AND playback_video_id=? AND playback_at=?""", (str(response_id), account_id, scope, video, now)).fetchone():
         return
     identity = (account_id, scope, video)
-    rows = [row for row in json.loads(worker_settings.read(conn, KEY, '[]'))
+    rows = [row for row in pending(conn)
             if before <= row['bound_at'] <= now and tuple(row[key] for key in ORDER) != identity]
     rows.append(dict(account_id=account_id, playlist_scope_id=scope, video_id=video,
                      opportunity_id=str(opportunity), option_id=str(option), bound_at=now))
@@ -80,26 +91,60 @@ def lookup(conn, account_id, playlist, video, *, before, through):
     scope_filter = 'AND playback_scope_id=:scope' if scope is not None else ''
     video_filter = 'AND playback_video_id=:video' if video is not None else ''
     verified = conn.execute(f'''SELECT playback_account_id AS account_id,s.provider_playlist_id AS playlist,
-            y.video_id AS video,f.owner_id->>1 AS response_id,playback_at AS at
+            y.video_id AS video,f.owner_id AS response_id,playback_at AS at
         FROM collection_file_writes f JOIN playlist_scopes s ON s.id=f.playback_scope_id
         JOIN track_sources y ON y.video_id=f.playback_video_id
         WHERE f.kind='listening-evidence' AND f.selected=1 AND playback_account_id=:account
           AND playback_at BETWEEN :before AND :through
           {scope_filter} {video_filter}
         ORDER BY at DESC,y.video_id DESC,s.id,f.id DESC LIMIT 1''', args).fetchone()
-    raw = worker_settings.read(conn, KEY)
-    if raw is None:
+    rows = pending(conn)
+    if not rows:
         return dict(verified) if verified else None
-    pending = conn.execute('''SELECT b.value->>'account_id' AS account_id,s.provider_playlist_id AS playlist,
-            y.video_id AS video,b.value->>'opportunity_id' AS opportunity_id,b.value->>'option_id' AS option_id,
-            b.value->>'bound_at' AS at
-        FROM json_each(:bindings) b JOIN accounts a ON a.id=b.value->>'account_id'
-        JOIN playlist_scopes s ON s.id=b.value->>'playlist_scope_id' AND (s.kind IN ('app','shared') OR s.account_id=a.id)
-        JOIN track_sources y ON y.video_id=b.value->>'video_id'
-        WHERE a.id=:account AND (:scope IS NULL OR s.id=:scope) AND (:video IS NULL OR y.video_id=:video)
-            AND at BETWEEN :before AND :through
-        ORDER BY at DESC,y.video_id DESC,s.id LIMIT 1''',
-        {**args, 'bindings': raw}).fetchone()
-    if pending and (verified is None or pending['at'] > verified['at']):
-        return dict(pending)
-    return dict(verified) if verified else None
+    if not conn.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone():
+        return dict(verified) if verified else None
+    matching = [
+        row for row in rows
+        if row.get('account_id') == account_id
+        and (scope is None or row.get('playlist_scope_id') == scope)
+        and (video is None or row.get('video_id') == video)
+        and before <= row.get('bound_at', float('-inf')) <= through
+    ]
+    if not matching:
+        return dict(verified) if verified else None
+    scope_ids = list({row['playlist_scope_id'] for row in matching})
+    video_ids = list({row['video_id'] for row in matching})
+    scopes = {
+        row['id']: row
+        for row in conn.execute(
+            f'SELECT id,provider_playlist_id,kind,account_id FROM playlist_scopes WHERE id IN ({in_placeholders(scope_ids)})',
+            scope_ids,
+        )
+        if row['kind'] in ('app', 'shared') or row['account_id'] == account_id
+    }
+    videos = {
+        row[0] for row in conn.execute(
+            f'SELECT video_id FROM track_sources WHERE video_id IN ({in_placeholders(video_ids)})',
+            video_ids,
+        )
+    }
+    candidates = [
+        (row['bound_at'], row['video_id'], row['playlist_scope_id'], {
+            'account_id': account_id,
+            'playlist': scopes[row['playlist_scope_id']]['provider_playlist_id'],
+            'video': row['video_id'],
+            'opportunity_id': row['opportunity_id'],
+            'option_id': row['option_id'],
+            'at': row['bound_at'],
+        })
+        for row in matching
+        if row['playlist_scope_id'] in scopes and row['video_id'] in videos
+    ]
+    if not candidates:
+        return dict(verified) if verified else None
+    candidates.sort(key=lambda item: item[2])
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best = candidates[0][3]
+    if verified is None or best['at'] > verified['at']:
+        return best
+    return dict(verified)

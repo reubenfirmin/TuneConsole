@@ -424,29 +424,3 @@ def test_cached_answer_must_match_its_retained_observation(enrichment):
         'input_video_id': 'video', 'fields': {'bpm': 120}}
     enrichment.reuse_provider_fields(7, 'a', {'bpm': 121}, now=10)
     enrichment.choices.select.assert_not_called()
-
-
-@pytest.mark.parametrize(('layout', 'source', 'current', 'hint', 'selected'), [
-    ('runtime', 'catalog_import', 'Rock', None, True),
-    ('runtime', 'discovery_import', 'Rock', None, True),
-    ('runtime', 'a', 'Rock', None, False),
-    ('evidence', 'a', 'Rock', 'Rock', True),
-    ('evidence', 'a', 'Jazz', 'Rock', False),
-])
-def test_direct_findings_replace_only_current_import_hints(enrichment, layout, source, current, hint, selected):
-    hints = [{'entry_id': 8, 'source': 'import', 'value': Value('value', text=hint)}] if hint else []
-    enrichment.repository.hint_inputs.return_value = {'entry_id': 7, 'layout': layout,
-        'fields': {'genre': {'source': source, 'current': current, 'hints': hints}}}
-    enrichment.replace_catalog_hints(99, {'genre': 'Blues'})
-    assert enrichment.choices.select.called is selected
-    if selected:
-        enrichment.choices.select.assert_called_once_with(7, 'genre', 'Blues', 'catalog_hint_replacement')
-
-
-def test_failed_hint_selection_leaves_the_hint_active(enrichment):
-    enrichment.repository.hint_inputs.return_value = {'entry_id': 7, 'layout': 'runtime',
-        'fields': {'genre': {'source': 'catalog_import', 'current': 'Rock', 'hints': []}}}
-    enrichment.choices.select.side_effect = OSError('interrupted')
-    with pytest.raises(OSError, match='interrupted'):
-        enrichment.replace_catalog_hints(7, {'genre': 'Blues'})
-    enrichment.files.write_reserved.assert_not_called()

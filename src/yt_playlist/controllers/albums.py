@@ -1,6 +1,23 @@
 """Observe release metadata and resolve credits through their owning controllers."""
-from yt_playlist.core import album_policy as policy
 from yt_playlist.core.worker_coordinator import finalizer
+
+
+def _album_metadata(current, values, rank):
+    result = {}
+    for field, value in values.items():
+        if field == 'year' and value is not None:
+            value = str(value)
+        value = None if value == '' else value
+        previous = current.get(field)
+        result[field] = (value if value is not None else previous) if rank >= current.get('metadata_rank', 0) else (
+            previous if previous is not None else value)
+    result['metadata_rank'] = max(current.get('metadata_rank', 0), rank)
+    return result
+
+
+def _replace_credits(existing, previous_rank, rank, *, credits, artist_id, artist):
+    return bool((credits or artist_id is not None or artist) and (not existing or (
+        (credits or artist_id is not None) and (previous_rank is None or rank >= previous_rank))))
 
 
 class Albums:
@@ -18,13 +35,13 @@ class Albums:
             inputs = self.repository.observation_inputs(browse_id)
             current = inputs['album']
             values = dict(title=title, artist=artist, year=year, type=type, thumbnail=thumbnail)
-            prepared = policy.metadata(current, values, rank)
+            prepared = _album_metadata(current, values, rank)
             if genre not in (None, '') and (
                     not current or rank >= current['metadata_rank'] or inputs['genre'] in (None, '')):
                 prepared.update(genre_key=genre_key, unresolved_genre=genre if genre_key is None else None)
             aid = self.repository.store_metadata(browse_id, current.get('id'), prepared)
-        if policy.replace_credits(inputs['credits'], current.get('metadata_rank'), rank,
-                                  credits=credits, artist_id=artist_id, artist=artist):
+        if _replace_credits(inputs['credits'], current.get('metadata_rank'), rank,
+                            credits=credits, artist_id=artist_id, artist=artist):
             structured = [credit for credit in (credits or []) if isinstance(credit, dict) and credit.get('name')]
             subjects = []
             if structured:

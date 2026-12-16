@@ -134,7 +134,7 @@ def test_interrupted_import_exposes_retained_selection(spotify_app, page):
     page.set_viewport_size({"width": 1280, "height": 900})
     page.goto(spotify_app.base + "/setup?tab=import&source=spotify-library")
     expect(page.get_by_role("heading", name="Choose what to import")).to_be_visible()
-    expect(page.get_by_label("Saved source", exact=False)).to_be_checked()
+    expect(page.get_by_label("Saved source · 1 track", exact=True)).to_be_checked()
     expect(page.get_by_role("button", name="Import selected music")).to_be_visible()
     assert spotify_app.first.created == spotify_app.second.created == []
 
@@ -172,8 +172,13 @@ def test_partial_batch_retry_retains_actual_added_count_and_complete_order(
     assert first['report']['tracks_imported'] == 100
     assert first['report']['tracks_unmatched'] == 1
     row = page.get_by_role('row').filter(has=page.get_by_role('cell', name='Road songs', exact=True))
-    expect(row.get_by_role('cell')).to_have_text([
-        'Playlist', 'Road songs', 'Playlist transfer unfinished', '1'])
+    cells = row.get_by_role('cell')
+    expect(cells.nth(0)).to_have_text('Playlist')
+    expect(cells.nth(1)).to_have_text('Road songs')
+    expect(cells.nth(2)).to_have_text('Playlist transfer unfinished')
+    expect(cells.nth(3).locator('summary')).to_have_text('1 track')
+    cells.nth(3).locator('summary').click()
+    expect(cells.nth(3).locator('li')).to_contain_text('Song 100 — Artist')
     page.screenshot(path=destination / 'spotify-partial-batch.png', full_page=True)
     expected = [f'vid_Song_{index}' for index in range(101)]
     remote = spotify_app.second.created[0][0]

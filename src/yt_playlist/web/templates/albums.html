@@ -41,6 +41,13 @@
   </table>
   {% endif %}
 </div>
+{% if pages|default(1) > 1 %}
+<nav class="local-track-pages" aria-label="Saved album pages">
+  {% if page > 1 %}<a class="btn btn-ghost" href="/albums?view=saved&amp;page={{ page - 1 }}">Previous</a>{% endif %}
+  <span>Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a class="btn btn-ghost" href="/albums?view=saved&amp;page={{ page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
 
 {% else %}
 <div class="card library-index-card">
@@ -70,5 +77,12 @@
     </tbody>
   </table>
 </div>
+{% if pages|default(1) > 1 %}
+<nav class="local-track-pages" aria-label="Library album pages">
+  {% if page > 1 %}<a class="btn btn-ghost" href="/albums?view=playlists&amp;page={{ page - 1 }}">Previous</a>{% endif %}
+  <span>Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a class="btn btn-ghost" href="/albums?view=playlists&amp;page={{ page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
 {% endif %}
 {% endblock %}

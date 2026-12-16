@@ -1,6 +1,6 @@
 """DAO suite for ActionRepo (the undoable action log)."""
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest

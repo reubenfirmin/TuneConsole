@@ -5,7 +5,9 @@ import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.repos import profile_files
-from yt_playlist.rec import model_refresh, vibe_pools, vibe_readiness
+from yt_playlist.controllers.model_preparation import ModelPreparation
+from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
+from yt_playlist.rec import recording_ranking, vibe_pools, vibe_readiness_index
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web import app as web_app
 
@@ -20,9 +22,10 @@ def _pristine_current_schema():
 def forbid_preparation(monkeypatch):
     def unexpected(*args, **kwargs):
         raise AssertionError('Startup requests must only read prepared output')
-    for owner, name in ((model_refresh, 'rebuild'),
-                        (vibe_pools, 'prepare'), (vibe_pools, 'assemble'),
-                        (vibe_readiness, 'prepare'), (profile_files, 'read')):
+    for owner, name in ((ModelPreparation, 'rebuild'),
+                        (recording_ranking, 'run_batch'), (vibe_pools, 'assemble'),
+                        (ReadinessPass, 'run'), (vibe_readiness_index, 'prepare'),
+                        (profile_files, 'read')):
         monkeypatch.setattr(owner, name, unexpected)
     return unexpected
 

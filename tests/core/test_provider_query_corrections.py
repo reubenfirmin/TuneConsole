@@ -1,6 +1,6 @@
 """Correcting one query changes admission without discarding provider evidence."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

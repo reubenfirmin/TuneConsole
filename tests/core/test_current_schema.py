@@ -1,6 +1,6 @@
 """The current schema is complete without replaying the historical baseline."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest
@@ -72,7 +72,9 @@ def test_steering_upgrade_preserves_player_events_and_observations(pre_steering_
     assert 'taste_axis_id' not in {row[1] for row in conn.execute('PRAGMA table_info(player_events)')}
     conn.execute("INSERT INTO accounts(id,label,is_master) VALUES (1,'Main',1)")
     conn.execute("INSERT INTO player_events(id,account_id,kind,video_id,at) VALUES (99,1,'tick','video',3)")
-    rating_actions.append(conn, [(1, 'video', 'INDIFFERENT', 'LIKE', 'api', 4)])
+    conn.execute("""INSERT INTO player_events(account_id,kind,video_id,payload,at,rating_action_id)
+        VALUES (1,'confirmed_rating','video',
+            '{"previous_status":"INDIFFERENT","status":"LIKE","source":"api"}',4,1)""")
     axis_id = taste_axes.identity(conn, 'genre:jazz', create=True)
     conn.execute('''CREATE TABLE taste_steering_observations (
         id INTEGER PRIMARY KEY, axis_id INTEGER NOT NULL REFERENCES taste_axes(id),
@@ -146,18 +148,18 @@ def test_admission_binds_current_owners_and_both_memory_readers_use_them():
         assert isinstance(store.taste_groups.repository, GroupPreparationRepo)
         assert store.taste_groups.head() is None
         assert store.album_descriptions.summary() == (0, False)
-        assert store.recommendations.head('home') is None
+        assert not store.recommendations.available('home')
         with store.read_view() as reader:
             assert isinstance(reader.taste_groups, LiveTasteGroups)
             assert isinstance(reader.taste_groups.repository, GroupPreparationRepo)
             assert reader.album_descriptions.summary() == (0, False)
-            assert reader.recommendations.head('home') is None
+            assert not reader.recommendations.available('home')
             assert reader.taste_groups.head() is None
         with store.read_snapshot() as snapshot:
             assert isinstance(snapshot.store.taste_groups, LiveTasteGroups)
             assert isinstance(snapshot.store.taste_groups.repository, GroupPreparationRepo)
             assert snapshot.store.album_descriptions.summary() == (0, False)
-            assert snapshot.store.recommendations.head('home') is None
+            assert not snapshot.store.recommendations.available('home')
             assert snapshot.store.taste_groups.head() is None
         repo = store.taste_groups
         store.init_schema()
@@ -169,10 +171,10 @@ def test_admission_binds_current_owners_and_both_memory_readers_use_them():
 @pytest.mark.parametrize('sql', [
     'DROP INDEX ix_play_event_account_time',
     'DROP VIEW listening_days',
-    'DROP TRIGGER playlists_scope_insert',
+    'DROP VIEW content_refreshes',
     'DROP INDEX ix_album_feedback_queued_response',
-    "DELETE FROM settings WHERE key='catalog_identity_version'",
-    "UPDATE settings SET value='99' WHERE key='catalog_identity_version'",
+    "INSERT INTO settings(key,value) VALUES ('catalog_identity_version','2')",
+    "INSERT INTO settings(key,value) VALUES ('group_input_serial','0')",
     "UPDATE schema_changes SET name='wrong' WHERE version=31",
     "DELETE FROM schema_changes WHERE version=15",
     'CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at REAL NOT NULL)',

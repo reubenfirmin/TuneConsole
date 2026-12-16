@@ -96,6 +96,8 @@ def test_memberships_preferences_and_video_kinds_share_a_snapshot(file_backed_st
                                "(SELECT video_id FROM track_sources WHERE id=?)", (track,))
             store.conn.execute("UPDATE track_sources SET video_type='MUSIC_VIDEO_TYPE_OMV' WHERE video_id IN "
                                "(SELECT video_id FROM track_sources WHERE id=?)", (other,))
+            from yt_playlist.repos import source_metadata
+            source_metadata.refresh_entries(store.conn, (track, other))
         store.playlists.set_playlist_tracks(a, [track, other])
         original = type(store.overlaps).cleanup_preferences
 

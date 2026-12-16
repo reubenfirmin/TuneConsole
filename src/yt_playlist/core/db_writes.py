@@ -5,7 +5,7 @@ or gate HTTP readers. Requests use their own query-only connections. Do not add
 foreground borrowing, alternate writers, or request/worker priority handshakes.
 """
 from contextlib import contextmanager, ExitStack, nullcontext
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import time
 
 from .activity import check_cancellable_work

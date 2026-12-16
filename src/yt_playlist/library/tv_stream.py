@@ -3,7 +3,7 @@ from hashlib import sha224
 import json
 
 from yt_playlist.library.tv_launch import PendingTV, rollover
-from yt_playlist.library.playlist_snapshot import validate_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import validate_playlist
 from yt_playlist.library.playlist_policy import tv_continuation
 from yt_playlist.rec import tv
 
@@ -16,8 +16,8 @@ def _ordered_subsequence(candidate, sequence):
 def _remote_matches_expected(store, playlist_id, remote_videos, before):
     if remote_videos == before:
         return True
-    mirror = store.playlists.mirror_state(playlist_id)
-    baseline = json.loads(mirror['mirror_baseline']) if mirror and mirror['mirror_baseline'] else None
+    mirror = store.youtube.mirror_state(playlist_id)
+    baseline = mirror['mirror_baseline'] if mirror else None
     if baseline is not None and baseline.get('local_revision') == mirror['local_revision']:
         return False
     confirmed = [item['video_id'] for item in baseline.get('items', ())] if baseline else []
@@ -84,7 +84,7 @@ def _confirm(store, client, account_id, playlist, recipe, checkpoint, now):
         f"{playlist.id}:{recipe['tv_stream']}:{checkpoint['request_id']}".encode()).hexdigest()
     store.playlists.append_video_tracks_once(playlist.id, checkpoint['additions'], key)
     try:
-        outcome = store.playlists.reconcile_mirror(playlist.id, {account_id: client})
+        outcome = store.youtube.reconcile_mirror(playlist.id, {account_id: client})
     except Exception:
         raise PendingTV() from None
     if outcome not in ('confirmed', 'pending_update'):

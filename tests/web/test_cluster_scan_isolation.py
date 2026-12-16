@@ -1,7 +1,7 @@
 """Clusters scans keep ASGI/bridge work live and own their private readers."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from types import SimpleNamespace
 

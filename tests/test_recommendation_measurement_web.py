@@ -159,7 +159,7 @@ def test_cluster_save_is_a_generated_response_and_not_discovery_conversion(measu
     assert f'data-generated-playlist="{created.id}"' in result.text
     assert f'window.tcPlayPlaylist({created.id})' in result.text
     assert f'window.location.assign("/playlist/{created.id}")' in result.text
-    assert 'genComplete("", false)' in result.text
+    assert 'genComplete' not in result.text
     wait_feedback(store)
     score = scorecard.recommendation_scorecard(store, 90, 105)
     assert score["save"] == 1 and score["conversion"] == 0

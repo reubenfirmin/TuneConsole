@@ -5,10 +5,9 @@ import math
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
+from yt_playlist.core.activity import activity_for
 from yt_playlist.providers import enrichment, genres as genre_lib
 from yt_playlist.web.routes.genres import genre_list_context
-from yt_playlist.controllers.enrichment import EnrichmentCommands
-from yt_playlist.core.activity import activity_for
 from yt_playlist.web.context import is_htmx
 from yt_playlist.web.enrichment_chart import ALL_COLOR, COLORS, history_chart, run_colors
 
@@ -29,20 +28,23 @@ def _genre_progress(event):
     return result
 
 
-def build(ctx) -> APIRouter:
-    router = APIRouter()
-    store, templates = ctx.store, ctx.templates
-    commands = EnrichmentCommands(store.enrichment_reports, store.enrichment_queue, store.enrichment_state,
-        store.enrichment, store.tracks, store.settings, now=ctx.now_fn, worker=ctx.enrich_worker,
-        refresh=lambda **kwargs: store.rec_refresh.enqueue(),
-        jobs=ctx.jobs, logger=ctx.logger,
-        start_worker=activity_for(ctx).start_worker)
-    provider_labels = {**{p["name"]: p["label"] for p in enrichment.PROVIDERS}, 'youtube': 'YouTube Music'}
+class EnrichHandlers:
+    """Route handlers for corpus enrichment views, conflicts, and SSE jobs."""
 
-    def age(timestamp):
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.store = ctx.store
+        self.templates = ctx.templates
+        self.commands = ctx.enrichment_commands()
+        self.provider_labels = {
+            **{p["name"]: p["label"] for p in enrichment.PROVIDERS},
+            'youtube': 'YouTube Music',
+        }
+
+    def _age(self, timestamp):
         if timestamp is None:
             return "never"
-        seconds = max(0, int(ctx.now_fn() - timestamp))
+        seconds = max(0, int(self.ctx.now_fn() - timestamp))
         if seconds < 60:
             return f"{seconds}s ago"
         if seconds < 3600:
@@ -51,16 +53,18 @@ def build(ctx) -> APIRouter:
             return f"{seconds // 3600}h ago"
         return f"{seconds // 86400}d ago"
 
-    def _ctx():
-        facts = commands.query()
+    def _ctx(self):
+        facts = self.commands.query()
         cov = facts['cov']
         library_cov = facts['library_cov']
         timeline = facts['timeline']
         history = timeline[-1] if timeline else {'n': 0, 'refresh': 0}
+
         def pct(k):
             if k == 'checked':
                 return math.floor(1000 * history['n'] / cov['total']) / 10 if cov['total'] else 0
             return round(100 * library_cov[k] / library_cov['total']) if library_cov['total'] else 0
+
         queue = facts['queue']
         remaining = queue["total"]
         all_runs = facts['runs']
@@ -87,21 +91,24 @@ def build(ctx) -> APIRouter:
             **chart,
         }
 
-    @router.get("/enrich")
-    def enrich_page(request: Request):
-        return templates.TemplateResponse(request, "enrich.html", {
-            **_ctx(),
-            **genre_list_context(store),
+    def enrich_page(self, request: Request):
+        ctx = self._ctx()
+        if request.query_params.get('advanced') == 'genres':
+            ctx.update(genre_list_context(self.store))
+            ctx['builtin_count'] = len(genre_lib.builtin_names())
+        return self.templates.TemplateResponse(request, "enrich.html", ctx)
+
+    def enrich_advanced_genres(self, request: Request):
+        return self.templates.TemplateResponse(request, "_partials/genre_editor.html", {
+            **genre_list_context(self.store),
             "builtin_count": len(genre_lib.builtin_names()),
         })
 
-    @router.get("/enrich/stats")
-    def enrich_stats(request: Request):
-        return templates.TemplateResponse(request, "_partials/enrich_stats.html", _ctx())
+    def enrich_stats(self, request: Request):
+        return self.templates.TemplateResponse(request, "_partials/enrich_stats.html", self._ctx())
 
-    @router.get("/enrich/conflict-breakdown")
-    def conflict_breakdown(request: Request):
-        counts = store.enrichment_reports.conflict_support_breakdown()
+    def conflict_breakdown(self, request: Request):
+        counts = self.store.enrichment_reports.conflict_support_breakdown()
         total = sum(counts.values())
         parts = []
         position = 0
@@ -115,19 +122,19 @@ def build(ctx) -> APIRouter:
                           'pct': round(100 * counts[key] / total, 1) if total else 0,
                           'start': position, 'end': end})
             position = end
-        return templates.TemplateResponse(request, "_partials/enrich_conflict_breakdown.html",
-                                          {'parts': parts, 'total': total})
+        return self.templates.TemplateResponse(request, "_partials/enrich_conflict_breakdown.html",
+                                               {'parts': parts, 'total': total})
 
-    @router.get('/enrich/providers')
-    def provider_outcomes(request: Request):
+    def provider_outcomes(self, request: Request):
         def persist_missing(rows):
-            if ctx.work.accepting:
-                ctx.work.schedule(
+            if self.ctx.work.accepting:
+                self.ctx.work.schedule(
                     'enrichment provider outcomes backfill',
-                    lambda: store.enrichment_reports.save_missing_provider_outcomes(rows),
+                    lambda: self.store.enrichment_reports.save_missing_provider_outcomes(rows),
                 )
 
-        ledger = store.enrichment_reports.provider_outcomes(persist=False, on_missing=persist_missing)
+        ledger = self.store.enrichment_reports.provider_outcomes(
+            persist=False, on_missing=persist_missing)
         outcomes = {row['provider']: row for row in ledger['providers']}
         providers = [dict(provider=row['name'], label=row['label']) for row in enrichment.PROVIDERS]
         rows = []
@@ -152,60 +159,61 @@ def build(ctx) -> APIRouter:
                         'count': result[prefix + ('offered' if metric == 'offer' else 'used')],
                         'total': result[prefix + 'checked'] if metric == 'offer' else ledger['run_wins' if current else 'wins']})
             rows.append(result)
-        runs = store.enrichment_reports.run_timelines()
-        return templates.TemplateResponse(request, '_partials/enrich_providers.html',
+        from yt_playlist.controllers.enrichment_reports import EnrichmentReports as _EnrichmentReports
+
+        reports = self.store.enrichment_reports
+        use_lightweight = (
+            type(reports).run_timelines is _EnrichmentReports.run_timelines
+            and 'run_timelines' not in getattr(reports, '__dict__', {})
+            and hasattr(reports, 'run_ids')
+        )
+        runs = reports.run_ids() if use_lightweight else reports.run_timelines()
+        return self.templates.TemplateResponse(request, '_partials/enrich_providers.html',
             {'providers': rows, 'comparison': bool(ledger['run_id'] and ledger['has_prior']),
              'all_color': ALL_COLOR, 'current_color': run_colors(runs).get(ledger['run_id'], COLORS[len(runs) % len(COLORS)])})
 
-    def detail(request, view, page):
-        return templates.TemplateResponse(request, "enrich_detail.html", {
-            **commands.detail(view, page), "age": age,
-            "provider_labels": provider_labels,
+    def _detail(self, request, view, page):
+        return self.templates.TemplateResponse(request, "enrich_detail.html", {
+            **self.commands.detail(view, page), "age": self._age,
+            "provider_labels": self.provider_labels,
         })
 
-    @router.get("/enrich/queue")
-    def enrich_queue(request: Request, page: int = Query(1, ge=1)):
-        return detail(request, "queue", page)
+    def enrich_queue(self, request: Request, page: int = Query(1, ge=1)):
+        return self._detail(request, "queue", page)
 
-    @router.get("/enrich/processed")
-    def enrich_processed(request: Request, page: int = Query(1, ge=1)):
-        return detail(request, "processed", page)
+    def enrich_processed(self, request: Request, page: int = Query(1, ge=1)):
+        return self._detail(request, "processed", page)
 
-    @router.get("/enrich/conflicts")
-    def enrich_conflicts(request: Request, page: int = Query(1, ge=1)):
-        return detail(request, "conflicts", page)
+    def enrich_conflicts(self, request: Request, page: int = Query(1, ge=1)):
+        return self._detail(request, "conflicts", page)
 
-    @router.post("/enrich/conflicts/{track_id}/{field}")
-    async def resolve_enrich_conflict(request: Request, track_id: int, field: str,
-                                     page: int = Query(1, ge=1)):
+    async def resolve_enrich_conflict(self, request: Request, track_id: int, field: str,
+                                      page: int = Query(1, ge=1)):
         value = (await request.form()).get("value")
         try:
-            conflict = await activity_for(ctx).to_thread(commands.resolve_conflict, track_id, field, value)
+            conflict = await activity_for(self.ctx).to_thread(self.commands.resolve_conflict, track_id, field, value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if is_htmx(request):
-            return templates.TemplateResponse(request, "_partials/enrich_conflict.html", {
+            return self.templates.TemplateResponse(request, "_partials/enrich_conflict.html", {
                 "c": conflict, "saved": True,
-                "provider_labels": provider_labels, "page": page,
+                "provider_labels": self.provider_labels, "page": page,
             })
         return RedirectResponse(f"/enrich/conflicts?page={page}", status_code=303)
 
-    @router.post("/enrich/toggle")
-    def enrich_toggle(request: Request):
-        commands.toggle()
-        return templates.TemplateResponse(request, "_partials/enrich_stats.html", _ctx())
+    def enrich_toggle(self, request: Request):
+        self.commands.toggle()
+        return self.templates.TemplateResponse(request, "_partials/enrich_stats.html", self._ctx())
 
-    @router.post("/track/{track_id}/genre-lookup")
-    def genre_lookup(track_id: int):
+    def genre_lookup(self, track_id: int):
         """Start the normal provider waterfall for one track; progress streams over SSE."""
-        job = commands.lookup_genre(store, track_id)
+        job = self.commands.lookup_genre(self.store, track_id)
         if job is None:
             return Response(status_code=404)
         return JSONResponse({"job_id": job.id})
 
-    @router.get("/track/genre-lookup/events/{job_id}")
-    async def genre_lookup_events(request: Request, job_id: int):
-        job = ctx.jobs.get(job_id)
+    async def genre_lookup_events(self, request: Request, job_id: int):
+        job = self.ctx.jobs.get(job_id)
         if job is None or job.source != "genre-lookup":
             raise HTTPException(status_code=404, detail="Genre lookup is missing or expired.")
 
@@ -213,4 +221,20 @@ def build(ctx) -> APIRouter:
         return StreamingResponse(stream_job(job, request, transform=_genre_progress,
             terminal=lambda: {'type': 'end', 'error': bool(job.error)}), media_type="text/event-stream")
 
+
+def build(ctx) -> APIRouter:
+    router = APIRouter()
+    handlers = EnrichHandlers(ctx)
+    router.get("/enrich")(handlers.enrich_page)
+    router.get("/enrich/advanced/genres")(handlers.enrich_advanced_genres)
+    router.get("/enrich/stats")(handlers.enrich_stats)
+    router.get("/enrich/conflict-breakdown")(handlers.conflict_breakdown)
+    router.get('/enrich/providers')(handlers.provider_outcomes)
+    router.get("/enrich/queue")(handlers.enrich_queue)
+    router.get("/enrich/processed")(handlers.enrich_processed)
+    router.get("/enrich/conflicts")(handlers.enrich_conflicts)
+    router.post("/enrich/conflicts/{track_id}/{field}")(handlers.resolve_enrich_conflict)
+    router.post("/enrich/toggle")(handlers.enrich_toggle)
+    router.post("/track/{track_id}/genre-lookup")(handlers.genre_lookup)
+    router.get("/track/genre-lookup/events/{job_id}")(handlers.genre_lookup_events)
     return router

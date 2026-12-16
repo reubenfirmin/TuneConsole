@@ -114,7 +114,7 @@ def test_merge_receipt_waits_visibly_then_renders_the_saved_edit(live_merge_app,
         if delivery == 'lost-receipt':
             assert receipts == [202]
         draft = case['store'].actions.get_draft(case['ids'])
-        assert json.loads(draft.params_json)['excluded'] == ['v:v1']
+        assert json.loads(draft.params_json)['excluded'] == ['k:alpha song|x']
         page.reload()
         expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()
         assert len(posts) == 1

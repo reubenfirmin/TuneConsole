@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 
 from yt_playlist.repos import action_backup_inventory, action_work, playlist_scopes
+from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.core.sql import chunked, in_placeholders
@@ -127,7 +128,7 @@ class ActionRepo(Repo):
             records = {}
             for row in rows:
                 owner = dict(row)
-                backups = action_backup_inventory.decode(row['id'], owner.pop(action_backup_inventory.COLUMN))
+                backups = action_backup_inventory.records(conn, row['id'])
                 records[row['id']] = dict(row=owner, targets=[], steps=[], backups=backups)
             # Reuse the selected IDs and read the associated rows on the same
             # snapshot, even if another process updates the action's status.
@@ -159,6 +160,92 @@ class ActionRepo(Repo):
     @synchronized
     def get_actions(self):
         return self._owned_records("WHERE kind<>'tv_launch'")
+
+    @synchronized
+    def get_actions_by_ids(self, action_ids):
+        ids = sorted({int(aid) for aid in action_ids if aid is not None})
+        if not ids:
+            return []
+        rows = []
+        for batch in chunked(ids):
+            rows.extend(self._owned_records(
+                f"WHERE id IN ({in_placeholders(batch)}) AND kind<>'tv_launch'",
+                tuple(batch),
+            ))
+        rows.sort(key=lambda facts: facts['row']['id'], reverse=True)
+        return rows
+
+    @synchronized
+    def copy_playlist_headers(self):
+        rows = self.conn.execute(
+            "SELECT id, kind, recovery_filename, recovery_digest, recovery_bytes "
+            "FROM actions WHERE kind='copy_playlist' AND status<>'draft' ORDER BY id DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @synchronized
+    def get_actions_page(self, *, limit=50, offset=0, exclude_ids=()):
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        excluded = sorted({int(aid) for aid in exclude_ids if aid is not None})
+        base_where = "WHERE status<>'draft' AND kind NOT IN ('tv_launch','gc_generated')"
+        conn = self.conn
+        borrowed = conn.in_transaction
+        if not borrowed:
+            conn.execute('BEGIN')
+        try:
+            if not excluded:
+                total = conn.execute(f'SELECT COUNT(*) FROM actions {base_where}').fetchone()[0]
+                if not total or offset >= total:
+                    return [], total
+                rows = conn.execute(
+                    f'SELECT * FROM actions {base_where} ORDER BY id DESC LIMIT ? OFFSET ?',
+                    (limit, offset),
+                ).fetchall()
+            elif len(excluded) <= 500:
+                ph = in_placeholders(excluded)
+                where = f'{base_where} AND id NOT IN ({ph})'
+                total = conn.execute(f'SELECT COUNT(*) FROM actions {where}', tuple(excluded)).fetchone()[0]
+                if not total or offset >= total:
+                    return [], total
+                rows = conn.execute(
+                    f'SELECT * FROM actions {where} ORDER BY id DESC LIMIT ? OFFSET ?',
+                    tuple(excluded) + (limit, offset),
+                ).fetchall()
+            else:
+                excluded_set = set(excluded)
+                all_ids = [
+                    row[0] for row in conn.execute(f'SELECT id FROM actions {base_where} ORDER BY id DESC')
+                    if row[0] not in excluded_set
+                ]
+                total = len(all_ids)
+                page_ids = all_ids[offset:offset + limit]
+                if not page_ids:
+                    return [], total
+                rows = conn.execute(
+                    f"SELECT * FROM actions WHERE id IN ({in_placeholders(page_ids)}) ORDER BY id DESC",
+                    tuple(page_ids),
+                ).fetchall()
+            if not rows:
+                return [], total
+            records = {}
+            for row in rows:
+                owner = dict(row)
+                backups = action_backup_inventory.records(conn, row['id'])
+                records[row['id']] = dict(row=owner, targets=[], steps=[], backups=backups)
+            action_ids = list(records)
+            for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                for batch in chunked(action_ids):
+                    for child in conn.execute(
+                        f'SELECT * FROM action_{table} WHERE action_id IN ({in_placeholders(batch)}) '
+                        f'ORDER BY action_id,{child_order}',
+                        batch,
+                    ):
+                        records[child['action_id']][table].append(dict(child))
+            return list(records.values()), total
+        finally:
+            if not borrowed:
+                conn.rollback()
 
     @synchronized
     def versions(self, kind):
@@ -249,6 +336,11 @@ class ActionRepo(Repo):
     @synchronized
     def insert_action(self, kind, status, created_at, *, identity, revision, idempotency_key, intent_digest,
                       undo_of, mode, reference, reviewed=None, signature=None):
+        if reviewed is not None:
+            current = self.reviewed_draft(reviewed['id'], reviewed['revision'])
+            if current['draft_signature'] != reviewed['draft_signature']:
+                raise ValueError('Reviewed draft signature is no longer current')
+        before = collection_recovery_epoch.references(self.conn, 'actions', 'id=?', (identity,))
         self.conn.execute('INSERT INTO actions(id,kind,status,revision,idempotency_key,intent_digest,undo_of_action_id,'
             'execution_mode,created_at,recovery_filename,recovery_digest,recovery_bytes,draft_signature,draft_updated_at) '
             'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -257,25 +349,34 @@ class ActionRepo(Repo):
         if reviewed is not None:
             self.conn.execute('UPDATE actions SET reviewed_draft_id=?,reviewed_draft_revision=?,reviewed_draft_signature=? WHERE id=?',
                 (reviewed['id'], reviewed['revision'], reviewed['draft_signature'], identity))
+        if before != collection_recovery_epoch.references(self.conn, 'actions', 'id=?', (identity,)):
+            collection_recovery_epoch.changed(self.conn)
         return identity
 
     @synchronized
     def update_draft(self, identity, revision, now, reference):
-        self.conn.execute('UPDATE actions SET revision=?,draft_updated_at=?,recovery_filename=?,recovery_digest=?,recovery_bytes=? WHERE id=?',
-            (revision,now,*reference,identity))
+        with collection_recovery_epoch.changing(self.conn, 'actions', 'id=?', (identity,)):
+            self.conn.execute('UPDATE actions SET revision=?,draft_updated_at=?,recovery_filename=?,recovery_digest=?,recovery_bytes=? WHERE id=?',
+                (revision,now,*reference,identity))
 
     @synchronized
     def update_action(self, identity, status, now, *, revision, reference):
-        self.conn.execute('UPDATE actions SET status=?,executed_at=?,revision=?,recovery_filename=?,recovery_digest=?,recovery_bytes=? '
-            'WHERE id=?', (status,now,revision,*reference,identity))
+        action_work.status(self.conn, identity, status)
+        with collection_recovery_epoch.changing(self.conn, 'actions', 'id=?', (identity,)):
+            self.conn.execute('UPDATE actions SET status=?,executed_at=?,revision=?,recovery_filename=?,recovery_digest=?,recovery_bytes=? '
+                'WHERE id=?', (status,now,revision,*reference,identity))
 
     @synchronized
     def delete_action(self, identity):
-        with self.conn.atomic(join=True):
+        row = self.header(identity)
+        if row and row['kind'] != 'merge_draft' and row['status'] not in ('executed', 'undone', 'failed', 'cancelled'):
+            raise ValueError('Action history is retained for recovery and links')
+        with collection_recovery_epoch.changing(self.conn, 'actions', 'id=?', (identity,)):
             self.conn.execute('DELETE FROM actions WHERE id=?', (identity,))
 
     @synchronized
     def claim_execution(self, identity, status, now, *, previous_revision, token, revision):
+        action_work.status(self.conn, identity, status)
         changed = self.conn.execute('UPDATE actions SET status=?,executed_at=?,execution_token=?,revision=? WHERE id=? AND revision=?',
             (status,now,token,revision,identity,previous_revision)).rowcount
         if changed != 1:
@@ -311,11 +412,17 @@ class ActionRepo(Repo):
 
     @synchronized
     def store_step(self, identity, action, target, position, operation, value, phase, outcome, observed, backup, evidence, now):
+        action_work.step(self.conn, identity, action, target, position, operation, value, phase, backup)
+        before = collection_recovery_epoch.references(self.conn, 'action_steps', 'id=?', (identity,))
         created, created_scope = value.get('created_id'), None
         if created is not None:
             owner = self.conn.execute('SELECT account_id FROM action_targets WHERE id=?', (target,)).fetchone()
             if owner and owner[0] is not None:
                 created_scope = playlist_scopes.ensure(self.conn, created, owner[0])
+                if not self.conn.execute('SELECT 1 FROM playlist_scopes WHERE id=? AND provider_playlist_id=? '
+                        "AND (kind='shared' OR (kind='account' AND account_id=?))",
+                        (created_scope, created, owner[0])).fetchone():
+                    raise ValueError('Recovery creation scope disagrees with its target')
         self.conn.execute('INSERT INTO action_steps(id,action_id,target_id,position,operation,phase,outcome,creation_marker,'
             'created_provider_id_snapshot,created_playlist_scope_id,original_survived,observed_status,backup_filename,backup_digest,'
             'backup_bytes,backup_status,updated_at,recovery_filename,recovery_digest,recovery_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) '
@@ -326,6 +433,8 @@ class ActionRepo(Repo):
             'recovery_filename=excluded.recovery_filename,recovery_digest=excluded.recovery_digest,recovery_bytes=excluded.recovery_bytes',
             (identity,action,target,position,operation,phase,outcome,value.get('marker'),created,created_scope,
              value.get('original_survived'),observed,*backup,now,*evidence))
+        if before != collection_recovery_epoch.references(self.conn, 'action_steps', 'id=?', (identity,)):
+            collection_recovery_epoch.changed(self.conn)
 
     @synchronized
     def targets(self, action, role, *, incomplete=False):
@@ -339,8 +448,7 @@ class ActionRepo(Repo):
         row = self.conn.execute('SELECT s.action_id FROM action_targets t JOIN action_steps s ON s.target_id=t.id '
             'JOIN actions a ON a.id=s.action_id WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? '
             f'AND a.status NOT IN ({marks}) '
-            "AND (s.outcome='unknown' OR (s.operation='delete_playlist' AND s.phase='pending' "
-            "AND s.outcome='not_sent' AND a.idempotency_key='legacy-action:'||a.id)) LIMIT 1", (account,remote,*finished)).fetchone()
+            "AND s.outcome='unknown' LIMIT 1", (account,remote,*finished)).fetchone()
         return row[0] if row else None
 
     @synchronized
@@ -374,6 +482,9 @@ class ActionRepo(Repo):
 
     @synchronized
     def mark_step(self, identity, phase, outcome):
+        row = self.conn.execute('SELECT phase FROM action_steps WHERE id=?', (identity,)).fetchone()
+        if row:
+            action_work.transition(row[0], phase, step=True)
         self.conn.execute('UPDATE action_steps SET phase=?,outcome=? WHERE id=?', (phase,outcome,identity))
 
     @synchronized

@@ -4,6 +4,7 @@ import json
 from contextlib import closing
 
 from tests.genre_catalog_support import bound_catalog
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 from yt_playlist.repos.playlist_scopes import ensure
@@ -34,7 +35,7 @@ def test_c260_upgrade_preserves_account_and_historical_entries(tmp_path, monkeyp
                     "BEGIN SELECT RAISE(ABORT,'Playlist entry does not have an active owner'); END")
 
         account = store.accounts.upsert_account('me', None, True)
-        source = store.tracks.upsert_track('video', 'Song', 'Artist', None, 180)
+        source = seed_entry(conn, 'video', 'Song', 'Artist', duration_s=180)
         playlists = {}
         with conn.atomic():
             for provider in ('LM', 'SE', 'shared', 'history'):
@@ -66,8 +67,7 @@ def test_c260_upgrade_preserves_account_and_historical_entries(tmp_path, monkeyp
             assert references == expected
         assert conn.execute('SELECT is_current FROM playlists WHERE id=?',
                             (playlists['history'],)).fetchone()[0] == 0
-        baseline = json.loads(conn.execute('SELECT mirror_baseline FROM playlists WHERE id=?',
-                                           (playlists['shared'],)).fetchone()[0])
+        baseline = store.youtube.mirror_state(playlists['shared'])['mirror_baseline']
         assert [item['local_id'] for item in baseline['items']] == [
             row[0] for row in before if row[1] == playlists['shared']]
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
@@ -85,18 +85,19 @@ def test_extension_upgrade_removes_only_append_receipts(tmp_path, monkeypatch):
             previous.setattr(regular, 'CHANGES', regular.CHANGES[:282])
             store.init_schema()
         account = store.accounts.upsert_account('main', None, True)
-        source = store.tracks.upsert_track('accepted-video', 'Accepted song', 'Artist', available=True)
+        source = seed_entry(conn, 'accepted-video', 'Accepted song', 'Artist', available=True)
         recording = store.tracks.catalog_subject(source)['recording_id']
         playlist = store.playlists.create_device_playlist('Saved', [(source, recording, None)], account_id=account)
-        state = store.playlists.mirror_state(playlist)
-        attempt = {'kind': 'update', 'marker': 'existing', 'local_revision': state['local_revision'],
+        local_revision = conn.execute('SELECT local_revision FROM playlists WHERE id=?', (playlist,)).fetchone()[0]
+        attempt = {'kind': 'update', 'marker': 'existing', 'local_revision': local_revision,
                    'videos': ['accepted-video'], 'appended': {'accepted-video': 1}, 'started_at': 1}
-        store.playlists.repository.set_mirror_attempt(playlist, state['local_revision'], attempt)
+        with conn.atomic():
+            conn.execute('UPDATE playlists SET mirror_attempt=? WHERE id=?', (json.dumps(attempt), playlist))
         before = store.playlists.device_playlist(playlist)
         history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
         store.init_schema()
         expected = {key: value for key, value in attempt.items() if key != 'appended'}
-        assert json.loads(store.playlists.mirror_state(playlist)['mirror_attempt']) == expected
+        assert store.youtube.mirror_state(playlist)['mirror_attempt'] == expected
         assert store.playlists.device_playlist(playlist) == before
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')][:282] == history
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()

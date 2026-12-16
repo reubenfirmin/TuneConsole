@@ -1,0 +1,64 @@
+{% macro distribution_figure(vibe, distribution) %}
+<figure class="taste-vibe-distribution taste-vibe-distribution-{{ distribution.style }}">
+  <figcaption>{{ distribution.label }}</figcaption>
+  {% if distribution.total %}
+  <div class="taste-vibe-distribution-chart">
+  <svg class="taste-vibe-distribution-labels" height="110" role="img"
+       aria-labelledby="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-title taste-vibe-{{ vibe.key }}-{{ distribution.style }}-description">
+    <title id="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-title">{{ distribution.label }} distribution for {{ vibe.label }}</title>
+    <desc id="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-description">{{ 'Confidence' if distribution.style == 'confidence' else 'Score' }} from 0 to 100 percent, with {{ distribution.counts | join(', ') }} songs in successive ten percent bands.</desc>
+    <text class="taste-vibe-distribution-y-title" x="10" y="44" text-anchor="middle" transform="rotate(-90 10 44)">Songs</text>
+    <text x="41" y="21" text-anchor="end">{{ '{:,}'.format(distribution.peak) }}</text>
+    <text x="41" y="71" text-anchor="end">0</text>
+    <text x="48" y="86" text-anchor="middle">0</text>
+    <text x="50%" dx="15" y="86" text-anchor="middle">50</text>
+    <text x="100%" dx="-18" y="86" text-anchor="middle">100</text>
+    <text x="50%" dx="15" y="104" text-anchor="middle">{{ 'Confidence (%)' if distribution.style == 'confidence' else 'Score (%)' }}</text>
+  </svg>
+  <svg class="taste-vibe-distribution-plot"
+       viewBox="{{ distribution.left }} 0 {{ distribution.right - distribution.left }} 110" preserveAspectRatio="none" aria-hidden="true">
+    <path class="taste-vibe-distribution-axis" d="M{{ distribution.left }} 18V68H{{ distribution.right }}M{{ distribution.left }} 68V72M{{ distribution.middle }} 68V72M{{ distribution.right }} 68V72"/>
+    <polyline class="taste-vibe-distribution-line" points="{{ distribution.points }}"/>
+    {% for marker in distribution.markers %}<circle class="taste-vibe-distribution-point" cx="{{ marker.x }}" cy="{{ marker.y }}" r="2.5"/>{% endfor %}
+  </svg>
+  </div>
+  {% else %}
+  <p>{% if distribution.style == 'sample' %}No audio measurements yet.{% elif distribution.style == 'confidence' and vibe.predicted_total %}Confidence is not available for these estimates yet.{% else %}No estimates yet.{% endif %}</p>
+  {% endif %}
+</figure>
+{% endmacro %}
+
+{% macro error_pair(period, bands) %}
+<div class="taste-vibe-error-pair">
+  {% for prediction in ('earlier', 'latest') %}{% set index = loop.index0 %}
+  <figure class="taste-vibe-error-histogram" data-prediction="{{ prediction }}" aria-label="{{ period.label }}: {{ prediction }} predictions for {{ period.count }} songs; average difference {{ period.mean_errors[index] }} percentage points">
+    {% for count in period.errors[index] %}<i class="taste-vibe-error-bin error-band-{{ loop.index0 }}" data-count="{{ count }}" style="width: {{ count / period.count * 100 }}%" aria-label="{{ bands[loop.index0] }} percentage points: {{ count }} songs"></i>{% endfor %}
+  </figure>
+  {% endfor %}
+</div>
+{% endmacro %}
+
+{% macro prediction_coverage(item) %}
+<figure class="taste-vibe-error-coverage-chart" aria-label="Sampled songs and available predictions by {{ item.unit }}">
+  <div class="taste-vibe-error-coverage-max">{{ item.coverage_max }}</div>
+  <div class="taste-vibe-error-coverage-bars" style="grid-template-columns: repeat({{ item.coverage_span }}, minmax(0, 1fr))">
+    {% for period in item.periods %}
+    <div class="taste-vibe-error-coverage" style="grid-column: {{ item.coverage_span - period.offset }}" data-vibe="{{ item.key }}" data-date="{{ period.date }}" data-compared="{{ period.count }}" data-eligible="{{ period.eligible }}" aria-label="{{ period.label }}: {{ period.count }} of {{ period.eligible }} songs compared; {{ period.single }} with one prior prediction; {{ period.missing }} without a prior prediction">
+      <div class="taste-vibe-error-coverage-bar" style="height: {{ period.eligible / item.coverage_max * 100 }}%"><i class="paired" style="height: {{ period.count / period.eligible * 100 }}%"></i><i class="single" style="height: {{ period.single / period.eligible * 100 }}%"></i><i class="none" style="height: {{ period.missing / period.eligible * 100 }}%"></i></div>
+    </div>
+    {% endfor %}
+  </div>
+  <figcaption><time datetime="{{ item.periods[0].date }}">{{ item.periods[0].label }}</time><time datetime="{{ item.periods[-1].date }}">{{ item.periods[-1].label }}</time></figcaption>
+</figure>
+{% endmacro %}
+
+{% macro choice_tiles(lanes) %}
+<ol class="taste-choice-heatmap" aria-label="Mix Tape selections by type">
+  {% for lane in lanes %}
+  <li style="--choice-heat:{{ 4 + lane.percent * 0.5 }}%">
+    <span>{{ lane.name }}</span>
+    <div><strong>{{ lane.percent }}%</strong><small>{{ lane.count }} {{ 'pick' if lane.count == 1 else 'picks' }}</small></div>
+  </li>
+  {% endfor %}
+</ol>
+{% endmacro %}

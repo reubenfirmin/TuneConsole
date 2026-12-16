@@ -7,7 +7,8 @@ absolute shares onto a 0..axis_max % axis.
 """
 import pytest
 
-from yt_playlist.rec.ticker import candle_geometry, ticker_rows
+from yt_playlist.rec.ticker import ticker_rows
+from yt_playlist.web.chart_series import candle_geometry
 
 
 def _by_cat(out):

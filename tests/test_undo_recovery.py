@@ -9,7 +9,7 @@ from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
 from tests.web_consumer_support import install_routes, route_schema, route_store
 from yt_playlist.composition.store import Store
-from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library import executor, playlist_backups, playlist_commands, playlist_undo
 from yt_playlist.library.undo_conflicts import playlist_state
 from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST, UNDO
@@ -83,7 +83,7 @@ def isolated_home(tmp_path, monkeypatch):
 def _deleted(store, client):
     iid = store.accounts.upsert_account("Main", None, True)
     pid = store.playlists.upsert_playlist(iid, "SOURCE", "Source", 2, "", 1)
-    executor.delete_playlist(store, pid, client, 2)
+    playlist_commands.delete_playlist(store, pid, client, 2)
     return iid, store.actions.get_actions()[0].id
 
 
@@ -203,7 +203,7 @@ def test_original_surviving_failed_forward_delete_is_reused_without_duplicate(st
     def failed_delete(pid):
         raise TimeoutError("Forward deletion reply lost")
 
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
 
     monkeypatch.setattr(client, "delete_playlist", failed_delete)
     executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)
@@ -241,7 +241,7 @@ def test_move_with_lost_forward_delete_reply_retains_and_restores_its_backup(sto
     pid = store.playlists.upsert_playlist(iid, "SOURCE", "Source", 2, "", 1)
     store.playlists.set_playlist_tracks(pid, [store.tracks.upsert_track(v, v, "Artist", None, 200) for v in ("a", "b")])
     source.lose_delete = True
-    result = executor.copy_or_move_playlist(store, pid, other, source, destination, 2, delete_source=True)
+    result = playlist_commands.copy_or_move_playlist(store, pid, other, source, destination, 2, delete_source=True)
     assert not result["deleted"] and result["delete_error"]
     aid = store.actions.get_actions()[0].id
     assert json.loads(store.actions.get_action(aid).undo_json)["backup"]

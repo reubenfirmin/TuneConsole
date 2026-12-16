@@ -6,7 +6,8 @@ import pytest
 from yt_playlist.core import fao
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.rec import musical_preparation
-from yt_playlist.repos import catalog_writes, metadata_runtime, prepared_inputs
+from tests import catalog_write_support as catalog_writes
+from yt_playlist.repos import prepared_inputs
 from yt_playlist.repos.track_sources import save_to_library
 
 
@@ -53,7 +54,7 @@ def test_profile_files_are_written_before_the_repository_transaction(store, monk
 
     monkeypatch.setattr(fao, 'prepare', outside_transaction)
     assert musical_preparation.source_step(store, 30)
-    assert not store.conn.execute('SELECT 1 FROM rec_musical_sources WHERE source_key=? AND pending_position IS NOT NULL',
+    assert not store.conn.execute('SELECT 1 FROM rec_musical_sources WHERE id=? AND pending_position IS NOT NULL',
                                   (source,)).fetchone()
     body = '{"version":"v","dimensions":{}}'
     digest = hashlib.sha256(body.encode()).hexdigest()
@@ -63,11 +64,7 @@ def test_profile_files_are_written_before_the_repository_transaction(store, monk
     assert not store.conn.in_transaction
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_library_facts_match_recording_facts_with_missing_heads_and_corrections(store, runtime):
-    if runtime:
-        with store.conn:
-            metadata_runtime.activate(store.conn)
+def test_library_facts_match_recording_facts_with_missing_heads_and_corrections(store):
     source = seed_source(store)
     assert musical_preparation.source_step(store, 30)
     key = 'song|artist'
@@ -85,14 +82,47 @@ def test_library_facts_match_recording_facts_with_missing_heads_and_corrections(
             {'library': {'genre': None, 'year': None, 'audio': {}}, 'discovered': None}, 'd' * 64, 1, 1)
         # An unprepared source sorts before the published source and must still
         # occupy the first slot when the caller admits only one source.
-        blocked = '!' + source
-        store.conn.execute("INSERT INTO rec_musical_sources(source_key,provider,scope,entity_id) "
-                           "VALUES (?,'fixture','recording','not-prepared')", (blocked,))
-        store.conn.execute('INSERT INTO rec_musical_links(source_key,recording_id,delivery_id) VALUES (?,?,?)',
-                           (blocked, rid, ''))
+        blocked_id = store.conn.execute(
+            "INSERT INTO rec_musical_sources(provider,scope,entity_id) "
+            "VALUES ('!fixture','recording','not-prepared')"
+        ).lastrowid
+        store.conn.execute('INSERT INTO rec_musical_links(source_id,recording_id,delivery_id) VALUES (?,?,?)',
+                           (blocked_id, rid, ''))
     repository = store.musical_profiles.repository
     assert repository.library_recording_facts() == repository.recording_facts([key])
     assert repository.library_recording_facts(max_sources=1) == repository.recording_facts([key], max_sources=1)
     refs, _choices, truncated = repository.library_recording_facts(max_sources=1)[key]
     assert refs == [] and truncated
     assert store.musical_profiles.library_recording_inputs()[key][1] == {'bpm': 130, 'genre': None}
+
+
+def test_unchanged_recording_profile_staging_and_publication_skip_file_writes(store, monkeypatch):
+    seed_source(store)
+    body = '{"dimensions":{},"version":"v"}'
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    rows = [('song|artist', body, 'v', digest)]
+    store.musical_profiles.publish_recordings(rows, 31)
+    receipts_before = store.conn.execute(
+        "SELECT count(*) FROM collection_file_writes WHERE kind='profile'").fetchone()[0]
+    writes = []
+    original_prepare = fao.prepare
+
+    def track_writes(path, *args, **kwargs):
+        writes.append(path)
+        return original_prepare(path, *args, **kwargs)
+
+    monkeypatch.setattr(fao, 'prepare', track_writes)
+    with store.read_snapshot() as snapshot:
+        snapshot.store.musical_profiles.stage_recordings(rows, target=store.musical_profiles)
+        assert snapshot.publish_ordered(lambda: store.musical_profiles.publish_recordings(rows, 32))
+    assert writes == []
+    assert store.conn.execute(
+        "SELECT count(*) FROM collection_file_writes WHERE kind='profile'").fetchone()[0] == receipts_before
+
+    updated = '{"dimensions":{"bpm":124},"version":"v"}'
+    updated_rows = [('song|artist', updated, 'v', hashlib.sha256(updated.encode()).hexdigest())]
+    with store.read_snapshot() as snapshot:
+        snapshot.store.musical_profiles.stage_recordings(updated_rows, target=store.musical_profiles)
+        assert snapshot.publish_ordered(lambda: store.musical_profiles.publish_recordings(updated_rows, 33))
+    assert len(writes) == 1
+    assert store.musical_profiles.by_keys(['song|artist'])['song|artist']['dimensions'] == {'bpm': 124}

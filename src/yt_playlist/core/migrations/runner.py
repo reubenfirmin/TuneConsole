@@ -123,6 +123,8 @@ def migrate(conn, *, registry=None, clock=time.time, prepare_change=None):
                 conn.rollback()
                 if changes < len(regular.CHANGES):
                     regular.migrate(conn, clock=clock, prepare_change=prepare_change)
+                    from yt_playlist.core.sqlite_lifecycle import compact_sparse_database
+                    compact_sparse_database(conn)
                 return False
             conn.rollback()
             from yt_playlist.core.sqlite_lifecycle import enable_incremental_auto_vacuum

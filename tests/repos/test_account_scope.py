@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from yt_playlist.core.accounts import client_for
+from yt_playlist.controllers.youtube.accounts import client_for
 
 
 def test_system_curation_is_per_account_and_survives_membership_removal(store):

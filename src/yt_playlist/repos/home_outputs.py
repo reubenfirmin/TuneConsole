@@ -103,12 +103,15 @@ def publication_id(conn, surface):
 
 def manifest(conn, surface):
     """Capture SQL metadata only; opening the selected files belongs to callers."""
-    row = publication_files.fields(conn, PREFIX + surface, 'id', 'content_digest', 'total_bytes',
-                                   'part_count', 'files', 'schema_version')
-    if row is None:
+    doc = publication_files.document(conn, PREFIX + surface)
+    if doc is None:
         return None
-    identity, digest, size, count, encoded, schema = row
-    parts = [tuple(part[2:6]) for part in json.loads(encoded)]
+    identity = doc.get('id')
+    digest = doc.get('content_digest')
+    size = doc.get('total_bytes')
+    count = doc.get('part_count')
+    schema = doc.get('schema_version')
+    parts = [tuple(part[2:6]) for part in (doc.get('files') or ())]
     if [part[0] for part in parts] != list(map(str, range(count))):
         raise ValueError('Incomplete Home display parts')
     return Manifest(identity, digest, size, parts, schema)

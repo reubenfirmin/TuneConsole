@@ -5,6 +5,7 @@ import urllib.error
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.recording_evidence import RecordingProof, annotations_supported, recording_supports
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.providers import musicbrainz
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
 
@@ -31,10 +32,13 @@ class MatchingEvidence:
         self.recordings, self.artists, self.releases, self.searches = {}, {}, {}, {}
         self.release_links = {}
         self.proofs = {}
+        self._cooldown_error = None
 
     def _read(self, cache, key, fetch, *, identity=None, project=None):
         if key in cache:
             return cache[key]
+        if self._cooldown_error is not None:
+            return LookupResult('deferred', error=self._cooldown_error)
         try:
             value = fetch()
             if identity is not None and (not isinstance(value, dict) or value.get('id') != identity):
@@ -50,6 +54,8 @@ class MatchingEvidence:
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                 result = LookupResult('not_found')
             else:
+                if isinstance(error, IntegrationUnavailable) and getattr(error, 'outage', True):
+                    self._cooldown_error = error
                 logger.info('Recording evidence lookup deferred: %s', type(error).__name__)
                 return LookupResult('deferred', error=error)
         cache[key] = result

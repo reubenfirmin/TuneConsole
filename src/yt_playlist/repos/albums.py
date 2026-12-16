@@ -1,7 +1,7 @@
 """Canonical album rows, exact release links and their ordered artist references."""
 from contextlib import contextmanager
 
-from yt_playlist.repos import album_tracklists, genre_classifications
+from yt_playlist.repos import album_tracklists, genre_classifications, recording_library, album_note_requests
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.core.sql import in_placeholders
 
@@ -30,8 +30,10 @@ class AlbumRepo(Repo):
                 in_placeholders(values)+')', tuple(values.values())).lastrowid
             self.conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id) VALUES ('youtube',?,?)", (browse, aid))
         else:
+            previous = album_note_requests.inputs(self.conn, aid)
             self.conn.execute('UPDATE albums SET '+','.join(field+'=?' for field in values)+' WHERE id=?',
                               (*values.values(), aid))
+            album_note_requests.refresh_inputs(self.conn, aid, previous)
         return aid
 
     @synchronized
@@ -45,6 +47,7 @@ class AlbumRepo(Repo):
     def link_entry(self, aid, entry, source):
         with self.conn.atomic(join=True):
             album_tracklists.associate(self.conn, aid, entry, source)
+            recording_library.refresh(self.conn, recording_library.affected(self.conn, albums=(aid,)), saved=False, listened=False)
 
     @lookup_read
     def linked_artist_inputs(self, aid):

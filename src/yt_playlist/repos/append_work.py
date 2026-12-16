@@ -1,18 +1,26 @@
-"""TV append checkpoints stored on their saved playlist scope."""
-import json
+"""TV append checkpoints stored per saved playlist scope in managed TV state files."""
+
+from yt_playlist.repos.state_document_files import TV
 
 
-COLUMN = 'tv_appends'
-DECLARATION = f"{COLUMN} TEXT CHECK({COLUMN} IS NULL OR json_type({COLUMN}) IS 'array')"
+def _document_name(scope):
+    return f'appends:{scope}'
 
 
 def entries(conn, scope):
-    row = conn.execute(f'SELECT {COLUMN} FROM playlist_scopes WHERE id=?', (scope,)).fetchone()
-    return json.loads(row[0]) if row and row[0] is not None else []
+    if not TV.available(conn):
+        return []
+    return list(TV.read(conn, _document_name(scope)) or [])
 
 
 def save(conn, scope, checkpoints):
-    conn.execute(f'UPDATE playlist_scopes SET {COLUMN}=? WHERE id=?', (json.dumps(checkpoints), scope))
+    if not conn.execute('SELECT 1 FROM playlist_scopes WHERE id=?', (scope,)).fetchone():
+        return
+    name = _document_name(scope)
+    if checkpoints:
+        TV.write(conn, name, list(checkpoints))
+    else:
+        TV.clear(conn, name)
 
 
 def _matches(row, stream, request):

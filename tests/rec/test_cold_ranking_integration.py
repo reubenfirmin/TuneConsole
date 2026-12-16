@@ -6,8 +6,8 @@ import pytest
 
 from tests.enrichment_support import seed_discovered_enrichment
 from tests.retained_rating_support import apply_model_ratings
-from yt_playlist.composition import mode_composition
-from yt_playlist.rec import artist_model, candidate_refresh, discover, embedding_vectors as embed, rec_params, scoring, surfaces, transient, mode_inputs as mode_surfaces
+from yt_playlist.composition import pool_composition
+from yt_playlist.rec import artist_model, discover, embedding_vectors as embed, rec_params, score_weights, score_traces, taste_context, surfaces, transient
 from yt_playlist.util.matching import identity_key
 
 
@@ -52,6 +52,11 @@ def cold_library(store, monkeypatch):
     return iid, tids, keys, cold
 
 
+def ranking_scores(store, now):
+    pool_composition.scheduled(store, now)
+    return {lane: store.recommendations.page('home', 'all', lane) for lane in ('explore', 'fresh')}
+
+
 def _rank(store):
     return [item.key for item in surfaces.cold_candidates(store, now=1000)]
 
@@ -85,36 +90,33 @@ def test_owned_dislike_excludes_one_recording_without_changing_scores(store, col
     now = 1000
     if not content_only:
         track_keys, matrix, index = embed.load_vectors(store)
-        taste = scoring.playlist_taste(store, now=now)
-        _, before = scoring.score_with_traces(store, taste, track_keys, matrix, index, now)
+        taste = taste_context.playlist_taste(store, now=now)
+        _, before = score_traces.score_with_traces(store, taste, track_keys, matrix, index, now)
     else:
         assert discover.ContentProjection.fit(store) is None
-    baseline = mode_composition.prepare_bundles(store, now)
+    baseline = ranking_scores(store, now)
     assert baseline
-    assert not candidate_refresh.due(store, now)
-    base_catalog = {row['key']: row['score'] for row in baseline['all']['explore']}
-    base_fresh = {row['key']: row['score'] for row in baseline['all']['fresh']}
+    base_catalog = {row['key']: row['score'] for row in baseline['explore']}
+    base_fresh = {row['key']: row['score'] for row in baseline['fresh']}
     assert base_catalog[library_keys[1]] == pytest.approx(base_catalog[library_keys[11]])
     assert base_fresh[cold['Techno']] == pytest.approx(base_fresh[cold['Folk']])
 
     disliked = library_keys[0]
     apply_model_ratings(store, {disliked: 'DISLIKE'}, now)
-    assert candidate_refresh.due(store, now)
-    adjusted = mode_composition.prepare_bundles(store, now)
-    catalog = {row['key']: row['score'] for row in adjusted['all']['explore']}
-    fresh = {row['key']: row['score'] for row in adjusted['all']['fresh']}
+    adjusted = ranking_scores(store, now)
+    catalog = {row['key']: row['score'] for row in adjusted['explore']}
+    fresh = {row['key']: row['score'] for row in adjusted['fresh']}
     assert disliked not in catalog
     assert catalog == {key: value for key, value in base_catalog.items() if key != disliked}
     assert fresh == base_fresh
     if not content_only:
-        _, traces = scoring.score_with_traces(store, taste, track_keys, matrix, index, now)
+        _, traces = score_traces.score_with_traces(store, taste, track_keys, matrix, index, now)
         assert traces == before
 
     apply_model_ratings(store, {disliked: 'INDIFFERENT'}, now)
-    assert candidate_refresh.due(store, now)
-    cleared = mode_composition.prepare_bundles(store, now)
-    assert {row['key']: row['score'] for row in cleared['all']['explore']} == base_catalog
-    assert {row['key']: row['score'] for row in cleared['all']['fresh']} == base_fresh
+    cleared = ranking_scores(store, now)
+    assert {row['key']: row['score'] for row in cleared['explore']} == base_catalog
+    assert {row['key']: row['score'] for row in cleared['fresh']} == base_fresh
 
 
 def test_artist_ensemble_projects_a_lastfm_neighbor_without_audio_or_raw_artist_vectors(store, cold_library):
@@ -199,21 +201,20 @@ def test_discovered_dislike_only_changes_recording_eligibility(store, cold_libra
     monkeypatch.setattr(projection, '_fit_library', classmethod(count_fit))
 
     def scores():
-        prepared = mode_composition.prepare_bundles(store, now)
-        catalog = {row['key']: row['score'] for row in prepared['all']['explore']}
+        prepared = ranking_scores(store, now)
+        catalog = {row['key']: row['score'] for row in prepared['explore']}
         tracks = trip.capture(state, now).ranking
         with store.read_view(pinned=True) as reader:
             keys, matrix, index = embed.load_vectors(reader)
             assert disliked not in index
-            taste = scoring.playlist_taste(reader, now=now)
-            _, traces = scoring.score_with_traces(reader, taste, keys, matrix, index, now)
-        return catalog, tracks, traces, {row['key']: row['score'] for row in prepared['all']['fresh']}
+            taste = taste_context.playlist_taste(reader, now=now)
+            _, traces = score_traces.score_with_traces(reader, taste, keys, matrix, index, now)
+        return catalog, tracks, traces, {row['key']: row['score'] for row in prepared['fresh']}
 
     before_catalog, before_trip, before_traces, before_fresh = scores()
     assert before_catalog[near] == before_catalog[other]
     assert before_trip.passenger_fit['Techno1'] == pytest.approx(1.)
     apply_model_ratings(store, {disliked: 'DISLIKE'}, now)
-    assert candidate_refresh.due(store, now)
     catalog, ranked, traces, fresh = scores()
     assert (disliked in before_fresh) is compatible
     assert fresh == {key: value for key, value in before_fresh.items() if key != disliked}
@@ -222,20 +223,23 @@ def test_discovered_dislike_only_changes_recording_eligibility(store, cold_libra
     assert ranked == before_trip
 
     apply_model_ratings(store, {disliked: 'INDIFFERENT'}, now)
-    assert candidate_refresh.due(store, now)
     assert scores() == (before_catalog, before_trip, before_traces, before_fresh)
+    assert not fits  # A ranking turn never trains a projection.
+    with store.read_view(pinned=True) as reader:
+        projection.fit(reader)
+        projection.fit(reader)
     assert len(fits) == 1
 
     # New vectors can occupy the same dimensions with different coordinate meanings.
     keys, matrix, _ = embed.load_vectors(store)
     store.rec_model.replace_rec_vectors([(key, row[::-1].tobytes()) for key, row in zip(keys, matrix)])
-    scores()
+    projection.fit(store)
     assert len(fits) == 2
 
     # Content changes also invalidate the projection with that target matrix held fixed.
     track_id = cold_library[1][1]
     store.tracks.set_track_genre(track_id, 'Folk')
-    scores()
+    projection.fit(store)
     assert len(fits) == 3
 
 
@@ -260,13 +264,13 @@ def test_real_projection_ranks_genre_only_discoveries_and_preserves_warm_scores(
     favorite = store.playlists.upsert_playlist(iid, "PL_favorite", "Favorite sound", 10, "h", 0)
     store.playlists.set_playlist_tracks(favorite, tids[:10])
     vector_keys, vectors, idx = embed.load_vectors(store)
-    taste = scoring.playlist_taste(store, now=1000)
+    taste = taste_context.playlist_taste(store, now=1000)
     before = surfaces._score_candidates(store, taste, vector_keys, vectors, idx, now=1000)
-    traced, _ = scoring.score_with_traces(store, taste, vector_keys, vectors, idx, now=1000)
+    traced, _ = score_traces.score_with_traces(store, taste, vector_keys, vectors, idx, now=1000)
     assert traced == before
     assert before[keys[0]] > before[keys[10]]
     assert _rank(store) == [cold["Techno"], cold["Folk"]]
-    after = surfaces._score_candidates(store, scoring.playlist_taste(store, now=1000),
+    after = surfaces._score_candidates(store, taste_context.playlist_taste(store, now=1000),
                                       vector_keys, vectors, idx, now=1000)
     assert after == before
     assert all(not row["audio"] for row in store.discovery.get_discovered_tracks())
@@ -345,7 +349,7 @@ def test_rankable_missing_genre_stays_neutral_against_equally_fitting_tagged_can
             return np.array([1., 0.])
 
     monkeypatch.setattr(discover.ContentProjection, "fit", classmethod(lambda cls, s, **kwargs: EqualProjection()))
-    monkeypatch.setattr(surfaces, "discovery_facet_weight", scoring.discovery_facet_weight)
+    monkeypatch.setattr(surfaces, "discovery_facet_weight", score_weights.discovery_facet_weight)
     store.discovery.upsert_discovered_track("untagged|new artist", "untagged", "Untagged", "New artist", "", None,
                                   None, "2000", "MPRE_new", 10)
     store.rec_model.set_weight("genre:folk-country", 0, lo=0, hi=2, now=1000)

@@ -16,7 +16,7 @@ WORKER = '''
 from contextlib import closing
 import fcntl, json, os, sqlite3, sys
 from pathlib import Path
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 root = Path('/library')
 assert not Path(sys.argv[2]).exists(), 'Donor is visible'
 assert not list(Path('/worktree/build').iterdir()), 'Other workspaces are visible'
@@ -141,6 +141,7 @@ def interrupted_run(manager, baseline, report, signum):
             else:
                 preview = None
             assert not path.exists()
+            assert not (manager.volume / 'runs' / (receipt['id'] + '.json')).exists()
             assert command('podman', 'container', 'exists', receipt['container'], check=False).returncode == 1
             return dict(signal=destination.name, returncode=code, preview=preview, cleaned=True)
         finally:
@@ -195,7 +196,10 @@ def verify(manager, report, *, refresh=False):
             assert not (manager.volume / 'baselines' / baseline['id']).exists()
             assert manager.resolve()['id'] == replacement['id']
             result['refreshed_baseline'] = replacement['id']
-        assert not list((manager.volume / 'runs').glob('*.json'))
+        # Other tests can hold independent snapshots on the same volume.
+        for run in runs:
+            assert not run['path'].exists()
+            assert not (manager.volume / 'runs' / (run['receipt']['id'] + '.json')).exists()
         result['success'] = True
         return result
     except BaseException as error:

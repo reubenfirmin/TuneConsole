@@ -7,6 +7,7 @@ import pytest
 from tests.web.test_recording_ratings import identified_local
 from yt_playlist.library.local_music import LocalMusic
 from yt_playlist.library.local_audio_files import file_revision
+from yt_playlist.repos import association_work
 
 
 @pytest.fixture(autouse=True)
@@ -101,10 +102,10 @@ def test_listener_correction_during_comparison_prevents_stale_association(store,
         patch.setattr(store.tracks, 'associate_local_metadata', lambda *args, **kwargs: None)
         store.tracks.upsert_track('metadata-copy', 'Song', 'Artist', duration_s=180, available=True)
         snapshot = unidentified_local(store, tmp_path, 'Artist - Song.mp3')
-        observed = store.tracks.repository.local_youtube_metadata_sources()
+        observed = store.tracks.local_sources.local_youtube_metadata_sources()
         corrected = {**snapshot['files']['local-song'], 'metadata': {'artist': 'Other Artist'}}
         store.tracks.publish_local_music({**snapshot, 'files': {'local-song': corrected}}, 25, previous=snapshot)
-    monkeypatch.setattr(store.tracks.repository, 'local_youtube_metadata_sources', lambda *_: observed)
+    monkeypatch.setattr(store.tracks.local_sources, 'local_youtube_metadata_sources', lambda *_: observed)
     store.tracks.associate_local_metadata(30)
     row = store.tracks.load_local_music(30)['files']['local-song']
     assert row['metadata'] == {'artist': 'Other Artist'}
@@ -182,10 +183,9 @@ def test_metadata_joins_both_import_orders_and_keeps_short_edits_separate(store,
         recording = identified_local(store, tmp_path)
     assert store.tracks.recording_for_source('same-copy') == recording
     assert store.tracks.recording_for_source('short-edit') != recording
-    history = json.loads(store.conn.execute(
-        "SELECT association_history FROM track_sources WHERE video_id='same-copy'").fetchone()[0])
-    assert history[-1][3] == 'recording_metadata'
-    assert json.loads(history[-1][4])['local']['duration'] == 180
+    history = association_work.history(store.conn, 'same-copy')
+    assert history[-1]['source'] == 'recording_metadata'
+    assert history[-1]['evidence']['local']['duration'] == 180
     # A later file refresh must keep the same canonical recording.
     music = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False)
     music._publish(music.snapshot)
@@ -305,11 +305,11 @@ def test_matching_uses_complete_provider_backed_credits_and_respects_artist_corr
         from yt_playlist.library import local_catalog_matching, local_filename_formats
         from yt_playlist.core.local_source_policy import metadata_conflicts
         from yt_playlist.core.track_policy import equivalent_recording_metadata
-        inputs = store.tracks.repository.local_youtube_metadata_sources()
+        inputs = store.tracks.local_sources.local_youtube_metadata_sources()
         local = next(row for row in inputs if row['local_id'])
         youtube = next(row for row in inputs if row['video_id'])
         assert local['performer_ids'] == youtube['performer_ids'], inputs
-        saved = json.loads(local['local_details'])
+        saved = local['local_file']['details']
         names = local_catalog_matching.names(saved, local, local_filename_formats.DEFAULTS)
         assert names, inputs
         assert any(equivalent_recording_metadata(named, youtube)

@@ -1,7 +1,7 @@
 """Focused regression tests for #2230 (metadata_provider_history, recording_relationships, auto_vacuum)."""
 from contextlib import closing
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
@@ -14,30 +14,31 @@ def test_2230_metadata_provider_history_keeps_latest_per_entry_field_and_skips_n
     entry = store.tracks.upsert_track('vid1', 'Automata', 'Artist', 'Ex Machina', 216)
     recording = store.tracks.catalog_subject(entry)['recording_id']
 
+    # Routine select without repair evidence updates field_metadata_selections without logging select history.
     with store.conn:
         metadata.select(store.conn, entry, 'album', 'Ex Machina', 'youtube', now=100)
-    first_raw = store.conn.execute(
-        'SELECT metadata_provider_history FROM recordings WHERE id=?', (recording,)).fetchone()[0]
-    first_events = json.loads(first_raw)
+    assert metadata_history.event_tuples(store.conn, recording, operation='select') == []
+
+    with store.conn:
+        metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina', 100)
+    first_events = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in first_events if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
     first_id = album_events[0][0]
 
-    # Repeated identical YouTube syncs must be a pure no-op (no duplicate events, no id bump).
+    # Repeated identical appends must be a pure no-op (no duplicate events, no id bump).
     for step in range(1, 20):
         with store.conn:
-            metadata.select(store.conn, entry, 'album', 'Ex Machina', 'youtube', now=100 + step)
-    after_repeats = json.loads(store.conn.execute(
-        'SELECT metadata_provider_history FROM recordings WHERE id=?', (recording,)).fetchone()[0])
+            metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina', 100 + step)
+    after_repeats = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in after_repeats if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
     assert album_events[0][0] == first_id
 
     # A changed value replaces the prior (entry, field) select event instead of growing unboundedly.
     with store.conn:
-        metadata.select(store.conn, entry, 'album', 'Ex Machina (Deluxe)', 'youtube', now=200)
-    after_change = json.loads(store.conn.execute(
-        'SELECT metadata_provider_history FROM recordings WHERE id=?', (recording,)).fetchone()[0])
+        metadata_history.append(store.conn, entry, recording, 'album', 'youtube', 'select', 'Ex Machina (Deluxe)', 200)
+    after_change = metadata_history.event_tuples(store.conn, recording, operation='select')
     album_events = [e for e in after_change if e[1] == entry and e[2] == 'album']
     assert len(album_events) == 1
     assert album_events[0][5] == 'Ex Machina (Deluxe)'
@@ -48,18 +49,23 @@ def test_2230_compact_provider_history_trims_legacy_duplicates_preserving_correc
     entry = store.tracks.upsert_track('vid2', 'Song', 'Artist', 'Album', 200)
     recording = store.tracks.catalog_subject(entry)['recording_id']
 
-    # Seed legacy duplicated metadata_provider_history and a user correction.
+    # Seed legacy duplicated select rows and a user correction.
     legacy = [
-        [1, entry, 'album', 'youtube', 'select', 'Old Album', None, 10],
-        [2, entry, 'album', 'youtube', 'select', 'Old Album', None, 20],
-        [3, entry, 'album', 'youtube', 'select', 'Latest Album', None, 30],
-        [4, entry, 'duration_s', 'youtube', 'select', 200, None, 10],
-        [5, entry, 'duration_s', 'youtube', 'select', 200, None, 30],
+        (101, recording, entry, 'album', 'youtube', 'select', 'Old Album', None, 10),
+        (102, recording, entry, 'album', 'youtube', 'select', 'Old Album', None, 20),
+        (103, recording, entry, 'album', 'youtube', 'select', 'Latest Album', None, 30),
+        (104, recording, entry, 'duration_s', 'youtube', 'select', None, 200, 10),
+        (105, recording, entry, 'duration_s', 'youtube', 'select', None, 200, 30),
     ]
     with store.conn:
-        store.conn.execute(
-            'UPDATE recordings SET metadata_provider_history=? WHERE id=?',
-            (json.dumps(legacy), recording))
+        store.conn.execute("DELETE FROM recording_metadata_events WHERE recording_id=? AND operation='select'",
+                           (recording,))
+        store.conn.executemany(
+            'INSERT INTO recording_metadata_events('
+            'id,recording_id,entry_id,field,source,operation,text_value,number_value,changed_at'
+            ') VALUES (?,?,?,?,?,?,?,?,?)',
+            legacy,
+        )
         metadata_history.append(store.conn, entry, recording, 'album', 'user', 'edit', 'Manual Album', 40)
 
     with store.conn:
@@ -67,12 +73,10 @@ def test_2230_compact_provider_history_trims_legacy_duplicates_preserving_correc
     assert rows_updated == 1
     assert events_removed == 3
 
-    compacted = json.loads(store.conn.execute(
-        'SELECT metadata_provider_history FROM recordings WHERE id=?', (recording,)).fetchone()[0])
-    assert [(e[0], e[2], e[5]) for e in compacted] == [(3, 'album', 'Latest Album'), (5, 'duration_s', 200)]
+    compacted = metadata_history.event_tuples(store.conn, recording, operation='select')
+    assert [(e[0], e[2], e[5]) for e in compacted] == [(103, 'album', 'Latest Album'), (105, 'duration_s', 200)]
 
-    corrections = json.loads(store.conn.execute(
-        'SELECT metadata_corrections FROM recordings WHERE id=?', (recording,)).fetchone()[0])
+    corrections = metadata_history.corrections(store.conn, recording)
     assert len(corrections) == 1 and corrections[0][5] == 'Manual Album'
 
 
@@ -86,45 +90,49 @@ def test_2230_prune_superseded_youtube_version_groups_preserves_user_undo_and_mu
     with store.conn:
         # Build a 4-revision youtube_album_track chain on rec1, then a user split on top.
         r1 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,10,'c1',NULL)
-        ''', (rec1, group_id, json.dumps({'rev': 1}))).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',10,'c1',NULL)
+        ''', (rec1, group_id)).lastrowid
         r2 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,20,'c2',?)
-        ''', (rec1, group_id, json.dumps({'rev': 2}), r1)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',20,'c2',?)
+        ''', (rec1, group_id, r1)).lastrowid
         r3 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,30,'c3',?)
-        ''', (rec1, group_id, json.dumps({'rev': 3}), r2)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',30,'c3',?)
+        ''', (rec1, group_id, r2)).lastrowid
         u4 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'withdrawn','user',?,40,'user-batch',?)
-        ''', (rec1, group_id, json.dumps({'decision': 'split'}), r3)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'withdrawn','user',40,'user-batch',?)
+        ''', (rec1, group_id, r3)).lastrowid
+        for rid, ev in ((r1, {'rev': 1}), (r2, {'rev': 2}), (r3, {'rev': 3}), (u4, {'decision': 'split'})):
+            recording_relationships._store_relationship_evidence(store.conn, rec1, rid, ev)
 
         # Build a 3-revision pure youtube_album_track chain on rec2 (no user edit).
         b1 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,10,'b1',NULL)
-        ''', (rec2, group_id, json.dumps({'rev': 1}))).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',10,'b1',NULL)
+        ''', (rec2, group_id)).lastrowid
         b2 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,20,'b2',?)
-        ''', (rec2, group_id, json.dumps({'rev': 2}), b1)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',20,'b2',?)
+        ''', (rec2, group_id, b1)).lastrowid
         b3 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group',?,'accepted','youtube_album_track',?,30,'b3',?)
-        ''', (rec2, group_id, json.dumps({'rev': 3}), b2)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group',?,'accepted','youtube_album_track',30,'b3',?)
+        ''', (rec2, group_id, b2)).lastrowid
 
         # Build a 2-revision musicbrainz version_group chain on rec2 — must stay untouched.
         m1 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group','mb:group','accepted','musicbrainz',?,10,'m1',NULL)
-        ''', (rec2, json.dumps({'mb': 1}))).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group','mb:group','accepted','musicbrainz',10,'m1',NULL)
+        ''', (rec2,)).lastrowid
         m2 = store.conn.execute('''
-            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,evidence,observed_at,change_id,previous_id)
-            VALUES (?,'version_group','mb:group','withdrawn','musicbrainz',?,20,'m2',?)
-        ''', (rec2, json.dumps({'mb': 2}), m1)).lastrowid
+            INSERT INTO recording_relationships(recording_id,kind,version_group_id,status,source,observed_at,change_id,previous_id)
+            VALUES (?,'version_group','mb:group','withdrawn','musicbrainz',20,'m2',?)
+        ''', (rec2, m1)).lastrowid
+        for rid, ev in ((b1, {'rev': 1}), (b2, {'rev': 2}), (b3, {'rev': 3}), (m1, {'mb': 1}), (m2, {'mb': 2})):
+            recording_relationships._store_relationship_evidence(store.conn, rec2, rid, ev)
 
         removed = recording_relationships.prune_superseded_youtube_version_groups(store.conn)
 
@@ -161,8 +169,8 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
         with fresh.conn:
             for index in range(60):
                 fresh.conn.execute(
-                    'INSERT INTO recordings(identity_key,title,artist,metadata_provider_history) VALUES (?,?,?,?)',
-                    (f'k-{index}', f'Song {index}', 'Artist', json.dumps([[1, 1, 'album', 'youtube', 'select', 'X' * 4000, None, 10]])))
+                    'INSERT INTO recordings(identity_key,title,artist) VALUES (?,?,?)',
+                    (f'k-{index}', f'Song {index} ' + ('X' * 4000), 'Artist'))
             fresh.conn.execute("DELETE FROM recordings WHERE identity_key LIKE 'k-%'")
         fresh.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         freelist_before = fresh.conn.execute('PRAGMA freelist_count').fetchone()[0]
@@ -224,7 +232,9 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
         assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
         assert conn.execute('SELECT name FROM schema_changes WHERE version=289').fetchone()[0] == (
             compact_metadata_and_relationship_history.NAME)
-        compacted = json.loads(conn.execute(
-            'SELECT metadata_provider_history FROM recordings WHERE id=?', (rec_id,)).fetchone()[0])
-        assert len(compacted) == 1 and compacted[0][0] == 50
+        # Routine unproven select rows from legacy migrations are now pruned by #2624/#2627.
+        compacted = conn.execute(
+            "SELECT id FROM recording_metadata_events WHERE recording_id=? AND operation='select'",
+            (rec_id,)).fetchall()
+        assert compacted == []
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()

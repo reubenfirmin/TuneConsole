@@ -1,5 +1,5 @@
 """Coordinate one bounded file batch and its SQL ownership scan."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 from yt_playlist.core.activity import work_budget, WorkBudgetExceeded
 from yt_playlist.core.collection_candidates import CollectionCandidates
@@ -38,9 +38,10 @@ class CollectionCollector:
                     return 0
                 owned = repository.required(self.owners, [str(path) for path in self.files.batch], self.OWNER_PAGE)
                 removed = self.files.remove(owned)
-        removed_ids = getattr(self.files, 'removed_ids', ())
-        if isinstance(removed_ids, (list, tuple)) and removed_ids:
-            repository.delete_receipts(removed_ids)
+        if self.files.removed_ids:
+            repository.delete_receipts(self.files.removed_ids)
+            self.files.removed_ids.clear()
+        self.files.batch = None
         return removed
 
     def close(self):

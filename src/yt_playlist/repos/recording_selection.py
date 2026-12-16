@@ -1,12 +1,4 @@
 """Recording facts needed before a mix chooses its playable YouTube sources."""
-import sqlite3
-
-from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.repos.worker_settings import read, save
-
-
-READY = 'recording_mix_selection_ready'
 MIX_RECORDING_INDEX = 'ix_recording_mix_inputs'
 MARKED_MIX_SOURCE_INDEX = 'ix_track_sources_mix_context'
 COLUMNS = {
@@ -49,24 +41,20 @@ def _refresh(recordings):
     ) WHERE id IN ({recordings});'''
 
 
-def ready(conn):
-    return read(conn, READY) == '1'
-
-
-@finalizer
-def prepare(store):
-    """Fill existing rows once. Interruption rolls back the fill and receipt together."""
-    with store._lock:
-        if ready(store.conn):
-            return True
-    try:
-        with atomic_write(store, wait_seconds=0):
-            conn = store.conn
-            if not ready(conn):
-                conn.execute(_refresh('SELECT id FROM recordings'))
-                save(conn, READY, 1)
-    except sqlite3.OperationalError as error:
-        if getattr(error, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise
-        return False
-    return True
+def refresh(conn, recordings):
+    """Publish settled source facts only when the chosen values changed."""
+    from yt_playlist.core.sql import chunked, in_placeholders
+    fields = ','.join(COLUMNS)
+    desired = 'f.effective_album,f.effective_duration_s,f.effective_mb_year,f.has_playable_source'
+    for page in chunked(sorted(set(recordings) - {None})):
+        conn.execute(f'''WITH facts AS MATERIALIZED (
+            SELECT r.id,s.effective_album,s.effective_duration_s,s.effective_mb_year,
+                   s.id IS NOT NULL AS has_playable_source
+            FROM recordings r LEFT JOIN track_sources s ON s.id=(
+                SELECT s.id FROM track_sources s WHERE s.recording_id=r.id AND {PLAYABLE_SOURCE}
+                ORDER BY {SOURCE_PREFERENCE} LIMIT 1)
+            WHERE r.id IN ({in_placeholders(page)})
+        ) UPDATE recordings SET ({fields})=({desired}) FROM facts f
+            WHERE recordings.id=f.id AND
+            (recordings.effective_album,recordings.effective_duration_s,
+             recordings.effective_mb_year,recordings.has_playable_source) IS NOT ({desired})''', page)

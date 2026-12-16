@@ -43,6 +43,16 @@ def canonical_album_url(url):
     return f'https://open.spotify.com/album/{path[2]}'
 
 
+def _sleep_cancellable(seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        check_cancellable_work()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.05))
+
+
 class SpotifyIAO(BaseIAO):
     """Own public transport, response sharing, admission and recoverable failure."""
 
@@ -103,7 +113,19 @@ class SpotifyIAO(BaseIAO):
         outage = net.provider_outage(exc)
         message = self._http_message('Spotify oEmbed', exc)
         retry_after = net.retry_after(exc, now)
-        if outage:
+        if outage and net.is_unreachable(exc):
+            with self._lock:
+                self._failures += 1
+                failures = self._failures
+            if failures < 3:
+                retry_at = self._backoff_deadline(retry_after, now, base_delay=RETRY_S)
+                wait = Availability(retry_at, message)
+                self._record_wait(key, wait, limit=CACHE_SIZE)
+                _LOG.info('Spotify oEmbed outcome=retry scope=key failures=%d retry_at=%.3f', failures, retry_at)
+                return wait, False
+            retry_at = self._backoff_deadline(retry_after, now, base_delay=RETRY_S, max_exp=6, failures=failures - 2)
+            retry_at = self._record_outage(retry_at, message, now=now)
+        elif outage:
             retry_at = self._handle_outage(retry_after, message, now=now, base_delay=RETRY_S, max_exp=6)
         else:
             retry_at = self._backoff_deadline(retry_after, now, base_delay=RETRY_S)
@@ -182,8 +204,15 @@ class SpotifyIAO(BaseIAO):
             request = urllib.request.Request(url,
                 headers={'User-Agent': USER_AGENT, 'Accept': accept}, method='GET')
             try:
-                with (self.open or urllib.request.urlopen)(request, timeout=TIMEOUT_S) as response:
-                    thumbnail = decode(response)
+                try:
+                    with (self.open or urllib.request.urlopen)(request, timeout=TIMEOUT_S) as response:
+                        thumbnail = decode(response)
+                except (urllib.error.URLError, ConnectionError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        raise
+                    _sleep_cancellable(0.5)
+                    with (self.open or urllib.request.urlopen)(request, timeout=TIMEOUT_S) as response:
+                        thumbnail = decode(response)
             except (WorkClosing, WorkBudgetExceeded):
                 raise
             except Exception as exc:

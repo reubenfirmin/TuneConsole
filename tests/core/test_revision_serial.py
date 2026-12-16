@@ -1,6 +1,6 @@
 """Dynamic snapshot guards never copy a whole-library revision map."""
 from contextlib import closing
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 

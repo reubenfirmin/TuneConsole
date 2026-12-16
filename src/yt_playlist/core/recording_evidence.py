@@ -86,8 +86,8 @@ def recording_supports(row, payload, *, aliases=None):
     known = row.get('mb_recording_id')
     if known and payload.get('id') != known:
         return False
-    release = matching.text_key(matching.album(row).replace('.', ''))
-    releases = {matching.text_key(item.get('title', '').replace('.', ''))
+    release = matching.album_key(matching.album(row).replace('.', ''))
+    releases = {matching.album_key(item.get('title', '').replace('.', ''))
                 for item in payload.get('releases') or []}
     return (matching.agrees(row, payload, aliases=aliases, require_duration=True)
             and versions_agree(row, payload)
@@ -157,15 +157,16 @@ def assess_recording(source, candidate, *, aliases=None, proof=None, require_dur
     measured = first is not None and second is not None
     if not matching._titles_agree(source, described, measured):
         conflicts.append('different_title_or_version')
-    support = measured or bool(matching.album(source)) and matching.text_key(
-        matching.album(source)) == matching.text_key(matching.album(candidate))
+    same_album = (bool(matching.album(source))
+                  and matching.album_key(matching.album(source)) == matching.album_key(matching.album(candidate)))
+    support = measured or same_album
     performers = matching.performer_comparison(source, described, aliases=scoped, supported=support)
     if performers != 'matched':
         conflicts.append(performers)
     # Provider evidence cannot repair an explicit duration/version conflict. In
     # particular, do not investigate aliases for every rejected search result.
     request = None
-    if (reason != 'matched' and measured and not set(conflicts) & {
+    if (reason != 'matched' and (measured or same_album) and not set(conflicts) & {
             'different_duration', 'different_title_or_version', 'missing_artist'}
             and source.get('title') and candidate.get('title')
             and (performers == 'different_performers' or decorations)):

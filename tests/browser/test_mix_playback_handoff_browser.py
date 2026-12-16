@@ -174,7 +174,6 @@ def test_music_substitution_keeps_saved_membership_and_highlights_its_occurrence
     bridge.observe_player({**bridge.now_playing, 'video_id': 'music-playback-substitute',
         'queue_item': {'playlist': remote, 'video_id': selected[1], 'index': 1}},
         seen_at=time.monotonic())
-    page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[1])
     assert len(provider.created) == len(frames) == 1
     expect(page.locator('.gen-focus, .gen-list, .gen-done')).to_have_count(0)
@@ -266,7 +265,6 @@ def test_mix_tape_skull_advances_across_in_flight_status_adoption(
         remote = _complete_queue(page, provider, selected)
         active_remote['id'] = remote
         _await_playback(page, remote)
-        page.evaluate('window.playbackStatus.refresh()')
         dock = page.locator('.global-now-playing')
         dock.get_by_role('button', name='Dislike and skip').click()
         assert rating_entered.wait(5)

@@ -139,7 +139,8 @@ def test_slow_worker_cannot_replace_or_finish_newer_work(store, monkeypatch, rep
             recipe = store.road_trip.get_road_trip_recipe(rid)
             assert done['own_pct'] == recipe['own_pct'] == 30
             assert done['familiarity_pct'] == recipe['familiarity_pct'] == 75
-    assert client.app.state.ctx.work.wait(0)
+    assert 'road_trip' not in client.app.state.ctx.work.active
+    assert client.app.state.ctx.work.wait(5)
 
 
 def test_overlapping_edits_invalidate_queued_workers_and_current_failure_settles(
@@ -150,37 +151,46 @@ def test_overlapping_edits_invalidate_queued_workers_and_current_failure_settles
     _stub_pools(monkeypatch, store)
     workers = deferred_workers(monkeypatch)
     client, _ = _app(store)
-    rid = _recipe(store)
-    client.post(f'/road_trip/recipes/{rid}/build')
-    for pct in (20, 60, 80):
-        client.post('/road_trip/recipes', data=_recipe_form(store, rid, own_pct=100-pct, familiarity_pct=pct))
-    latest = store.road_trip.get_road_trip_draft(rid)
-    calls = []
+    ctx = client.app.state.ctx
+    try:
+        rid = _recipe(store)
+        client.post(f'/road_trip/recipes/{rid}/build')
+        for pct in (20, 60, 80):
+            client.post('/road_trip/recipes', data=_recipe_form(store, rid, own_pct=100-pct, familiarity_pct=pct))
+        latest = store.road_trip.get_road_trip_draft(rid)
+        calls = []
 
-    def failed(owner, state, *_args):
-        calls.append(state['generation'])
-        raise RuntimeError('Current acquisition failed')
+        def failed(owner, state, *_args):
+            calls.append(state['generation'])
+            raise RuntimeError('Current acquisition failed')
 
-    monkeypatch.setattr(RoadTripAcquisition, 'add', failed)
-    for worker in workers[:-1]:
-        worker()
-    assert not calls and store.road_trip.get_road_trip_draft(rid) == latest
-    with pytest.raises(RuntimeError, match='Current acquisition failed'):
-        workers[-1]()
-    done = store.road_trip.get_road_trip_draft(rid)
-    assert calls == [latest['generation']] and done['own_pct'] == 20
-    recipe = store.road_trip.get_road_trip_recipe(rid)
-    assert recipe['own_pct'] == 20 and done['familiarity_pct'] == recipe['familiarity_pct'] == 80
-    assert done['build_error'] == 'Current acquisition failed'
-    assert not done['building'] and not done['pending']
-    for url in (f'/road_trip/draft/{rid}/progress', '/road_trip'):
-        response = client.get(url)
-        assert response.status_code == 200
-        assert 'Current acquisition failed' not in response.text
-        assert "Couldn't finish adding their tracks" in response.text
-        assert 'Save playlist' in response.text and 'Shuffle' in response.text
-        assert store.road_trip.get_road_trip_draft(rid) == done
-    assert client.app.state.ctx.work.wait(0)
+        monkeypatch.setattr(RoadTripAcquisition, 'add', failed)
+        for worker in workers[:-1]:
+            worker()
+        assert not calls and store.road_trip.get_road_trip_draft(rid) == latest
+        with pytest.raises(RuntimeError, match='Current acquisition failed'):
+            workers[-1]()
+        assert 'road_trip' not in ctx.work.active
+        assert ctx.work.wait(0)
+        done = store.road_trip.get_road_trip_draft(rid)
+        assert calls == [latest['generation']] and done['own_pct'] == 20
+        recipe = store.road_trip.get_road_trip_recipe(rid)
+        assert recipe['own_pct'] == 20 and done['familiarity_pct'] == recipe['familiarity_pct'] == 80
+        assert done['build_error'] == 'Current acquisition failed'
+        assert not done['building'] and not done['pending']
+        for url in (f'/road_trip/draft/{rid}/progress', '/road_trip'):
+            response = client.get(url)
+            assert response.status_code == 200
+            assert 'Current acquisition failed' not in response.text
+            assert "Couldn't finish adding their tracks" in response.text
+            assert 'Save playlist' in response.text and 'Shuffle' in response.text
+            assert store.road_trip.get_road_trip_draft(rid) == done
+        assert 'road_trip' not in ctx.work.active
+        assert ctx.work.wait(5)
+    finally:
+        ctx.work.close_admission()
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(10)
 
 
 def test_repository_rejects_old_revision_and_deleted_draft(native_sql_calls, store):

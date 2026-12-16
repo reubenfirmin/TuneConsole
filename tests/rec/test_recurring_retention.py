@@ -70,7 +70,26 @@ def test_background_cleanup_retains_report_and_expired_findings(report, entry):
     assert MaintenanceCommands(store, lambda: expired, None).choices_due()
 
 
-@pytest.mark.parametrize('arrival', ['choice', 'steering', 'completion', 'content_revision', 'evidence_revision'])
+def test_history_corrections_revisit_saved_plays(report):
+    store, now, _ = report
+    account = store.accounts.upsert_account('Listener', None, True)
+    seed_catalog_track(store, 'song', 'Song', 'Artist', video_id='song', duration_s=180)
+    store.history.record_play_event(account, 'song', 'song', now - 100, source_timezone='UTC')
+    recurring_choice_composition.prepare(store, now)
+    direct = recurring_choices.publication(store)['document']
+    assert direct['listening']['direct'] == 1
+    with store.conn.atomic():
+        store.conn.execute("UPDATE play_events SET is_generated=1 WHERE video_id='song'")
+    assert recurring_choices.listening_changed(store, direct, now)
+    recurring_choice_composition.prepare(store, now)
+    corrected = recurring_choices.publication(store)['document']
+    assert corrected['listening']['direct'] == 0
+    with store.conn.atomic():
+        store.conn.execute("DELETE FROM play_events WHERE video_id='song'")
+    assert recurring_choices.listening_changed(store, corrected, now)
+
+
+@pytest.mark.parametrize('arrival', ['choice', 'steering', 'completion', 'listen', 'grooming'])
 def test_worker_saves_completed_replay_before_incorporating_arrivals(report, monkeypatch, arrival):
     store, before, previous = report
     now = before + DAY
@@ -98,13 +117,18 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
         arrive = lambda: store.player_events.record_player_event(
             account, 'ended', 'generated', 200, 200, 'PLMIX', None, now - 100)
     else:
-        key = {'content_revision': 'content_input_revision',
-               'evidence_revision': 'recommendation_evidence_revision'}[arrival]
+        account = store.accounts.upsert_account('Listener', None, True)
+        seed_catalog_track(store, 'song', 'Song', 'Artist', video_id='song', duration_s=180)
 
         def arrive():
-            with store.conn.atomic():
-                assert store.conn.execute('UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key=?',
-                                          (key,)).rowcount == 1
+            playlist = store.playlists.upsert_playlist(account, 'PL', 'New', 1, '', now)
+            track = store.tracks.upsert_track('other', 'Other', 'Original', 'Album', 200)
+            store.playlists.set_playlist_tracks(playlist, [track])
+            store.tracks.set_track_genre(track, 'Jazz')
+            pending = store.prepared_content.pending()
+            assert store.prepared_content.publish_capture(store.prepared_content.capture(pending), now)
+            if arrival == 'listen':
+                assert store.history.record_play_event(account, 'song', 'song', now - 100, source_timezone='UTC')
 
     fit = recurring_listening_fit.fit
     visible = recurring_choice_display.view(store, now)
@@ -126,6 +150,9 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
     assert published['document']['decisions']['radio_seed']['choices'] == 0
     assert published['document']['listening']['generated'] == 0
     assert recurring_choice_display.view(store, now)['sources']
+    if arrival == 'grooming':
+        assert not MaintenanceCommands(store, lambda: now, None).choices_due()
+        return
     assert MaintenanceCommands(store, lambda: now, None).choices_due()
 
     monkeypatch.setattr(recurring_listening_fit, 'fit', fit)
@@ -135,6 +162,7 @@ def test_worker_saves_completed_replay_before_incorporating_arrivals(report, mon
     assert updated['document']['vibe_selections']['choices'] == (3 if arrival == 'steering' else 2)
     assert updated['document']['decisions']['radio_seed']['choices'] == (1 if arrival == 'choice' else 0)
     assert updated['document']['listening']['generated'] == (1 if arrival == 'completion' else 0)
+    assert updated['document']['listening']['direct'] == (1 if arrival == 'listen' else 0)
     assert not MaintenanceCommands(store, lambda: now, None).choices_due()
 
 

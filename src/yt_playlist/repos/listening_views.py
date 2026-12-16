@@ -5,7 +5,7 @@ DERIVED = ('listening_evidence', 'eligible_listening_evidence', 'listening_days'
     'listening_daily_items', 'listening_daily_snapshots', 'listening_activity', 'listening_day_counts')
 
 
-def materialized(keys=None, *, key_query=None):
+def materialized(keys=None, *, key_query=None, needed=None):
     """Capture listening subjects once, optionally restricting them by identity key.
 
     Scoped reads use the indexed recording ID and unresolved key lookup paths.
@@ -32,8 +32,10 @@ def materialized(keys=None, *, key_query=None):
                 CROSS JOIN {table} event ON event.recording_id=wanted.recording_id
                     OR (event.recording_id IS NULL AND event.unresolved_subject_key=wanted.identity_key)
             )''')
+    wanted_derived = set(needed) if needed is not None else None
     inputs.extend(f'{names[name]} AS MATERIALIZED ({query})'
-                  for name, query in definitions(names.__getitem__))
+                  for name, query in definitions(names.__getitem__)
+                  if wanted_derived is None or name in wanted_derived)
     return ','.join(inputs), names
 
 

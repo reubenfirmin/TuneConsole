@@ -4,6 +4,7 @@ from yt_playlist.repos import playlist_recipe_state
 from yt_playlist.repos import append_work
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.repos import collection_recovery_epoch
 
 
 class PlaylistRecipesRepo(Repo):
@@ -58,7 +59,7 @@ class PlaylistRecipesRepo(Repo):
     @synchronized
     def delete_cluster_canvas(self, scope):
         scope = playlist_scopes.resolve(self.conn, scope)
-        with self.conn.atomic():
+        with collection_recovery_epoch.changing(self.conn, 'playlist_scopes', 'id=?', (scope,)):
             self.conn.execute('UPDATE playlist_scopes SET canvas_id=NULL,canvas_revision=NULL,canvas_created_at=NULL,'
                               'canvas_recovery_filename=NULL,canvas_recovery_digest=NULL,canvas_recovery_bytes=NULL '
                               'WHERE id=?', (scope,))

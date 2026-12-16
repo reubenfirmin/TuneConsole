@@ -15,7 +15,7 @@ from threadpoolctl import threadpool_limits
 
 from yt_playlist.repos import sample_files
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import research_audio
+from ..replay import research_audio
 from yt_playlist.rec import audio_vibe_cruise as cruise
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as predictor

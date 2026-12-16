@@ -4,11 +4,28 @@ function appUpdate() {
     phase: 'available', message: '', progress: null, instance: null,
     pending: false, uncertain: false, timer: null, destroyed: false, pollId: 0, canCancel: false, restartDeadline: null,
     get working() { return this.pending || this.uncertain || ['installing', 'draining', 'launching', 'restarting'].includes(this.phase); },
-    init() { this.refresh(); },
+    get shouldPoll() { return this.uncertain || ['installing', 'draining', 'launching', 'restarting'].includes(this.phase); },
+    get panelVisible() { return !this.$el || this.$el.offsetParent !== null || location.hash === '#notices'; },
+    init() {
+      this._onVisibility = () => {
+        if (!document.hidden && !this.destroyed && !this.pending && this.shouldPoll && this.panelVisible) {
+          this.refresh();
+        }
+      };
+      this._onHashChange = () => {
+        if (!this.destroyed && !this.pending && !document.hidden && this.panelVisible && this.shouldPoll) {
+          this.refresh();
+        }
+      };
+      document.addEventListener('visibilitychange', this._onVisibility);
+      window.addEventListener('hashchange', this._onHashChange);
+      this.refresh();
+    },
     destroy() {
       this.destroyed = true;
       clearTimeout(this.timer);
       if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+      if (this._onHashChange) window.removeEventListener('hashchange', this._onHashChange);
     },
     apply(state) {
       this.uncertain = false;
@@ -68,13 +85,8 @@ function appUpdate() {
         }
       }
       if (!this.destroyed && !this.pending && pollId === this.pollId) {
-        if (!this._onVisibility) {
-          this._onVisibility = () => {
-            if (!document.hidden && !this.destroyed && !this.pending) this.refresh();
-          };
-          document.addEventListener('visibilitychange', this._onVisibility);
-        }
-        if (!document.hidden || this.phase === 'restarting') {
+        clearTimeout(this.timer);
+        if (this.shouldPoll && (this.phase === 'restarting' || (!document.hidden && this.panelVisible))) {
           this.timer = setTimeout(() => this.refresh(), this.phase === 'restarting' ? 1000 : 2000);
         }
       }

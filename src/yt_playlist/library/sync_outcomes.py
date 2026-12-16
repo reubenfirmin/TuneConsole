@@ -3,7 +3,7 @@ from copy import deepcopy
 
 MAX_AGE_S = 86400
 RETRY_BASE_S = 300
-RETRY_MAX_S = 3600
+RETRY_MAX_S = MAX_AGE_S
 
 
 class Schedule:

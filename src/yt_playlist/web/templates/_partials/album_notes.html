@@ -1,5 +1,5 @@
 <div class="album-sleeve-notes"{% if notes_pending|default(false) %}
-     hx-get="/home/album-notes?browse={{ a.browse_id|urlencode }}&amp;opportunity={{ opportunity_id or '' }}&amp;attempt={{ notes_attempt }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+     hx-get="/home/album-notes?browse={{ a.browse_id|urlencode }}&amp;opportunity={{ opportunity_id or '' }}&amp;attempt={{ notes_attempt }}" hx-trigger="every 3s [document.visibilityState === 'visible' && (document.querySelector('[data-dash=album-choices]')?.offsetParent ?? document.querySelector('.album-sleeve-notes')?.offsetParent) !== null]" hx-swap="outerHTML"{% endif %}>
   {% if notes_scene|default(false) and notes.artwork %}
   <div class="album-story-scene" aria-hidden="true"><img src="{{ notes.artwork.url }}" alt="" loading="lazy" referrerpolicy="no-referrer"></div>
   <a class="album-art-credit" href="{{ notes.artwork.source_url }}" target="_blank" rel="noopener noreferrer">{{ notes.artwork.credit }}</a>

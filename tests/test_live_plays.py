@@ -78,6 +78,39 @@ def test_native_video_proof_records_known_song_without_importing_unverified_cred
     assert len(s.history.play_events_since(0)) == 1
 
 
+def test_active_on_air_mirror_admits_native_start_without_a_regular_report(store, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tests.test_playlist_mirroring import MirrorClient, _playlist, settle_mirror
+    from tests.radio_session_support import wait_for_preparation
+    from yt_playlist.web.app import create_app
+
+    account = store.accounts.upsert_account('main', None, True)
+    video = 'radioSong02'
+    original = _playlist(store, account, 'radioSong01', video, 'radioSong03')
+    clients = {account: MirrorClient()}
+    app = create_app(store, lambda: clients, background_work=False)
+    with TestClient(app):
+        radio = app.state.ctx.radio
+        monkeypatch.setattr(radio.policy, 'next_track', lambda _: None)
+        started = radio.start(playlist_id=original)
+        assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
+        wait_for_preparation(radio)
+        assert settle_mirror(store.youtube, started['local_id'], clients) == 'confirmed'
+        provider = store.playlists.get_playlist(started['local_id']).provider_playlist_id
+
+    # A newly mirrored episode has no separately registered Radio origin.
+    assert provider and provider not in store.playlists.radio_playlist_ids()
+    native = dict(videoId=video, nativeRadioStart=True, videoVerified=True,
+                  metadataVerified=False, brandKnown=True, brandId='')
+    assert not live_plays.handle_play_event(_ctx(store), dict(native, playlist='PL_other'), 1000)
+    assert live_plays.handle_play_event(_ctx(store), dict(native, playlist='RDAMPL' + provider), 1000)
+    playback_feedback.drain(store)
+    assert [e['video_id'] for e in store.history.play_events_since(0)] == [video]
+    assert live_plays.handle_play_event(_ctx(store), _msg(videoId=video, title=video, playlist=provider), 1001)
+    playback_feedback.drain(store)
+    assert [e['video_id'] for e in store.history.play_events_since(0)] == [video]
+
+
 def test_generated_mixed_play_requires_native_audio_and_stays_with_its_account(store):
     _configure_accounts(store, with_brand=True)
     generated = _msg(brandId='10345', brandKnown=True, videoVerified=True, outputReady=True,
@@ -324,3 +357,22 @@ def test_album_attribution_reads_committed_context_during_another_write(file_bac
         assert album_playback_context.load(store.conn)['playlist'] == 'OLAK-next'
     finally:
         release.set()
+
+
+def test_live_play_for_existing_catalog_song_preserves_title_and_artist_without_field_sources(store):
+    s = _configure_accounts(store)
+    video = 'seedVid0003'
+    entry = s.tracks.upsert_track(video, 'Song 3', 'Artist 3', 'Album 3', 210)
+    recording_id = s.tracks.catalog_subject(entry)['recording_id']
+    with s.conn:
+        s.conn.execute('DELETE FROM field_metadata_selections WHERE recording_id=?', (recording_id,))
+
+    msg = {'type': 'play', 'title': 'Actual song', 'videoId': video,
+           'playlist': 'ACTUAL_PROVIDER_QUEUE', 'paused': False}
+    assert live_plays.handle_play_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
+
+    detail = s.tracks.track_detail(video)
+    assert detail['title'] == 'Song 3'
+    assert detail['artist'] == 'Artist 3'
+    assert [e['identity_key'] for e in s.history.play_events_since(0)] == [detail['identity_key']]

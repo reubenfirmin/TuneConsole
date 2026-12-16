@@ -3,15 +3,17 @@
 These reads know about catalogue joins and evidence eligibility. They do not
 choose explanation kinds, rank explanations, or construct surface responses.
 """
+from collections import defaultdict
+
 from yt_playlist.core.cluster_models import (
-    AlbumNeighbor, ConnectionEvidence, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
+    AlbumNeighbor, ConnectionEvidence, MAX_EVIDENCE_PLAYLIST, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
 )
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.recording_library import library_playback_sources_sql
 from yt_playlist.repos import genre_identity
 from yt_playlist.repos import embedding_file_references
 
-from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.base import GENERATED_GROUP, Repo, snapshot_read, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.util.matching import search_squash
 from yt_playlist.core.sql import in_placeholders
@@ -19,7 +21,8 @@ from yt_playlist.core.sql import in_placeholders
 
 class ClusterEvidenceRepo(Repo):
     @synchronized
-    def connection(self, key, path_keys, *, max_playlist, exclude_quarantined, generated_group) -> ConnectionEvidence:
+    def connection(self, key, path_keys, *, max_playlist=MAX_EVIDENCE_PLAYLIST,
+                   exclude_quarantined=True, generated_group=GENERATED_GROUP) -> ConnectionEvidence:
         """Relationships to distinct other tracks, without interpreting the facts.
 
         The caller supplies playlist size and quarantine criteria.
@@ -81,8 +84,8 @@ class ClusterEvidenceRepo(Repo):
             family=genre_identity.family(self.conn, child['genre']),
             path_families=tuple(genre_identity.family(self.conn, r['genre']) for r in genres))
 
-    @synchronized
-    def seed_matches(self, query, *, limit, generated_group) -> SeedMatches:
+    @snapshot_read
+    def seed_matches(self, query, *, limit=8, generated_group=GENERATED_GROUP) -> SeedMatches:
         """Vector-backed groups and songs, with database relevance order intact.
 
         Normalization is shared with searchnorm(): punctuation, whitespace, and
@@ -91,18 +94,47 @@ class ClusterEvidenceRepo(Repo):
         qn = search_squash(query or '')
         if not qn:
             return SeedMatches()
-        like, prefix = '%' + qn + '%', qn + '%'
+        like = '%' + qn + '%'
         vectors = embedding_file_references.relation('recording')
         candidates = (
             f"SELECT t.identity_key,t.title,t.artist FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv "
             "ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
             f"UNION SELECT identity_key,source_title,source_artist FROM ({library_playback_sources_sql('local')})")
-        artists = self.conn.execute(
-            "SELECT t.artist label,COUNT(DISTINCT t.identity_key) n,"
-            "GROUP_CONCAT(DISTINCT t.identity_key) keys "
+        rows = self.conn.execute(
+            "SELECT t.identity_key,t.title,t.artist,"
+            "searchnorm(t.artist) LIKE ? AS artist_hit,"
+            "searchnorm(t.title) LIKE ? AS song_hit "
             f"FROM ({candidates}) t "
-            "WHERE searchnorm(t.artist) LIKE ? AND t.artist<>'' "
-            "GROUP BY t.artist ORDER BY n DESC LIMIT ?", (like, limit)).fetchall()
+            "WHERE searchnorm(t.artist) LIKE ? OR searchnorm(t.title) LIKE ?",
+            (like, like, like, like),
+        ).fetchall()
+        artist_keys = defaultdict(set)
+        song_meta = {}
+        for r in rows:
+            key, title, artist = r['identity_key'], r['title'], r['artist']
+            if r['artist_hit'] and artist:
+                artist_keys[artist].add(key)
+            if r['song_hit']:
+                prev = song_meta.get(key)
+                if prev is None:
+                    song_meta[key] = [title or '', artist or '']
+                else:
+                    if (title or '') < prev[0]:
+                        prev[0] = title or ''
+                    if (artist or '') < prev[1]:
+                        prev[1] = artist or ''
+        artists = tuple(
+            SeedGroup(label, len(keys), tuple(sorted(keys)))
+            for label, keys in sorted(artist_keys.items(), key=lambda item: -len(item[1]))[:limit]
+        )
+        songs_ranked = sorted(
+            ((title, artist, key) for key, (title, artist) in song_meta.items()),
+            key=lambda item: (
+                0 if search_squash(item[0]) == qn else (1 if search_squash(item[0]).startswith(qn) else 2),
+                len(item[0]),
+                item[0],
+            ),
+        )[:limit]
         playlists = self.conn.execute(
             "SELECT p.title label,COUNT(DISTINCT t.identity_key) n,"
             "GROUP_CONCAT(DISTINCT t.identity_key) keys "
@@ -110,14 +142,7 @@ class ClusterEvidenceRepo(Repo):
             f"JOIN catalog_tracks t ON t.id=pt.track_id JOIN {vectors} rv ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
             f"WHERE searchnorm(p.title) LIKE ? AND p.id NOT IN ({QUARANTINED_PLAYLIST_IDS_SQL}) "
             "GROUP BY p.id ORDER BY n DESC LIMIT ?", (like, generated_group, limit)).fetchall()
-        songs = self.conn.execute(
-            "SELECT MIN(t.title) title,MIN(t.artist) artist,t.identity_key key "
-            f"FROM ({candidates}) t "
-            "WHERE searchnorm(t.title) LIKE ? GROUP BY t.identity_key "
-            "ORDER BY CASE WHEN searchnorm(MIN(t.title))=? THEN 0 "
-            "WHEN searchnorm(MIN(t.title)) LIKE ? THEN 1 ELSE 2 END,"
-            "length(MIN(t.title)),MIN(t.title) LIMIT ?", (like, qn, prefix, limit)).fetchall()
         return SeedMatches(
-            artists=tuple(SeedGroup(r['label'], r['n'], tuple(r['keys'].split(','))) for r in artists),
+            artists=artists,
             playlists=tuple(SeedGroup(r['label'], r['n'], tuple(r['keys'].split(','))) for r in playlists),
-            songs=tuple(SeedSong(r['title'], r['artist'], r['key']) for r in songs))
+            songs=tuple(SeedSong(title, artist, key) for title, artist, key in songs_ranked))

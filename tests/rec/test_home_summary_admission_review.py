@@ -117,13 +117,13 @@ def test_new_candidate_heads_do_not_refill_a_ready_home_board(store, cached_menu
 
     tasks = ServingTasks(SimpleNamespace(store=store, now_fn=lambda: 1001,
         client_provider=lambda: {}, logger=logging.getLogger(__name__)), stage)
-    previous = store.recommendations.head('fresh')
+    previous = store.recommendations.page('fresh', 'all', 'fresh')
     for index in range(3):
         fresh = [{'key': f'catchup {index}|artist', 'title': f'Catchup {index}',
                   'artist': 'Artist', 'video_id': f'catchup-{index}'}]
         seed_bundle_subjects(store, {'all': {}}, fresh=fresh)
         publish_bundles(store, {'all': {}}, now=1001, fresh=fresh)
-        current = store.recommendations.head('fresh')
+        current = store.recommendations.page('fresh', 'all', 'fresh')
         assert current != previous
         assert tasks.home() is False
         assert store.rec_proposals.get_proposals('home_prepared') is None

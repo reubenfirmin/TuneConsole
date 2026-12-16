@@ -7,7 +7,6 @@ import pytest
 from tests.recommendation_support import publish_bundles, seed_library_favorites, seed_publication_subjects
 from tests.store_fixture_support import initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.bundle_plan import ITEM_FIELDS
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_cards, home_prepared, taste_analysis
 
@@ -214,7 +213,7 @@ def publish_cards(store, result, now, *, surface='home_prepared'):
     The returned value is test data only. Production must assemble from ranks
     and current membership; no complete menu is written to the database.
     """
-    lanes = {proto['lane']: [{key: value for key, value in track.items() if key in ITEM_FIELDS}
+    lanes = {proto['lane']: [dict(track)
                               for track in proto['tracks']] for proto in result.protos}
     bundle = {'all': lanes, '_meta': {'full_pools': True}}
     for proto in result.protos:
@@ -225,7 +224,7 @@ def publish_cards(store, result, now, *, surface='home_prepared'):
         fresh = fresh.get('tracks', [])
     fresh_by_key = {track['key']: track for track in fresh}
     fresh_by_key.update((track['key'], track) for track in lanes.get('fresh', []))
-    publish_bundles(store, bundle, now, fresh=[{key: value for key, value in track.items() if key in ITEM_FIELDS}
+    publish_bundles(store, bundle, now, fresh=[dict(track)
                                               for track in fresh_by_key.values()])
     taste_analysis.prepare_library_summary(store, now)
     return {'menus': [{'protos': deepcopy(result.protos)}], 'built_at': now,

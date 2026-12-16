@@ -2,8 +2,10 @@
 import json
 import uuid
 
-from yt_playlist.repos import catalog_keys as catalog, genre_identity, worker_settings
+from yt_playlist.repos import catalog_keys as catalog, genre_identity
 from . import taste_axes
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import TASTE
 
 from yt_playlist.core.taste_settings import CHECKPOINT, BASELINE, STATE_KEYS
 KEYS = frozenset(STATE_KEYS)
@@ -19,16 +21,15 @@ def document(conn, key):
             {'axis': weight['captured_axis'], 'weight': weight['weight'], 'updated_at': weight['updated_at']}
             for weight in facts['weights']
         ]}
-    raw = worker_settings.read(conn, STATE_KEYS[key])
-    if raw is None:
+    header = TASTE.read(conn, STATE_KEYS[key])
+    if header is None:
         return None
-    header = json.loads(raw)
     entries = header.pop('entries')
-    keys = conn.execute('''SELECT COALESCE(c.identity_key,r.identity_key,e.value->>'unresolved_key')
-        FROM json_each(?,'$.entries') e LEFT JOIN recordings r ON r.id=e.value->>'recording_id'
-        LEFT JOIN recordings c ON c.id=r.redirect_recording_id ORDER BY e.key''', (raw,))
-    for entry, (current_key,) in zip(entries, keys, strict=True):
-        entry['current_key'] = current_key
+    for entry in entries:
+        row = conn.execute('''SELECT COALESCE(c.identity_key,r.identity_key)
+            FROM recordings r LEFT JOIN recordings c ON c.id=r.redirect_recording_id
+            WHERE r.id=?''', (entry['recording_id'],)).fetchone()
+        entry['current_key'] = row[0] if row else entry.get('unresolved_key') or entry['captured_key']
     return {'header': header, 'entries': entries}
 
 
@@ -68,7 +69,9 @@ def prepare(key, raw):
 
 def register(conn, key, value, reference):
     if value is None:
-        worker_settings.save(conn, STATE_KEYS[key], None)
+        if TASTE.reference(conn, STATE_KEYS[key]) is not None:
+            TASTE.clear(conn, STATE_KEYS[key])
+            collection_recovery_epoch.changed(conn)
         return
     if key == CHECKPOINT:
         save_checkpoint(conn, uuid.uuid4().hex, value['saved_at'], reference, value['weights'])
@@ -107,12 +110,14 @@ def save_checkpoint(conn, revision, saved_at, reference, weights):
 
 def save(conn, key, header, reference):
     fields = dict(zip(REFERENCE_FIELDS, reference, strict=True))
-    worker_settings.save(conn, STATE_KEYS[key], json.dumps({**header, **fields}, allow_nan=False))
+    prior = TASTE.read(conn, STATE_KEYS[key]) or {}
+    TASTE.write(conn, STATE_KEYS[key], {**header, **fields})
+    if any(prior.get(field) != fields[field] for field in REFERENCE_FIELDS):
+        collection_recovery_epoch.changed(conn)
 
 
 def checkpoint_facts(conn):
-    raw = worker_settings.read(conn, STATE_KEYS[CHECKPOINT])
-    header = json.loads(raw) if raw is not None else None
+    header = TASTE.read(conn, STATE_KEYS[CHECKPOINT])
     return {'header': header, 'weights': header.pop('weights') if header else []}
 
 
@@ -120,15 +125,23 @@ def checkpoint_axes(conn, positions):
     """Restore captured identities; alias edits cannot reinterpret old checkpoints."""
     selected = set(positions)
     result = []
-    raw = worker_settings.read(conn, STATE_KEYS[CHECKPOINT])
-    rows = conn.execute('''SELECT w.value,a.kind,a.genre_key FROM json_each(?,'$.weights') w
-        JOIN taste_axes a ON a.id=w.value->>'axis_id' ORDER BY w.key''', (raw,)).fetchall()
-    for encoded, kind, genre in rows:
-        row = json.loads(encoded)
+    rows = (TASTE.read(conn, STATE_KEYS[CHECKPOINT]) or {}).get('weights', [])
+    for row in rows:
         if row['position'] not in selected:
             continue
+        current = conn.execute('SELECT kind,genre_key FROM taste_axes WHERE id=?', (row['axis_id'],)).fetchone()
+        if current is None:
+            raise ValueError('A retained taste checkpoint requires its captured axis')
+        kind, genre = current
         axis = row['axis_id']
         if kind == 'genre':
             axis = taste_axes.identity(conn, 'genre:' + genre_identity.current_key(conn, genre), create=True)
         result.append((axis, row['weight'], row['updated_at']))
     return result
+
+
+def references(conn):
+    for name in TASTE.names:
+        value = TASTE.read(conn, name) or {}
+        if value.get('recovery_filename'):
+            yield tuple(value[field] for field in REFERENCE_FIELDS)

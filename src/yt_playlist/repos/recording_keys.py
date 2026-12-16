@@ -1,7 +1,9 @@
 """Recording aliases and their stored references, without document I/O."""
 from yt_playlist.repos import album_tracklists
+from yt_playlist.repos import recording_library, recommendation_invalidation
 from yt_playlist.repos import mood
 from yt_playlist.repos import recommendation_impressions
+from yt_playlist.repos import feedback_writes
 from yt_playlist.repos.catalog_keys import resolve_recording
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 
@@ -30,22 +32,23 @@ class RecordingKeysRepo(Repo):
                 self.conn.execute(f'UPDATE main.{table} SET recording_id=?,unresolved_subject_key=NULL '
                                   'WHERE recording_id=?', (recording, subject))
             if previous is not None:
-                self.conn.execute('DELETE FROM rec_feedback WHERE recording_id=?', (previous,))
+                feedback_writes.delete(self.conn, 'recording_id=?', (previous,))
                 mood.move_recording(self.conn, previous, recording)
             for row in feedback:
-                self.conn.execute('DELETE FROM rec_feedback WHERE rowid=?', (row['rowid'],))
-                self.conn.execute('INSERT INTO rec_feedback(surface,item_key,kind,reason,scope,until,created_at,'
-                    'target_type,recording_id) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(surface,item_key,scope) '
-                    'DO UPDATE SET kind=excluded.kind,reason=excluded.reason,until=excluded.until,'
-                    'created_at=excluded.created_at,target_type=excluded.target_type,recording_id=excluded.recording_id '
-                    'WHERE excluded.created_at>=COALESCE(rec_feedback.created_at,0)',
-                    (row['surface'], new_key, row['kind'], row['reason'], row['scope'], row['until'],
-                     row['created_at'], row['target_type'], recording))
+                feedback_writes.delete(self.conn, 'rowid=?', (row['rowid'],))
+                feedback_writes.write(self.conn, dict(surface=row['surface'], item_key=new_key, kind=row['kind'],
+                    reason=row['reason'], scope=row['scope'], until=row['until'], created_at=row['created_at'],
+                    target_type=row['target_type'], recording_id=recording), age='newer')
             recommendation_impressions.rekey(self.conn, old_key, new_key)
             if previous is None:
                 self.conn.execute('UPDATE recordings SET identity_key=? WHERE id=?', (new_key, recording))
+                if old_key != new_key:
+                    from yt_playlist.repos import content_work
+                    content_work.enqueue(self.conn, [k for k in (old_key, new_key) if k is not None])
             from yt_playlist.repos.association_work import complete
             complete(self.conn, association, 'keys')
+            recording_library.refresh(self.conn, (subject, recording), keys=(old_key, new_key))
+            recommendation_invalidation.queue_refresh(self.conn)
 
     @lookup_read
     def key_candidates(self, key):
@@ -66,14 +69,21 @@ class RecordingKeysRepo(Repo):
 
     @synchronized
     def resolve_listening_keys(self, recording, keys):
+        keys = tuple(keys)
         changed = False
         with self.conn.atomic(join=True):
+            previous = []
             for key in keys:
                 for table in ('play_events', 'listening_observations'):
                     exact = " AND NULLIF(trim(video_id),'') IS NULL" if table == 'play_events' else ''
+                    previous.extend(self.conn.execute(f'SELECT recording_id,unresolved_subject_key FROM {table} '
+                        f'WHERE recording_id IS NULL AND raw_identity_key=?{exact}', (key,)).fetchall())
                     result = self.conn.execute(f'UPDATE main.{table} SET recording_id=?,unresolved_subject_key=NULL '
                         f'WHERE recording_id IS NULL AND raw_identity_key=?{exact}', (recording, key))
                     changed = changed or result.rowcount > 0
+            if changed:
+                recording_library.refresh_listening(self.conn, [*previous, (recording, None)], keys=keys)
+                recommendation_invalidation.queue_refresh(self.conn)
         return changed
 
     @synchronized

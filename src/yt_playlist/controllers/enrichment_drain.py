@@ -66,6 +66,8 @@ class EnrichmentDrain:
         self.now, self.configuration, self.run_batch = now, configuration, run_batch
         self.retry_artwork, self.refresh, self.logger = retry_artwork, refresh, logger
         self.had_work = False
+        self._next_expiry_check_at = 0.0
+        self.last_available_providers = None
 
     def drain(self, *, limit=None, priority=(), registry=None, should_stop=lambda: False,
               activity=lambda **values: None):
@@ -74,10 +76,16 @@ class EnrichmentDrain:
         # Busy covers preparation and queue admission too. Clear the previous
         # lookup state before those phases so the banner does not claim a lookup.
         activity(state='waiting', text='Checking enrichment work.')
-        self.state.expire_provider_alternatives(self.now())
+        now = self.now()
+        if getattr(self.state, 'pending_expiry', False) or self.had_work or now >= self._next_expiry_check_at:
+            self.state.expire_provider_alternatives(now)
+            self._next_expiry_check_at = (
+                0.0 if getattr(self.state, 'pending_expiry', False) else now + 3600.0
+            )
         config = self.configuration(registry or REGISTRY)
         self.state.reconcile_provider_configuration(config)
         providers = [name for name, value in config.items() if value['status'] == 'available']
+        self.last_available_providers = providers
         selection = EnrichmentSelection(self.settings, self.queue, providers, self.now, limit=limit)
         batch, coverage, scope = selection.primary(priority)
         artwork = 0

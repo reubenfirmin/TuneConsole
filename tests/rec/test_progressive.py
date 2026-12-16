@@ -19,7 +19,8 @@ from tests.store_fixture_support import (
 from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.composition.store import Store
-from yt_playlist.rec import artist_model, content_model, embedding_training, embedding_vectors, model_refresh, rec_params
+from yt_playlist.composition import model_composition
+from yt_playlist.rec import artist_model, content_model, embedding_training, embedding_vectors, model_calculations, rec_params
 from yt_playlist.rec import musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import BASIS_STATE, Budget, Preparation
 from yt_playlist.rec.rec_worker import RecWorker
@@ -72,6 +73,8 @@ def catalog(store, n=12):
         store.conn.executemany('UPDATE recordings SET bpm=?,danceability=?,music_key=? WHERE id=?',
                                [(80 + i, (i % 10) / 10, ('C', 'D')[i % 2], rid)
                                 for i, rid in enumerate(ids)])
+        from yt_playlist.repos import catalog_metadata
+        catalog_metadata.refresh_recordings(store.conn, ids)
         store.conn.executemany('INSERT INTO artists(id,name,provisional) VALUES (?,?,1)',
                                [(first_artist + i, item['artist']) for i, item in enumerate(items)])
         store.conn.executemany("INSERT INTO artist_aliases VALUES (?,?,'fixture')",
@@ -181,10 +184,9 @@ def test_capture_does_not_publish_into_a_redirected_recording(store, monkeypatch
 
     def redirected(repo, pending):
         rows = capture(repo, pending)
-        with store.conn:
-            store.conn.execute("UPDATE recordings SET redirect_recording_id=?,"
-                               "redirect_source='fixture',redirect_evidence='{}' WHERE id=?",
-                               (owners[keys[1]], owners[keys[0]]))
+        with store.conn.atomic():
+            from yt_playlist.repos.catalog_keys import redirect
+            redirect(store.conn, owners[keys[0]], owners[keys[1]], 'fixture', '{}')
         return rows
 
     monkeypatch.setattr(PreparedContent, 'capture_with_previous', redirected)
@@ -397,7 +399,7 @@ def test_larger_fit_waits_for_accumulated_changes_or_aged_evidence(svd_cache_sto
     ids = catalog(store, 20)
     p = Preparation(store)
     drain(p)
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     p.completed_full(p.full_checkpoint(1000))
     assert not p.full_due(1000)
     for _ in range(5):
@@ -441,7 +443,7 @@ def test_stable_corpus_can_repair_missing_or_obsolete_encoder(store, repair):
 def test_bootstrap_never_replaces_a_larger_published_cohort_with_partial_inputs(svd_cache_store):
     store = svd_cache_store
     catalog(store, 12)
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     before = store.rec_model.content_generation()
     p = Preparation(store, budget=replace(Budget(), batch=2))
     assert p.capture(1000)
@@ -464,7 +466,7 @@ def test_removed_library_membership_retracts_its_content_vector(store):
 
 
 def test_external_metadata_writer_does_not_discard_completed_capture(tmp_path, monkeypatch):
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
     store = Store(tmp_path / 'external.db')
     store.init_schema()
     store.conn.execute('PRAGMA journal_mode=WAL')
@@ -485,11 +487,11 @@ def test_external_metadata_writer_does_not_discard_completed_capture(tmp_path, m
 
 def test_full_fit_memory_limit_preserves_previous_publication_and_pending_work(store):
     ids = catalog(store, 96)
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     before = store.rec_model.content_generation()
     store.tracks.set_track_genre(ids[0], 'Classical')
-    with pytest.raises(model_refresh.MemoryBudgetExceeded):
-        model_refresh.rebuild(store, 1001, memory_bytes=1)
+    with pytest.raises(model_calculations.MemoryBudgetExceeded):
+        model_composition.preparation(store).rebuild(1001, memory_bytes=1)
     assert store.rec_model.content_generation() == before
     assert store.rec_refresh.has_pending_changes()
 
@@ -509,6 +511,7 @@ def test_legacy_grouping_settings_do_not_trigger_content_fits(
     # input says both completed fits are present; the checkpoint remains real.
     store.rec_model.publish_model_state(recording=RecordingModelUpdate(fit_fingerprint='completed-track-fit'),
                                         artist=ArtistModelUpdate(fit_fingerprint='completed-artist-fit'))
+    store.rec_refresh.complete_fit(store.rec_refresh.revision())
     p.completed_full(p.full_checkpoint(1000))
     assert not p.due(1060) and not p.full_due(1060)
 
@@ -528,7 +531,7 @@ def test_deferred_full_fit_reuses_exact_svd_inputs_then_retrains_on_changed_bask
     monkeypatch.setattr(artist_model, 'profiles_from_tracks', profiles)
     monkeypatch.setattr(artist_model, '_discovered_artist_profiles', discoveries)
     monkeypatch.setattr(artist_model, 'artist_baskets_from_tracks', baskets)
-    cache = model_refresh.FitCache()
+    cache = model_calculations.FitCache()
     train = embedding_training.build_vectors_from_baskets
     build = content_model.build_library_content
     calls = []
@@ -545,16 +548,16 @@ def test_deferred_full_fit_reuses_exact_svd_inputs_then_retrains_on_changed_bask
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets', counted)
     with monkeypatch.context() as patch:
         patch.setattr(content_model, 'build_library_content', changed_after_svd)
-        assert model_refresh.rebuild(store, 1000, fit_cache=cache) is None
+        assert model_composition.preparation(store).rebuild(1000, fit_cache=cache) is None
         store.settings.delete_setting('rec_selection_restore')
         audio(store, ids[0], 400)
-        assert model_refresh.rebuild(store, 1001, fit_cache=cache) is None
+        assert model_composition.preparation(store).rebuild(1001, fit_cache=cache) is None
         store.settings.delete_setting('rec_selection_restore')
     assert calls == ['svd']
-    assert model_refresh.rebuild(store, 1002, fit_cache=cache)
+    assert model_composition.preparation(store).rebuild(1002, fit_cache=cache)
     assert calls == ['svd']
     store.tracks.set_track_genre(ids[0], 'Classical')
-    assert model_refresh.rebuild(store, 1003, fit_cache=cache)
+    assert model_composition.preparation(store).rebuild(1003, fit_cache=cache)
     assert calls == ['svd', 'svd']
     assert store.rec_model.rec_vectors_count() == len(ids)
     assert profiles.call_count == discoveries.call_count == baskets.call_count == 4
@@ -565,7 +568,7 @@ def test_unresolved_metadata_capture_notifies_full_models_without_eager_rebuild(
     tid = seed_catalog_track(store, 'song|artist', 'Song', 'Artist', genre='Techno')
     p = Preparation(store)
     drain(p)
-    assert model_refresh.rebuild(store, 1000)
+    assert model_composition.preparation(store).rebuild(1000)
     p.completed_full(p.full_checkpoint(1000))
     store.metadata_choices.select(tid, 'mb_year', '1995', 'musicbrainz', now=1001)
     assert not store.rec_refresh.has_pending_changes()

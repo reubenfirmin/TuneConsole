@@ -14,30 +14,19 @@ class PublishedMenus:
     def __init__(self, bundle):
         self.bundle = bundle
         self.index = json_cache.encode(vibe_readiness_index.prepare(bundle))
+        self.repository = SimpleNamespace(vibe_index=lambda: self.index, vibe_reserve_page=self.reserve)
 
-    def head(self, surface):
-        return {'id': 1}
+    def pool(self, surface, mode, lane):
+        return {'eligible_count': 36, 'year_low': None}
 
-    def framing(self, surface, **kwargs):
-        return {'generation_id': 1, 'vibe_version': home_vibe.VERSION, 'comfort_pool': 36, 'year_low': None}
-
-    def vibe_fresh_candidates(self, surface, generation, *, include, avoid, limit):
+    def reserve(self, surface, lane, offset, limit):
         pools = self.bundle['_vibes']['pools'][surface.removeprefix('vibe:')]
-        return [{**deepcopy(item), '_mix_selection': surface} for item in pools['fresh'][:limit]]
+        return deepcopy(pools[lane][offset:offset + limit])
 
     def explain_mix(self, tracks):
         pass
 
-    def output(self, surface, name):
-        return {'vibe_readiness': self.index}
-
-    def candidate_pages(self, surface, selections, *, generation, limit):
-        pools = self.bundle['_vibes']['pools'][surface.removeprefix('vibe:')]
-        return [{'tracks': deepcopy(pools[lane][after + 1:after + 1 + limit]),
-                 'exhausted': after + 1 + limit >= len(pools[lane])}
-                for _mode, lane, after in selections]
-
-    def selected_candidates(self, surface, selections, *, generation):
+    def selected_candidates(self, surface, selections):
         pools = self.bundle['_vibes']['pools'][surface.removeprefix('vibe:')]
         return [[deepcopy(item) for item in pools[lane] if item['key'] in keys]
                 for _mode, lane, keys in selections]
@@ -86,8 +75,9 @@ def vibe_selection():
         _read_only=True,
         settings=SimpleNamespace(get_setting=lambda key: None),
         recommendations=PublishedMenus(bundle),
+        artists=SimpleNamespace(track_keys=lambda keys: {}),
         musical_profiles=SimpleNamespace(
-            by_keys=lambda keys: {key: deepcopy(by_key[key]) for key in keys},
+            profile_pages=lambda keys: [{key: deepcopy(by_key[key]) for key in keys}],
             readiness_state=lambda keys: (None, {})),
         vibe_predictions=SimpleNamespace(ranking_fits=lambda keys, preset:
             {key: deepcopy(by_key[key]['vibes']['fits'][preset]) for key in keys}),

@@ -351,7 +351,7 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
             'playing': h.bridge.now_playing, 'position': ctx.radio.session.position,
             'local_id': ctx.radio.session.local_id, 'native': native,
             'state': page.evaluate('window.playbackController.state()'),
-            'mirror': h.store.playlists.mirror_state(started['local_id']),
+            'mirror': h.store.youtube.mirror_state(started['local_id']),
         }
         page.wait_for_function('''index => {
             const state = window.playbackController.state();
@@ -542,7 +542,7 @@ def test_on_air_advances_when_native_queue_empty_and_watch_endpoint_missing(inst
                 companion: window.__tcRadioSession?.inspect?.(),
             })'''),
             'bridge': h.bridge.now_playing,
-            'queue_command': repr(getattr(ctx.radio.session, 'queue_command', None)),
+            'queue_command': repr(getattr(ctx.radio.session.delivery, 'last_request', None)),
             'session_pos': ctx.radio.session.position if ctx.radio.session else None,
         }
         raise AssertionError(f'Empty-queue transition timed out: {diag}')

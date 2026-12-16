@@ -1,3 +1,4 @@
+{% from "charts/listening.html" import listening_history, discovery_history %}
 <div class="listening-portrait" x-data="listeningAnalytics('{{ analytics_mode }}', '{{ window if analytics_mode == 'charts' else '90d' }}')"
      :aria-busy="busy || !!controller" data-listening-analytics>
   <template x-teleport="#listening-history-actions">
@@ -33,58 +34,11 @@
         <header class="lp-chart-head"><div><h3 class="section section-flush">Listening history</h3>
           <p class="section-note">The same height means the same amount in every row.</p></div>
           <span class="lp-scale" x-show="histories.length" x-text="'0–' + count(scale) + ' ' + (result.measure === 'minutes' ? 'minutes' : result.measure === 'share' ? '%' : result.historyMetric === 'plays' ? 'plays' : 'history entries') + ' / ' + result.period"></span></header>
-        <div class="lp-history-head"><span x-text="overlay === 'genre' ? 'Genre' : 'Artist'"></span><div class="lp-time-axis"><template x-for="tick in axis" :key="tick.i"><span :style="{left:tick.x+'%'}" x-text="tick.label"></span></template></div><span x-text="result.measure === 'minutes' ? 'Minutes' : result.historyMetric === 'plays' ? 'Plays' : 'Entries'"></span></div>
-        <div class="lp-histories" @mouseleave="active = null">
-          <template x-for="row in histories" :key="row.id">
-            <div class="lp-history-row" :style="{'--lp-color':row.color}">
-              <span class="lp-history-name" x-text="row.name" :title="row.name"></span>
-              <div class="lp-history-plot" tabindex="0" :aria-label="row.name + ', ' + count(row.count) + ' ' + (result.measure === 'minutes' ? 'minutes' : result.historyMetric === 'plays' ? 'plays' : 'history entries') + '. Use left and right keys for period values.'"
-                   @mousemove="inspect($event)" @focus="selectPeriod(marks.length-1)" @keydown="inspectKey($event)">
-                <svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path class="lp-spark-area" :d="row.area"/><path class="lp-spark-line" :d="row.path"/></svg>
-                <span class="lp-crosshair" x-show="active !== null" :style="{left:(marks.length === 1 ? 50 : active/(marks.length-1)*100)+'%'}"></span>
-                <span class="lp-point-value" x-show="active !== null" x-text="row.values[active] || 0" :style="{left:(marks.length === 1 ? 50 : Math.min(94,active/(marks.length-1)*100))+'%'}"></span>
-              </div>
-              <strong x-text="count(row.count)"></strong>
-            </div>
-          </template>
-        </div>
-        <p class="lp-caption" x-show="!histories.length">No artist or genre information for this selection.</p>
-        <div class="lp-total-row"><span x-text="result.historyMetric === 'plays' ? 'All plays' : 'All history entries'"></span><div class="lp-total-plot" tabindex="0" :aria-label="'All ' + (result.historyMetric === 'plays' ? 'plays' : 'daily history entries') + ' over time.'" @mousemove="inspect($event)" @focus="selectPeriod(marks.length-1)" @keydown="inspectKey($event)">
-          <svg viewBox="0 0 600 170" preserveAspectRatio="none" aria-hidden="true" x-html="totalMarkup"></svg>
-        </div><strong x-text="count(result.total[result.historyMetric])"></strong></div>
-        <p class="lp-readout" aria-live="polite" x-text="detail"></p>
+        {{ listening_history() }}
       </section>
       <section class="lp-card lp-discovery" aria-label="Discovery listening" x-show="result.modules.discovery">
         <h3 class="section section-flush">Discovery</h3>
-        <template x-for="curve in discovery" :key="curve.key">
-          <div class="lp-discovery-strip" :class="'lp-new-' + curve.key">
-            <div class="lp-strip-label"><span x-text="curve.name"></span></div>
-            <div class="lp-discovery-chart">
-              <div class="lp-discovery-scale" aria-hidden="true"><span class="lp-axis" x-text="count(curve.maximum)"></span><span class="lp-axis">0</span></div>
-              <svg viewBox="-3 0 606 100" preserveAspectRatio="none" tabindex="0" role="img"
-                   :aria-label="curve.name + ' over time, from 0 to ' + count(curve.maximum) + ' per ' + result.discovery.period"
-                   @mousemove="inspectDiscovery($event)" @mouseleave="leaveDiscovery($event)"
-                   @focus="selectDiscovery(result.discovery.series.length - 1)" @blur="leaveDiscovery($event)"
-                   @keydown="inspectDiscoveryKey($event)">
-                <path class="lp-reference" d="M0 13H600 M0 81H600"/>
-                <path class="lp-discovery-area" :d="curve.area"/>
-                <path class="lp-discovery-line" :d="curve.path"/>
-                <line class="lp-discovery-cursor" x-show="discoveryActive !== null" x-cloak
-                      :x1="discoveryX" :x2="discoveryX" y1="13" y2="81"/>
-                <ellipse class="lp-discovery-dot" x-show="discoveryActive !== null &amp;&amp; curve.point.known" x-cloak
-                         :cx="discoveryX" :cy="curve.point.y" rx="1.8" ry="2.8"/>
-              </svg>
-            </div>
-          </div>
-        </template>
-        <div class="lp-time-axis lp-standalone-axis"><template x-for="tick in discoveryAxis" :key="tick.i"><span :style="{left:tick.x+'%'}" x-text="tick.label"></span></template></div>
-        <p class="lp-discovery-readout" aria-live="polite" x-text="discoveryDetail"></p>
-        <div class="lp-cohort" x-show="result.cohorts.introduced">
-          <div class="lp-return-heading"><h4>Repeat listens to Discovery songs</h4><span><strong x-text="count(result.cohorts.introduced)"></strong> songs first heard in the selected dates</span></div>
-          <div class="lp-return-age">Days since first listen <small>· totals by end of each range</small></div>
-          <div class="lp-return-grid" role="group" aria-label="Songs by repeat listens and days since first listen" :style="{'--lp-return-columns': returnColumns}" x-html="returnMarkup"></div>
-          <div class="lp-return-legend"><span>Fewer songs</span><i aria-hidden="true"></i><span>More songs</span></div>
-        </div>
+        {{ discovery_history() }}
       </section>
     </div>
   </div>

@@ -5,7 +5,7 @@ import pytest
 
 from tests.test_saved_album_snapshot import _production_client
 from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError, PlaylistBrowseShell
-from yt_playlist.library.playlist_snapshot import is_complete_playlist
+from yt_playlist.controllers.youtube.playlist_snapshot import is_complete_playlist
 
 
 def item(video='song', *, deleted=False):
@@ -169,7 +169,7 @@ def test_removal_uses_the_provider_edit_target_after_saved_membership_normalizat
 
 
 def test_saved_sequence_removes_and_orders_substituted_repeated_occurrences():
-    from yt_playlist.library.playlist_mutation import restore_playlist_sequence
+    from yt_playlist.controllers.youtube.playlist_mutation import restore_playlist_sequence
 
     original = substituted_item(handle='first')
     repeat = substituted_item(handle='repeat')
@@ -259,7 +259,7 @@ def test_deleted_only_continuation_does_not_stop_before_the_next_page():
     (404, {'error': {'code': 404, 'message': 'Missing continuation'}}),
 ])
 def test_missing_malformed_or_repeated_pages_cannot_certify_completeness(continuation):
-    from yt_playlist.library.playlist_snapshot import playlist_if_present
+    from yt_playlist.controllers.youtube.playlist_snapshot import playlist_if_present
     client, _ = _production_client([first([token('one')], count=0), continuation])
     with pytest.raises(LibrarySnapshotError):
         playlist_if_present(client, 'PL')

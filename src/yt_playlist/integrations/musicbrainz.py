@@ -174,6 +174,25 @@ class MusicBrainzIAO(BaseIAO):
     cache_size = CACHE_SIZE
     configured = True  # Public metadata access requires no credentials.
 
+    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic, open_fn=None, pacer=None):
+        super().__init__(now_fn=now_fn, monotonic_fn=monotonic_fn, open_fn=open_fn, pacer=pacer)
+        self._foreground = ContextVar('musicbrainz_foreground', default=False)
+        self._foreground_availability = Availability()
+
+    @contextmanager
+    def foreground(self, enabled=True):
+        token = self._foreground.set(bool(enabled))
+        try:
+            yield self
+        finally:
+            self._foreground.reset(token)
+
+    def availability(self):
+        if self._foreground.get():
+            with self._lock:
+                return self._foreground_availability
+        return super().availability()
+
     def recording_candidates(self, title, artist, *, album=None, duration_s=None):
         """Search the complete supplied description without erasing versions.
 
@@ -317,8 +336,9 @@ class MusicBrainzIAO(BaseIAO):
                     return deepcopy(cached[0])
                 key_wait = self._waits.get(key, Availability())
             availability = self.availability()
-            wait, outage = max(((availability, True), (key_wait, False)),
-                               key=lambda item: item[0].retry_at)
+            is_foreground = self._foreground.get()
+            wait, outage = (availability, True) if is_foreground else max(
+                ((availability, True), (key_wait, False)), key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._deferred(wait, outage=outage)
                 if cached and cached[2]:
@@ -331,8 +351,8 @@ class MusicBrainzIAO(BaseIAO):
             availability = self.availability()
             with self._lock:
                 key_wait = self._waits.get(key, Availability())
-            wait, outage = max(((availability, True), (key_wait, False)),
-                               key=lambda item: item[0].retry_at)
+            wait, outage = (availability, True) if is_foreground else max(
+                ((availability, True), (key_wait, False)), key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._deferred(wait, outage=outage)
                 if cached and cached[2]:
@@ -356,7 +376,12 @@ class MusicBrainzIAO(BaseIAO):
                 now = self.now()
                 outage = net.provider_outage(exc)
                 message = self._http_message('MusicBrainz', exc)
-                if outage:
+                if is_foreground:
+                    hint = net.retry_after(exc, now)
+                    retry_at = max(now + 10, min(hint, now + 30) if hint > now else now + 10)
+                    with self._lock:
+                        self._foreground_availability = Availability(retry_at, message)
+                elif outage:
                     retry_at = self._handle_outage(net.retry_after(exc, now), message, now=now, state=state)
                 else:
                     retry_at = now + 30
@@ -377,9 +402,12 @@ class MusicBrainzIAO(BaseIAO):
             useful = self._useful(path, data)
             cached_value = deepcopy(data)
             with self._lock:
-                self._failures = 0
-                self._availability = Availability()
-                self._waits.pop(key, None)
+                if is_foreground:
+                    self._foreground_availability = Availability()
+                else:
+                    self._failures = 0
+                    self._availability = Availability()
+                    self._waits.pop(key, None)
                 self._cache[key] = (cached_value, self.monotonic() +
                                     (POSITIVE_TTL if useful else MISS_TTL), useful)
                 self._cache.move_to_end(key)

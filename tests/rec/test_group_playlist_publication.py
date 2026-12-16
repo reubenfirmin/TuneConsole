@@ -6,7 +6,7 @@ import pytest
 from tests.enrichment_support import complete_entries
 from tests.store_fixture_support import file_consumer_store
 from tests.test_music_api import song
-from yt_playlist.rec import group_graph, group_similarity, live_group_worker
+from yt_playlist.rec import group_graph, group_grooming, group_similarity, live_group_worker
 from yt_playlist.repos import group_neighbor_inputs, live_group_queries
 
 
@@ -51,8 +51,8 @@ def test_playlist_changes_publish_and_next_pass_uses_current_evidence(
             return
         changed = True
         if change == 'mirror':
-            state = store.playlists.repository.mirror_state(playlist)
-            assert store.playlists.repository.confirm_mirror(playlist, {
+            state = store.youtube.mirror_state(playlist)
+            assert store.youtube.repository.confirm_mirror(playlist, {
                 'local_revision': state['local_revision'], 'confirmed_at': 2.,
                 'title': state['title'], 'items': []})
         elif change == 'members':
@@ -62,14 +62,14 @@ def test_playlist_changes_publish_and_next_pass_uses_current_evidence(
                 'PLevidence', origin='tuneconsole', adopted=False, account_id=account)
 
     if operation == 'groom':
-        original = live_group_worker._revisions
+        original = group_grooming.plan_batch
 
         def revisions(*args, **kwargs):
             result = original(*args, **kwargs)
             edit()
             return result
 
-        monkeypatch.setattr(live_group_worker, '_revisions', revisions)
+        monkeypatch.setattr(group_grooming, 'plan_batch', revisions)
         assert live_group_worker._groom_batch(store, 700.)
     elif operation == 'seed':
         original = live_group_worker.live_group_seed.plan

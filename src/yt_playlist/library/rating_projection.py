@@ -18,8 +18,7 @@ def reconcile_recordings(store, keys):
 @finalizer
 def record_observations(store, account_id, statuses, *, source, now, **playback):
     with store._lock, store.tracks.repository.rating_transaction():
-        from yt_playlist.library import command_hooks
-        subscribed = source != 'sync' and command_hooks.interested(store, 'like', 'dislike')
+        subscribed = source != 'sync' and store.command_hooks.interested('like', 'dislike')
         previous = (store.tracks.repository.item_rating_inputs(account_id, statuses)[0]
                     if subscribed else {})
         changed = store.tracks.record_item_ratings(account_id, statuses, source=source, now=now, **playback)
@@ -47,5 +46,5 @@ def record_observations(store, account_id, statuses, *, source, now, **playback)
             for video, status in statuses.items():
                 if (status in {'LIKE', 'DISLIKE'} and retained.get(video) == status
                         and (previous.get(video) or {}).get('status') != status):
-                    command_hooks.emit(store, status.lower(), video_id=video, at=now, account_id=account_id)
+                    store.command_hooks.emit(status.lower(), video_id=video, at=now, account_id=account_id)
         return changed

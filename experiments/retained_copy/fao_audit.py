@@ -16,6 +16,7 @@ CALL_IDENTIFIER = re.compile(
 # another raw file operation elsewhere requires an explicit inventory decision.
 BOUNDARIES = {
  'native SQLite custody': {
+  'core/db_checkpoint.py': ('_wal_checkpoint_due',),
   'repos/repair.py': ('_publish_backup',),
   'core/playback_inbox_upgrade.py': ('_retire',),
   'core/migrations/repair_compaction_file_paths.py': ('_copy_if_present',),
@@ -23,12 +24,10 @@ BOUNDARIES = {
  'retired storage or lock cleanup': {
   'controllers/managed_file_retention.py': ('ManagedFileRetention._prune_retired',),
   'controllers/undo_retention.py': ('_try_unlink_lock', 'UndoRetention.maintain'),
-  'repos/managed_file_candidates.py': ('prune_retired_tree', 'prune_retired_tree._sweep'),
+  'repos/managed_file_candidates.py': ('prune_retired_tree', 'prune_retired_tree._sweep', '_retire_metadata_directory'),
  },
  'TOML configuration or credentials': {
-  'core/config_files.py': ('ConfigFiles.read', 'ConfigFiles.stage',
-                           'ConfigFiles.publish', 'ConfigFiles.restore'),
-  'core/config.py': ('load_accounts',), 'core/features.py': ('audio_vibes_enabled',),
+  'core/config.py': ('ConfigFiles.read', 'load_accounts',), 'core/features.py': ('audio_vibes_enabled',),
   'core/runtime.py': ('Runtime.load','Runtime.apply_setup'),
   'core/setup.py': ('prepared_config','write_config','restore_config'),
   'rec/audio_vibe_cruise.py': ('_configured',),
@@ -44,13 +43,11 @@ BOUNDARIES = {
   'util/genre_family_data.py': ('load',),
  },
  'lock or fixed coordination counter': {
-  'core/evidence_ledger.py': ('EvidenceLedger._budget','EvidenceLedger.generation',
-      'EvidenceLedger._advance_generation','EvidenceLedger._maintain'),
+  'core/evidence_ledger.py': ('EvidenceLedger._budget','EvidenceLedger.storage_state',
+      'EvidenceLedger._advance_generation','EvidenceLedger.maintain'),
   'core/playback_inbox_file.py': ('fence',),
   'core/album_feedback_outbox.py': ('fence',),
   'library/action_claim.py': ('_claim',),
-  'core/pending_lifetimes.py': ('Marker.close', 'PendingLifetimes.reserve',
-                               'PendingLifetimes.claim'),
  },
  'temporary SQLite workspace or human report': {
   'composition/application_lifecycle.py': ('ApplicationLifecycle.attach',),
@@ -66,7 +63,7 @@ BOUNDARIES = {
   # These open a member of an imported ZIP, bounded downloaded audio, or a
   # registered user file. None is an application-owned persisted body.
   'composition/updatecheck.py': ('_is_editable_install',),
-  'controllers/spotify_library.py': ('load_spotify_library',),
+  'controllers/spotify_library_parse.py': ('load_spotify_library',),
   'core/work_diagnostics.py': ('CpuDiagnostics._native_cpu',),
   'egress.py': ('EgressGuard.recent',),
   'library/local_music.py': ('open_registered_audio',),
@@ -74,13 +71,15 @@ BOUNDARIES = {
   'library/spotify_data.py': ('_load',), 'library/takeout.py': ('maybe_unzip','_unzip_html_member'),
   'library/taste_share.py': ('decode_profile',),
   'rec/tv_visual.py': ('_read_image',),
-  'web/app.py': ('create_app.lifespan',),
  },
 }
 
 
 def boundary(row):
     path,owner,call = row['path'],row['owner'],row['call']
+    if (path == 'web/app_lifecycle.py' and owner == 'application_lifespan'
+            and call in ('ctx.work.open()', 'ctx.live_events.open()')):
+        return 'application work and event admission'
     if path=='core/fao.py':
         return 'FAO implementation, including leased temporary materialization'
     if row['operation']=='os.open' and owner=='_sync_directory':

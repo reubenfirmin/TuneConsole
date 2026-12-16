@@ -48,17 +48,17 @@ def selected_sources(conn, entry_id, fields):
     return result
 
 
-def select(conn, entry_id, field, value, source, *, now=None, observation_id=None):
+def select(conn, entry_id, field, value, source, *, now=None, observation_id=None, notify=True):
     previous = provider_queries.identity(conn, entry_id, field)
-    result = _select(conn, entry_id, field, value, source, now=now, observation_id=observation_id)
+    result = _select(conn, entry_id, field, value, source, now=now, observation_id=observation_id, notify=notify)
     provider_queries.resume_changed(conn, entry_id, field, previous)
     return result
 
 
-def _select(conn, entry_id, field, value, source, *, now=None, observation_id=None):
+def _select(conn, entry_id, field, value, source, *, now=None, observation_id=None, notify=True):
     if field not in (*ITEM_FIELDS,*RECORDING_FIELDS):
         raise ValueError(f'Unknown metadata field: {field}')
-    return metadata_runtime.select(conn, entry_id, field, value, source, now=now)
+    return metadata_runtime.select(conn, entry_id, field, value, source, now=now, notify=notify)
 
 
 def fill(conn, entry_id, fields, source, *, blank=False, now=None):
@@ -88,9 +88,13 @@ def recording_reuse_inputs(conn, previous, target):
     entry = conn.execute('SELECT id FROM track_sources WHERE recording_id=? ORDER BY id LIMIT 1', (target,)).fetchone()
     rows = conn.execute('SELECT recording_id,field,source FROM recording_field_sources '
                         'WHERE recording_id IN (?,?)', (previous, target)).fetchall()
+    selection_times = dict(conn.execute(
+        'SELECT field,selected_at FROM field_metadata_selections '
+        'WHERE recording_id=? AND selected_at IS NOT NULL', (previous,)).fetchall())
     return dict(layout='runtime', before=before, after=after,
         selected={row['field'] for row in rows if row['recording_id'] == target},
         sources={row['field']: row['source'] for row in rows if row['recording_id'] == previous},
+        selection_times=selection_times,
         history=metadata_history.selections(conn, previous), target_entry=entry[0] if entry else None)
 
 

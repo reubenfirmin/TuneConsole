@@ -1,6 +1,6 @@
 """Failed SQL must not defer SQLite resource cleanup to the UI thread's GC."""
 import signal
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import subprocess
 import sys
 import time
@@ -90,7 +90,7 @@ import asyncio
 import faulthandler
 import gc
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import sys
 import threading
 from contextlib import asynccontextmanager

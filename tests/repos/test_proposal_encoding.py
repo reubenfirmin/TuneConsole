@@ -4,10 +4,7 @@ import json
 import pytest
 
 from yt_playlist.core import json_cache
-from yt_playlist.composition import mode_composition
-from yt_playlist.rec import home_prepared, mode_inputs, candidate_refresh, mode_inputs as mode_surfaces
-from yt_playlist.core.proposal_codec import encode_proposals
-from tests.publication_support import plan, publish, stage
+from yt_playlist.core.json_cache import encode_proposals
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 
 
@@ -198,70 +195,6 @@ def test_decode_and_compression_run_outside_serving_lock(store, monkeypatch):
     encoded = encode_proposals('mode_bundles', _bundles())
     assert json_cache.decode(encoded) == _bundles()
     assert json_cache.decode(encoded, keys={'all'})['all'] == _bundles()['all']
-
-
-@pytest.mark.parametrize('outcome', ['success', 'failure', 'stale'])
-def test_encoded_bundles_commit_before_the_settings_acknowledgement(store, outcome):
-    old = publish(store, plan(store, 'old', value={'unicode': 'café 🎵'}))
-    new_plan = plan(store, 'new', value={'unicode': 'nueva canción'})
-    build = stage(store, new_plan)
-    store.settings.set_setting('input', 'old')
-    with store.read_snapshot() as snapshot:
-        assert snapshot.store.settings.get_setting('input') == 'old'
-        if outcome == 'stale':
-            store.settings.set_setting('input', 'changed')
-        def finish():
-            store.recommendations.publish(new_plan, build, 10)
-            if outcome == 'failure':
-                raise RuntimeError('injected publication failure')
-            store.settings.publish_values({'published-input': 'new'})
-        if outcome == 'failure':
-            with pytest.raises(RuntimeError, match='injected publication'):
-                snapshot.publish_ordered(finish)
-        else:
-            assert snapshot.publish_ordered(finish, validate_inputs=True) is (outcome == 'success')
-    assert not store.conn.in_transaction
-    if outcome != 'stale':
-        assert store.recommendations.output('home', 'fixture') == {'unicode': 'nueva canción'}
-        assert store.settings.get_setting('published-input') == ('new' if outcome == 'success' else None)
-    else:
-        assert store.recommendations.output('home', 'fixture') == {'unicode': 'café 🎵'}
-        assert store.settings.get_setting('published-input') is None
-
-
-def test_bundle_preparation_encodes_before_guarded_publication(store, monkeypatch):
-    bundles = _bundles()
-    seed_bundle_subjects(store, bundles)
-    def calculate(reader, now):
-        return bundles, bundles['all']['fresh']
-    monkeypatch.setattr(mode_inputs, '_calculate_bundles', calculate)
-    monkeypatch.setattr(candidate_refresh, 'prepared_settings', lambda *args: {'prepared': 'yes'})
-    files = store.recommendations.files
-    original = files.publish_reserved
-    writes = []
-    def write(*args, **kwargs):
-        assert not store._lock.held_by_current_thread
-        assert not store.conn.in_transaction
-        writes.append(True)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(files, 'publish_reserved', write)
-    result = mode_composition.prepare_bundles(store, 10)
-    assert [item['key'] for item in result['all']['wheelhouse']] == [item['key'] for item in bundles['all']['wheelhouse']]
-    assert writes and len(store.recommendations.page('home', 'all', 'wheelhouse')) == 100
-    assert store.settings.get_setting('prepared') == 'yes'
-
-
-def test_fingerprint_is_stable_across_subset_reads_and_changes_with_new_content(store):
-    bundles = _bundles()
-    seed_bundle_subjects(store, bundles)
-    publish_bundles(store, bundles, 1)
-    def generation():
-        return store.recommendations.head('home')['id']
-    before = generation()
-    assert generation() == before
-    bundles['all']['wheelhouse'].reverse()
-    publish_bundles(store, bundles, 2)
-    assert generation() != before
 
 
 @pytest.mark.parametrize('body', [None, 'invalid base64!', 'eA=='])

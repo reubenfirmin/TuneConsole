@@ -35,7 +35,12 @@ def configure_home_audit(path) -> None:
         h.close()
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.TimedRotatingFileHandler(
-        path, when="midnight", backupCount=30, encoding="utf-8", utc=True)
+        path, when="midnight", backupCount=3, encoding="utf-8", utc=True)
+    for expired in handler.getFilesToDelete():
+        try:
+            os.remove(expired)
+        except OSError:
+            pass
     handler.setFormatter(logging.Formatter("%(message)s"))
     audit.addHandler(handler)
     audit.setLevel(logging.INFO)

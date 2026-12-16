@@ -42,7 +42,7 @@ def test_failed_draft_job_terminates_and_a_later_edit_can_complete(file_backed_s
         saved = complete_merge_update(client, '/merge/update?ids=' + ids,
                                      data={'field': 'setall', 'value': '0'})
         assert '0 / 1' in saved.text
-        assert json.loads(store.actions.get_draft(ids).params_json)['excluded'] == ['v:one']
+        assert json.loads(store.actions.get_draft(ids).params_json)['excluded'] == ['k:one|artist']
         assert client.get('/merge/update', params={'job_id': 999999}).status_code == 404
         other = ctx.jobs.create(kind='library')
         assert client.get('/merge/update', params={'job_id': other.id}).status_code == 404

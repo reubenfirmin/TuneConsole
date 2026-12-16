@@ -87,6 +87,10 @@ function setupLibraryImportVisible() {
   return !document.hidden && Boolean(document.getElementById('spotify-library-import-block')?.getClientRects().length);
 }
 
+function setupHistoryImportVisible() {
+  return !document.hidden && Boolean(document.getElementById('spotify-import-block')?.getClientRects().length);
+}
+
 
 function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage, hasError = false) {
   // Tabs are pure client state. ?tab= deep-links a tab by name

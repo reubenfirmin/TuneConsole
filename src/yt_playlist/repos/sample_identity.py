@@ -1,5 +1,25 @@
 """SQL admission for a captured video's exact recording identity."""
 from yt_playlist.repos import association_work, track_sources
+from yt_playlist.repos import content_work
+
+
+def reassign_recording(conn, recording_id, *, sample_id=None, video_id=None):
+    return track_sources.reassign_sample_recording(conn, recording_id, sample_id=sample_id, video_id=video_id)
+
+
+def changed(conn, recordings):
+    for recording in set(recordings):
+        if recording is not None:
+            content_work.for_recording(conn, recording)
+
+
+def remap_files(conn, samples):
+    owners = set()
+    for filename, identity in samples:
+        owners.update(row[0] for row in conn.execute(
+            'UPDATE sample_attributes SET filename=? WHERE id=? AND filename IS NOT ? RETURNING recording_id',
+            (filename, identity, filename)))
+    changed(conn, owners)
 
 
 def recording(conn, sample, now):

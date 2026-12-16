@@ -1,5 +1,5 @@
 """Database facts and collection-row changes for verified album aliases."""
-from yt_playlist.repos import album_memberships, album_tracklists
+from yt_playlist.repos import album_memberships, album_tracklists, recording_library, recommendation_invalidation, album_note_requests
 from yt_playlist.repos.album_queries import FETCH_STATE
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 
@@ -49,12 +49,16 @@ class AlbumAliasesRepo(Repo):
     @synchronized
     def apply_merge(self, target, retired, digest, now):
         with self.conn.atomic():
+            previous = recording_library.affected(self.conn, albums=(target, retired))
             album_memberships.merge(self.conn, target, retired)
             self.conn.execute('UPDATE album_provider_ids SET is_primary=0,equivalence_digest=?,verified_at=? '
                 'WHERE album_id=? AND is_primary=1 AND provider IN '
                 '(SELECT provider FROM album_provider_ids WHERE album_id=?)', (digest, now, retired, target))
-            self.conn.execute('UPDATE album_provider_ids SET album_id=? WHERE album_id=?', (target, retired))
+            album_note_requests.reassociate(self.conn, retired, target)
             album_tracklists.merge(self.conn, target, retired)
             self.conn.execute('UPDATE albums SET canonical_album_id=? WHERE canonical_album_id=?', (target, retired))
             self.conn.execute('UPDATE albums SET canonical_album_id=?,merge_digest=?,merged_at=? WHERE id=?',
                               (target, digest, now, retired))
+            recording_library.refresh(self.conn, previous | recording_library.affected(self.conn, albums=(target, retired)),
+                                      saved=False, listened=False)
+            recommendation_invalidation.queue_refresh(self.conn)

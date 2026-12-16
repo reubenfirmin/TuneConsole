@@ -3,8 +3,8 @@ from yt_playlist.controllers.surface_queries import SurfaceQueries
 from yt_playlist.library import personal_scores
 from yt_playlist.rec import embedding_vectors, rec_params
 from yt_playlist.library.surface_inputs import score_candidates, content_scores
-from yt_playlist.rec.scoring import (LazyTraces, attach_context_contributions,
-                                     playlist_taste, traces_for_keys)
+from yt_playlist.rec.score_traces import LazyTraces, attach_context_contributions, traces_for_keys
+from yt_playlist.rec.taste_context import playlist_taste
 
 
 def queries(store, *, mix_listening=None):

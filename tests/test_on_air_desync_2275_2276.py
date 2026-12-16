@@ -20,23 +20,23 @@ def test_mirror_priority_wake_and_dirty_only_prevent_on_air_starvation(store):
     for i in range(10):
         pid = store.playlists.create_device_playlist(
             f'Clean {i}', [_video(store, f'clean-{i}')], account_id=account, generated=False)
-        assert settle_mirror(store.playlists, pid, {account: remote}) == 'confirmed'
+        assert settle_mirror(store.youtube, pid, {account: remote}) == 'confirmed'
         clean_ids.append(pid)
 
     on_air = store.playlists.create_device_playlist(
         'On Air', [_video(store, 'oa-0'), _video(store, 'oa-1')], account_id=account, generated=True)
     assert on_air > max(clean_ids)
     # Clean playlists are excluded from dirty_only; the unmirrored On Air playlist is included.
-    assert store.playlists.repository.mirror_batch(0, 50, dirty_only=True) == [on_air]
+    assert store.youtube.mirror_batch(0, 50, dirty_only=True) == [on_air]
 
     reconciled = []
-    orig_reconcile = store.playlists.reconcile_mirror
+    orig_reconcile = store.youtube.reconcile_mirror
 
     def tracked(pid, clients, **kwargs):
         reconciled.append(pid)
         return orig_reconcile(pid, clients, **kwargs)
 
-    store.playlists.reconcile_mirror = tracked
+    store.youtube.reconcile_mirror = tracked
     work = Activity()
     try:
         ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
@@ -94,8 +94,8 @@ def test_update_widens_fallback_before_leaving_alternative_deck_blank():
 def test_native_queue_request_includes_video_id_groups_for_multi_source_recordings(store):
     from tests.test_playlist_mirroring import _video
     from yt_playlist.repos import track_sources
-    from yt_playlist.web.native_queue import native_queue_request
-    from yt_playlist.web.radio_playback import RadioPlayback
+    from yt_playlist.web.native_queue import queue_request
+    from yt_playlist.controllers.youtube.playback import YouTubePlayback
 
     account = store.accounts.upsert_account('main', None, True)
     e0 = _video(store, 'BpzJgFM78us')
@@ -107,17 +107,17 @@ def test_native_queue_request_includes_video_id_groups_for_multi_source_recordin
 
     pid = store.playlists.create_device_playlist(
         'On Air Aliases', [e0, e1], account_id=account, generated=True)
-    store.playlists.repository.set_mirror_attempt(pid, store.playlists.device_playlist(pid)['content_hash'],
+    store.youtube.repository.set_mirror_attempt(pid, store.playlists.device_playlist(pid)['content_hash'],
                                                   {'kind': 'create', 'marker': 'm1'})
-    store.playlists.repository.link_mirror(pid, account, 'PL_ALIAS_1', 'm1')
+    store.youtube.repository.link_mirror(pid, account, 'PL_ALIAS_1', 'm1')
 
     ctx = SimpleNamespace(store=store, local_music=None)
-    req = native_queue_request(ctx, pid)
+    req = queue_request(ctx, pid)
     assert req is not None
     assert req.video_ids == ('BpzJgFM78us', 'lnHEm3zSGrE')
     assert len(req.video_id_groups) == 2
     assert set(req.video_id_groups[1]) == {'lnHEm3zSGrE', 'Xn37eZ3rTfs'}
-    payload = RadioPlayback._payload(req)
+    payload = YouTubePlayback._payload(req)
     assert 'videoIdGroups' in payload
     assert set(payload['videoIdGroups'][1]) == {'lnHEm3zSGrE', 'Xn37eZ3rTfs'}
 
@@ -127,10 +127,10 @@ def test_mirror_requeues_changed_and_contended_publish_wakes_mirror(store):
     remote = MirrorClient()
     pid = store.playlists.create_device_playlist(
         'On Air Race', [_video(store, 'r0'), _video(store, 'r1')], account_id=account, generated=True)
-    store.playlists.create_first_mirror(pid, {account: remote})
+    store.youtube.create_first_mirror(pid, {account: remote})
 
     outcomes = iter(['changed', 'confirmed'])
-    orig_reconcile = store.playlists.reconcile_mirror
+    orig_reconcile = store.youtube.reconcile_mirror
 
     def scripted(playlist_id, clients, **kwargs):
         result = next(outcomes)
@@ -140,13 +140,13 @@ def test_mirror_requeues_changed_and_contended_publish_wakes_mirror(store):
             return res
         return result
 
-    store.playlists.reconcile_mirror = scripted
+    store.youtube.reconcile_mirror = scripted
     work = Activity()
     try:
         ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
                               now_fn=lambda: 1000.0, setup=None, bridge=SimpleNamespace(connected=True, connection_id=1))
         jobs = BackgroundJobs(ctx)
-        assert jobs._mirror() == Again(0)
+        assert jobs._mirror() == Again(2)
         assert list(jobs._mirror_priority) == [pid]
         assert jobs._dirty_mirror_cursor == 0
         assert jobs._mirror() == Again(0)
@@ -157,11 +157,11 @@ def test_mirror_requeues_changed_and_contended_publish_wakes_mirror(store):
 
     woken = []
     store.playlists.wake = woken.append
-    store.playlists._mirroring.add(pid)
+    store.youtube._mirroring.add(pid)
     try:
-        assert store.playlists.publish_membership(pid, {account: remote})
+        assert store.youtube.publish_membership(pid, {account: remote})
     finally:
-        store.playlists._mirroring.remove(pid)
+        store.youtube._mirroring.remove(pid)
     assert woken == [pid]
 
 

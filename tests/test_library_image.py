@@ -1,12 +1,12 @@
 """Manager lifetime tests on tiny simulated storage; CI needs no Btrfs/Podman."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 import fcntl
 import json
 from pathlib import Path
 import runpy
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 import uuid
 
@@ -67,6 +67,8 @@ def backend(tmp_path, monkeypatch):
         result = SimpleNamespace(returncode=0, stdout='', stderr='')
         if arguments[:2] == ('stat', '-f'):
             result.stdout = 'btrfs\n'
+        elif arguments[:3] == ('du', '-s', '-B1'):
+            result.stdout = '4000000001\t' + arguments[-1]
         elif arguments[:3] == ('btrfs', 'subvolume', 'create'):
             path = Path(arguments[-1])
             path.mkdir()
@@ -90,6 +92,11 @@ def backend(tmp_path, monkeypatch):
             del flags[path]
         elif arguments[:3] == ('btrfs', 'filesystem', 'sync'):
             pass
+        elif arguments[:6] == ('btrfs', '--format', 'json', 'filesystem', 'df', '-b'):
+            used = 1_200_000_000 if 'reclaiming' in failures else 400_000_000
+            result.stdout = json.dumps({'filesystem-df': [
+                {'bg-type': 'Data', 'bg-profile': 'single', 'total': 1_300_000_000, 'used': 400_000_000},
+                {'bg-type': 'Metadata', 'bg-profile': 'DUP', 'total': 1_470_000_000, 'used': used}]})
         elif arguments[:2] == ('podman', 'run'):
             bindings = [arg for arg in arguments if ':/library:' in arg]
             target = Path(bindings[0].split(':/library:')[0])
@@ -110,6 +117,8 @@ def backend(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(image, 'command', command)
+    monkeypatch.setattr(image.os, 'statvfs',
+                        lambda path: SimpleNamespace(f_blocks=1024**2, f_bavail=200_000, f_frsize=4096))
     source = tmp_path / 'native.db'
     write_schema(source, 123)
     manager = image.Manager(volume).initialize()
@@ -142,6 +151,65 @@ def test_acquisition_reuses_the_frozen_baseline(backend):
     assert not [call for call in backend.calls if call[:2] == ('podman', 'run')]
     assert not list((backend.manager.volume / 'workspaces').iterdir())
     assert (backend.root / 'report/workspace.json').is_file()
+
+
+def test_capture_reports_oversized_installed_directory_even_if_selected_files_fit(backend, monkeypatch, capsys):
+    home = backend.source.parent
+    monkeypatch.setattr(Path, 'home', lambda: home)
+    source = home / '.local/share/yt-playlist/state.db'
+    source.parent.mkdir(parents=True)
+    shutil.copyfile(backend.source, source)
+    receipt = backend.manager.prepare(source)
+    assert 'CRITICAL: installed library exceeds 4 GB' in capsys.readouterr().err
+    baseline = backend.manager.volume / 'baselines' / receipt['id']
+    assert receipt['installed_bytes'] == json.loads((baseline / '.baseline.json').read_text())['installed_bytes'] == 4_000_000_001
+
+
+def test_third_library_writer_waits_before_snapshot_but_collection_can_run(backend, monkeypatch):
+    manager = backend.manager
+    baseline = manager.prepare(backend.source)['id']
+    inherited = []
+
+    def launch(*args, pass_fds, **kwargs):
+        inherited.append(len(pass_fds))
+        return nullcontext(SimpleNamespace(stdout=(), wait=lambda: 0))
+
+    monkeypatch.setattr(image.subprocess, 'Popen', launch)
+    with manager.writer_slot(), ExitStack() as second:
+        second.enter_context(manager.writer_slot())
+        waits = []
+
+        def release_writer(seconds):
+            assert not waits
+            assert not list((manager.volume / 'workspaces').iterdir())
+            assert not list((manager.volume / 'runs').iterdir())
+            waits.append(seconds)
+            second.close()
+
+        monkeypatch.setattr(image.time, 'sleep', release_writer)
+        assert manager.execute([], baseline=baseline, report=backend.root / 'collection', readonly=True) == 0
+        assert not waits
+        assert manager.execute([], baseline=baseline, report=backend.root / 'upgrade') == 0
+        assert len(waits) == 1
+        assert inherited == [2, 3]
+        with manager.writer_slot():
+            assert not list((manager.volume / 'workspaces').iterdir())
+
+
+def test_writer_waits_for_deleted_snapshot_metadata_despite_free_data_space(backend, monkeypatch):
+    backend.failures.add('reclaiming')
+    monkeypatch.setattr(image.time, 'sleep', lambda seconds: backend.failures.remove('reclaiming'))
+    with backend.manager.writer_slot():
+        assert 'reclaiming' not in backend.failures
+
+
+def test_only_one_writer_starts_when_one_deleted_copy_is_still_being_reclaimed(backend, monkeypatch):
+    available = iter([600_000_000, 600_000_000, 950_000_000])
+    monkeypatch.setattr(backend.manager, 'metadata_headroom', lambda: next(available))
+    waits = []
+    monkeypatch.setattr(image.time, 'sleep', waits.append)
+    with backend.manager.writer_slot(), backend.manager.writer_slot():
+        assert len(waits) == 1
 
 
 def test_refresh_deletes_the_previous_baseline_before_copying(backend):
@@ -307,14 +375,29 @@ def capture_paths(tmp_path):
 
 
 def playback_inbox_files(queue):
-    paths = [queue.file.sequence, queue.file.version, *queue.file.records.glob('*.json')]
+    paths = [queue.file.sequence, *queue.file.records.glob('*.json')]
     return {path.relative_to(queue.path.parent): path.read_bytes() for path in paths}
+
+
+def test_capture_preserves_plain_installed_playback_queue(capture_paths):
+    from tests.library_image.capture import capture
+    from yt_playlist.core import fao, playback_inbox_file
+    source, target = capture_paths
+    path = playback_inbox_file.inbox_path(source)
+    path.parent.mkdir()
+    event = dict(capture_id='played', kind='player', account_id=1, sequence=3, observed_at=1,
+                 rating_status=None, body={'videoId': 'original'})
+    original = json.dumps({'format': 1, 'sequence': 5, 'captures': [event]}).encode()
+    path.write_bytes(original)
+    assert capture(source, target)['playback_inbox_rows'] == 1
+    assert path.read_bytes() == original
+    assert fao.read(playback_inbox_file.inbox_path(target / 'state.db')).bytes == original
 
 
 def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     from tests.library_image.capture import capture
     from yt_playlist.core import playback_inbox_file, wiki_cache
-    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.application_lifecycle import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
@@ -478,7 +561,7 @@ def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backe
 @pytest.mark.parametrize('publish_after_sql', [False, True], ids=['before-sql', 'after-sql'])
 def test_capture_keeps_only_numeric_evidence_selected_by_sql(tmp_path, monkeypatch, publish_after_sql):
     from tests.library_image import capture
-    from yt_playlist.core.evidence_ledger import EvidenceLedger
+    from yt_playlist.core import fao
     from yt_playlist.composition.store import Store
 
     source = tmp_path / 'source.db'
@@ -486,14 +569,13 @@ def test_capture_keeps_only_numeric_evidence_selected_by_sql(tmp_path, monkeypat
     target.mkdir()
     retained = {'context': 'retained by the capture'}
     concurrent = {'context': 'written around the SQL copy'}
-    installed = {'context': 'stored by digest before SQL receipts'}
 
     store = Store(source)
     with closing(store.conn):
         store.init_schema()
         ledger = store.rec_ledger.evidence()
-        digest_ledger = EvidenceLedger(ledger.directory, ledger.byte_budget)
-        installed_digest = digest_ledger.artifact(installed)
+        stray = ledger.directory / 'artifact/aa' / ('a' * 64 + '.json')
+        fao.write(stray, b'{}')
         retained_digest = ledger.artifact(retained)
         if publish_after_sql:
             copy_database = capture.copy_database
@@ -513,7 +595,7 @@ def test_capture_keeps_only_numeric_evidence_selected_by_sql(tmp_path, monkeypat
     with closing(snapshot.conn):
         snapshot.init_schema()
         ledger = snapshot.rec_ledger.evidence()
-        assert ledger.get('artifact', installed_digest) == installed
+        assert not (ledger.directory / 'artifact/aa' / stray.name).exists()
         assert ledger.get('artifact', retained_digest) == retained
         assert ledger.get('artifact', concurrent_digest) == (None if publish_after_sql else concurrent)
         private = {'context': 'first write in the private snapshot'}
@@ -543,8 +625,7 @@ def test_capture_reads_committed_wal_without_copying_it(capture_paths, regular):
 
 def test_capture_expires_superseded_model_provenance(capture_paths):
     from tests.library_image.capture import capture
-    from yt_playlist.core import vibe_model_files
-    from yt_playlist.composition import vibe_provenance
+    from yt_playlist.core.migrations import vibe_file_layout
     from yt_playlist.core.destination_schema import statements
 
     source, target = capture_paths
@@ -555,7 +636,7 @@ def test_capture_expires_superseded_model_provenance(capture_paths):
     (evidence / '.budget').write_text('0')
     with closing(sqlite3.connect(source)) as connection, connection:
         connection.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
-        connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_model_files.HEAD_PREFIX + 'test', head))
+        connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_file_layout.HEAD_PREFIX + 'test', head))
         connection.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,prediction_id INTEGER)')
         connection.execute("INSERT INTO recording_vibes VALUES (1,'v',1),(2,'v',NULL)")
         connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,recording_id INTEGER,vibe TEXT,'
@@ -570,11 +651,11 @@ def test_capture_expires_superseded_model_provenance(capture_paths):
         states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
 
     for generation in (selected, superseded, head):
-        path = source.with_suffix('.db.vibe-models') / vibe_model_files.relative(generation)
+        path = source.with_suffix('.db.vibe-models') / vibe_file_layout.hash_path(generation)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(generation)
     for identity, _ in rows:
-        path = source.with_suffix('.db.vibe-provenance') / vibe_provenance.relative(identity)
+        path = source.with_suffix('.db.vibe-provenance') / vibe_file_layout.chunk_path(identity // 128)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(identity))
 
@@ -594,7 +675,7 @@ def test_capture_expires_superseded_model_provenance(capture_paths):
     assert {path.stem for path in copied_models.rglob('*.json')} == {selected, head}
     copied_provenance = target / 'state.db.vibe-provenance'
     assert {path.relative_to(copied_provenance) for path in copied_provenance.rglob('*.json')} == {
-        vibe_provenance.relative(1), vibe_provenance.relative(257)}
+        vibe_file_layout.chunk_path(0), vibe_file_layout.chunk_path(2)}
 
 
 @pytest.mark.parametrize('installed_layout', [True, False], ids=['before-c121', 'after-c121'])
@@ -676,7 +757,7 @@ def test_capture_reads_closed_wal_database_from_readonly_directory(capture_paths
 def test_playback_inbox_snapshot_reads_the_last_published_generation(capture_paths, monkeypatch):
     from tests.library_image.capture import capture
     from yt_playlist.core import fao
-    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.application_lifecycle import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)

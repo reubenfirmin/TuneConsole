@@ -20,7 +20,7 @@ from threadpoolctl import threadpool_limits
 
 from yt_playlist.integrations.acousticbrainz import USER_AGENT
 from yt_playlist.providers.acousticbrainz import _prob
-from yt_playlist.repos.research_audio import focus_library_rows
+from ..replay.research_audio import focus_library_rows
 
 from ..studies import individual_protocol as protocol
 from ..support.external_experiment import LAB, digest, save, stamp

@@ -13,6 +13,22 @@ def setting_param(settings, name):
     return parameter_value(name, settings.get_setting(SETTING_PREFIX + name))
 
 
+def get_params(store, names):
+    return setting_params(store.settings, names)
+
+
+def setting_params(settings, names):
+    ordered = tuple(dict.fromkeys(names))
+    if not ordered:
+        return {}
+    for name in ordered:
+        PARAMS_BY_NAME[name]
+    if hasattr(settings, 'get_settings'):
+        raw = settings.get_settings([SETTING_PREFIX + name for name in ordered])
+        return {name: parameter_value(name, raw.get(SETTING_PREFIX + name)) for name in ordered}
+    return {name: parameter_value(name, settings.get_setting(SETTING_PREFIX + name)) for name in ordered}
+
+
 def max_track_duration_s(store):
     return 60 * get_param(store, 'max_track_minutes')
 

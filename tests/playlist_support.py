@@ -9,7 +9,7 @@ def playlist_videos(store, playlist_id):
 
 
 def replace_videos(store, playlist_id, tracks, now=1, title=None):
-    ids = [store.playlists._observe_video(track) for track in tracks]
+    ids = [store.playlists.observe_video(track) for track in tracks]
     store.playlists.set_playlist_tracks(playlist_id, ids)
     with store.conn:
         track_sources.save_to_library(store.conn, ids, now)

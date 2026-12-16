@@ -4,6 +4,7 @@ import re
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser.playback_socket import mock_playback
 
 from tests.browser.test_song_actions_browser import song_app  # noqa: F401 - shared fixture
 from tests.test_rating_capture import eventually
@@ -511,7 +512,7 @@ def test_variants_and_membership_tables_show_each_known_source(song_app, page, t
     page.on('pageerror', lambda error: errors.append(str(error)))
     store = song_app['store']
     store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', '', 180,
-                             thumbnail='/static/nag/identities.png')
+                             thumbnail='/static/nag/identities.webp')
     recording = store.tracks.recording_for_source('owned-song')
     page.set_viewport_size({'width': width, 'height': 900})
     page.goto(song_app['base'] + '/track/owned-song')
@@ -559,7 +560,7 @@ def test_variants_and_membership_tables_show_each_known_source(song_app, page, t
         source = variants.locator('tr.track-variant-row').filter(has=page.locator(f'.track-variant-variation [title$="{filename}"]'))
         expect(source.locator('.track-variant-variation')).to_have_text('Local')
         expect(source.locator('.track-variant-musicbrainz')).to_have_text(reference)
-        expect(source.locator('.pl-thumb')).to_have_attribute('src', '/static/nag/identities.png')
+        expect(source.locator('.pl-thumb')).to_have_attribute('src', '/static/nag/identities.webp')
         expect(source.locator('.unavail')).to_have_count(0)
     expect(variants.get_by_role('link', name=reference, exact=True)).to_have_count(2)
     expect(variants.locator('tr[data-vid]:not([data-vid=""]) .track-variant-musicbrainz a')).to_have_count(0)
@@ -598,7 +599,7 @@ def test_all_version_albums_keep_links_metadata_and_save_controls(song_app, page
     live = table.locator('tbody tr').filter(has=page.get_by_role('link', name='Live release', exact=True))
     expect(live.locator('td')).to_have_text(['', 'Live release', '1998', '1', '', '', 'Save'])
     expect(live.get_by_role('link', name='Live release', exact=True)).to_have_attribute('href', '/album?browse=MPRE_live')
-    expect(live.locator('.album-art-slot img')).to_have_attribute('src', '/static/nag/intro.png')
+    expect(live.locator('.album-art-slot img')).to_have_attribute('src', '/static/nag/intro.webp')
     expect(table.get_by_role('link', name='Unrelated release', exact=True)).to_have_count(0)
     for width in (1024, 1440, 1920):
         page.set_viewport_size({'width': width, 'height': 1000})
@@ -630,7 +631,7 @@ def test_local_album_without_art_can_be_saved_and_unsaved_offline(song_app, page
                             'duration': 180, 'tagged': True, 'root': str(tmp_path), 'file': audio.name,
                             'revision': file_revision(audio.stat())}}})
     song_app['clients'].clear()
-    local, = song_app['store'].tracks.repository.local_playback_sources()
+    local, = song_app['store'].tracks.local_sources.local_playback_sources()
     recording = local['recording_id']
     album, = song_app['store'].tracks.recording_albums([recording])
     assert album['album'] == 'Local album' and not album['thumb']
@@ -680,7 +681,7 @@ def test_native_counterpart_highlights_planned_row_without_fuzzy_version_matchin
     actual = store.tracks.upsert_track('aekyGjGSsh4', 'El Ruso (Daymé’s Version)', 'Daymé Arocena', '', 151)
     store.playlists.set_playlist_tracks(song_app['source'], [planned, actual])
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     original = page.locator('tr[data-vid="otg8rxwvfwk"]')
     counterpart = page.locator('tr[data-vid="aekyGjGSsh4"]')
@@ -689,7 +690,7 @@ def test_native_counterpart_highlights_planned_row_without_fuzzy_version_matchin
         status.update(connected=True, now_playing={
             'video_id': video, 'title': 'El Ruso (Daymé’s Version)', 'artist': 'Daymé Arocena',
             'playlist_ytm_id': 'SOURCE', 'queue_item': item})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
     playing('aekyGjGSsh4', {'video_id': 'otg8rxwvfwk', 'playlist': 'SOURCE', 'index': 0})
     expect(original).to_have_class('srow now-playing')
     expect(counterpart).not_to_have_class('srow now-playing')
@@ -727,7 +728,7 @@ def test_native_queue_position_cannot_highlight_a_different_song(song_app, page)
     current = store.tracks.upsert_track('want2', 'Want 2', 'Eden Aurelius', 'Plateau', 180)
     store.playlists.set_playlist_tracks(song_app['source'], [before, current])
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     for item in (None, {'video_id': 'want2', 'playlist': 'SOURCE', 'index': 0},
                  {'video_id': 'want2', 'playlist': 'SOURCE', 'index': 1},
@@ -735,23 +736,23 @@ def test_native_queue_position_cannot_highlight_a_different_song(song_app, page)
         status.update(connected=True, now_playing={
             'video_id': 'want2', 'title': 'Want 2', 'artist': 'Eden Aurelius',
             'playlist_ytm_id': 'SOURCE', 'queue_item': item})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(page.locator('.global-now-playing')).to_contain_text('Want 2')
         expect(page.locator('tr.now-playing')).to_have_count(1)
         expect(page.locator('tr.now-playing')).to_have_attribute('data-vid', 'want2')
     status['now_playing'].update(video_id='unknown', title='Unknown song', artist='Unknown artist',
                                 queue_item={'video_id': 'unknown', 'playlist': 'SOURCE', 'index': 0})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('tr.now-playing')).to_have_count(0)
     status['now_playing'].update(video_id='want2', title='Want 2', artist='Eden Aurelius',
                                 queue_item={'video_id': 'want2', 'playlist': 'SOURCE', 'index': 0})
-    page.evaluate('window.playbackStatus.refresh()')
+    push()
     expect(page.locator('tr.now-playing')).to_have_attribute('data-vid', 'want2')
 
 
 def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, page):
     status = {'connected': False, 'now_playing': None}
-    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    push = mock_playback(page, status)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     # Local storage deduplicates YouTube videos. Add a repeated rendered entry to
     # exercise the table's handling of native queues that retain repetitions.
@@ -768,7 +769,7 @@ def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, p
             'video_id': video, 'title': 'Different version', 'artist': 'Artist & Friends',
             'playlist_ytm_id': 'SOURCE',
             'queue_item': {'video_id': 'owned-song', 'playlist': 'SOURCE', 'index': 1}})
-        page.evaluate('window.playbackStatus.refresh()')
+        push()
         expect(page.locator('tr.now-playing')).to_have_count(1)
         expect(page.locator('tr.now-playing')).to_have_attribute('data-playlist-index', '1')
 
@@ -776,7 +777,7 @@ def test_native_position_disambiguates_repeated_videos_after_sorting(song_app, p
 @pytest.mark.parametrize('width', [1280])
 def test_track_details_actions_and_navigation(song_app, page, width, tmp_path):
     song_app['store'].tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
-                                          thumbnail='/static/nag/identities.png')
+                                          thumbnail='/static/nag/identities.webp')
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 900})
@@ -829,7 +830,7 @@ def test_track_library_tables_align_artwork_and_show_album_details(song_app, pag
 
     store = song_app['store']
     store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
-                             thumbnail='/static/nag/identities.png')
+                             thumbnail='/static/nag/identities.webp')
     seed_track_album(song_app)
     store.tracks.update_recording_metadata(store.tracks.recording_for_source('owned-song'), {
         'title': 'Paris 1985', 'artist': 'Lecomte de Brégeot, Elle Valenci',
@@ -1003,7 +1004,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
 
     # While the listener is inspecting a day, polling must not remove its focus.
     store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song', played + 3600)
-    page.clock.fast_forward(2100)
+    page.clock.fast_forward(10100)
     expect(days.first).to_be_focused()
     expect(tooltip).to_have_css('opacity', '1')
     page.keyboard.press('Tab')
@@ -1011,7 +1012,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     expect(tooltip).to_have_text(days.last.get_attribute('aria-label'))
     days.last.blur()
     with page.expect_response(lambda response: '/history' in response.url):
-        page.clock.fast_forward(2100)
+        page.clock.fast_forward(10100)
     expect(days.first).to_have_attribute('data-count', '2')
     expect(tooltip).to_have_css('opacity', '0')
     days.first.focus()
@@ -1023,7 +1024,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     page.route('**/history', lambda route: pending.append(route))
     days.first.blur()
     with page.expect_request(lambda request: '/history' in request.url):
-        page.clock.fast_forward(2100)
+        page.clock.fast_forward(10100)
     page.clock.run_for(50)
     assert len(pending) == 1
     days.first.focus()
@@ -1088,6 +1089,8 @@ def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_ap
         expect(page.get_by_role('tooltip')).to_have_text(selected.get_attribute('aria-label'))
         expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
         assert selected.evaluate('(node) => node.matches(":hover")')
+    page.evaluate("window.dispatchEvent(new Event('scroll'))")
+    expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
     page.mouse.move(0, 0)
     expect(page.get_by_role('tooltip')).to_have_css('opacity', '0')
     days.first.focus()

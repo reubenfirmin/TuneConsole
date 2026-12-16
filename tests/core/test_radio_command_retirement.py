@@ -6,6 +6,7 @@ import json
 import pytest
 
 from tests.radio_native_support import _saved_native
+from tests.core.predecessor_catalog import seed_entry
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 
@@ -20,9 +21,17 @@ def test_installed_receipt_retirement_preserves_checkpoint_and_first_sounds(tmp_
             predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:285])
             migrate(store.conn)
         store._bind_repositories()
-        original, local_id = _saved_native(store)
+        def installed_radio_source(video, title, artist, *, duration_s):
+            return seed_entry(store.conn, video, title, artist, duration_s=duration_s)
+
+        with monkeypatch.context() as installed:
+            installed.setattr(store.tracks, 'upsert_track', installed_radio_source)
+            original, local_id = _saved_native(store)
         first_sounds = {'episode_id': 'first-sounds', 'local_id': local_id, 'state': 'saved'}
-        store.radio_checkpoints.save_first_sounds(first_sounds, new=True)
+        # Seed the installed representation; current writers use document files.
+        with store.conn.atomic():
+            store.conn.execute("INSERT INTO radio_sessions(id,status,first_sounds) "
+                               "VALUES ('first-sounds','reserved',?)", (json.dumps(first_sounds),))
         operation = {'session_revision': 1, 'kind': 'append', 'lists': []}
         recovery = {'episode_id': original['episode_id'], 'launch_id': original['launch_id']}
         with store.conn.atomic():
@@ -30,7 +39,9 @@ def test_installed_receipt_retirement_preserves_checkpoint_and_first_sounds(tmp_
                                (json.dumps(operation), json.dumps(recovery)))
         history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
         saved = deepcopy(store.playlists.device_playlist(local_id))
-        launches = store.radio_checkpoints.launch_receipts()
+        launches = dict(store.conn.execute(
+            'SELECT launch.value,s.id FROM radio_sessions s,json_each(s.launch_ids) launch'
+        ))
         native = original['episode_id']
 
         if interrupted:

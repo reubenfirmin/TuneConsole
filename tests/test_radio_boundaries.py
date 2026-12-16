@@ -62,14 +62,14 @@ def test_stop_while_a_refill_is_running_cannot_publish_or_reactivate_it(poc, mon
     play(controller, 'v1')
     session = controller.session
     entered, release = threading.Event(), threading.Event()
-    fill = controller.recordings.fill_forward
+    fill = controller.queue.fill_forward
 
     def blocked(current, position):
         entered.set()
         assert release.wait(5), 'The test did not release the reader refill'
         return fill(current, position)
 
-    monkeypatch.setattr(controller.recordings, 'fill_forward', blocked)
+    monkeypatch.setattr(controller.queue, 'fill_forward', blocked)
     entries = controller.recordings.entries(session)
     assert controller.rotate_recording(session.episode_id, entries[1]['occurrenceId'])['changed']
     try:

@@ -1,32 +1,48 @@
 """Ordered content refreshes keyed by the captured recording identity."""
-from yt_playlist.core.db_revisions import setting_reads
-from yt_playlist.repos.worker_settings import increment
+from yt_playlist.core import sqlite as sqlite3
 
-PREFIX = 'content_pending:'
-SEQUENCE = 'content_pending_serial'
-PENDING = f"key GLOB '{PREFIX}*'"
-REVISION = 'value->>1'
 PAGE = 'SELECT identity_key,revision FROM content_refreshes ORDER BY position,identity_key LIMIT ?'
-SERIAL = f"(SELECT CAST(value AS INTEGER) FROM settings WHERE key='{SEQUENCE}')"
+REMOVE = 'DELETE FROM content_refresh_queue WHERE identity_key=? AND coalesce(revision,position)=?'
 
 
-def _queue(selection, bump):
-    return (f'INSERT INTO content_refreshes(identity_key,bump) '
+def _queue(selection, bump, *, direct=True):
+    if not direct:
+        return (
+            f'INSERT INTO content_refreshes(identity_key,bump) '
             f'SELECT subject,{int(bump)} FROM (WITH subjects(subject) AS ({selection}) SELECT subject FROM subjects) '
-            'WHERE subject IS NOT NULL')
+            'WHERE subject IS NOT NULL'
+        )
+    conflict = 'DO UPDATE SET revision=excluded.position' if bump else 'DO NOTHING'
+    return (
+        f'INSERT INTO content_refresh_queue(identity_key) '
+        f'SELECT subject FROM (WITH subjects(subject) AS ({selection}) SELECT subject FROM subjects) '
+        f'WHERE subject IS NOT NULL ON CONFLICT(identity_key) {conflict}'
+    )
 
 
 def enqueue(conn, keys, *, bump=True):
-    conn.executemany(_queue('SELECT ?', bump), ((key,) for key in keys))
+    rows = [(key,) for key in keys]
+    if not rows:
+        return
+    try:
+        conn.executemany(_queue('SELECT ?', bump, direct=True), rows)
+    except sqlite3.OperationalError as exc:
+        if 'no such table: content_refresh_queue' not in str(exc):
+            raise
+        conn.executemany(_queue('SELECT ?', bump, direct=False), rows)
 
 
 def for_recording(conn, recording, *, bump=True):
-    conn.execute(_queue('SELECT identity_key FROM recordings WHERE id=?', bump), (recording,))
+    try:
+        conn.execute(_queue('SELECT identity_key FROM recordings WHERE id=?', bump, direct=True), (recording,))
+    except sqlite3.OperationalError as exc:
+        if 'no such table: content_refresh_queue' not in str(exc):
+            raise
+        conn.execute(_queue('SELECT identity_key FROM recordings WHERE id=?', bump, direct=False), (recording,))
 
 
 def pending(conn, limit):
-    with setting_reads(conn, (SEQUENCE,)):
-        return list(map(tuple, conn.execute(PAGE, (limit,))))
+    return list(map(tuple, conn.execute(PAGE, (limit,))))
 
 
 def count(conn):
@@ -34,18 +50,11 @@ def count(conn):
 
 
 def acknowledge(conn, captured):
-    changed = 0
-    for key, revision in captured:
-        changed += conn.execute('UPDATE recordings SET content_pending_position=NULL,content_pending_revision=NULL '
-                                'WHERE identity_key=? AND content_pending_revision=?', (key, revision)).rowcount
-        changed += conn.execute(f'DELETE FROM settings WHERE key=? AND {REVISION}=?', (PREFIX + key, revision)).rowcount
-    if changed:
-        increment(conn, SEQUENCE)
+    conn.executemany(REMOVE, captured)
 
 
 def rotate(conn, captured):
-    for key, _revision in captured:
-        increment(conn, SEQUENCE)
-        conn.execute(f'UPDATE recordings SET content_pending_position={SERIAL} '
-                     'WHERE identity_key=? AND content_pending_position IS NOT NULL', (key,))
-        conn.execute(f"UPDATE settings SET value=json_set(value,'$[0]',{SERIAL}) WHERE key=?", (PREFIX + key,))
+    """Move only the captured work to the tail within the caller's transaction."""
+    for key, revision in captured:
+        if conn.execute(REMOVE, (key, revision)).rowcount:
+            conn.execute('INSERT INTO content_refresh_queue(identity_key,revision) VALUES(?,?)', (key, revision))

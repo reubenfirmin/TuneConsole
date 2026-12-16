@@ -9,12 +9,12 @@ from yt_playlist.repos import album_note_requests
 from . import choice_learning_publications as choice_learning_state
 from yt_playlist.repos import recommendation_work
 from yt_playlist.repos import listener_state, recommendation_requests
+from yt_playlist.repos.state_document_files import HOME
 from yt_playlist.repos import tv_recommendation_state
 from yt_playlist.core.db_revisions import setting_reads
 
 
-SETTING_SURFACES = (*listener_state.SURFACES, *recommendation_requests.SETTINGS,
-                    home_offers.KEY)
+SETTING_SURFACES = recommendation_requests.SETTINGS
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ def select(store, surface):
             lambda raw, now, revision: partial(album_note_requests.replace, conn, json.loads(raw), now))
     if surface == home_offers.KEY:
         return Storage(_json(partial(home_offers.read, conn)),
-            lambda: _exists(conn, 'settings', 'key=?', (home_offers.KEY,)),
+            lambda: HOME.reference(conn, 'offer-window') is not None,
             lambda raw, now, revision: partial(home_offers.replace, conn, json.loads(raw), now))
     if surface in recommendation_work.SURFACES:
         reader = partial(recommendation_work.read, conn, surface)

@@ -18,7 +18,7 @@ function rowSort(pid, editRevision = '') {
     pid: pid, editRevision, key: '', dir: 1,
     sortBy(k) {
       if (this.key === k) { this.dir = -this.dir; } else { this.key = k; this.dir = 1; }
-      const tb = this.$refs.body || this.$el.closest('table')?.tBodies[0];
+      const tb = this.$refs.body || this.$el.closest('table')?.tBodies[0] || this.$root?.querySelector('tbody');
       if (!tb) return;
       tcSortRows(tb, Array.from(tb.querySelectorAll('tr.srow')), (x, y) => {
         const a = x.dataset[k] || '', b = y.dataset[k] || '';
@@ -38,13 +38,16 @@ function rowSort(pid, editRevision = '') {
   return base;
 }
 function overlapSort() {
-  // Client-side sort of the overlaps table by reordering the per-row <tbody> nodes
-  // (which preserves each row's Alpine state, pie menu, hide animation, etc.).
+  // Client-side sort and row bounding of the overlaps table using one shared pie menu.
   return {
     key: 'shared', dir: -1,   // default: most-overlapping first
+    limit: 100, hiddenCount: 0,
     tail: 0, tailMax: 0, _below: [], confirmOpen: false,
+    menuOpen: false, mx: 0, my: 0,
+    activeRow: null, activeBtn: null, activeAy: '', activeBy: '', activeATitle: '', activeBTitle: '',
     start() { this.apply(); },
     sortBy(k) {
+      this.closeMenu();
       if (this.key === k) { this.dir = -this.dir; }
       else { this.key = k; this.dir = (k === 'shared') ? -1 : 1; }
       this.apply();
@@ -52,14 +55,57 @@ function overlapSort() {
     apply() {
       const tbl = this.$refs.tbl;
       if (!tbl) return;
-      tcSortRows(tbl, Array.from(tbl.querySelectorAll('tbody.ov-row')), (x, y) => {
+      const sorted = Array.from(tbl.querySelectorAll('tbody.ov-row')).sort((x, y) => {
         if (this.key === 'shared') return (+x.dataset.shared - +y.dataset.shared) * this.dir;
         return (x.dataset[this.key] || '').localeCompare(y.dataset[this.key] || '') * this.dir;
       });
+      const frag = document.createDocumentFragment();
+      sorted.forEach((r, idx) => {
+        r.hidden = idx >= this.limit;
+        frag.appendChild(r);
+      });
+      tbl.appendChild(frag);
+      this.hiddenCount = Math.max(0, sorted.length - this.limit);
+    },
+    showMore() {
+      this.limit += 100;
+      this.apply();
+    },
+    onTableClick(e) {
+      const btn = e.target.closest('button.kebab');
+      if (!btn) return;
+      e.stopPropagation();
+      if (this.menuOpen && this.activeBtn === btn) {
+        this.closeMenu();
+        return;
+      }
+      const row = btn.closest('tbody.ov-row');
+      const wrap = btn.closest('.pie-wrap');
+      if (!row || !wrap) return;
+      if (this.activeBtn) this.activeBtn.setAttribute('aria-expanded', 'false');
+      const wr = wrap.getBoundingClientRect();
+      const hr = this.$el.getBoundingClientRect();
+      this.mx = (wr.left - hr.left) + (wr.width / 2);
+      this.my = (wr.top - hr.top) + (wr.height / 2);
+      this.activeRow = row;
+      this.activeBtn = btn;
+      this.activeAy = row.dataset.ay || '';
+      this.activeBy = row.dataset.by || '';
+      this.activeATitle = row.dataset.aTitle || '';
+      this.activeBTitle = row.dataset.bTitle || '';
+      btn.setAttribute('aria-expanded', 'true');
+      this.menuOpen = true;
+    },
+    closeMenu() {
+      this.menuOpen = false;
+      if (this.activeBtn) this.activeBtn.setAttribute('aria-expanded', 'false');
+      this.activeBtn = null;
+      this.activeRow = null;
     },
     // Anchored to a TABLE ROW (not the scroll position): hide this row + every row after it
     // in the current sort order. The control lives on each row, so the cut point is a row.
     dismissFromRow(rowEl) {
+      this.closeMenu();
       const tbl = this.$refs.tbl;
       if (!tbl || !rowEl) return;
       const rows = Array.from(tbl.querySelectorAll('tbody.ov-row')).filter(r => r.style.display !== 'none');

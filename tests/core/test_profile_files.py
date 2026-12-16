@@ -6,7 +6,7 @@ from tests.file_content_support import patch_byte_reads
 import hashlib
 import json
 import shutil
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from contextlib import closing
 
 import pytest
@@ -15,7 +15,7 @@ from yt_playlist.core import fao
 from yt_playlist.repos import profile_files as owner
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition.store import Store
-from yt_playlist.core.profile_paths import record_path
+from yt_playlist.core.file_paths import profile_record_path as record_path
 
 
 def payload(value):
@@ -72,6 +72,42 @@ def test_profile_page_reuses_a_chunk_for_interleaved_identity_order(store, monke
     assert owner.read_page(store.conn, 'recording', interleaved) == {
         key: json.loads(raw) for key, raw in bodies.items()}
     assert len(opened) == len(set(opened)) == 3
+
+
+def test_character_reads_cross_query_boundaries_once_per_file(store, monkeypatch):
+    from yt_playlist.rec import content_character, musical_character, musical_profiles
+
+    keys = ['a', 'z', 'b', 'y', 'c', 'x']
+    with store.conn:
+        store.conn.executemany('INSERT INTO recordings(identity_key) VALUES (?)', [(key,) for key in keys])
+    profiles = {key: musical_profiles.resolve([], overrides={'intensity': index / 10})
+                for index, key in enumerate(keys)}
+    for offset in range(0, len(keys), 2):
+        rows = []
+        for key in keys[offset:offset+2]:
+            raw = json.dumps(profiles[key])
+            rows.append((key, raw, profiles[key]['version'], hashlib.sha256(raw.encode()).hexdigest()))
+        store.musical_profiles.publish_recordings(rows, 1)
+
+    # The two tracks in each file fall in different SQL queries and projection pages.
+    requested = sorted(keys + [f'missing-{index}' for index in range(512)])
+    pages = []
+    read = store.musical_profiles.files.read_page
+
+    def observed(kind, rows):
+        page = read(kind, rows)
+        pages.append(sorted(page))
+        return page
+
+    monkeypatch.setattr(store.musical_profiles.files, 'read_page', observed)
+    result = content_character.load(store, reversed(requested))
+    assert list(result) == requested
+    assert result == {key: content_character.evidence(profiles.get(key)) for key in requested}
+    assert sorted(pages) == [['a', 'z'], ['b', 'y'], ['c', 'x']]
+    pages.clear()
+    assert musical_character.load(store, requested + keys) == {
+        key: musical_character.compact(profile) for key, profile in profiles.items()}
+    assert sorted(pages) == [['a', 'z'], ['b', 'y'], ['c', 'x']]
 
 
 def test_exact_profile_reads_respect_individual_and_work_budgets(store):

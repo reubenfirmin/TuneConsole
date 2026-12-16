@@ -65,13 +65,17 @@ function playerStatus() {
       return kind === 'radio' ? 'radio' : kind === 'tv' ? 'TV' : kind;
     },
     init() {
+      this._lastPublishedLike = null;
       window.playbackStatus.start();
       const current = window.playbackController.state();
       if (current) this.applyQueue(current);
       else if (window.playbackStatus.snapshot) this.apply(window.playbackStatus.snapshot);
     },
-    publishLike() {
+    publishLike(force = false) {
       if (!this.nowPlaying || !(this.nowPlaying.video_id || this.nowPlaying.recording_id)) return;
+      const key = `${this.nowPlaying.recording_id || ''}|${this.nowPlaying.video_id || ''}|${this.nowPlaying.likeStatus || ''}`;
+      if (!force && this._lastPublishedLike === key) return;
+      this._lastPublishedLike = key;
       window.dispatchEvent(new CustomEvent('track-like-changed', { detail: {
         videoId: this.nowPlaying.video_id,
         recordingId: this.nowPlaying.recording_id,
@@ -87,9 +91,9 @@ function playerStatus() {
       // over fresh HTML or losing a confirmed click made while that HTML loaded.
       // A local pending choice stays visible until its existing write settles.
       if (window.tcRatings.pending({recordingId: this.nowPlaying.recording_id,
-          videoId: this.nowPlaying.video_id})) this.publishLike();
+          videoId: this.nowPlaying.video_id})) this.publishLike(true);
       else if (recordingId) this.loadQueueRating(recordingId);
-      else window.playbackStatus.refresh();
+      else this.publishLike(true);
     },
     updateMetadata(detail) {
       const key = detail.recordingId ? 'recording:' + detail.recordingId : detail.videoId;
@@ -166,7 +170,7 @@ function playerStatus() {
       }
       this.nowPlaying = {title: entry.title, artist: entry.artist, thumbnail: entry.thumbnail,
         recording_id: entry.recordingId, video_id: entry.videoId, paused: paused ?? !!failed,
-        source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/#radio'} : entry.playbackContext || null,
+        source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/?panel=radio#radio'} : entry.playbackContext || null,
         likeStatus: window.tcRatings.current(entry) || 'INDIFFERENT'};
       if (entry.videoId) this.applyProgress(window.playbackStatus.progress());
       if (changedTrack && entry.recordingId) this.loadQueueRating(entry.recordingId);
@@ -197,6 +201,7 @@ function playerStatus() {
           ? detail.recordingId === this.nowPlaying.recording_id
           : detail.videoId && detail.videoId === this.nowPlaying.video_id)) {
         this.nowPlaying.likeStatus = detail.likeStatus;
+        this._lastPublishedLike = `${this.nowPlaying.recording_id || ''}|${this.nowPlaying.video_id || ''}|${this.nowPlaying.likeStatus || ''}`;
       }
     },
     rate(action, desiredStatus = null) {
@@ -225,12 +230,11 @@ function playerStatus() {
           }
         });
       const skip = advancing
-        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId))
+        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId, true))
             .catch(() => false)
         : Promise.resolve();
       const done = Promise.all([task, skip]).finally(() => {
         if (advancing) this.skipping = false;
-        window.playbackStatus.refresh();
         if (this.ratingTail === done) this.ratingTail = null;
       });
       this.ratingTail = done;

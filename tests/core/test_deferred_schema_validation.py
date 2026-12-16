@@ -1,7 +1,7 @@
 """Current-schema admission and explicit full-library audits."""
 from contextlib import closing
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -11,12 +11,10 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
-from yt_playlist.repos import recording_selection
 from yt_playlist.core.migrations import schema_definition as current
 from yt_playlist.core.migrations import regular, runner
 from yt_playlist.core.migrations.audit import audit
 from yt_playlist.composition.store import Store
-from yt_playlist.rec.rec_worker import RecWorker
 
 
 @pytest.fixture(autouse=True)
@@ -50,8 +48,6 @@ def test_current_schema_admits_without_data_scans_or_writer_reservation(installe
     path = installed_library
     store = Store(path)
     with closing(store.conn), closing(sqlite3.connect(path)) as writer:
-        with writer:
-            writer.execute('UPDATE recordings SET effective_duration_s=NULL,has_playable_source=0')
         statements = []
         try:
             writer.execute('BEGIN IMMEDIATE')
@@ -78,22 +74,14 @@ def test_current_schema_admits_without_data_scans_or_writer_reservation(installe
             assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
             assert not any(sql.upper().startswith('BEGIN IMMEDIATE') for sql in statements)
             assert not any(sql.upper().startswith('PRAGMA FOREIGN_KEY_CHECK') for sql in statements)
-            assert not recording_selection.ready(store.conn)
-            statements.clear()
-            worker = RecWorker(SimpleNamespace(store=store, now_fn=time.time, logger=logging.getLogger(__name__)))
-            worker._poll_mix_selection()
-            assert not recording_selection.ready(store.conn)
+            assert tuple(store.conn.execute('SELECT effective_duration_s,has_playable_source FROM recordings '
+                                            "WHERE identity_key='committed song|artist'").fetchone()) == (213, 1)
         finally:
             writer.rollback()
             try:
                 store.conn.set_authorizer(None)
             except sqlite3.ProgrammingError:
                 pass  # Admission failure already closes its connection.
-        worker._poll_mix_selection()
-        assert recording_selection.ready(store.conn)
-        assert tuple(store.conn.execute('SELECT effective_duration_s,has_playable_source FROM recordings '
-                                       "WHERE identity_key='committed song|artist'").fetchone()) == (213, 1)
-        assert not any('sqlite_schema' in sql.lower() for sql in statements)
 
 
 def test_explicit_audit_reports_bad_data_separately_from_admission(installed_library):

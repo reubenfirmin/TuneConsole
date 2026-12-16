@@ -11,9 +11,10 @@ import pytest
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import file_consumer_store as store  # noqa: F401 - shared fixture
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.metadata_values import corrected_field_bit
 from yt_playlist.composition.store import Store
 from yt_playlist.util.version_policy import VersionSelection, capture
-from yt_playlist.library.executor import add_tracks_to_playlist
+from yt_playlist.library.playlist_commands import add_tracks_to_playlist
 from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION, work_candidate
 from yt_playlist.rec.cluster_selection import ring
@@ -438,7 +439,7 @@ def test_provider_work_groomer_links_cover_without_confirming_candidate_recordin
     ('album', 'Different release'), ('duration_s', 260),
     ('artist_browse_id', 'other-artist'), ('album_browse_id', 'other-album'),
     ('video_type', 'MUSIC_VIDEO_TYPE_UGC'), ('effective_available', 0),
-    ('metadata_corrected_fields', '{"orig_title":true}'),
+    ('corrected_fields_mask', corrected_field_bit('orig_title')),
     ('reference', str(UUID(int=908))), ('reference_status', 'conflicting'),
     ('extra_reference', str(UUID(int=909))),
 ])
@@ -598,7 +599,7 @@ def test_sixteen_watchtower_recordings_keep_sources_and_share_one_generated_slot
     assert result['excluded_versions'] == 15
     assert store.playlists.get_playlist_track_ids(playlist) == ids
     with closing(Store(store._db_path).conn) as reopened:
-        from yt_playlist.repos.recording_relationships import policy
+        from yt_playlist.repos.recording_versions import policy
         assert not VersionSelection(policy(reopened), existing=[keys[0]]).permits(keys[1])
 
     _edit(store, 'unrelated', kind='cover_of', other_video='watchtower-0')
@@ -703,7 +704,7 @@ def test_radio_refill_uses_persisted_scope_and_replenishes_blocked_direction(sto
     assert RadioPolicy(store, lambda: 25).next_track(view) == other
     assert 'cover' in candidates.next_track.call_args.kwargs['excluded']
     with closing(Store(store._db_path).conn) as conn:
-        from yt_playlist.repos.recording_relationships import policy
+        from yt_playlist.repos.recording_versions import policy
         assert policy(conn)['confirmed_memberships']
     assert RadioPolicy(store, lambda: 25).next_track(view) == other
 
@@ -810,7 +811,7 @@ def test_musicbrainz_review_rolls_back_with_interrupted_shared_correction(store,
     assert not store.conn.execute(
         "SELECT 1 FROM recording_identifiers WHERE input_video_id='review-second'").fetchone()
     assert not store.conn.execute(
-        "SELECT 1 FROM track_sources WHERE video_id='review-second' AND association_work IS NOT NULL").fetchone()
+        "SELECT 1 FROM track_sources WHERE video_id='review-second' AND association_work_id IS NOT NULL").fetchone()
 
     _edit(store, 'review-second', 'confirm_musicbrainz_recording', reference=reference,
           expected_recording=second['recording_id'])

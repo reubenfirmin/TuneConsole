@@ -2,7 +2,6 @@
 from contextlib import closing
 import json
 from pathlib import Path
-import sqlite3
 
 import pytest
 
@@ -13,6 +12,9 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import action_backup_files, collection_recovery as recovery
 from yt_playlist.repos import action_backup_inventory
+from yt_playlist.repos import collection_recovery_epoch
+from yt_playlist.repos.state_document_files import ACTION_BACKUPS
+from yt_playlist.composition.store import Store
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.repos import collection_retention
 from yt_playlist.controllers.collection_retention import CollectionCollector
@@ -57,7 +59,7 @@ def test_retained_backup_survives_seek_key_move(
 
         def pause_after_first_backup():
             if (collector.owners._table_index < len(collection_retention.FILE_OWNERS)
-                    and collection_retention.FILE_OWNERS[collector.owners._table_index][1] == action_backup_inventory.COLUMN
+                    and collection_retention.FILE_OWNERS[collector.owners._table_index][0] == 'actions'
                     and collector.owners._after is not None):
                 raise WorkBudgetExceeded('Pause after the first retained backup')
             check()
@@ -70,18 +72,16 @@ def test_retained_backup_survives_seek_key_move(
                     break
             else:
                 pytest.fail('Did not pause the partial backup ownership scan')
-        with closing(sqlite3.connect(store._db_path)) as writer:
-            writer.execute('PRAGMA foreign_keys=ON')
-            with writer:
+        with closing(Store.open_current(store._db_path).conn) as writer:
+            with writer.atomic():
                 if move == 'position':
                     owner['position'] = 10
-                    writer.execute('UPDATE actions SET backup_inventory=? WHERE id=?',
-                                   (action_backup_inventory.encode(backups), action))
+                    ACTION_BACKUPS.write(writer, f'action:{action}', json.loads(action_backup_inventory.encode(backups)))
                 elif move == 'action_id':
-                    writer.execute('UPDATE actions SET backup_inventory=? WHERE id=?',
-                                   (action_backup_inventory.encode(backups[:-1]), action))
-                    writer.execute('UPDATE actions SET backup_inventory=? WHERE id=?',
-                                   (action_backup_inventory.encode([owner]), earlier))
+                    ACTION_BACKUPS.write(writer, f'action:{action}', json.loads(action_backup_inventory.encode(backups[:-1])))
+                    ACTION_BACKUPS.write(writer, f'action:{earlier}', json.loads(action_backup_inventory.encode([owner])))
+                if move != 'unchanged':
+                    collection_recovery_epoch.changed(writer)
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
         assert any(item['retained_filename'] == str(target) for item in
                    store.actions.repository.backups(earlier if move == 'action_id' else action))

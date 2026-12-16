@@ -1,6 +1,7 @@
 """Persist typed accepted content inputs independently of provider updates."""
 import math
 from yt_playlist.core.sql import in_placeholders
+from yt_playlist.repos import vibe_model_queries
 
 
 SCOPES = ('library', 'discovered')
@@ -57,17 +58,37 @@ def upsert(conn, key, inputs, digest, now, revision):
     upsert_values(conn, key, flatten(inputs), digest, now, revision, empty=not any(inputs.values()))
 
 
-def upsert_values(conn, key, fields, digest, now, revision, *, empty):
+_UNSET = object()
+
+
+def upsert_values(conn, key, fields, digest, now, revision, *, empty, notify=True,
+                  owner_id=_UNSET, previous_digest=_UNSET):
     """Persist validated columns against their current relational owner."""
     values = (*fields, revision, digest, now)
-    row = conn.execute('SELECT id FROM recordings WHERE identity_key=? AND redirect_recording_id IS NULL',
-                       (key,)).fetchone()
+    if owner_id is _UNSET:
+        row = conn.execute('SELECT id FROM recordings WHERE identity_key=? AND redirect_recording_id IS NULL',
+                           (key,)).fetchone()
+        rid = row[0] if row else None
+    else:
+        rid = owner_id
+    if previous_digest is _UNSET:
+        prev_row = (conn.execute('SELECT digest FROM prepared_recording_inputs WHERE recording_id=?', (rid,)).fetchone()
+                    if rid is not None else None)
+        prev = prev_row[0] if prev_row else None
+    else:
+        prev = previous_digest
     columns = ','.join(COLUMNS)
     placeholders = in_placeholders(values)
     updates = ','.join(f'{column}=excluded.{column}' for column in COLUMNS)
-    if row:
+    if rid is not None:
+        if owner_id is not _UNSET and conn.execute(
+            'SELECT 1 FROM recordings WHERE id=? AND redirect_recording_id IS NOT NULL',
+            (rid,),
+        ).fetchone():
+            from yt_playlist.core import sqlite as sqlite3
+            raise sqlite3.IntegrityError('Prepared input owner is retired')
         conn.execute(f'INSERT INTO prepared_recording_inputs(recording_id,{columns}) VALUES (?,{placeholders}) '
-                     f'ON CONFLICT(recording_id) DO UPDATE SET {updates}', (row[0], *values))
+                     f'ON CONFLICT(recording_id) DO UPDATE SET {updates}', (rid, *values))
         # An admitted owner can replace its disposable accepted retraction.
         conn.execute("DELETE FROM prepared_recording_inputs WHERE raw_key=? AND reason='empty_retraction'", (key,))
     else:
@@ -76,6 +97,40 @@ def upsert_values(conn, key, fields, digest, now, revision, *, empty):
                   else 'missing_owner')
         conn.execute(f'INSERT INTO prepared_recording_inputs(raw_key,reason,{columns}) VALUES (?,?,{placeholders}) '
                      f'ON CONFLICT(raw_key) DO UPDATE SET reason=excluded.reason,{updates}', (key, reason, *values))
+    group = bool(rid is not None and prev != digest)
+    evidence = group and has_measurement(conn, rid)
+    if notify:
+        publish_changes(conn, group=group, evidence=evidence)
+    return group, evidence
+
+
+def has_measurement(conn, recording):
+    return conn.execute('SELECT 1 FROM recording_vibes WHERE recording_id=? AND measurement_id IS NOT NULL LIMIT 1',
+                        (recording,)).fetchone() is not None
+
+
+def publish_changes(conn, *, group=False, evidence=False):
+    """Publish the completed input operation, without gating useful worker results."""
+    if not conn.in_transaction:
+        raise RuntimeError('Prepared input publication requires the outer transaction')
+    if evidence:
+        vibe_model_queries.evidence_changed(conn)
+
+
+def retire(conn, recordings, *, notify=True):
+    recordings = tuple(dict.fromkeys(recordings))
+    group = evidence = False
+    from yt_playlist.core.sql import chunked
+    for batch in chunked(recordings):
+        marks = in_placeholders(batch)
+        ids = [row[0] for row in conn.execute(
+            f'SELECT recording_id FROM prepared_recording_inputs WHERE recording_id IN ({marks})', batch)]
+        group |= bool(ids)
+        evidence |= any(has_measurement(conn, recording) for recording in ids)
+        conn.execute(f'DELETE FROM prepared_recording_inputs WHERE recording_id IN ({marks})', batch)
+    if notify:
+        publish_changes(conn, group=group, evidence=evidence)
+    return group, evidence
 
 
 def byte_bound(alias='p'):

@@ -2,6 +2,10 @@
    each card below draws exactly the layers that exist on its axis. Hover any shape for the whole
    chain of numbers behind it (see _viz_tip.html). #}
 {% import "_partials/_viz_tip.html" as vt %}
+{% from "charts/bars.html" import mode_ribbon, percent_bar %}
+{% from "charts/meters.html" import layer_meter %}
+{% from "charts/comparisons.html" import signed_bar %}
+{% from "charts/radial.html" import rose %}
 
 {# One categorical color per petal, assigned by position. Every rose on a card iterates the same
    ordered rows, so a given genre/decade is the SAME color in all four - making the layers directly
@@ -51,26 +55,8 @@
   <h3 class="taste-style-tracks-title">Music groups in your library</h3>
   {% if segments %}
   <p class="layer-scale">Share of grouped library tracks</p>
-  {{ mode_ribbon(segments, "Library size", "grouped tracks", "each listening style's share of the tracks grouped in your library", detailed=true) }}
+  {{ mode_ribbon(segments, ROSE_PALETTE, "Library size", "grouped tracks", "each listening style's share of the tracks grouped in your library", detailed=true) }}
   {% else %}<p class="rose-quiet">Music groups appear as Library tracks are placed.</p>{% endif %}
-</div>
-{%- endmacro %}
-
-{# Listening styles show NOW and TODAY balances alongside library coverage. #}
-{% macro mode_ribbon(segments, layer, scale, note, detailed=false) -%}
-<div class="breadth-ribbon layer-ribbon">
-  {% for seg in segments %}{% set pc = ROSE_PALETTE[seg.color_idx % ROSE_PALETTE|length] %}<i class="seg{{ ' other' if seg.other else '' }}"
-    role="img" tabindex="0" aria-label="{{ seg.label }}, {{ ('%.3f' if detailed else '%.0f')|format(seg.share*100) }}%"
-    style="width:{{ ('%.4f' if detailed else '%.1f')|format(seg.share*100) }}%; --petal-c:{{ pc }}" {{ vt.mode_tip(seg, layer, scale, note, dot=pc, detailed=detailed) }}></i>{% endfor %}
-</div>
-{%- endmacro %}
-
-{% macro layer_meter(label, value, maximum=1, color='var(--layer-accent)', neutral=none) -%}
-<div class="taste-layer-meter">
-  <div><span>{{ label }}</span><strong>{% if neutral is not none %}{{ '%.2f'|format(value) }}×{% else %}{{ '%.0f'|format(value * 100) }}%{% endif %}</strong></div>
-  <div class="taste-layer-track" aria-hidden="true" style="--layer-fill:{{ value / maximum * 100 }}%; --meter-color:{{ color }}">
-    <i></i>{% if neutral is not none %}<b style="--layer-neutral:{{ neutral / maximum * 100 }}%"></b>{% endif %}
-  </div>
 </div>
 {%- endmacro %}
 
@@ -86,7 +72,7 @@
   {% endif %}
   {% if segments %}
   <p class="layer-scale">Observed listening · {{ evidence.mapped }} distinct tracks matched{% if evidence.total > evidence.mapped %} out of {{ evidence.total }}{% endif %}.</p>
-  {{ mode_ribbon(segments, id|upper, 'observed listening', 'share of matched listening') }}
+  {{ mode_ribbon(segments, ROSE_PALETTE, id|upper, 'observed listening', 'share of matched listening') }}
   {% if segments|length > 1 %}
   <div class="taste-layer-picker">
     <label for="taste-{{ id }}-group">Music group</label>
@@ -208,41 +194,32 @@
 {%- endmacro %}
 
 {# ── Facet axes: the multiplier chain the ranker literally composes ───────── #}
-{% macro rose(rows, pkey, layer, signed=true) -%}
-<svg viewBox="-112 -112 224 224" class="rose-svg" role="img">
-  {% if signed and rows and rows[0][pkey] %}<circle r="{{ '%.1f'|format(rows[0][pkey].neutral_r) }}" class="rose-neutral"/>{% endif %}
-  {% for r in rows %}{% set p = r[pkey] %}{% set pc = ROSE_PALETTE[loop.index0 % ROSE_PALETTE|length] %}
-  {% if p.path %}<path d="{{ p.path }}" class="petal{% if signed and p.sign < 0 %} away{% endif %}" style="--petal-c:{{ pc }}" {{ vt.chain_tip(r, layer, pc) }}></path>{% endif %}
-  {% endfor %}
-</svg>
-{%- endmacro %}
-
 {# Four readings of one facet axis: the evidence, then the three multipliers that compose into the
    number ranking applies. The three multiplier roses share one scale, so their petals compare. #}
 {% macro chain_roses(rows, unit) -%}
 <div class="viz-quad">
   <figure class="rose">
     <div class="rose-cap">What you play <span class="muted"> - share of plays</span></div>
-    {{ rose(rows, 'petal', 'Plays', false) }}
+    {{ rose(rows, 'petal', 'Plays', ROSE_PALETTE, signed=false) }}
     <figcaption class="rose-foot">your listening history</figcaption>
   </figure>
   <figure class="rose">
     <div class="rose-cap">Saved <span class="muted"> - lasting preferences</span></div>
-    {{ rose(rows, 'petal_perm', 'Saved') }}
+    {{ rose(rows, 'petal_perm', 'Saved', ROSE_PALETTE) }}
     {% if not (rows | selectattr('lasting', 'ne', 1.0) | list) %}
     <p class="rose-quiet">No lasting adjustment yet.</p>{% endif %}
     <figcaption class="rose-foot">learned baseline and standing preferences</figcaption>
   </figure>
   <figure class="rose">
     <div class="rose-cap">Recent <span class="muted"> - temporary changes</span></div>
-    {{ rose(rows, 'petal_tran', 'Recent') }}
+    {{ rose(rows, 'petal_tran', 'Recent', ROSE_PALETTE) }}
     {% if not (rows | selectattr('transient_mult', 'ne', 1.0) | list) %}
     <p class="rose-quiet">Neutral: recent activity has not changed {{ unit }} scores.</p>{% endif %}
     <figcaption class="rose-foot">plays, likes, more/less requests, skips - fading</figcaption>
   </figure>
   <figure class="rose">
     <div class="rose-cap">Combined <span class="muted"> - applied to rankings</span></div>
-    {{ rose(rows, 'petal_eff', 'Combined') }}
+    {{ rose(rows, 'petal_eff', 'Combined', ROSE_PALETTE) }}
     {% if not (rows | selectattr('effective', 'ne', 1.0) | list) %}
     <p class="rose-quiet">Neutral: no adjustment to {{ unit }} scores.</p>{% endif %}
     <figcaption class="rose-foot">session or baseline × standing × recent</figcaption>
@@ -291,10 +268,9 @@
     {% for r in viz.artists %}
     <div class="chain-row" {{ vt.chain_tip(r, "Artist") }}>
       <span class="vb-name">{{ r.name }}</span>
-      <span class="vb-perm"><i style="width:{{ '%.0f'|format(r.share / amax * 100) }}%"></i></span>
+      {{ percent_bar('%.0f'|format(r.share / amax * 100), 'vb-perm', hidden=false) }}
       {% for f in [r.frac_perm, r.frac_tran, r.frac_eff] %}
-      <span class="vb-div"><i class="{{ 'pos' if f > 0 else ('neg' if f < 0 else '') }}"
-            style="width:{{ '%.0f'|format(f|abs * 50) }}%"></i></span>
+      {{ signed_bar(f) }}
       {% endfor %}
     </div>
     {% endfor %}
@@ -303,57 +279,5 @@
     right = higher scores, red left = lower scores. <em>Combined</em> multiplies the two before it, and is
     the multiplier ranking applies to every track by that artist.</span></p>
   {% else %}<p class="section-note">No artist play data yet.</p>{% endif %}
-</section>
-{%- endmacro %}
-
-{# ── Graduation funnel: how transient becomes permanent ───────────────────── #}
-{% macro learning() -%}
-<section class="card card--data viz-dim">
-  <h2 class="section section-flush">Learning progress <span class="scope-tag">PERMANENT</span></h2>
-  {% if viz.dated_support %}<p class="section-note">A lasting preference needs support across at least three separate listening days and episodes, including a deliberate choice or like.</p>
-  {% else %}<p class="section-note">These are the last available readings while dated listening evidence prepares.</p>{% endif %}
-  {% if viz.funnel %}
-  <div class="viz-bars">
-    {% for f in viz.funnel %}
-    <div class="viz-bar-row" {% if viz.dated_support %}{{ vt.tip(f.facet, [
-          {"l": "Listening days", "v": f.days},
-          {"l": "Deliberate days", "v": f.deliberate_days},
-          {"l": "Learned weight", "v": "×" ~ "%.2f"|format(f.weight), "t": "strong", "div": true}]) }}
-        {% else %}{{ vt.tip(f.facet, [
-          {"l": "Learning score", "v": "%+.2f"|format(f.score) ~ "  of  ±" ~ "%.2f"|format(f.threshold), "t": ("pos" if f.frac > 0 else "neg")},
-          {"l": "Progress", "v": "%+.0f"|format(f.frac*100) ~ "%", "t": "strong", "div": true}]) }}{% endif %}>
-      <span class="vb-name">{{ f.facet }}</span>
-      <span class="vb-div"><i class="{{ 'pos' if f.frac > 0 else 'neg' }}" style="width:{{ '%.0f'|format(f.frac|abs*50) }}%"></i></span>
-      <span class="vb-val mono">{{ '%+.0f'|format(f.frac*100) }}%</span>
-    </div>
-    {% endfor %}
-  </div>
-  {% else %}<p class="section-note">No learning progress yet. Play music or give feedback to start.</p>{% endif %}
-</section>
-
-{# ── Transient sources: what's feeding the transient layer ───────────────── #}
-<section class="card card--data viz-dim">
-  <h2 class="section section-flush">Recent activity</h2>
-  <p>
-    <span class="tag" {{ vt.tip("More like this requests", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.mood) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.mood), "n": "total event weight after fading over time"}]) }}>More like this {{ viz.sources.mood_pos }}</span>
-    <span class="tag" {{ vt.tip("Less like this requests", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.mood) ~ "d", "t": "strong"}]) }}>Less like this {{ viz.sources.mood_neg }}</span>
-    <span class="tag" {{ vt.tip("Recent plays", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.play) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.play), "n": "total play weight after fading over time"}]) }}>▶ recent plays {{ viz.sources.plays }}</span>
-    <span class="tag" {{ vt.tip("Likes", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.like) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.like), "n": "total like weight after fading over time"}]) }}>♥ likes {{ viz.sources.likes }}</span>
-    <span class="tag" {{ vt.tip("Dislikes", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.dislike) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.dislike), "n": "total dislike weight after fading over time"}]) }}>⃠ dislikes {{ viz.sources.dislikes }}</span>
-    <span class="tag" {{ vt.tip("Skips", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.skip) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.skip), "n": "total skip weight after fading over time"}]) }}>Skips {{ viz.sources.skips }}</span>
-  </p>
-  <p class="section-note source-note">This activity drives the Recent charts in Taste profile. Each event's influence fades with time, even when you are not listening or syncing. Hover a tag to see how quickly it fades.{% if viz.sources.latest_age_h is not none %}
-    Latest activity used: {{ '%.1f'|format(viz.sources.latest_age_h) }}h ago.{% endif %}</p>
 </section>
 {%- endmacro %}

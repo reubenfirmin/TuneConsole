@@ -96,7 +96,7 @@ def test_stale_song_play_uses_saved_position_after_history_diverges(page, radio_
         api.state = updated
         api.playlist = web_templates().get_template('_partials/radio_playlist.html').render(
             session=updated, tracks=updated['history'])
-        route.fulfill(json={'ok': False, 'stale': True})
+        route.fulfill(json={'ok': False, 'stale': True, **api.state})
 
     def resume(route):
         data = route.request.post_data_json
@@ -180,7 +180,6 @@ def test_stream_song_play_dispatches_the_selected_saved_occurrence(page, radio_u
     selections = []
     messages = []
     page.on('console', lambda message: messages.append(message.text) if message.type in ('warning', 'error', 'debug') else None)
-    remote = {'sequence': 0, 'playing': None}
     source = {'available': not source_failure}
 
     def select(route):
@@ -190,15 +189,9 @@ def test_stream_song_play_dispatches_the_selected_saved_occurrence(page, radio_u
 
     def play(route):
         plays.append(route.request.post_data_json['url'])
-        remote['playing'] = {'video_id': chosen['video_id'], 'playback_id': 'stream-play',
-                             'paused': False, 'output_ready': True, 'queue_entry': entry}
-        api.playing = remote['playing']
+        api.playing = {'video_id': chosen['video_id'], 'playback_id': 'stream-play',
+                       'paused': False, 'output_ready': True, 'queue_entry': entry}
         route.fulfill(json={'ok': True, 'playback_id': 'stream-play'})
-
-    def observe(route):
-        remote['sequence'] += 1
-        route.fulfill(json={'connected': True, 'seen_at': remote['sequence'],
-                            'playing': remote['playing'], 'last_end': None})
 
     def resolve(route):
         if source['available']:
@@ -209,7 +202,6 @@ def test_stream_song_play_dispatches_the_selected_saved_occurrence(page, radio_u
     page.route('**/radio/select', select)
     page.route('**/playback/playlist/1/27*', resolve)
     page.route('**/play', play)
-    page.route('**/bridge/track-end', observe)
     button = page.locator('.radio-direction[data-slot="0"] .radio-proposed-track').nth(2).locator('.radio-proposed-art')
     button.click()
     if source_failure:
@@ -247,7 +239,7 @@ def test_rapid_song_clicks_keep_latest_choice_and_reconcile_removed_song(page, r
             api.state = {**api.state, 'directions': [
                 {**branch, 'tracks': [song for song in branch['tracks'] if song['video_id'] != 'radio5']}
                 if branch['slot'] == 2 else branch for branch in api.state['directions']]}
-            route.fulfill(json={'ok': False, 'stale': True,
+            route.fulfill(json={'ok': False, 'stale': True, **api.state,
                 'reason': 'That song left the stream. Choose a current song.'})
 
     page.route('**/radio/select', select)
@@ -304,7 +296,7 @@ def test_stale_stream_selection_reconciles_with_current_menu(page, radio_ui, lea
         requests.append(route.request.post_data_json)
         if len(requests) == 1:
             publish_stream(api, 1, lead_changed=lead_changed)
-            route.fulfill(json={'ok': False, 'stale': True})
+            route.fulfill(json={'ok': False, 'stale': True, **api.state})
         else:
             publish_stream(api, 1, committed=True)
             route.fulfill(json={'ok': True, **api.state})
@@ -323,7 +315,7 @@ def test_stale_stream_selection_reconciles_with_current_menu(page, radio_ui, lea
 
 
 @pytest.mark.parametrize('committed', [True], ids=['after-commit'])
-def test_lost_stream_response_reads_status_without_replaying(page, radio_ui, committed):
+def test_lost_stream_response_uses_push_without_replaying(page, radio_ui, committed):
     api = radio_ui
     show_session(page, api)
     requests = []
@@ -345,12 +337,11 @@ def test_lost_stream_response_reads_status_without_replaying(page, radio_ui, com
     expect_stream(page, 0, 'radio1')
     if committed:
         publish_stream(api, 1, committed=True)
-    with page.expect_response('**/radio/status'):
-        requests[0].abort('failed')
+    requests[0].abort('failed')
     page.wait_for_function('!Alpine.$data(document.querySelector(".radio-home")).switchSending')
     slot, lead = (1, 'radio2') if committed else (0, 'radio1')
     expect_stream(page, slot, lead)
-    assert status_reads and status_reads[-1] == api.state['menu_id']
+    assert not status_reads
     page.reload()
     expect_stream(page, slot, lead)
     assert [route.request.post_data_json for route in requests] == [

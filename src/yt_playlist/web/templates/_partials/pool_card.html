@@ -1,7 +1,7 @@
 <section class="gen-card card fresh-pool{% if pool.building %} is-building{% endif %}" id="gen-{{ pool.lane }}"
          aria-busy="{{ 'true' if pool.building else 'false' }}"
          {% if pool.building %}hx-get="{{ pool.url }}/{{ pool.job.id }}"
-         hx-trigger="every 2s" hx-target="this" hx-swap="outerHTML settle:0ms"{% endif %}>
+         hx-trigger="every 2s [document.visibilityState === 'visible' && document.getElementById('gen-{{ pool.lane }}')?.offsetParent !== null]" hx-target="this" hx-swap="outerHTML settle:0ms"{% endif %}>
   <div class="fresh-pool-shell" id="gen-body-{{ pool.lane }}">
     {% if not pool.building %}
     <button type="button" class="fresh-pool-action" aria-label="{{ pool.action }}"

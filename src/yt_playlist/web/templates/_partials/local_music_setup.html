@@ -1,7 +1,7 @@
 {% set setup_query = '?library=true' if local_library_setup else '' %}
 <section class="card" id="local-music-setup" aria-labelledby="{% if local_library_setup %}local-folders-title{% else %}setup-local-music{% endif %}"
          hx-get="/setup/local-music{{ setup_query }}" hx-swap="outerHTML" hx-sync="this:drop"
-         hx-trigger="acoustid-configured{% if local_scan %}, every 1s{% endif %}">
+         hx-trigger="acoustid-configured{% if local_scan %}, every 1s [document.visibilityState === 'visible' && document.getElementById('local-music-setup')?.offsetParent !== null]{% endif %}">
   {% if not local_library_setup %}
   <h2 class="section section-flush" id="setup-local-music">Local music</h2>
   {% include "_partials/local_acoustid_warning.html" %}

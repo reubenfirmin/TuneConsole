@@ -61,8 +61,12 @@ def neighbors_for_unmodeled(store, key, topn=12, *, _space=None):
     artists = store.artists.track_keys(keys=[key]).get(key, set())
     if not artists:
         return []
-    credits = store.artists.track_keys(keys=list(idx))
-    rows = [idx[k] for k in idx if artists.intersection(credits.get(k, ()))]
+    if hasattr(store.artists, 'track_keys_for_artists'):
+        credits = store.artists.track_keys_for_artists(artists)
+        rows = [idx[k] for k in credits if k in idx]
+    else:
+        credits = store.artists.track_keys(keys=list(idx))
+        rows = [idx[k] for k in idx if artists.intersection(credits.get(k, ()))]
     if not rows:
         return []
     proxy = vector_math.centroid(V, rows)

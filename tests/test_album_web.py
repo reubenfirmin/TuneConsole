@@ -128,11 +128,12 @@ def test_album_choices_waiting_fragment_refreshes_until_worker_publishes(store, 
     c, _fc, _iid = _client(store)
     waiting = album_choices_page(c, store)
     assert waiting.status_code == 200
-    assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' in waiting.text
+    assert 'hx-get="/home/album-choices" hx-trigger="every 3s [' in waiting.text
+    assert "document.visibilityState === 'visible'" in waiting.text
     publish_album_pool(store, [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X'}], 1)
     ready = album_choices_page(c, store)
     assert 'The Album' in ready.text
-    assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' not in ready.text
+    assert 'hx-get="/home/album-choices" hx-trigger="every 3s' not in ready.text
 
 
 def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, returning_album_listener):
@@ -619,7 +620,8 @@ def test_like_credits_the_verified_album_queue_even_when_the_video_repeats(
         'url': 'https://music.youtube.com/youtubei/v1/like/like', 'phase': 'settled', 'success': True,
         'httpStatus': 200, 'body': json.dumps({'target': {'videoId': 'v1'}})}
     assert player_events.handle_player_event(ctx, frame, at + 11)
-    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
+    # Allow a five-second file lock wait and the worker's five-second retry.
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0, timeout=15)
     assert store.tracks.item_rating(account, 'v1')['status'] == 'LIKE'
     responses = store.rec_ledger.evidence().records('response')
     assert [(row['option_id'], row['at']) for row in responses if row['kind'] == 'start'] == expected
@@ -645,15 +647,17 @@ def test_later_album_selection_cannot_claim_an_earlier_unattributed_play(store):
             '_album_choice': {'opportunity_id': opportunity, 'browse': 'MPREb_x',
                               'playlist': 'OLAK5uy_album', 'at': 1}}, 10)
         assert client.post('/album/play', data={'browse_id': 'MPREb_x', 'opportunity_id': opportunity}).status_code == 204
-    queue.wake()
+    ctx.background_jobs.wake('observation journal')
     wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     responses = store.rec_ledger.evidence().records('response')
     assert not any(row['kind'] in {'start', 'experience'} for row in responses)
 
 
-def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypatch):
+@pytest.mark.parametrize('delay', ['before_save', 'after_save'])
+def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypatch, delay):
     from threading import Event
     from yt_playlist.composition import playback_feedback
+    from yt_playlist.library import live_plays
     from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
     client, remote, account = _client(store)
@@ -667,6 +671,12 @@ def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypat
     ctx.now_fn = lambda: clock[0]
     entered, release = Event(), Event()
     prepare = playback_feedback._prepare
+    handle = live_plays.handle_play_event
+
+    def held_save(context, body, at):
+        entered.set()
+        assert release.wait(15)
+        return handle(context, body, at)
 
     def held_prepare(subject, row):
         if row['kind'] == 'live' and not release.is_set():
@@ -692,8 +702,11 @@ def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypat
 
     with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as socket:
         select(first, 'first-choice', 1.)
-        wait_for_projection(lambda: store.playback_feedback.pending(), 0)
-        monkeypatch.setattr(playback_feedback, '_prepare', held_prepare)
+        wait_for_projection(lambda: store.playback_feedback.pending(), 0, timeout=15)
+        if delay == 'before_save':
+            monkeypatch.setattr(live_plays, 'handle_play_event', held_save)
+        else:
+            monkeypatch.setattr(playback_feedback, '_prepare', held_prepare)
         try:
             send(socket, first, 'OLAK-first', 10., 1)
             assert entered.wait(5)
@@ -702,16 +715,16 @@ def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypat
             assert store.rec_ledger.album_playback_context()['browse'] == second
         finally:
             release.set()
-        assert ctx.work.wait(5)
-        wait_for_projection(lambda: store.playback_feedback.pending(), 0)
-        responses = store.rec_ledger.evidence().records('response')
-        starts = [(row['option_id'], row['at']) for row in responses if row['kind'] == 'start']
-        listens = [dict(row) for row in store.conn.execute(
-            'SELECT played_at,browser_listen_id,video_id FROM play_events WHERE account_id=? ORDER BY played_at',
-            (account,))]
-        assert starts == [(first, 10.), (second, 11.)]
-        assert [(row['played_at'], row['browser_listen_id'], row['video_id']) for row in listens] == [
-            (10., 'first', 'v1'), (11., 'second', 'v1')]
+    # Disconnect joins both socket writes before checking the projection queue.
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0, timeout=15)
+    responses = store.rec_ledger.evidence().records('response')
+    starts = [(row['option_id'], row['at']) for row in responses if row['kind'] == 'start']
+    listens = [dict(row) for row in store.conn.execute(
+        'SELECT played_at,browser_listen_id,video_id FROM play_events WHERE account_id=? ORDER BY played_at',
+        (account,))]
+    assert starts == [(first, 10.), (second, 11.)]
+    assert [(row['played_at'], row['browser_listen_id'], row['video_id']) for row in listens] == [
+        (10., 'first', 'v1'), (11., 'second', 'v1')]
 
 
 def test_album_share_uses_full_live_album_not_incidental_library_track(store):

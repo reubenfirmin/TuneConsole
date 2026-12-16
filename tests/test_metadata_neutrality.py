@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-from yt_playlist.rec import scoring, surfaces
+from yt_playlist.rec import score_weights, surfaces
 
 
 def _tracks(store):
@@ -20,7 +20,7 @@ def test_missing_genre_sits_at_neutral_center_of_known_tilts(store):
     techno, folk, unknown = _tracks(store)
     store.rec_model.set_weight("genre:techno", 2.0)
 
-    mult, details = scoring._axis_weights_for(
+    mult, details = score_weights._axis_weights_for(
         store, [techno, folk, unknown], with_details=True)
 
     assert mult[techno] == pytest.approx(math.sqrt(2))
@@ -32,14 +32,14 @@ def test_missing_genre_sits_at_neutral_center_of_known_tilts(store):
 def test_missing_genre_is_not_lifted_or_sunk_when_all_known_tracks_share_a_boost(store):
     techno, _folk, unknown = _tracks(store)
     store.rec_model.set_weight("genre:techno", 2.0)
-    mult = scoring._axis_weights_for(store, [techno, unknown])
+    mult = score_weights._axis_weights_for(store, [techno, unknown])
     assert mult[techno] == pytest.approx(mult[unknown]) == pytest.approx(1.0)
 
 
 def test_known_muted_genre_remains_a_hard_exclusion_beside_missing_genre(store):
     techno, folk, unknown = _tracks(store)
     store.rec_model.set_weight("genre:techno", 0.0, lo=0.0, hi=2.0)
-    mult = scoring._axis_weights_for(store, [techno, folk, unknown])
+    mult = score_weights._axis_weights_for(store, [techno, folk, unknown])
     assert mult[techno] == 0.0
     assert mult[unknown] == pytest.approx(1.0)
     assert mult[folk] == pytest.approx(1.0)

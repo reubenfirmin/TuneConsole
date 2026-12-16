@@ -12,7 +12,7 @@ from tests.web.test_spotify_data_route import (
 )
 from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.web.app import create_app
-from yt_playlist.web.spotify_import import save_job
+from tests.spotify_import_support import save_job
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +26,7 @@ def spotify_routes_only(monkeypatch):
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [setup.build(ctx), app_update.build(ctx)])
     monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
     monkeypatch.setattr(webapp, '_install_idle_shutdown', lambda *a: None)
+    monkeypatch.setattr('yt_playlist.providers.spotify.track_metadata', lambda uri: None)
 
 
 def _blocked_job(store, open_client, phase):

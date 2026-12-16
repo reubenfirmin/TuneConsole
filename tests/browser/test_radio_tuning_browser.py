@@ -163,8 +163,7 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
     expect(dialog).to_be_hidden()
     expect(button).to_be_focused()
 
-    # A genuinely newer choice must still publish its full snapshot. Hold the
-    # following poll so it cannot conceal a selection receipt being discarded.
+    # Selection is pushed directly and must never trigger a status read.
     selections, held_status = [], []
 
     def select(route):
@@ -205,6 +204,7 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
         expect(theme).to_have_value("90")
         expect(energy).to_have_value("80")
         assert len(sent) == 1 and not api.starts and not api.stops
+        assert not held_status
     finally:
         page.unroute("**/radio/status", hold_status)
         for route in held_status:
@@ -289,8 +289,7 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
 
     monkeypatch.setattr(restarted.listening, 'prepare_direction', hold_preparation)
     # Hold the live status response to check the server-rendered checkpoint first.
-    statuses = []
-    page.route("**/radio/status", lambda route: statuses.append(route))
+    radio_ui.hold_radio = True
     try:
         page.reload()
         session = page.locator(".radio-session")
@@ -318,11 +317,8 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
         # or the checkpoint's blanket filling flag.
         assert entered.wait(5)
         live = restarted.status()
-        page.unroute("**/radio/status")
+        radio_ui.hold_radio = False
         radio_ui.state = live
-        page.route("**/radio/status", lambda route: route.fulfill(json=restarted.status()))
-        if statuses:
-            statuses.pop().fulfill(json=radio_ui.state)
         page.wait_for_function('''slot => Alpine.$data(document.querySelector('.radio-home')).state
             .directions.some(branch => branch.slot === slot && (branch.preparing || branch.more_pending))''',
             arg=pending_slot)

@@ -1,8 +1,9 @@
 """SQL ownership and completion of pre-deletion playlist captures."""
 from uuid import uuid4
 
-from yt_playlist.core.playlist_backup_paths import record_id
+from yt_playlist.core.file_paths import playlist_backup_record_id as record_id
 from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.collection_file_writes import validate_receipt
 
 
 class PlaylistBackupsRepo(Repo):
@@ -11,6 +12,7 @@ class PlaylistBackupsRepo(Repo):
         # Captures share the user's backup directory across databases. The SQL
         # capture ID is a UUID so separate libraries cannot overwrite each other.
         identity = uuid4().hex
+        validate_receipt('playlist-backup', identity, integrity[1])
         with self.conn.atomic():
             self.conn.execute('INSERT INTO collection_file_writes('
                 'kind,owner_id,playlist_id,playlist_account_id,playlist_provider_id,playlist_captured_at,'

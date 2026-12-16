@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from unittest.mock import Mock, create_autospec
 import uuid
 

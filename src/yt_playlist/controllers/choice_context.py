@@ -23,6 +23,8 @@ class ChoiceContexts:
 
         def share(value):
             if isinstance(value, dict):
+                if set(value) == {'$f32', 'shape'}:
+                    return {'$artifact': publish(value)} if len(canonical(value)) >= 65536 else value
                 return {key: share(item) for key, item in value.items()}
             if isinstance(value, (list, str)) and len(canonical(value)) >= 65536:
                 return {'$artifact': publish(value)}

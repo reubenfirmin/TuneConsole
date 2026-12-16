@@ -2,7 +2,7 @@
 import json
 import math
 
-from yt_playlist.repos import worker_settings
+from yt_playlist.repos.state_document_files import TASTE
 
 
 KEY = 'ppr_experiment_decisions'
@@ -11,22 +11,36 @@ KEYS = frozenset({KEY})
 LIMIT = 200
 
 
+def read_document(conn, key, default=None):
+    value = TASTE.read(conn, HISTORY)
+    return value if value is not None else default
+
+
 def get(conn, key, default=None):
-    return worker_settings.read(conn, HISTORY, default)
+    value = TASTE.read(conn, HISTORY)
+    return json.dumps(value, separators=(',', ':'), allow_nan=False) if value is not None else default
 
 
 def records(conn):
-    return json.loads(get(conn, KEY, '[]'))
+    return list(TASTE.read(conn, HISTORY) or ())
 
 
 def save(conn, values):
     if values:
-        worker_settings.save(conn, HISTORY, json.dumps(values, separators=(',', ':'), allow_nan=False))
+        TASTE.write(conn, HISTORY, values)
+    else:
+        TASTE.clear(conn, HISTORY)
 
 
 def put(conn, values):
     current = records(conn)
-    value = json.loads(values[KEY]) if values[KEY] else []
+    raw = values[KEY]
+    if isinstance(raw, list):
+        value = raw
+    elif raw:
+        value = json.loads(raw)
+    else:
+        value = []
     if not isinstance(value, list) or len(value) > LIMIT:
         raise ValueError('Experiment decisions require at most 200 ordered records')
     if value == current:

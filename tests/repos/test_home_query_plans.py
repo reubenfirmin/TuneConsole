@@ -6,7 +6,7 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.historical_captures import retained_capture
 from yt_playlist.repos import listening_writes as listening
-from yt_playlist.repos import catalog_writes as catalog
+from tests import catalog_write_support as catalog
 from yt_playlist.repos.catalog_query import PLAYABLE_LIBRARY_SQL
 from yt_playlist.rec import taste_analysis
 

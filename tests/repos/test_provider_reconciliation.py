@@ -6,7 +6,7 @@ import pytest
 
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.composition.store import Store
-from yt_playlist.repos import provider_frontiers
+from yt_playlist.repos import provider_frontiers, track_sources
 from yt_playlist.controllers import enrichment_state
 
 ORIGINAL = {'deezer': {'fingerprint': 'original', 'status': 'available'}}
@@ -77,7 +77,7 @@ def test_catchup_revalidates_membership_completion_attempts_and_configuration(da
         else:
             with database.conn:
                 if change == 'removed':
-                    database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (row['id'],))
+                    track_sources.remove_from_library(database.conn, row['video_id'])
                 elif change == 'disabled':
                     database.conn.execute("UPDATE enrichment_provider_config SET status='disabled' WHERE provider='deezer'")
                 else:
@@ -152,7 +152,7 @@ def test_refresh_preserves_attempt_and_cooldown_committed_after_configuration_ch
 def test_refresh_intent_survives_temporarily_missing_membership(database):
     row = completed(database, count=1, provider='deezer')[0]
     with database.conn:
-        database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (row['id'],))
+        track_sources.remove_from_library(database.conn, row['video_id'])
     database.enrichment_state.reconcile_provider_configuration(CHANGED)
     assert jobs(database) == {row['recording_id']}
     assert database.enrichment_reports.queue_remaining() == 0

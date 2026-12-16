@@ -1,8 +1,15 @@
 """Compose action documents from detached SQL facts and protected recovery files."""
+from collections import OrderedDict
 import json
+import threading
 
 from yt_playlist.core import action_policy
 from yt_playlist.repos.models import Action
+from yt_playlist.util.action_kinds import COPY_PLAYLIST
+
+_GENERATED_COPY_LOCK = threading.Lock()
+_GENERATED_COPY_CACHE: OrderedDict[tuple, bool] = OrderedDict()
+_GENERATED_COPY_MAX = 4096
 
 
 class ActionDocuments:
@@ -23,9 +30,30 @@ class ActionDocuments:
             row['revision'], row['execution_token'])
 
     def draft(self, row):
-        value = self.read(row, 'action-draft', row['id'])
-        # Earlier draft documents contained only the selected parameters.
-        return value if isinstance(value, dict) else dict(params=value, undo=None)
+        return self.read(row, 'action-draft', row['id'])
+
+    def is_generated_copy(self, row):
+        """Return whether a copy_playlist header represents a generated recommendation copy."""
+        if row['kind'] != COPY_PLAYLIST:
+            return False
+        digest = row.get('recovery_digest')
+        key = (row.get('recovery_filename'), digest) if digest else None
+        if key is not None:
+            with _GENERATED_COPY_LOCK:
+                cached = _GENERATED_COPY_CACHE.get(key)
+                if cached is not None:
+                    _GENERATED_COPY_CACHE.move_to_end(key)
+                    return cached
+        value = self.read(row, 'action', row['id'])
+        params = action_policy.decode((value or {}).get('params'))
+        result = isinstance(params, dict) and params.get('source') == 'recommendations' and 'group' in params
+        if key is not None:
+            with _GENERATED_COPY_LOCK:
+                _GENERATED_COPY_CACHE[key] = result
+                _GENERATED_COPY_CACHE.move_to_end(key)
+                while len(_GENERATED_COPY_CACHE) > _GENERATED_COPY_MAX:
+                    _GENERATED_COPY_CACHE.popitem(last=False)
+        return result
 
     def document(self, facts):
         row = facts['row']
@@ -57,7 +85,7 @@ class ActionDocuments:
         undo = action_policy.decode(value['undo'])
         if not isinstance(undo, dict):
             return value
-        changed = action_policy.upgrade_journal(undo)
+        changed = False
         if undo.get('backup'):
             undo['backup'] = action_policy.relocate_backup(facts['backups'], undo['backup'])
             changed = True
@@ -68,7 +96,7 @@ class ActionDocuments:
             if step['operation'] == 'place_tracks':
                 continue
             entry = self.read(step, 'action-step', step['id'])
-            entry['phase'] = 'uncertain' if action_policy.imported_pending(row, step) else step['phase']
+            entry['phase'] = step['phase']
             if step['backup_filename'] is not None:
                 field = 'deletion_backup' if step['operation'] == 'delete_copy' else 'backup'
                 entry[field] = action_policy.relocate_backup(facts['backups'], step['backup_filename'])

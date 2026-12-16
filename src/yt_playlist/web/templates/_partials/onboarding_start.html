@@ -1,5 +1,5 @@
 <div{% if not subsequent_mix %} id="onboarding-start"{% endif %}{% if not subsequent_mix and not proto %}
-     hx-get="/home/onboard/start" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+     hx-get="/home/onboard/start" hx-trigger="every 3s [document.visibilityState === 'visible' && document.getElementById('onboarding-start')?.offsetParent !== null]" hx-swap="outerHTML"{% endif %}>
   {% if proto %}
   {% set p = proto %}
   <section class="starter-mix" id="gen-{{ p.lane }}" aria-labelledby="starter-title-{{ p.lane }}">

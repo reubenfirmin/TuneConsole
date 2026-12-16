@@ -3,12 +3,12 @@ from contextlib import ExitStack
 import json
 
 from yt_playlist.repos import recommendation_setting_outputs as outputs
-from yt_playlist.core import entity_names
 from yt_playlist.repos import spotify_job_state
 from yt_playlist.repos import taste_control_state
 from yt_playlist.repos import workflow_settings
 from yt_playlist.controllers.workflow_settings import WorkflowSettings
 from yt_playlist.core.worker_coordinator import finalize, finalizer
+from yt_playlist.providers.enrichment_policy import SETTING_KEYS as ENRICHMENT_SETTINGS
 
 FILE_SETTINGS = outputs.KEYS | taste_control_state.KEYS | {spotify_job_state.KEY}
 
@@ -34,7 +34,7 @@ class Settings:
                 return taste_control_state.restore(key, document, opaque)
         if key == spotify_job_state.KEY:
             job = self._load_job()
-            return json.dumps(entity_names.external_account_document(job)) if job is not None else default
+            return json.dumps(job) if job is not None else default
         if key in outputs.KEYS:
             with self.files.retained():
                 reference = self.repository.output_document(key)
@@ -45,6 +45,9 @@ class Settings:
                 except (OSError, ValueError):
                     return default
         return self.repository.get_setting(key, default)
+
+    def get_document(self, key, default=None):
+        return self.repository.get_document(key, default)
 
     def get_settings(self, keys):
         names = tuple(keys)
@@ -61,7 +64,7 @@ class Settings:
             return finalize(writer, values)
         prepared = {key: outputs.prepare_record(key, raw) if raw else None for key, raw in selected.items()}
         raw_job = values.get(spotify_job_state.KEY)
-        job = self._prepare_job(entity_names.account_document(json.loads(raw_job))) if raw_job else None
+        job = self._prepare_job(json.loads(raw_job)) if raw_job else None
         taste = {key: taste_control_state.prepare(key, raw) for key, raw in controls.items()}
         with ExitStack() as stack:
             arguments = {}
@@ -105,8 +108,8 @@ class Settings:
 
     def _onboarding(self, values):
         if self.onboarding_configuration is not None and set(values).intersection({
-                'lastfm_api_key', 'deepseek_api_key', 'deepseek_daily_limit', 'enrichment_order',
-                'home_format', 'takeout_imported_at', 'last_sync_at'}):
+                'lastfm_api_key', 'deepseek_api_key', 'deepseek_daily_limit',
+                'home_format', 'takeout_imported_at', 'last_sync_at', *ENRICHMENT_SETTINGS}):
             self.onboarding_configuration()
 
     def publish_values(self, values):
@@ -116,6 +119,11 @@ class Settings:
         if key in FILE_SETTINGS or workflow_settings.owns(key):
             return self.set_values({key: value})
         result = finalize(self.repository.set_setting, key, value)
+        self._onboarding({key: value})
+        return result
+
+    def set_document(self, key, value):
+        result = finalize(self.repository.set_document, key, value)
         self._onboarding({key: value})
         return result
 
@@ -142,8 +150,14 @@ class Settings:
     def spotify_import_status(self):
         return self.repository.import_job_status()
 
+    def spotify_import_header(self):
+        row = self.repository.import_job_document()
+        return spotify_job_state.restore(row, {}, token=True) if row else None
+
+    def save_spotify_import_header(self, job):
+        return self.repository.update_spotify_import_header(self._prepare_job(job))
+
     def save_spotify_import_job(self, job):
-        job = entity_names.account_document(job)
         prepared = self._prepare_job(job)
         with self.recovery.retained():
             reference = self._publish_job(prepared)

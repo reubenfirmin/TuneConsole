@@ -1,12 +1,12 @@
 """Listening is the fallback for libraries without playlist, album or choice contexts."""
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from yt_playlist.rec import scoring
-from yt_playlist.rec.scoring import _behavior_centroid
+from yt_playlist.rec import taste_context
+from yt_playlist.rec.taste_context import _behavior_centroid
 
 
 def test_behavior_centroid_uses_flat_modeled_membership(monkeypatch):
@@ -28,7 +28,7 @@ def test_behavior_centroid_uses_flat_modeled_membership(monkeypatch):
 @pytest.mark.parametrize('source', ['playlist', 'album', 'choice'])
 def test_populated_contexts_do_not_read_behavior_evidence(monkeypatch, store, source):
     V = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
-    monkeypatch.setattr(scoring.vectors, "load_vectors", lambda s: (["a|x", "b|y"], V, {"a|x": 0, "b|y": 1}))
+    monkeypatch.setattr(taste_context.vectors, "load_vectors", lambda s: (["a|x", "b|y"], V, {"a|x": 0, "b|y": 1}))
     if source == 'playlist':
         iid = store.accounts.upsert_account('main', None, True)
         tid = store.tracks.upsert_track('v', 'A', 'X', None, 100)
@@ -42,7 +42,7 @@ def test_populated_contexts_do_not_read_behavior_evidence(monkeypatch, store, so
             'format': 'albums', 'option_id': 'record', 'keys': ['a|x'], 'at': 100,
             'days': 1, 'episodes': 1, 'episode_support': 1}]}, 100)
     monkeypatch.setattr(store.rec_query, 'play_counts', lambda: pytest.fail('Populated taste loaded listening fallback'))
-    pt = scoring.playlist_taste(store, now=110)
+    pt = taste_context.playlist_taste(store, now=110)
     assert pt and pt.titles != ['Your listening']
     assert pt.centroids == pytest.approx(np.array([[1., 0.]]))
     assert abs(pt.weights.sum() - 1.0) < 1e-9
@@ -50,9 +50,9 @@ def test_populated_contexts_do_not_read_behavior_evidence(monkeypatch, store, so
 
 def test_empty_contexts_keep_the_listening_fallback(monkeypatch, store):
     V = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
-    monkeypatch.setattr(scoring.vectors, "load_vectors", lambda s: (["a|x", "b|y"], V, {"a|x": 0, "b|y": 1}))
+    monkeypatch.setattr(taste_context.vectors, "load_vectors", lambda s: (["a|x", "b|y"], V, {"a|x": 0, "b|y": 1}))
     monkeypatch.setattr(store.rec_query, "play_counts", lambda: {"b|y": 3}, raising=False)
-    pt = scoring.playlist_taste(store)
+    pt = taste_context.playlist_taste(store)
     assert pt.titles == ["Your listening"]
     assert pt.centroids == pytest.approx(np.array([[0., 1.]]))
     assert pt.weights == pytest.approx([1.])

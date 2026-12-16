@@ -23,7 +23,7 @@ def test_notification_artwork_displays_for_every_card_and_state(store, page, mon
     store.rec_proposals.put_proposals('cleanup', {
         'count': 2,
         'thumbnails': [] if covers == 'missing' else (
-            ['/static/nag/trends.png', '/static/nag/takeout.png'] if covers == 'cached'
+            ['/static/nag/trends.webp', '/static/nag/takeout.webp'] if covers == 'cached'
             else ['/missing-notification-cover.png', '/also-missing-notification-cover.png']),
     }, now=1000)
     monkeypatch.setattr(store.actions, 'playlist_deletions', lambda status: [SimpleNamespace(
@@ -84,6 +84,6 @@ def test_notification_artwork_displays_for_every_card_and_state(store, page, mon
             cleanup = cards.filter(has_text='Playlist cleanups')
             if covers == 'broken':
                 assert cleanup.locator('img').evaluate_all('''images => images.every(image =>
-                  image.src.endsWith('/static/nag/spotify-import.png'))''')
+                  image.src.endsWith('/static/nag/spotify-import.webp'))''')
             elif covers == 'cached':
                 expect(cleanup.locator('.alert-cover-2 img')).to_have_count(2)

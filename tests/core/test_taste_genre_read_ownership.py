@@ -14,7 +14,8 @@ from tests.home_fixture_support import (
 )
 from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.store_fixture_support import reuse_reporting_reader, without_query_timing
-from yt_playlist.repos import catalog_writes as catalog, genre_identity
+from tests import catalog_write_support as catalog
+from yt_playlist.repos import genre_identity
 from yt_playlist.composition import taste_reading_composition
 from yt_playlist.rec import choice_evidence, home_cards, mix_tuning, onboarding, rec_params, surfaces, taste_analysis
 from yt_playlist.web.app import create_app

@@ -2,7 +2,7 @@
 
 Application construction and retained files are supplied by a lifecycle collaborator.
 """
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -31,6 +31,10 @@ class SQLiteDatabase:
     @property
     def _read_only(self):
         return self.__dict__.get('_query_only', False) or request_view(self) is not None
+
+    @property
+    def _is_private_reader(self):
+        return bool(self.__dict__.get('_query_only', False))
 
     @_read_only.setter
     def _read_only(self, value):
@@ -317,6 +321,24 @@ class SQLiteDatabase:
     def memoized_read(self, name, prepare, *, owner=None):
         calculate = getattr(self, '_memoized_read', None)
         return calculate(name, prepare, owner) if calculate is not None else prepare()
+
+    def capture_revisions(self, dependencies, *, blocking=True):
+        """Capture snapshot revisions and external data_version under the writer lock."""
+        source = getattr(self, '_evidence_source', self)
+        revisions = getattr(source, '_snapshot_revisions', None)
+        if revisions is None:
+            return None
+        writer_lock = getattr(source, '_connection_lock', source._lock)
+        writer_conn = getattr(source, '_connection', source.conn)
+        if not writer_lock.acquire(blocking=blocking):
+            return None
+        try:
+            captured = revisions.capture(dependencies)
+            external = writer_conn.execute('PRAGMA data_version').fetchone()[0]
+            generation = getattr(source, '_database_generation', 0)
+        finally:
+            writer_lock.release()
+        return id(revisions), generation, captured, external
 
     @classmethod
     def open_current(cls, db_path):

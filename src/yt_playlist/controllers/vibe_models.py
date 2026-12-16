@@ -6,6 +6,7 @@ import time
 from yt_playlist.core import fao, file_collection, vibe_model_files
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
 from yt_playlist.core.evidence_ledger import canonical
+from yt_playlist.core.worker_coordinator import finalize
 
 
 def same_receipt(marker, value):
@@ -13,8 +14,8 @@ def same_receipt(marker, value):
 
 
 class VibeModels:
-    def __init__(self, repository, files, provenance, *, file_repository=None):
-        self.repository, self.files, self.provenance = repository, files, provenance
+    def __init__(self, repository, files, *, file_repository=None):
+        self.repository, self.files = repository, files
         self.file_repository = file_repository if file_repository is not None else repository
         self.pending_collection = False
 
@@ -24,12 +25,12 @@ class VibeModels:
 
     def stage(self, value):
         generation, raw = self.files.describe(value)
-        identity = self.file_repository.reserve_file(generation, len(raw))
+        identity = finalize(self.file_repository.reserve_file, generation, len(raw))
         return generation, self.files.stage_reserved(identity, generation, raw)
 
     def publish(self, staged):
         staged.publish()
-        self.file_repository.complete_file(staged.file_id, staged.generation, staged.byte_size)
+        finalize(self.file_repository.complete_file, staged.file_id, staged.generation, staged.byte_size)
 
     def read(self, generation):
         identity = self.repository.file_reference(generation)
@@ -51,8 +52,8 @@ class VibeModels:
             raise fao.CorruptFile('Shared vibe manifest requires missing original measurements')
         return value
 
-    def publish_receipts(self, values):
-        """Rebuild exact compact receipts after validating all original owners."""
+    def validate_receipts(self, values):
+        """Recover original model inputs for the prediction rebuild."""
         loaded, generations, roots, receipts = OrderedDict(), [], set(), {}
         for pid, receipt, artists in values:
             if pid in receipts and receipts[pid] != receipt:
@@ -82,14 +83,7 @@ class VibeModels:
                 raise ValueError('Rebuilt calculation changed its shared model receipt')
             roots.update(vibe_model_files.measurement_ids(model))
             generations.append((pid, bytes.fromhex(generation)))
-        staged, markers, _roots = self.provenance.stage_many(values)
-        try:
-            for publication in staged:
-                publication.publish()
-            self.repository.install_receipts(generations, sorted(roots), markers)
-        finally:
-            for publication in staged:
-                publication.close()
+        return generations, roots
 
     def collect(self, now, limit=None, *, slice_limit=256, max_seconds=1.0):
         cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
@@ -105,11 +99,10 @@ class VibeModels:
                     if not self.repository.referenced(generation) and work.created_at(generation) <= cutoff:
                         if work.remove(generation) is not False:
                             removed += 1
-                            if type(generation) is int:
-                                removed_ids.append(generation)
+                            removed_ids.append(generation)
                 work.save()
             if removed_ids:
-                self.file_repository.delete_files(removed_ids)
+                finalize(self.file_repository.delete_files, removed_ids)
             return removed
         self.repository.assert_idle()
         deadline = time.monotonic() + max_seconds
@@ -128,16 +121,15 @@ class VibeModels:
                         if not self.repository.referenced(generation) and work.created_at(generation) <= cutoff:
                             if work.remove(generation) is not False:
                                 removed += 1
-                                if type(generation) is int:
-                                    removed_ids.append(generation)
+                                removed_ids.append(generation)
                     work.save()
             except WorkBudgetExceeded:
                 if removed_ids:
-                    self.file_repository.delete_files(removed_ids)
+                    finalize(self.file_repository.delete_files, removed_ids)
                 self.pending_collection = True
                 return removed
             if removed_ids:
-                self.file_repository.delete_files(removed_ids)
+                finalize(self.file_repository.delete_files, removed_ids)
             if not state['more']:
                 self.pending_collection = False
                 return removed

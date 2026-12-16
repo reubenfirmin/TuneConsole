@@ -194,12 +194,15 @@ def test_rotation_and_saved_successors_progress_while_source_planner_is_held(que
     _settled(h, position=1)
 
 
-def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(queue_radio, monkeypatch):
-    """Launch prepares Stream 1, commits tracks 2-3, and schedules YouTube publish before Stream 2 (#2414)."""
+@pytest.mark.parametrize('initial', range(4))
+def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(queue_radio, monkeypatch, initial):
+    """Save the active queue before the alternatives in every starting position."""
     h = queue_radio
+    draw = Mock(return_value=initial)
+    monkeypatch.setattr('yt_playlist.web.radio_recording_playback.randrange', draw)
     events = []
     prepare = h.radio.listening.prepare_direction
-    sync_queue = h.radio._sync_recording_queue
+    sync_queue = h.radio.playback.sync
 
     def tracked_prepare(session, slot, **kwargs):
         if slot != session.directions.active:
@@ -214,11 +217,15 @@ def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(qu
         return sync_queue(session)
 
     monkeypatch.setattr(h.radio.listening, 'prepare_direction', tracked_prepare)
-    monkeypatch.setattr(h.radio, '_sync_recording_queue', tracked_sync)
+    monkeypatch.setattr(h.radio.playback, 'sync', tracked_sync)
 
     _start(h)
 
+    draw.assert_called_once_with(4)
+    assert h.radio.status()['active_slot'] == initial
+    assert h.radio.persistence.load()['directions']['active'] == initial
     stream1_idx = next(i for i, e in enumerate(events) if e[0] == 'stream1_done')
+    assert events[stream1_idx][1] == initial
     alt_starts = [(i, e) for i, e in enumerate(events) if e[0] == 'alt_start']
     assert alt_starts, events
     first_alt_idx, first_alt = alt_starts[0]

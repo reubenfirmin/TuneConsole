@@ -347,10 +347,26 @@ def test_callers_name_repository_owners_and_retired_modules_stay_retired(paths):
     assert not violations, "\n".join(violations)
 
 
+def test_youtube_writes_and_extension_commands_go_through_the_shared_controller():
+    operations = {'send_control', 'edit_playlist', 'add_playlist_items', 'remove_playlist_items',
+                  'ensure_playlist_items', 'rate_song', 'rate_playlist', 'subscribe_artist',
+                  'edit_song_library_status'}
+    for name, (_, source) in _modules().sources.items():
+        if name.startswith(('yt_playlist.controllers.youtube.', 'yt_playlist.integrations.')):
+            continue
+        if not any(token in source for token in operations | {'youtube_music_access', 'ytmusicapi'}):
+            continue
+        tree = ast.parse(source)
+        assert not {'ytmusicapi', 'yt_playlist.integrations.youtube_music_access'} & set(_imports(tree, name)), name
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in operations, (name, node.lineno, node.func.attr)
+
+
 def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
     modules = _modules()
-    playlist_primitives = {"yt_playlist.library.playlist_metadata", "yt_playlist.library.playlist_writes",
-                          "yt_playlist.library.playlist_mutation", "yt_playlist.controllers.library_synchronization"}
+    playlist_primitives = {"yt_playlist.library.playlist_metadata", "yt_playlist.controllers.youtube.playlist_writes",
+                          "yt_playlist.controllers.youtube.playlist_mutation", "yt_playlist.controllers.library_synchronization"}
     for name in modules:
         if not (name.startswith('yt_playlist.repos.') or name in playlist_primitives
                 or name == 'yt_playlist.rec.ordering'):
@@ -359,8 +375,13 @@ def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
         imports = set(_imports(tree, name))
         if name.startswith("yt_playlist.repos."):
             assert not _persistence_consumers(tree, name), name
+            assert not {
+                dependency for dependency in imports
+                if dependency == "yt_playlist.core.worker_coordinator"
+                or dependency.startswith("yt_playlist.core.worker_coordinator.")
+            }, name
         if name in playlist_primitives:
-            assert "yt_playlist.library.executor" not in imports, name
+            assert not imports & {"yt_playlist.library.executor", "yt_playlist.library.playlist_commands"}, name
         if name == "yt_playlist.rec.ordering":
             assert not imports & {"yt_playlist.rec.journeys", "yt_playlist.rec.surfaces"}
 
@@ -405,8 +426,8 @@ def test_runtime_does_not_import_frozen_numbered_migrations():
 def test_prepared_recommendation_policy_contains_no_connection_access_or_sql():
     for name, tree in _modules().items():
         if not (name.startswith("yt_playlist.rec.progressive")
-                or name in {"yt_playlist.rec.candidate_refresh", "yt_playlist.rec.learning_publication",
-                            "yt_playlist.rec.model_refresh", "yt_playlist.rec.home_prepared"}):
+                or name in {"yt_playlist.rec.learning_publication",
+                            "yt_playlist.rec.model_calculations", "yt_playlist.rec.home_prepared"}):
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
@@ -417,7 +438,7 @@ def test_prepared_recommendation_policy_contains_no_connection_access_or_sql():
 
 def test_embedding_calculations_stay_detached_from_storage_and_serving():
     modules = _modules()
-    forbidden = {"yt_playlist.rec.embedding_vectors", "yt_playlist.rec.model_refresh",
+    forbidden = {"yt_playlist.rec.embedding_vectors", "yt_playlist.rec.model_calculations",
                  "yt_playlist.rec.rec_worker", "yt_playlist.rec.embed"}
     for owner in ("embedding_training", "content_model", "vector_math"):
         name = f"yt_playlist.rec.{owner}"
@@ -443,7 +464,7 @@ def test_refresh_notifications_do_not_write_model_or_serving_state():
     for name in ("yt_playlist.repos.models", "yt_playlist.core.recommendation_settings"):
         assert not _persistence_consumers(modules[name], name), name
     ledger = modules["yt_playlist.repos.rec_refresh"]
-    owned = {"settings"}
+    owned = {"rec_vibe_pending"}
     for node in ast.walk(ledger):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             match = re.match(r"\s*(?:INSERT (?:OR IGNORE )?INTO|DELETE FROM|UPDATE) (\w+)", node.value)

@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 import time
 from uuid import uuid4

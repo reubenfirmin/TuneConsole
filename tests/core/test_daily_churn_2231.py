@@ -157,4 +157,4 @@ def test_2231_analytics_projection_cooldown_is_15_minutes(store, monkeypatch):
         execute=lambda _name, target, *args: target(*args),
     )
     assert projections.run('analytics') == {'ok': True}
-    assert projections.retry_at['analytics'] == 5000.0 + 900
+    assert projections.retry['analytics'].retry_at == 5000.0 + 900

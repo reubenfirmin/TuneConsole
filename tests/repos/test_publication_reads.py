@@ -1,7 +1,7 @@
 """Committed foreground reads remain available during an atomic bundle write."""
 from concurrent.futures import ThreadPoolExecutor
 import json
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 
 import pytest
@@ -11,7 +11,7 @@ from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdat
 from yt_playlist.core import json_cache
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.rec import content_model, embedding_vectors, radio_candidate_inputs
-from yt_playlist.core.proposal_codec import encode_proposals
+from yt_playlist.core.json_cache import encode_proposals
 from tests.recommendation_support import publish_bundles
 
 
@@ -65,8 +65,9 @@ def test_model_updates_and_related_settings_share_a_commit(tmp_path, consumer_st
         store.conn.close()
 
 
-def test_radio_inputs_are_coherent_and_reader_closes_after_decode(tmp_path, monkeypatch, consumer_store):
+def test_radio_inputs_are_coherent_and_reader_closes_after_explanations(tmp_path, monkeypatch, consumer_store):
     from yt_playlist.core import recommendation_content
+    from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
     store = consumer_store(tmp_path / 'radio.db')
     store.tracks.upsert_track('video', 'Song', 'Artist', None, 200)
     old_model = json.dumps({'cat': {'old': 0}})
@@ -85,49 +86,47 @@ def test_radio_inputs_are_coherent_and_reader_closes_after_decode(tmp_path, monk
         return view
 
     space_id = embedding_vectors.content_space_id
-    # Stage outside the input reader: only the head/settings commit belongs
-    # inside the deliberately pinned read.
-    plan = store.recommendations.prepare_bundle({'_meta': {'musical_generation': 'new'}}, [],
-        external_key='coherent-new', input_revision=1, created_at=2)
+    from yt_playlist.core.recommendation_pools import RankingChange
+    slot = ('home', 'all', 'wheelhouse')
+    recording = store.recommendations.page(*slot)[0]['recording_id']
     try:
-        with store.recommendations.build(plan) as build:
-            store.recommendations.stage(plan, build)
+        def publish_during_read(view, **kwargs):
+            assert view.conn is not store.conn
+            result = space_id(view, **kwargs)
+            # A real commit while the input reader is pinned must not mix generations.
+            with store._lock:
+                store.rec_model.publish_model_state(recording=RecordingModelUpdate(generation='new', encoder=new_model))
+                store.recommendations.revise_rankings(*slot,
+                    [RankingChange(recording, 0, .75, 'Changed')], evaluated_at=2)
+            return result
 
-            def publish_during_read(view, **kwargs):
-                assert view.conn is not store.conn
-                result = space_id(view, **kwargs)
-                # A real commit while the input reader is pinned must not mix generations.
-                with store._lock:
-                    store.rec_model.publish_model_state(recording=RecordingModelUpdate(generation='new', encoder=new_model))
-                    store.recommendations.publish(plan, build, 2)
-                return result
+        def no_global_decode(*args, **kwargs):
+            pytest.fail('Typed Radio inputs inflated a retired global JSON bundle')
 
-            def no_global_decode(*args, **kwargs):
-                pytest.fail('Typed Radio inputs inflated a retired global JSON bundle')
+        original_read, observations = RecommendationPublicationsRepo.explanations, []
 
-            original_decode, observations = recommendation_content.decode, []
+        def read(repo, pairs):
+            assert not store._lock.held_by_current_thread
+            assert repo.conn in connections
+            explanations = original_read(repo, pairs)
+            observations.extend(explanations.values())
+            return explanations
 
-            def decode(encoded, *args, **kwargs):
-                assert not store._lock.held_by_current_thread
-                for connection in connections:
-                    assert connection.execute('SELECT 1').fetchone()[0] == 1
-                observations.append(True)
-                return original_decode(encoded, *args, **kwargs)
+        store._close_reader_pool(permanent=False)
+        monkeypatch.setattr(store, '_make_reader', reader)
+        monkeypatch.setattr(embedding_vectors, 'content_space_id', publish_during_read)
+        monkeypatch.setattr(json_cache, 'decode', no_global_decode)
+        monkeypatch.setattr(recommendation_content, 'decode', no_global_decode)
+        monkeypatch.setattr(RecommendationPublicationsRepo, 'explanations', read)
+        generation, encoding_model, space, modes, bundles = radio_candidate_inputs.prepared_inputs(
+            store, prepared=prepared_radio)
 
-            store._close_reader_pool(permanent=False)
-            monkeypatch.setattr(store, '_make_reader', reader)
-            monkeypatch.setattr(embedding_vectors, 'content_space_id', publish_during_read)
-            monkeypatch.setattr(json_cache, 'decode', no_global_decode)
-            monkeypatch.setattr(recommendation_content, 'decode', decode)
-            generation, encoding_model, space, modes, bundles = radio_candidate_inputs.prepared_inputs(
-                store, prepared=prepared_radio)
         assert generation == 'old' and encoding_model == old_model
         assert space == content_model.content_model_fingerprint(json.loads(old_model))
-        assert modes == {} and bundles['_meta']['musical_generation'] == 'old'
+        assert modes == {}
         assert bundles['all']['wheelhouse'][0]['key'] == 'song|artist'
         assert bundles['all']['wheelhouse'][0]['reason'] == 'Retained explanation'
-        assert observations, 'The fixture must reach real nonempty output decoding'
-        assert store.recommendations.framing('home')['musical_generation'] == 'new'
+        assert ('Retained explanation', None) in observations
         assert not store._lock.held_by_current_thread
         assert len(connections) == 1
         assert not connections[0].in_transaction
@@ -135,6 +134,8 @@ def test_radio_inputs_are_coherent_and_reader_closes_after_decode(tmp_path, monk
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             connections[0].execute('SELECT 1')
         assert store.rec_model.recording_state().generation == 'new'
+        with store.read_view() as current:
+            assert current.recommendations.candidate_page(*slot)['tracks'][0]['reason'] == 'Changed'
     finally:
         prepared_radio.close()
         store.conn.close()

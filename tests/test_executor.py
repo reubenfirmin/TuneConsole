@@ -30,7 +30,7 @@ def test_serialize_deserialize_roundtrip(store):
 
 @pytest.mark.parametrize("move", [False, True])
 def test_copy_and_move_record_creation_date_and_undo_removes_new_row(store, tmp_path, monkeypatch, move):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     source = store.accounts.upsert_account("source", None, True)
     target = store.accounts.upsert_account("target", None, False)
@@ -52,7 +52,7 @@ def test_copy_and_move_record_creation_date_and_undo_removes_new_row(store, tmp_
 
 
 def test_cross_account_transfer_without_exact_tracks_creates_no_empty_mirror(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
     from yt_playlist.core.action_errors import ActionInputError
 
     source_account = store.accounts.upsert_account('source', None, True)
@@ -66,7 +66,7 @@ def test_cross_account_transfer_without_exact_tracks_creates_no_empty_mirror(sto
 
 
 def test_cross_account_copy_retry_does_not_create_second_mirror_after_local_failure(store, monkeypatch):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -89,7 +89,7 @@ def test_cross_account_copy_retry_does_not_create_second_mirror_after_local_fail
     pending = [row for row in store.playlists.get_playlists() if row.account_id == target_account]
     assert len(pending) == 1
     assert store.playlists.device_playlist(pending[0].id)['entries'][0]['primary_video_id'] == 'v1'
-    assert json.loads(store.playlists.repository.mirror_state(pending[0].id)['mirror_attempt'])[
+    assert store.youtube.mirror_state(pending[0].id)['mirror_attempt'][
         'kind'] == 'transfer_create'
 
     copy_or_move_playlist(store, source, target_account, source_client, target_client, 11)
@@ -99,7 +99,7 @@ def test_cross_account_copy_retry_does_not_create_second_mirror_after_local_fail
 
 @pytest.mark.parametrize('status', [400, 401, 403])
 def test_cross_account_copy_recovers_after_account_rejects_create(store, status):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -126,7 +126,7 @@ def test_cross_account_copy_recovers_after_account_rejects_create(store, status)
     pending = [row for row in store.playlists.get_playlists() if row.account_id == target_account]
     assert len(pending) == 1
     assert len(store.playlists.device_playlist(pending[0].id)['entries']) == 1
-    attempt = json.loads(store.playlists.repository.mirror_state(pending[0].id)['mirror_attempt'])
+    attempt = store.youtube.mirror_state(pending[0].id)['mirror_attempt']
     assert attempt['create_rejected'] is True
 
     copy_or_move_playlist(store, source, target_account, FakeClient(), target_client, 11)
@@ -137,7 +137,7 @@ def test_cross_account_copy_recovers_after_account_rejects_create(store, status)
 
 @pytest.mark.parametrize('created_before_timeout', [False, True])
 def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created_before_timeout):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -158,7 +158,7 @@ def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created
             # Inspect the durable state at the moment the retry reaches YouTube.
             pending = next(row for row in store.playlists.get_playlists()
                            if row.account_id == target_account)
-            attempt = json.loads(store.playlists.repository.mirror_state(pending.id)['mirror_attempt'])
+            attempt = store.youtube.mirror_state(pending.id)['mirror_attempt']
             assert not attempt.get('create_rejected')
             if created_before_timeout:
                 super().create_playlist(title, description)
@@ -168,10 +168,10 @@ def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created
     with pytest.raises(OSError, match='account unavailable'):
         copy_or_move_playlist(store, source, target_account, FakeClient(), target_client, 10)
     pending = next(row for row in store.playlists.get_playlists() if row.account_id == target_account)
-    old_marker = json.loads(store.playlists.repository.mirror_state(pending.id)['mirror_attempt'])['marker']
+    old_marker = store.youtube.mirror_state(pending.id)['mirror_attempt']['marker']
     with pytest.raises(TimeoutError, match='response lost'):
         copy_or_move_playlist(store, source, target_account, FakeClient(), target_client, 11)
-    attempt = json.loads(store.playlists.repository.mirror_state(pending.id)['mirror_attempt'])
+    attempt = store.youtube.mirror_state(pending.id)['mirror_attempt']
     assert attempt['marker'] != old_marker
     assert not store.playlists.reject_transfer_create(pending.id, old_marker)
 
@@ -188,8 +188,8 @@ def test_cross_account_copy_rejected_retry_keeps_uncertain_create(store, created
 
 
 def test_cross_account_copy_retry_keeps_remote_after_uncertain_addition(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
-    from yt_playlist.library.playlist_writes import PlaylistAddUncertain
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
+    from yt_playlist.controllers.youtube.playlist_writes import PlaylistAddUncertain
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -211,7 +211,7 @@ def test_cross_account_copy_retry_keeps_remote_after_uncertain_addition(store):
     assert len(target_client.created) == 1
     pending = [row for row in store.playlists.get_playlists() if row.account_id == target_account]
     assert len(pending) == 1
-    assert json.loads(store.playlists.repository.mirror_state(pending[0].id)['mirror_attempt'])[
+    assert store.youtube.mirror_state(pending[0].id)['mirror_attempt'][
         'kind'] == 'transfer_create'
 
     copy_or_move_playlist(store, source, target_account, FakeClient(), target_client, 11)
@@ -221,7 +221,7 @@ def test_cross_account_copy_retry_keeps_remote_after_uncertain_addition(store):
 
 
 def test_cross_account_copy_retry_does_not_confirm_a_newer_local_edit(store, monkeypatch):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -244,14 +244,14 @@ def test_cross_account_copy_retry_does_not_confirm_a_newer_local_edit(store, mon
     store.playlists.edit_device_playlist(pending.id, saved['content_hash'], 'settings', title='Edited')
 
     copy_or_move_playlist(store, source, target_account, FakeClient(), target_client, 11)
-    state = store.playlists.repository.mirror_state(pending.id)
+    state = store.youtube.mirror_state(pending.id)
     assert state['title'] == 'Edited'
-    assert json.loads(state['mirror_baseline'])['local_revision'] != state['local_revision']
-    assert store.playlists.playback_plan(pending.id) == {'kind': 'local'}
+    assert state['mirror_baseline']['local_revision'] != state['local_revision']
+    assert store.youtube.playback_plan(pending.id) == {'kind': 'local'}
 
 
 def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
-    from yt_playlist.library.executor import copy_or_move_playlist
+    from yt_playlist.library.playlist_commands import copy_or_move_playlist
 
     source_account = store.accounts.upsert_account('source', None, True)
     target_account = store.accounts.upsert_account('target', None, False)
@@ -262,7 +262,7 @@ def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
     before = store.playlists.device_playlist(source)
     recording = store.tracks.catalog_subject(sources[2])['recording_id']
     store.playlists.edit_device_playlist(source, before['content_hash'], 'append',
-        added=[(sources[2], recording, None, 'local', sources[2])])
+        added=[(sources[2], recording, None)])
 
     class RejectSecond(FakeClient):
         def add_playlist_items(self, playlistId, videoIds, **kwargs):
@@ -287,13 +287,12 @@ def test_cross_account_copy_keeps_rejected_repeats_and_local_pins(store):
     assert target is not None and target.track_count == 4
     source_entries = store.playlists.device_playlist(source)['entries']
     copied_entries = store.playlists.device_playlist(target.id)['entries']
-    fields = ('track_source_id', 'recording_id', 'recording_reference',
-              'playback_source_policy', 'source_pin_id')
+    fields = ('track_source_id', 'recording_id', 'recording_reference')
     assert [tuple(item[key] for key in fields) for item in copied_entries] == [
         tuple(item[key] for key in fields) for item in source_entries]
     assert [track['videoId'] for track in target_client.get_playlist('PL_NEW_0')['tracks']] == [
         'v1', 'v1']
-    assert store.playlists.playback_plan(target.id)['kind'] == 'local'
+    assert store.youtube.playback_plan(target.id)['kind'] == 'local'
 
 
 def test_backup_filename_sanitizes_remote_playlist_id(store, monkeypatch, tmp_path):
@@ -365,7 +364,7 @@ def test_delete_prunes_row_and_undo_recreates_via_backup(store, monkeypatch, tmp
 def test_apply_result_reconciles_and_deletes(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
-    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
     t1 = store.tracks.upsert_track("v1", "One", "X", None, 200)
@@ -409,38 +408,12 @@ def test_apply_result_update_both(store, monkeypatch, tmp_path):
     assert [e["primary_video_id"] for e in store.playlists.device_playlist(b)["entries"]] == ["v1", "v2"]
 
 
-def test_resolve_in_target_rejects_low_confidence_match():
-    # A merely-similar title with a very different duration must stay UNRESOLVED (so a move won't
-    # delete the source for a wrong substitute); a duration-matching candidate resolves.
-    from yt_playlist.library.executor import _resolve_in_target
-
-    class SearchClient(FakeClient):
-        def __init__(self, results):
-            super().__init__()
-            self._results = results
-
-        def search(self, query, filter="songs"):
-            return self._results
-
-    # wrong cut: title close-ish but duration off by minutes, score < 0.95 -> unresolved
-    wrong = SearchClient([{"title": "Time Zero (Extended Club Mix)", "artists": [{"name": "Artist"}],
-                           "videoId": "WRONG", "duration_seconds": 600}])
-    r = _resolve_in_target(wrong, "k", "Time Zero", "Artist", None, 200, 0.85)
-    assert r.method == "unresolved" and r.target_video_id is None
-
-    # right cut: duration within 3s -> resolved even if title isn't identical
-    right = SearchClient([{"title": "Time Zero", "artists": [{"name": "Artist"}],
-                           "videoId": "RIGHT", "duration_seconds": 201}])
-    r = _resolve_in_target(right, "k", "Time Zero", "Artist", None, 200, 0.85)
-    assert r.method == "search" and r.target_video_id == "RIGHT"
-
-
 def test_apply_result_partial_failure_records_undoable_action(store, monkeypatch, tmp_path):
     # If background dropper delete fails, the APPLY_MERGE action keeps the prior keeper contents
     # and recoverable delete_pending state.
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
     iid = store.accounts.upsert_account("main", None, True)
     t1 = store.tracks.upsert_track("v1", "One", "X", None, 200)
     t2 = store.tracks.upsert_track("v2", "Two", "X", None, 200)
@@ -471,7 +444,7 @@ def test_apply_result_partial_failure_records_undoable_action(store, monkeypatch
 def test_undo_apply_merge_restores(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
-    from yt_playlist.library.playlist_deletion import run_playlist_delete
+    from yt_playlist.controllers.youtube.playlist_deletion import run_playlist_delete
     from yt_playlist.library.playlist_undo import undo_action
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
@@ -499,7 +472,7 @@ def test_undo_apply_merge_restores(store, monkeypatch, tmp_path):
 
 def test_undo_delete_empty_recreates(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
-    from yt_playlist.library.executor import delete_empty_playlist
+    from yt_playlist.library.playlist_commands import delete_empty_playlist
     from yt_playlist.library.playlist_undo import undo_action
     from tests.conftest import FakeClient
     iid = store.accounts.upsert_account("main", None, True)

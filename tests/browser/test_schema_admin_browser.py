@@ -30,6 +30,9 @@ def assert_clear_labels(root, names):
 def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, page, request):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
+    page.on('console', lambda message: errors.append(message.text) if message.type == 'error' else None)
+    page.on('response', lambda response: errors.append(f'{response.status} {response.url}')
+            if response.status >= 400 else None)
     page.set_viewport_size({'width': 1440, 'height': 960})
     page.goto(live_app + '/playlists')
     tools = page.get_by_role('button', name='Tools')
@@ -153,6 +156,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
             'entry_artists'} <= filter_members['artists']
     assert {'artists', 'recordings', 'discovered_artists'} <= filter_members['discovery_origins']
     assert {'discovery_memberships', 'discovery_starter_tracks', 'discovery_artist_image_state'}.isdisjoint(tables)
+    assert {'genre_catalog_state', 'genre_default_baseline'} <= filter_members['genre_catalog']
+    assert {'playlist_merge_dismissals', 'playlist_merge_dismissal_members'} <= filter_members['playlist_scopes']
     assert 'artist_listening_summary' in filter_members['play_events'] & filter_members['artists']
     assert {'measurements', 'measurement_samples', 'sample_attributes'} <= filter_members['measurements']
     assert {'measurements', 'predictions', 'recording_vibes'} <= (
@@ -170,8 +175,8 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     playlist_state = {'cluster_canvas', 'rec_recipes'}
     preparation_inputs = {'unresolved_preparation_inputs', 'write_unresolved_preparation_inputs'}
     assert playlist_state.isdisjoint(tables)
-    assert 'prepared_recording_inputs' in filter_members['recommendation_generations']
-    assert preparation_inputs.isdisjoint(filter_members['recommendation_generations'])
+    assert 'prepared_recording_inputs' in filter_members['recommendation_pools']
+    assert preparation_inputs.isdisjoint(filter_members['recommendation_pools'])
     entity_filter.select_option('accounts')
     assert {'accounts', 'account_albums', 'listening_observations'} <= filter_members['accounts']
     query.fill('listening_observations')
@@ -179,9 +184,13 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     query.fill('')
     page.screenshot(path=str(output / 'schema-map-accounts.png'))
 
-    for name in ('accounts', 'play_events', 'recordings', 'metadata_conflicts'):
+    for name in ('accounts', 'play_events', 'recordings', 'metadata_conflicts', 'genre_catalog', 'playlist_scopes'):
         entity_filter.select_option(name)
         assert_clear_labels(root, filter_members[name])
+        if name in ('genre_catalog', 'playlist_scopes') and request.config.getoption('screenshot') == 'on':
+            # Preserve these two filtered views for explicit pixel review.
+            output.mkdir(parents=True, exist_ok=True)
+            (output / f'schema-map-{name}.png').write_bytes(page.screenshot())
 
     entity_filter.select_option('play_events')
     expect(shown_cards.and_(root.locator('[data-entity="listening_observations"]'))).to_be_visible()
@@ -196,6 +205,7 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     expect(root.locator('#sd-results button').first).to_contain_text('recording_embedding_files')
     query.press('Enter')
     assert not errors, errors
+    assert page.locator('img').evaluate_all('images => images.every(image => image.complete && image.naturalWidth > 0)')
     expect(root).to_have_attribute('data-mode', 'entity')
     expect(detail.get_by_role('heading', name='recording_embedding_files')).to_be_visible()
     expect(description).to_have_count(0)
@@ -252,7 +262,13 @@ def test_schema_map_shows_compact_audio_annotation_storage(live_app, page):
         'audio_annotation_evaluations', 'audio_taxonomy_labels', 'audio_taxonomies',
         'acousticbrainz_vibe_inputs', 'acousticbrainz_vibe_estimates', 'audio_vibe_runs', 'vibe_measurements',
     })
-    assert 'acousticbrainz_estimates' in columns['recordings']
-    assert {'labels_json', 'archive_json', 'sample_1_id', 'sample_2_id', 'sample_3_id'} <= columns['audio_annotations']
-    assert 'acousticbrainz_classifiers' in columns['rec_musical_links']
+    assert {'acousticbrainz_cruise', 'acousticbrainz_release', 'acousticbrainz_relax',
+            'acousticbrainz_uplift', 'acousticbrainz_energize', 'acousticbrainz_concentrate'} <= columns['recordings']
+    assert 'acousticbrainz_estimates' not in columns['recordings']
+    assert {'sample_1_id', 'sample_2_id', 'sample_3_id'} <= columns['audio_annotations']
+    assert columns['audio_annotations'].isdisjoint({'labels_json', 'archive_json'})
+    assert {'classifier_danceability', 'classifier_mood_party', 'classifier_mood_aggressive',
+            'classifier_mood_happy', 'classifier_mood_sad', 'classifier_mood_relaxed',
+            'classifier_mood_acoustic', 'classifier_instrumental'} <= columns['rec_musical_links']
+    assert 'acousticbrainz_classifiers' not in columns['rec_musical_links']
     assert 'used_by_model' in columns['measurements']

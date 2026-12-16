@@ -8,7 +8,7 @@ from concurrent.futures import Future
 from threading import Lock, BoundedSemaphore
 import time
 
-from yt_playlist.core.accounts import catalog_client
+from yt_playlist.controllers.youtube.accounts import catalog_client
 from yt_playlist.rec import artist_model
 from yt_playlist.util.matching import identity_key
 from yt_playlist.util.duration import parse_duration

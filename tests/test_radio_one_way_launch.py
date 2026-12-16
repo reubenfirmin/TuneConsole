@@ -102,7 +102,7 @@ def test_seed_post_prepares_all_streams_and_native_queue_without_feedback(
         expected_videos = [track['video_id'] for track in pool[:3]]
         queue_frames = [frame for frame in frames if frame.get('type') == 'radio-session']
         complete = next(frame for frame in queue_frames if frame['videoIds'] == expected_videos)
-        mirror = store.playlists.mirror_state(started['local_id'])
+        mirror = store.youtube.mirror_state(started['local_id'])
         assert complete['playlist'] == mirror['provider_playlist_id']
         assert complete['seedPlayback'] == {'videoId': seed['video_id'], 'playbackId': token}
         assert 'id' not in complete
@@ -111,7 +111,7 @@ def test_seed_post_prepares_all_streams_and_native_queue_without_feedback(
         # Exercise repeated real maintenance turns after publication. An absent
         # reply cannot cause the application to resend the same desired queue.
         for _ in range(3):
-            radio.work.coordinator.submit(lambda: radio._sync_recording_queue(session)).result(5)
+            radio.work.coordinator.submit(lambda: radio.playback.sync(radio._delivery(session))).result(5)
         asyncio.run_coroutine_threadsafe(asyncio.sleep(0), bridge._loop).result(3)
         queue_frames = [frame for frame in frames if frame.get('type') == 'radio-session']
         signatures = [json.dumps(frame, sort_keys=True) for frame in queue_frames]
@@ -142,7 +142,7 @@ def test_seed_opens_its_own_created_playlist_and_start_adopts_it(store, silent_e
     app, bridge, frames, pool = _seed_app(store, silent_extension, provider)
     seed = pool[0]
     with TestClient(app, base_url='http://localhost') as client:
-        playlists = store.playlists
+        playlists = store.youtube
         reply = client.post('/radio/seed', json={'recording_key': seed['key']}).json()
         assert reply['ok'], reply
         entry, local_id = reply['entry'], reply['seed_playlist_id']
@@ -180,10 +180,10 @@ def test_lost_create_response_plays_bare_seed_and_never_creates_twice(store, sil
         local_id, entry = reply['seed_playlist_id'], reply['entry']
         # Audio is never blocked: the saved local playlist exists and the entry
         # simply carries no native context until a provider ID is known.
-        assert store.playlists.occurrence_playback_context(local_id, entry['occurrenceId'], seed['video_id']) is None
+        assert store.youtube.occurrence_playback_context(local_id, entry['occurrenceId'], seed['video_id']) is None
         assert provider.creations == 1
         # The ordinary mirror pass adopts the marked create instead of creating again.
-        outcome = store.playlists.reconcile_mirror(local_id, {store.accounts.get_accounts()[0].id: provider})
+        outcome = store.youtube.reconcile_mirror(local_id, {store.accounts.get_accounts()[0].id: provider})
         assert provider.creations == 1, outcome
         started = client.post('/radio/start', json={
             'recording_key': seed['key'], 'seed_playback_id': 'c' * 32, 'launch_id': 'lost-create',

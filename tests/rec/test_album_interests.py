@@ -9,7 +9,7 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, without_query_timing
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.composition import taste_reading_composition
-from yt_playlist.rec import album_choices, choice_evidence, embedding_vectors, rec_params, scoring
+from yt_playlist.rec import album_choices, choice_evidence, embedding_vectors, rec_params, score_weights, taste_context
 from yt_playlist.rec.taste_context import PlaylistTaste
 
 
@@ -50,7 +50,7 @@ def test_saved_album_only_library_seeds_both_spaces_without_history(store):
     store.rec_model.replace_rec_vectors([(key, np.array([1., 0.], dtype=np.float32).tobytes()) for key in a]
                                        + [(key, np.array([0., 1.], dtype=np.float32).tobytes()) for key in b])
     model_support.build_content_model(store)
-    for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+    for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
         assert len(taste.titles) == 2
         assert taste.weights == pytest.approx([.5, .5])  # Length is not preference strength.
         assert all(source["kind"] == "album" and source["saved"] for source in taste.sources)
@@ -88,10 +88,10 @@ def test_album_preparation_reuses_one_day_aggregate_across_both_spaces(store):
         snapshot.store.conn.set_trace_callback(statements.append)
         prepared = album_choices.prepare(snapshot.store, 100, [])
         assert [row['browse_id'] for row in prepared] == ['release']
-        assert sum('COUNT(DISTINCT d.day)' in sql for sql in statements) == 1
+        assert sum('COUNT(DISTINCT day)' in sql for sql in statements) == 1
         # Inclusion is a consumer filter; it must not poison the shared context memo.
         assert snapshot.store.collection.taste_album_contexts(include_browse={'missing'})
-        assert sum('COUNT(DISTINCT d.day)' in sql for sql in statements) == 1
+        assert sum('COUNT(DISTINCT day)' in sql for sql in statements) == 1
 
 
 def test_context_allocation_does_not_prefer_the_average_of_separated_interests():
@@ -235,7 +235,7 @@ def test_album_returns_scale_from_one_favorite_to_several_to_the_whole_record_in
     completed = keys, matrix, {key: index for index, key in enumerate(keys)}
     monkeypatch.setattr(embedding_vectors, 'load_vectors', lambda *_args, **_kwargs: completed)
     monkeypatch.setattr(embedding_vectors, 'load_content_vectors', lambda *_args, **_kwargs: completed)
-    for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+    for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
         weights = {source['browse']: weight for source, weight in zip(taste.sources, taste.weights)}
         boosts = {browse: weights[browse] / weights['anchor'] - 1 for browse, _, _ in cases}
         assert 0 < boosts['one'] < boosts['five'] < boosts['whole']
@@ -245,7 +245,7 @@ def test_album_returns_scale_from_one_favorite_to_several_to_the_whole_record_in
         assert boosts['long'] == pytest.approx(boosts['whole'])
     # Corrections remove their return support, keeping the separate saved seeds.
     store.history.remove_listening_source('takeout', iid)
-    for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+    for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
         assert taste.weights == pytest.approx(np.full(6, 1 / 6))
         assert all(source['return_weight'] == 0 for source in taste.sources)
 
@@ -261,7 +261,7 @@ def test_partial_album_returns_focus_on_heard_tracks_without_shrinking_the_denom
         (keys[1], np.array([0., 1.], dtype=np.float32).tobytes())])
     store.history.import_listening_events(iid, [
         (keys[0], None, 1_700_000_000 + day * 86400) for day in range(3)], source_timezone='UTC')
-    taste = scoring.playlist_taste(store)
+    taste = taste_context.playlist_taste(store)
     source = taste.sources[0]
     assert source['return_coverage'] == pytest.approx(1 / 12)
     assert source['return_weight'] == pytest.approx(np.log(3) / 12)
@@ -272,7 +272,7 @@ def test_partial_album_returns_focus_on_heard_tracks_without_shrinking_the_denom
     assert reason['text'] == 'A possible fit with tracks you keep returning to on “Record · Record”.'
     # Explicit release feedback can deliberately support the full record.
     album_choices.set_feedback(store, 'record', 'more', 1_700_300_000)
-    assert scoring.playlist_taste(store).centroids[0] == pytest.approx(np.ones(2) / np.sqrt(2))
+    assert taste_context.playlist_taste(store).centroids[0] == pytest.approx(np.ones(2) / np.sqrt(2))
 
 
 @pytest.mark.parametrize('tracklist', ['missing', 'truncated', 'unresolved', 'empty'])
@@ -300,7 +300,7 @@ def test_unknown_album_coverage_keeps_saved_support_without_guessing_a_return_bo
     model_support.build_content_model(store)
     context = store.collection.taste_album_contexts()[0]
     assert context['tracklist_complete'] is False and context['return_coverage'] is None
-    for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+    for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
         assert taste.sources[0]['saved'] and taste.sources[0]['return_weight'] == 0
         assert album_choices._rationale({'browse_id': 'different'}, taste, np.array([1.]), 'test') is None
 
@@ -376,7 +376,7 @@ def test_confirmed_album_queue_returns_use_track_coverage_and_corrections_withou
     choice_evidence.compile_report(store, now)
     assert not any(store.collection.taste_album_contexts()[0]['track_days'].values())
     def check():
-        for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+        for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
             source = next(row for row in taste.sources if row.get('browse') == 'record')
             assert source['return_coverage'] == pytest.approx(played / 12)
             assert source['return_weight'] == pytest.approx(played / 12 * np.log(2))
@@ -391,7 +391,7 @@ def test_confirmed_album_queue_returns_use_track_coverage_and_corrections_withou
     while playback_feedback.drain(store):
         pass
     choice_evidence.compile_report(store, now + 2)
-    for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
+    for taste in (taste_context.playlist_taste(store), taste_context.content_taste(store)):
         source = next(row for row in taste.sources if row.get('browse') == 'record')
         assert source['return_coverage'] == 0 and source['return_weight'] == 0
 
@@ -401,15 +401,15 @@ def test_album_feedback_changes_only_the_declared_release_and_is_reversible(stor
     album(store, "release-a", "Techno", "Techno", 2)
     album(store, "release-b", "Folk", "Folk", 2)
     model_support.build_content_model(store)
-    before = scoring.content_taste(store)
+    before = taste_context.content_taste(store)
     album_choices.set_feedback(store, "release-a", "more", 1)
-    weighted = scoring.content_taste(store)
+    weighted = taste_context.content_taste(store)
     assert weighted.weights[0] > before.weights[0]
     album_choices.set_feedback(store, "release-a", "reject", 2)
-    assert len(scoring.content_taste(store).titles) == 1
+    assert len(taste_context.content_taste(store).titles) == 1
     assert all(a["browse_id"] != "release-a" for a in album_choices.prepare(store, 3, []))
     album_choices.set_feedback(store, "release-a", "clear", 4)
-    assert scoring.content_taste(store).weights == pytest.approx(before.weights)
+    assert taste_context.content_taste(store).weights == pytest.approx(before.weights)
     assert store.collection.saved_album_ids() == {"release-a", "release-b"}
 
 
@@ -503,7 +503,7 @@ def test_prepared_discovered_albums_use_supported_current_group_fit(store, monke
     # Change just the categorical group signal. This keeps moods, play events,
     # content coordinates, and the release shortlist identical in the control.
     with monkeypatch.context() as control:
-        control.setattr(scoring, 'group_prior', lambda *_: ({}, 0.))
+        control.setattr(score_weights, 'group_prior', lambda *_: ({}, 0.))
         neutral = {row['browse_id']: row['score'] for row in
                    album_choices.prepare(store, now + 1, store.discovery.get_discovered_albums())}
     assert scored['discovered-Folk']['score'] > neutral['discovered-Folk']

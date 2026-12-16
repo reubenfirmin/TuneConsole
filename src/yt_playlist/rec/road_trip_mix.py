@@ -13,6 +13,7 @@ from yt_playlist.rec.road_trip_ranking import CROSSOVER_SIMILARITY, TrackRanking
 from yt_playlist.util import genre_map
 
 AVG_TRACK_S = 210
+DEFAULT_ARTIST_WEIGHT = 0.5
 
 
 class RandomSource(Protocol):
@@ -37,6 +38,7 @@ class MixRequest:
     artist_refs: dict[str, dict] = field(default_factory=dict)
     version_policy: VersionPolicy | None = None
     version_keys: dict[str, str] = field(default_factory=dict)
+    broad_genres: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -81,32 +83,82 @@ def _artist_cap(cands, needed):
 
 
 def _axis_genre(cand):
+    if cand.get("broad_genre"):
+        return "broad:" + cand["broad_genre"]
     return cand.get("cluster_genre") or cand["genre"] or cand["family"] or ""
 
 
-def _bucket(cand, kind, quota):
-    key = ("genre:" + _axis_genre(cand)) if kind == "genre" else ("era:" + cand["decade"])
+def _bucket(cand, kind, quota, artists=(), artist_refs=None):
+    if kind == "artist":
+        artist = selected_artist(cand, artists, artist_refs or {})
+        key = ("artist:" + artist) if artist else ""
+    else:
+        key = ("genre:" + _axis_genre(cand)) if kind == "genre" else ("era:" + cand["decade"])
     return key if key in quota else ""
 
 
-def _prefer_seed_artists(order, artists, refs):
+def _prefer_seed_artists(order, artists, refs, artist_targets=None):
     groups = {}
     for candidate in order:
         groups.setdefault(_axis_genre(candidate), []).append(candidate)
+    weights = artist_targets or {}
     queues = {}
     for genre, rows in groups.items():
         named, related = {}, []
         for candidate in rows:
-            if artist := selected_artist(candidate, artists, refs):
+            artist = selected_artist(candidate, artists, refs)
+            if artist and (not weights or weights.get("artist:" + artist, DEFAULT_ARTIST_WEIGHT) > 0.0):
                 named.setdefault(artist, []).append(candidate)
             else:
                 related.append(candidate)
-        seeds = [c for group in zip_longest(*named.values()) for c in group if c]
+        ordered_groups = ([named[a] for a in sorted(named,
+                                                    key=lambda key: -weights.get("artist:" + key, DEFAULT_ARTIST_WEIGHT))]
+                          if weights else list(named.values()))
+        seeds = [c for group in zip_longest(*ordered_groups) for c in group if c]
         queues[genre] = deque(c for group in zip_longest(seeds[::2], seeds[1::2], related) for c in group if c)
     return [queues[_axis_genre(c)].popleft() for c in order]
 
 
-def _quota_weights(state, party):
+def _order_blend_artists(order, artists, refs, artist_targets=None):
+    """Put positively-weighted passenger artists near the front of blend in proportional ratios."""
+    if not artists or not order:
+        return order
+    weights = artist_targets or {}
+    by_artist, other, excluded = {}, deque(), []
+    for candidate in order:
+        akey = selected_artist(candidate, artists, refs)
+        if not akey:
+            other.append(candidate)
+        elif ("artist:" + akey) in weights and weights["artist:" + akey] <= 0.0:
+            excluded.append(candidate)
+        else:
+            by_artist.setdefault(akey, deque()).append(candidate)
+    if not by_artist:
+        return list(other) + excluded
+    artist_weights = {akey: weights.get("artist:" + akey, DEFAULT_ARTIST_WEIGHT) for akey in by_artist}
+    taken, seeds = Counter(), deque()
+    while by_artist:
+        best = max(by_artist, key=lambda k: artist_weights[k] / (taken[k] + 1))
+        seeds.append(by_artist[best].popleft())
+        taken[best] += 1
+        if not by_artist[best]:
+            del by_artist[best]
+    mean_w = sum(max(0.0, weights.get("artist:" + a, DEFAULT_ARTIST_WEIGHT)) for a in artists) / len(artists)
+    seed_ratio = min(0.95, 0.95 * mean_w)
+    mixed, seeds_taken = [], 0
+    for i in range(len(seeds) + len(other)):
+        if seeds and (not other or (seeds_taken / (i + 1)) < seed_ratio):
+            mixed.append(seeds.popleft())
+            seeds_taken += 1
+        else:
+            mixed.append(other.popleft())
+    mixed.extend(seeds)
+    mixed.extend(other)
+    mixed.extend(excluded)
+    return mixed
+
+
+def _quota_weights(state, party, available=None):
     targets = (state.get("targets") or {}).get(party) or {}
     out = {}
     for kind in ("genre", "era"):
@@ -117,6 +169,48 @@ def _quota_weights(state, party):
         if claimed > 1.0:
             pins = {k: v / claimed for k, v in pins.items()}
         out[kind] = {**pins, "": max(0, 1 - claimed)}
+    if party == "theirs":
+        artist_pins = {k: v for k, v in targets.items() if k.startswith("artist:")}
+        if artist_pins:
+            inputs = state.get("inputs") or {}
+            artists = inputs.get("artists") or ()
+            refs = inputs.get("artist_refs") or {}
+            intensities = {"artist:" + a: DEFAULT_ARTIST_WEIGHT for a in artists if a}
+            intensities.update({k: max(0.0, min(1.0, v)) for k, v in artist_pins.items()})
+            total_w = sum(intensities.values())
+            if total_w <= 0.0:
+                out["artist"] = {**{k: 0.0 for k in intensities}, "": 1.0}
+            else:
+                pool_rows = (available if available is not None
+                             else [c for c in state.get("pool", []) if c.get("source") != "mine"])
+                seed_rows = [c for c in pool_rows if selected_artist(c, artists, refs)]
+                has_other = any(not selected_artist(c, artists, refs) for c in pool_rows)
+                if has_other:
+                    mean_w = total_w / len(intensities)
+                    seed_share = min(0.95, 0.95 * mean_w)
+                    if "genre" in out:
+                        pos_genres = {k for k, v in out["genre"].items() if k and v > 0}
+                        if pos_genres:
+                            matched_seed_genres = {
+                                "genre:" + _axis_genre(c) for c in seed_rows
+                                if _axis_genre(c) and ("genre:" + _axis_genre(c)) in pos_genres
+                            }
+                            has_unmapped_pos_artist = any(
+                                intensities.get("artist:" + a, 0.0) > 0
+                                and not any(
+                                    selected_artist(c, artists, refs) == a
+                                    and ("genre:" + _axis_genre(c)) in pos_genres
+                                    for c in seed_rows
+                                )
+                                for a in (artists or ())
+                            )
+                            if matched_seed_genres and not has_unmapped_pos_artist:
+                                genre_cap = sum(out["genre"][k] for k in matched_seed_genres)
+                                seed_share = min(seed_share, genre_cap)
+                else:
+                    seed_share = 1.0
+                out["artist"] = {**{k: seed_share * (v / total_w) for k, v in intensities.items()},
+                                 "": max(0.0, 1.0 - seed_share)}
     return out
 
 
@@ -136,9 +230,10 @@ def _quotas(weights, slots):
     return {kind: _apportion_percentages(shares, slots) for kind, shares in weights.items()}
 
 
-def missed_balances(tracks, quotas):
+def missed_balances(tracks, quotas, artists=(), artist_refs=None, *, bucket_for=None):
+    lookup = bucket_for or (lambda candidate, kind, quota: _bucket(candidate, kind, quota, artists, artist_refs))
     return [kind for kind, quota in quotas.items()
-            if Counter(_bucket(candidate, kind, quota) for candidate in tracks) != Counter(quota)]
+            if Counter(lookup(candidate, kind, quota) for candidate in tracks) != Counter(quota)]
 
 
 def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None, *, bucket_for=_bucket,
@@ -191,13 +286,13 @@ def _fill(order, slots, cap, quotas=None, preferred_artists=(), artist_refs=None
     return picked, total
 
 
-def _joint_quotas(orders, wanted, weights, quotas):
+def _joint_quotas(orders, wanted, weights, quotas, *, bucket_for=_bucket):
     """Find track counts for the available intersections of source, genre and era."""
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import csc_array
 
     def cell(candidate):
-        return tuple(_bucket(candidate, kind, quota) for kind, quota in quotas.items())
+        return tuple(bucket_for(candidate, kind, quota) for kind, quota in quotas.items())
 
     limits = {('source', side): count for side, count in wanted.items()}
     limits.update({(kind, key): count for kind, quota in quotas.items() for key, count in quota.items()})
@@ -265,7 +360,7 @@ def _is_overlap(candidate, state):
         return True
     families = state.get('genre_families')
     wanted = {families.get(genre) if families is not None else genre_map.family(genre)
-              for genre in inputs.get("genres", []) if genre}
+              for genre in (*inputs.get("genres", []), *inputs.get("broad_genres", [])) if genre}
     family = (candidate.get('family') if families is not None else genre_map.family(candidate.get('genre')))
     return bool(family and family in wanted)
 
@@ -286,35 +381,79 @@ def _pick_mix(state, groups, orders, target_s, *, version_policy=None, key_for=N
     weights = _mix_weights(state)
     seeds = state.get("inputs", {})
     artists, refs = seeds.get("artists", []), seeds.get("artist_refs", {})
-    orders["theirs"] = _prefer_seed_artists(orders["theirs"], artists, refs)
+    artist_targets = (state.get("targets") or {}).get("theirs")
+    orders["theirs"] = _prefer_seed_artists(orders["theirs"], artists, refs, artist_targets)
+    orders["blend"] = _order_blend_artists(orders["blend"], artists, refs, artist_targets)
     averages = {side: (sum(c["duration"] or AVG_TRACK_S for c in rows) / len(rows)
                        if rows else AVG_TRACK_S) for side, rows in groups.items()}
 
     def fill_party(party, wanted, existing=()):
         sources = {side: orders[side] for side in wanted}
-        weights = _quota_weights(state, party)
+        available = groups["theirs"] if party == "theirs" else None
+        weights = _quota_weights(state, party, available=available)
         quotas = _quotas(weights, sum(wanted.values()))
         caps = {side: _artist_cap(groups[side], count) for side, count in wanted.items()}
         preferred = artists if party == 'theirs' else ()
+        blend_preferred = [a for a in artists if (artist_targets or {}).get("artist:" + a, DEFAULT_ARTIST_WEIGHT) > 0.0]
+        exempt, fallback_bucket = {}, {}
+        if party == 'theirs' and 'artist' in weights:
+            pos_artists = {k.split(':', 1)[1] for k, v in weights['artist'].items() if k and v > 0}
+            active = {
+                kind: {k: v for k, v in weights[kind].items() if k and v > 0}
+                for kind in ('era', 'genre') if kind in weights
+            }
+            active = {kind: buckets for kind, buckets in active.items() if buckets}
+            for kind, pos_buckets in active.items():
+                fallback_bucket[kind] = max(pos_buckets, key=pos_buckets.get)
+            if active:
+                for akey in pos_artists:
+                    artist_rows = [c for c in groups['theirs'] if selected_artist(c, preferred, refs) == akey]
+                    if not artist_rows:
+                        continue
+                    if any(all(_bucket(c, k, quotas[k], preferred, refs) in buckets for k, buckets in active.items())
+                           for c in artist_rows):
+                        continue
+                    if 'era' in active and ('genre' not in active or any(
+                            _bucket(c, 'genre', quotas['genre'], preferred, refs) in active['genre']
+                            for c in artist_rows)):
+                        exempt.setdefault('era', set()).add(akey)
+                    elif 'genre' in active and ('era' not in active or any(
+                            _bucket(c, 'era', quotas['era'], preferred, refs) in active['era']
+                            for c in artist_rows)):
+                        exempt.setdefault('genre', set()).add(akey)
+                    else:
+                        for k in active:
+                            exempt.setdefault(k, set()).add(akey)
+
+        def _their_bucket(candidate, kind, quota):
+            bucket = _bucket(candidate, kind, quota, preferred, refs)
+            if kind in exempt and weights[kind].get(bucket, 0.0) <= 0.0:
+                if selected_artist(candidate, preferred, refs) in exempt[kind]:
+                    return fallback_bucket[kind]
+            return bucket
+
+        bucket_for = _their_bucket if party == 'theirs' else _bucket
         versions = VersionSelection(version_policy, existing=existing)
-        draws = {side: _fill(rows, wanted[side], caps[side], quotas, preferred, refs,
-                             versions=versions, key_for=key_for)
+        draws = {side: _fill(rows, wanted[side], caps[side], quotas,
+                             blend_preferred if (party == 'mine' and side == 'blend') else preferred,
+                             refs, bucket_for=bucket_for, versions=versions, key_for=key_for)
                  for side, rows in sources.items()}
         if not quotas or not any(wanted.values()):
             return draws
 
         tracks = [candidate for picks, _ in draws.values() for candidate in picks]
         if (all(len(draws[side][0]) == count for side, count in wanted.items())
-                and not missed_balances(tracks, quotas)):
+                and not missed_balances(tracks, quotas, preferred, refs, bucket_for=bucket_for)):
             return draws
-        fit = _joint_quotas(sources, wanted, weights, quotas)
+        fit = _joint_quotas(sources, wanted, weights, quotas, bucket_for=bucket_for)
         if fit is None:
             return draws
 
         cells, cell_for = fit
         versions = VersionSelection(version_policy, existing=existing)
-        alternate = {side: _fill(rows, wanted[side], caps[side], {'cell': cells[side]}, preferred, refs,
-                                 bucket_for=lambda candidate, _kind, _quota: cell_for(candidate),
+        alternate = {side: _fill(rows, wanted[side], caps[side], {'cell': cells[side]},
+                                 blend_preferred if (party == 'mine' and side == 'blend') else preferred,
+                                 refs, bucket_for=lambda candidate, _kind, _quota: cell_for(candidate),
                                  versions=versions, key_for=key_for)
                      for side, rows in sources.items()}
         return alternate if sum(len(rows) for rows, _ in alternate.values()) >= sum(
@@ -387,7 +526,8 @@ def construct(request: MixRequest, rng: RandomSource) -> MixResult:
     decides eligibility; construction never searches, looks up metadata or persists.
     """
     state = {"own_pct": request.own_pct, "targets": request.targets, "building": request.building,
-             "inputs": {"artists": request.artists, "genres": request.genres, "artist_refs": request.artist_refs},
+             "inputs": {"artists": request.artists, "genres": request.genres,
+                        "broad_genres": request.broad_genres, "artist_refs": request.artist_refs},
              "genre_families":request.genre_families}
     groups = {"yours": [], "theirs": [], "blend": []}
     penalized = set(request.previous)

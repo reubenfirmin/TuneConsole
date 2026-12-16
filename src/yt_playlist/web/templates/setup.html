@@ -87,7 +87,7 @@
                 </svg>
               </span>
               {% else %}
-              <img src="/static/onboarding-{{ value }}.webp" alt="" width="1536" height="1024">
+              <img src="/static/onboarding-{{ value }}.webp" alt="" width="1536" height="1024" loading="lazy">
               {% endif %}
               <span class="setup-home-choice-label">{{ label }}</span>
             </span>
@@ -154,10 +154,11 @@
     <section class="card" aria-labelledby="setup-import-summary-title">
       <h2 class="section section-flush" id="setup-import-summary-title">Previous imports</h2>
       <div id="setup-import-summary" hx-get="/setup/import-summary"
-           hx-trigger="history-import-updated from:body" hx-swap="innerHTML" hx-sync="this:replace">
-        {% include '_partials/setup_import_summary.html' %}
+           hx-trigger="{{ 'intersect once, ' if import_lazy|default(false) else '' }}history-import-updated from:body"
+           hx-swap="innerHTML" hx-sync="this:replace">
+        {% if not import_lazy|default(false) %}{% include '_partials/setup_import_summary.html' %}{% else %}<p class="section-note">Loading import history…</p>{% endif %}
       </div>
-      {% for source, label in [('spotify', 'Spotify listening history'), ('takeout', 'YouTube listening history')] %}
+      {% for source, label in [('takeout', 'YouTube listening history')] %}
       <div id="setup-history-{{ source }}" class="setup-history-status" aria-label="{{ label }} progress"
            hx-get="/import/history/status?source={{ source }}"
            hx-trigger="every 1s [setupHistoryImportInProgress('{{ source }}')]"
@@ -211,6 +212,9 @@
     <section class="card" aria-labelledby="setup-spotify-history-title" x-show="importSource === 'spotify'" x-cloak>
       <h2 class="section section-flush" id="setup-spotify-history-title">Import Spotify listening history</h2>
       <div id="spotify-import-block">
+      {% if spotify_history_job and spotify_history_job.status in ('queued', 'running') %}
+        {% with job=spotify_history_job %}{% include "_partials/spotify_history_status.html" %}{% endwith %}
+      {% else %}
       <p class="section-note">Open your <strong>Extended Streaming History</strong> export to add past plays to your main identity. TuneConsole processes the file locally and skips private sessions and listens under 30 seconds.</p>
       {% include "_partials/spotify_history_notice.html" %}
       <details class="advanced advanced-spaced">
@@ -227,6 +231,10 @@
         <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
       {% endcall %}
       <div id="spotify-import-result"></div>
+      {% if spotify_history_job and spotify_history_job.status == 'error' %}
+        {% with job=spotify_history_job %}{% include "_partials/spotify_history_status.html" %}{% endwith %}
+      {% endif %}
+      {% endif %}
       </div>
     </section>
     <section class="card setup-destination" id="setup-takeout" tabindex="-1" aria-labelledby="setup-takeout-title"

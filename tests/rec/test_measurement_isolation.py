@@ -87,7 +87,7 @@ def test_capture_freezes_original_score_before_coordinator_projection(measuremen
 def test_capture_releases_readers_and_keeps_backlog_beyond_the_old_memory_limit(
         measurement_owner, monkeypatch):
     from contextlib import contextmanager
-    import sqlite3
+    from yt_playlist.core import sqlite as sqlite3
 
     store, work = measurement_owner
     readers = []

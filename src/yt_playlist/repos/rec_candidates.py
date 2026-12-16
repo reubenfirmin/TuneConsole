@@ -21,7 +21,8 @@ class RecCandidatesRepo(Repo):
         Twenty recorded plays gives a song the longer, six-month rest.
         """
         return self._quiet_favorites(criteria, maximum_duration=maximum_duration, keys=keys,
-                                     order='COALESCE(h.plays,0),h.last_played,n.key', limit=limit)
+                                     order='COALESCE(h.plays,0),h.last_played,n.key', limit=limit,
+                                     scoped_listening=True)
 
     def _quiet_favorites(self, criteria, *, maximum_duration, keys, order, limit, scoped_listening=False):
         restriction = ''
@@ -66,12 +67,19 @@ class RecCandidatesRepo(Repo):
                    f'ORDER BY {order} LIMIT ?') if criteria else ''
         cutoffs = (criteria.repeated_plays, criteria.long_rest_plays, criteria.half_year,
                    criteria.month, limit) if criteria else ()
+        if scoped_listening and not getattr(self.conn, '_is_reader', False):
+            scoped_listening = self.conn.execute(
+                "SELECT 1 FROM sqlite_temp_schema WHERE type='view' "
+                "AND name IN ('play_event_subjects','listening_days','play_event_calendar') LIMIT 1"
+            ).fetchone() is None
         if scoped_listening:
             # Probe only the prepared recordings and their unresolved aliases.
-            exact_plays = ('SELECT n.key,p.id,p.account_id,p.played_at FROM names n '
+            exact_plays = ('SELECT n.key,p.id,p.account_id,p.played_at,p.day FROM names n '
                 'CROSS JOIN play_events p ON p.recording_id=n.recording_id '
-                'UNION ALL SELECT n.key,p.id,p.account_id,p.played_at FROM names n '
+                'UNION ALL SELECT n.key,p.id,p.account_id,p.played_at,p.day FROM names n '
                 'CROSS JOIN play_events p ON p.recording_id IS NULL AND p.unresolved_subject_key=n.key')
+            exact_days = ('SELECT DISTINCT CAST(pe.key AS TEXT) identity_key,pe.account_id,pe.day '
+                'FROM exact_plays pe WHERE pe.day IS NOT NULL')
             # Exact plays already count, including generated plays. Any date
             # left over can only come from a calendar observation.
             calendar_days = ('SELECT n.key identity_key,o.account_id,o.day FROM names n '
@@ -81,6 +89,8 @@ class RecCandidatesRepo(Repo):
         else:
             exact_plays = ('SELECT pe.identity_key key,pe.id,pe.account_id,pe.played_at '
                            'FROM play_event_subjects pe WHERE pe.identity_key IN (SELECT key FROM names)')
+            exact_days = ('SELECT CAST(pe.key AS TEXT) identity_key,pe.account_id,c.day '
+                          'FROM exact_plays pe JOIN play_event_calendar c ON c.event_id=pe.id')
             calendar_days = 'SELECT identity_key,account_id,day FROM listening_days WHERE identity_key IN (SELECT key FROM names)'
         # Give the reconciled listening key text affinity for indexed joins.
         with liked_music_selection(self._store) as (ratings, rating_params):
@@ -91,8 +101,7 @@ class RecCandidatesRepo(Repo):
                 f'{representatives} '
                 'GROUP BY t.identity_key), '
                 f'exact_plays AS MATERIALIZED ({exact_plays}), '
-                'exact_days AS MATERIALIZED (SELECT CAST(pe.key AS TEXT) identity_key,pe.account_id,c.day '
-                'FROM exact_plays pe JOIN play_event_calendar c ON c.event_id=pe.id), '
+                f'exact_days AS MATERIALIZED ({exact_days}), '
                 f'calendar_days AS ({calendar_days}), heard AS ('
                 'SELECT pe.key identity_key,pe.played_at at FROM exact_plays pe '
                 "UNION ALL SELECT d.identity_key,CAST(strftime('%s',d.day||' 12:00:00') AS REAL)+86400 "
@@ -111,7 +120,7 @@ class RecCandidatesRepo(Repo):
         """Liked or repeatedly heard favorites with no listening during their rest."""
         return self._quiet_favorites(criteria, maximum_duration=maximum_duration,
                                      keys=keys, order='COALESCE(h.plays,0) DESC,h.last_played,n.key',
-                                     limit=limit, scoped_listening=keys is not None)
+                                     limit=limit, scoped_listening=True)
 
     @snapshot_read
     def comfort_facts(self, *, maximum_duration, keys):
@@ -153,18 +162,36 @@ class RecCandidatesRepo(Repo):
     @snapshot_read
     def deep_cuts(self, *, maximum_duration, minimum_artist_plays, limit=40) -> list[dict]:
         """Each heavily played artist's least-played track, ordered by affinity."""
-        eligible = (f"SELECT t.*,s.local_id FROM ({LIBRARY_TRACKS_SQL}) t JOIN track_sources s ON s.id=t.id "
-                    f"WHERE t.title<>'' AND t.artist<>'' AND {duration_clause('t.duration_s', maximum_duration)}")
         rows = self.conn.execute(
             "WITH tp AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, "
             "COUNT(*) c FROM listening_days GROUP BY identity_key), "
-            " representatives AS MATERIALIZED ("
-            f"{playable_tracks_sql(eligible)}), "
-            " trk AS (SELECT t.identity_key key,t.recording_id,t.title,t.artist,t.album,"
-            "                t.video_id,t.local_id,t.thumbnail,COALESCE(tp.c,0) plays "
-            "         FROM (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY r.identity_key ORDER BY r.id) choice "
-            "               FROM representatives r) t LEFT JOIN tp ON tp.identity_key=t.identity_key "
-            "         WHERE t.choice=1), "
+            " hot_artists AS MATERIALIZED ("
+            "   SELECT r.effective_artist AS artist FROM recordings r "
+            "   JOIN tp ON tp.identity_key=r.identity_key "
+            "   WHERE r.redirect_recording_id IS NULL "
+            "     AND (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album) "
+            "     AND r.effective_artist<>'' "
+            "   GROUP BY r.effective_artist HAVING SUM(tp.c)>:minimum_artist_plays), "
+            " lib_recs AS MATERIALIZED ("
+            "   SELECT r.id AS recording_id,r.identity_key,r.effective_title AS title,"
+            "          r.effective_artist AS artist,COALESCE(tp.c,0) plays "
+            "   FROM recordings r LEFT JOIN tp ON tp.identity_key=r.identity_key "
+            "   WHERE r.redirect_recording_id IS NULL "
+            "     AND (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album) "
+            "     AND r.effective_title<>'' AND r.effective_artist IN (SELECT artist FROM hot_artists)), "
+            " chosen_src AS MATERIALIZED ("
+            "   SELECT r.recording_id,"
+            "          COALESCE(MIN(s.id) FILTER (WHERE s.library_origin IS NOT NULL),MIN(s.id)) AS src_id "
+            "   FROM lib_recs r JOIN track_sources s ON s.recording_id=r.recording_id "
+            f"   WHERE {duration_clause('s.effective_duration_s', maximum_duration)} "
+            "     AND ((s.source_type='local' AND s.local_present=1 AND s.available=1) "
+            "          OR (NULLIF(trim(s.video_id),'') IS NOT NULL AND s.effective_available IS NOT 0)) "
+            "   GROUP BY r.recording_id), "
+            " trk AS (SELECT r.identity_key key,r.recording_id,r.title,r.artist,"
+            "                s.effective_album AS album,s.video_id,s.local_id,s.effective_thumbnail AS thumbnail,"
+            "                r.plays "
+            "         FROM chosen_src c JOIN lib_recs r ON r.recording_id=c.recording_id "
+            "         JOIN track_sources s ON s.id=c.src_id), "
             " ap AS (SELECT artist, SUM(plays) total FROM trk GROUP BY artist), "
             " r AS (SELECT trk.*, ap.total atot, "
             "        ROW_NUMBER() OVER (PARTITION BY trk.artist ORDER BY trk.plays ASC, trk.key) rn "

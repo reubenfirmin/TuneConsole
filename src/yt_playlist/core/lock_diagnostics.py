@@ -6,7 +6,7 @@ Record actual lock acquisition time without introducing admission machinery.
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
-import sqlite3
+from yt_playlist.core import sqlite as sqlite3
 import threading
 from time import monotonic
 

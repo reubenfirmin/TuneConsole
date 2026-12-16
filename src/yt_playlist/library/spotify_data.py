@@ -77,6 +77,34 @@ def _parse_json(raw) -> tuple[list[dict], int]:
     return rows, skipped
 
 
+def validate_export(raw):
+    """Fail fast on wrong-format Spotify streaming history uploads."""
+    data = raw.encode() if isinstance(raw, str) else raw
+    if not isinstance(data, (bytes, bytearray)):
+        raise SpotifyDataFormatError("unsupported file")
+    if len(data) > _TOTAL_CAP:
+        raise SpotifyDataFormatError("the streaming history is unreasonably large")
+    if data.startswith(_ZIP_MAGIC):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                members = [m for m in archive.infolist() if not m.is_dir()
+                           and m.filename.rsplit("/", 1)[-1].lower().startswith("streaming_history_audio_")
+                           and m.filename.lower().endswith(".json")]
+        except zipfile.BadZipFile as exc:
+            raise SpotifyDataFormatError("the zip could not be read") from exc
+        if not members:
+            raise SpotifyDataFormatError("no Spotify audio streaming history found in the zip")
+        if any(m.file_size > _MEMBER_CAP for m in members) or sum(m.file_size for m in members) > _TOTAL_CAP:
+            raise SpotifyDataFormatError("the streaming history is unreasonably large")
+        return
+    try:
+        decoded = json.loads(data)
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise SpotifyDataFormatError("not valid JSON") from exc
+    if not isinstance(decoded, list):
+        raise SpotifyDataFormatError("expected a JSON list of streaming history entries")
+
+
 def _load(raw):
     data = raw.encode() if isinstance(raw, str) else raw
     if not isinstance(data, (bytes, bytearray)):
@@ -141,6 +169,7 @@ def prepare_streaming_history(raw):
         grouped[key] = row
     report['conflicting_duplicates'] = sum(len(copies) - 1 for copies in variants.values())
     eligible = []
+    completed_durations = {}
     for key, row in grouped.items():
         if key in private_keys:
             report['private'] += 1
@@ -150,6 +179,12 @@ def prepare_streaming_history(raw):
             report['short'] += 1
         else:
             eligible.append(row)
+            if row.get('reason_end') == 'trackdone' and MIN_LISTEN_MS <= row['ms_played'] <= 3_600_000:
+                uri = row['spotify_uri']
+                completed_durations[uri] = max(completed_durations.get(uri, 0), row['ms_played'])
+    for row in eligible:
+        if 'duration_s' not in row and row['spotify_uri'] in completed_durations:
+            row['duration_s'] = round(completed_durations[row['spotify_uri']] / 1000)
     eligible.sort(key=lambda row: (row['ts'], row['spotify_uri']))
     report['parsed'] = len(rows) + invalid
     report['eligible'] = len(eligible)
@@ -164,6 +199,19 @@ def resolve_import_identity(store):
 
 def import_spotify_data(store, raw, *, on_progress=None) -> dict:
     """Match catalog recordings and idempotently attach original Spotify listens."""
-    return SpotifyHistory(accounts=store.accounts.get_accounts, parse=prepare_streaming_history,
+    def ensure_recording(row, *, target_recording_id=None):
+        return store.tracks.ensure_spotify_history_recording(
+            row['spotify_uri'], row['title'], row['artist'],
+            album=row.get('album'), duration_s=row.get('duration_s'),
+            credits=row.get('artists'),
+            target_recording_id=target_recording_id,
+        )
+
+    return SpotifyHistory(
+        accounts=store.accounts.get_accounts,
+        parse=prepare_streaming_history,
         matcher=store.tracks.recording_matcher,
-        history=store.history).run(raw, on_progress=on_progress)
+        history=store.history,
+        ensure_recording=ensure_recording,
+        load_retained=store.history.retained_spotify_sources,
+    ).run(raw, on_progress=on_progress)

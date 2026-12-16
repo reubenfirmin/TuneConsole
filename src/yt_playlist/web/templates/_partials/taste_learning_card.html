@@ -1,3 +1,4 @@
+{% from "charts/radial.html" import learning_dial %}
 {% macro card(axis, title, rows, kind='progress', link_text='', link_settings_section=none, evidence_through=none, weight_range=none) %}
 {% set filters = [('all', 'All'), ('chosen', 'Chosen'), ('unchosen', 'Unchosen')] if kind == 'choices' else [('all', 'All'), ('boost', 'More'), ('reduction', 'Less')] if kind in ('sources', 'progress') else [('all', 'All'), ('boost', 'Boosts'), ('reduction', 'Reductions')] %}
 {% set search_name = title|lower %}
@@ -16,20 +17,7 @@
   </div>
   {% endif %}
   <div class="learning-meter" aria-live="polite" aria-atomic="true">
-    <div class="learning-dial" x-show="current &amp;&amp; dialAvailable(current)" x-cloak>
-      <svg viewBox="0 0 100 100" aria-hidden="true">
-        {% for tick in range(49) %}
-        <line class="learning-dial-tick{% if tick % 4 == 0 %} learning-dial-tick--major{% endif %}"
-              x1="50" y1="17" x2="50" y2="20" transform="rotate({{ -135 + tick * 270 / 48 }} 50 50)"/>
-        {% endfor %}
-        <circle class="learning-dial-track" cx="50" cy="50" r="38"
-                transform="rotate(135 50 50)" stroke-dasharray="179.07 238.76"/>
-        <circle class="learning-dial-fill" cx="50" cy="50" r="38"
-                transform="rotate(135 50 50)"
-                :style="'stroke-dasharray: ' + (current ? dialFraction(current) * 179.07 : 0) + ' 238.76'"/>
-      </svg>
-      <div class="learning-dial-value"><strong x-text="current ? dialValue(current) : ''"></strong><span x-text="current ? dialLabel(current) : ''"></span></div>
-    </div>
+    {{ learning_dial() }}
     <div class="learning-meter-copy">
       <h4 x-text="current ? current.name : emptyTitle"></h4>
       <strong x-show="current" x-text="current ? selectedReading(current) : ''"></strong>

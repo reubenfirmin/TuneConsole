@@ -25,9 +25,13 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
 
+    def choice_items(request):
+        data = request.post_data_json or {}
+        return data.get('items', [data])
+
     def is_listening_response(response, kind):
         return (response.url.endswith('/home/listening-response')
-                and response.request.post_data_json['kind'] == kind)
+                and any(item.get('kind') == kind for item in choice_items(response.request)))
 
     with page.expect_response(lambda response: is_listening_response(response, 'visible')) as initial:
         page.goto(live_app + '/?panel=mixes')
@@ -35,7 +39,7 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
     card = page.locator('#gen-wheelhouse')
     body = card.locator('#gen-body-wheelhouse')
     original = json.loads(body.get_attribute('data-recipe'))
-    assert initial.value.request.post_data_json['opportunity_id'] == original['opportunity_id']
+    assert original['opportunity_id'] in [item['opportunity_id'] for item in choice_items(initial.value.request)]
 
     siblings = page.locator('#home-mode-cards .gen-card[data-choice-opportunity]:not(#gen-wheelhouse)')
     read_identities = """cards => cards.map(card =>
@@ -49,7 +53,8 @@ def test_replacement_mix_uses_its_own_listening_offer(live_app, page, store):
     button = card.get_by_role('button', name='Regenerate this mix')
     expect(button).to_have_attribute('hx-post', '/home/refresh-cards')
     with page.expect_response(lambda response: is_listening_response(response, 'visible')
-            and response.request.post_data_json['opportunity_id'] != original['opportunity_id']) as visible:
+            and any(item['opportunity_id'] != original['opportunity_id']
+                    for item in choice_items(response.request))) as visible:
         with page.expect_response('**/home/refresh-cards') as regenerated:
             button.click()
         assert regenerated.value.ok

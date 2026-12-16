@@ -24,7 +24,7 @@ def test_music_groups_header_pins_below_navigation_while_scrolling(store, monkey
     monkeypatch.setattr(group_serving, 'view', lambda _store: grouping)
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': width, 'height': 900})
-    with page.expect_response('**/taste/grouping-preview'):
+    with page.expect_response('**/taste/panels/groups'):
         page.goto(live_app + '/taste#groups')
     table = page.get_by_role('table', name='Music groups')
     expect(table.locator('tbody tr')).to_have_count(60)
@@ -54,11 +54,11 @@ def test_music_groups_show_counts_and_keep_search_and_sort_on_refresh(store, req
     # Display eligibility belongs to listening-layer modeling, not the
     # Library population represented by this chart and table.
     with store.conn:
-        store.conn.execute("UPDATE taste_groups SET current_definition="
-                           "json_set(current_definition, '$.display', json('false'))")
-        store.conn.execute("""INSERT INTO taste_groups(external_key, created_at, current_definition)
-            SELECT 'empty-group', 0, json_set(current_definition, '$.name', 'Music like Empty')
-            FROM taste_groups LIMIT 1""")
+        store.conn.execute('UPDATE taste_groups SET display=0 WHERE name IS NOT NULL')
+        store.conn.execute(
+            "INSERT INTO taste_groups(external_key, created_at, name, display) "
+            "VALUES ('empty-group', 0, 'Music like Empty', 0)"
+        )
     seed_publication_subjects(store, [{'key': 'unmatched|artist', 'video_id': 'unmatched',
         'title': 'Unmatched song', 'artist': 'Artist', 'genre': 'House'}])
     live_app = request.getfixturevalue('live_app')
@@ -294,6 +294,7 @@ def test_stream_genre_choices_show_recurring_sides_of_unique_pairs(store, reques
 
 
 def test_current_choice_chart_distinguishes_seen_music_and_response_evidence(store, request, page):
+    from yt_playlist.composition import playback_feedback
     from yt_playlist.rec import group_viz, taste_display
 
     library(store)
@@ -302,10 +303,25 @@ def test_current_choice_chart_distinguishes_seen_music_and_response_evidence(sto
     for group, name in zip((selected, seen), (
             'alternative rock (Glass Beams)', 'trance (Orkidea & LTN)')):
         with store.conn:
-            store.conn.execute("UPDATE taste_groups SET current_definition="
-                               "json_set(current_definition, '$.name', ?) WHERE external_key=?",
+            store.conn.execute('UPDATE taste_groups SET name=? WHERE external_key=?',
                                (name, group['group_id']))
         group['name'] = name
+
+    # Save both offers before the live server can compete for feedback replay.
+    # The chart remains empty until the report is published below.
+    for group, option, at in ((selected, 'selected', -60), (seen, 'seen', -30)):
+        oid = choice_evidence.issue(store, 'mixes', [
+            {'id': option, 'group_id': group['group_id'], 'label': group['name'], 'genres': ['House']}],
+            at, context={'at': at}, opportunity_id=option)
+        assert choice_evidence.respond(store, oid, 'visible', at + 1, visible=[option])
+        if option == 'selected':
+            # A later response to the same option is still one selected option.
+            assert choice_evidence.respond(store, oid, 'choice', at + 2, option_id=option)
+            assert choice_evidence.respond(store, oid, 'choice', at + 3, option_id=option)
+    while playback_feedback.drain(store):
+        pass
+    assert store.playback_feedback.pending() == 0
+
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': 1440, 'height': 1000})
     pending = []
@@ -323,21 +339,6 @@ def test_current_choice_chart_distinguishes_seen_music_and_response_evidence(sto
     expect(section.locator('.choice-chart')).to_have_count(0)
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'taste-current-choices-empty.png'), full_page=True)
 
-    for group, option, at in ((selected, 'selected', -60), (seen, 'seen', -30)):
-        oid = choice_evidence.issue(store, 'mixes', [
-            {'id': option, 'group_id': group['group_id'], 'label': group['name'], 'genres': ['House']}],
-            at, context={'at': at}, opportunity_id=option)
-        choice_evidence.respond(store, oid, 'visible', at + 1, visible=[option])
-        if option == 'selected':
-            # A later response to the same option is still one selected option.
-            choice_evidence.respond(store, oid, 'choice', at + 2, option_id=option)
-            choice_evidence.respond(store, oid, 'choice', at + 3, option_id=option)
-    from yt_playlist.composition import playback_feedback
-    import time
-    deadline = time.monotonic() + 5
-    while store.playback_feedback.pending() and time.monotonic() < deadline:
-        if not playback_feedback.drain(store):
-            time.sleep(0.01)
     choice_evidence.compile_report(store, 1.)
     page.reload()
     expect(section.locator('.choice-period')).to_have_text('Last 90 days · 2 groups')
@@ -393,8 +394,7 @@ def test_choice_names_match_saved_preferences_through_overview(store, request, p
     ]
     for index, (group, (stored, _displayed)) in enumerate(zip(groups, examples)):
         with store.conn:
-            store.conn.execute("UPDATE taste_groups SET current_definition="
-                               "json_set(current_definition, '$.name', ?) WHERE external_key=?",
+            store.conn.execute('UPDATE taste_groups SET name=? WHERE external_key=?',
                                (stored, group['group_id']))
         option = f'formatted-{index}'
         opportunity = choice_evidence.issue(store, 'mixes', [

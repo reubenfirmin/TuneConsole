@@ -1,0 +1,37 @@
+{% if job.status in ('queued', 'running') %}
+<div class="alert-card card card--featured alert-nudge" id="spotify-history-notice"
+     hx-get="/import/spotify/notice" hx-trigger="every 5s [document.visibilityState === 'visible' && document.getElementById('spotify-history-notice')?.offsetParent !== null]" hx-target="this" hx-swap="outerHTML">
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
+       onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
+  <div class="alert-body">
+    <span class="alert-title"><strong>Spotify history import is running.</strong>
+      {% if job.message %}{{ job.message }}{% endif %}</span>
+    <div class="alert-foot"><a class="btn btn-sm alert-go" href="/setup?tab=import&amp;source=spotify">View status</a></div>
+  </div>
+</div>
+{% elif job.status == 'done' %}
+<div class="alert-card card card--featured alert-nudge" id="spotify-history-notice">
+  <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
+          hx-post="/import/spotify/dismiss" hx-target="#spotify-history-notice"
+          hx-swap="outerHTML swap:200ms">×</button>
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
+       onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
+  <div class="alert-body">
+    <span class="alert-title"><strong>Spotify history import complete.</strong>
+      {{ job.plays_added or 0 }} track-days and {{ job.events_added or 0 }} plays added.</span>
+    <div class="alert-foot"><a class="btn btn-sm alert-go" href="/setup?tab=import&amp;source=spotify">View import</a></div>
+  </div>
+</div>
+{% else %}
+<div class="alert-card card card--featured alert-nudge alert-high" id="spotify-history-notice">
+  <button type="button" class="alert-x" aria-label="Dismiss" title="Dismiss"
+          hx-post="/import/spotify/dismiss" hx-target="#spotify-history-notice"
+          hx-swap="outerHTML swap:200ms">×</button>
+  <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
+       onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
+  <div class="alert-body">
+    <span class="alert-title"><strong>Spotify history import stopped.</strong> {{ job.error }}</span>
+    <div class="alert-foot"><a class="btn btn-sm alert-go" href="/setup?tab=import&amp;source=spotify">Retry import</a></div>
+  </div>
+</div>
+{% endif %}

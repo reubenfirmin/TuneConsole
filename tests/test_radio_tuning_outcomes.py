@@ -12,7 +12,6 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, native_sql_calls
 from yt_playlist.core import activity
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, musical_character
 from yt_playlist.web.routes import radio_session as routes
 
@@ -51,7 +50,7 @@ def test_energy_admission_has_an_explicit_receipt_without_the_full_journey(poc, 
     play(controller, 'v2')
     before = current(controller)
     monkeypatch.setattr(account_growth, 'retained_access', lambda store, area: access)
-    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args: access)
+    monkeypatch.setattr(account_growth, 'vibes_allowed', lambda *args: access)
     monkeypatch.setattr(account_growth, 'view', lambda *args, **kwargs: pytest.fail('Full journey read'))
     app = FastAPI()
     app.include_router(routes.build(controller.ctx))

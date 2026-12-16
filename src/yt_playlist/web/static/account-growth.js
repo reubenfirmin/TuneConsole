@@ -4,6 +4,7 @@ function accountGrowth(initial, initialPanel = '') {
   return {
     growth: initial, seen: [], later: false, selected: null, choosing: false,
     homeChoice: '', choiceError: '', savingChoice: false, refreshing: false,
+    refreshPending: false, vibesRequested: false, retryTimer: null, retryDelay: 1000,
     growthPanel: location.hash.slice(1) || initialPanel, twinkling: false, hovered: null, mapPanned: false,
     destinationPopup: null, destroyed: false, choiceVersion: 0,
     hasActionNotices: false, unlockRetired: false,
@@ -129,27 +130,48 @@ function accountGrowth(initial, initialPanel = '') {
       finally { this.checkingVibes = false; }
     },
     async refresh(includeVibes = true) {
-      if (this.growth.complete === true || document.hidden || this.destroyed) return;
-      if (this.refreshing) {
-        if (includeVibes && this.navigationCheck) this.vibesRequested = true;
+      if (this.growth.complete === true || this.destroyed) return;
+      if (document.hidden || this.refreshing) {
+        this.refreshPending = true;
+        if (includeVibes) this.vibesRequested = true;
         return;
       }
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
       const choiceVersion = this.choiceVersion;
       this.refreshing = true;
       this.navigationCheck = !includeVibes;
       const requests = this.growthRequests ||= new AbortController();
+      let succeeded = false;
       try {
         const response = await fetch('/home/growth',
           {signal: AbortSignal.any([requests.signal, AbortSignal.timeout(20000)])});
         if (response.ok) {
           const state = await response.json();
-          if (!this.destroyed && choiceVersion === this.choiceVersion && Array.isArray(state.nodes))
-            this.applyGrowth(state);
+          if (Array.isArray(state.nodes)) {
+            succeeded = true;
+            this.retryDelay = 1000;
+            if (!this.destroyed && choiceVersion === this.choiceVersion)
+              this.applyGrowth(state);
+          }
         }
       } catch (_) { /* Keep the last real snapshot during a temporary disconnect. */ }
       finally {
         this.refreshing = false;
-        if (this.vibesRequested) { this.vibesRequested = false; this.refresh(true); }
+        if (this.refreshPending && !this.destroyed && !document.hidden) {
+          const nextVibes = this.vibesRequested || includeVibes;
+          this.refreshPending = false;
+          this.vibesRequested = false;
+          this.refresh(nextVibes);
+        } else if (!succeeded && !this.destroyed && this.growth.complete !== true) {
+          const delay = this.retryDelay;
+          this.retryDelay = Math.min(15000, delay * 2);
+          clearTimeout(this.retryTimer);
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this.refresh(includeVibes);
+          }, delay);
+        }
       }
     },
     init() {
@@ -164,27 +186,37 @@ function accountGrowth(initial, initialPanel = '') {
       this.updateUnlockAffordance();
       this.twinkling = this.newNodes.length > 0;
       this.twinkleTimer = setTimeout(() => { this.twinkling = false; }, 1800);
-      // The second frame starts after the browser can paint the selected tab.
+      this._onVisibility = () => {
+        if (!document.hidden && this.refreshPending && !this.destroyed) {
+          const nextVibes = this.vibesRequested;
+          this.refreshPending = false;
+          this.vibesRequested = false;
+          this.refresh(nextVibes);
+        }
+      };
+      document.addEventListener('visibilitychange', this._onVisibility);
       if (this.growth.complete === true) return;
-      this.paint = requestAnimationFrame(() => {
-        this.paint = requestAnimationFrame(() => {
-          if (this.$el.querySelector('.home-dashboard')) this.refresh(this.growthPanel === 'unlocks');
-        });
-      });
       this.timer = setInterval(() => {
-        if (this.$el.querySelector('.home-dashboard')) this.refresh(this.growthPanel === 'unlocks');
+        if (!document.hidden && !document.getElementById('onboarding-feed') &&
+            this.$el.querySelector('.home-dashboard, .festival-intro')) this.refresh(this.growthPanel === 'unlocks');
       }, 15000);
     },
     stopGrowthPolling() {
       cancelAnimationFrame(this.paint);
       clearInterval(this.timer);
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.refreshPending = false;
       this.growthRequests?.abort();
     },
     destroy() {
       this.destroyed = true;
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
       this.growthRequests?.abort();
       cancelAnimationFrame(this.paint);
       clearInterval(this.timer);
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
       clearTimeout(this.twinkleTimer);
     },
   };

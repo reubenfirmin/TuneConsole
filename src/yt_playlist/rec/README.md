@@ -18,17 +18,15 @@ work preserves the last usable output.
 | Group mixes | `group_home`, `group_serving`, `group_learning`, `group_viz`; [music groups](../../../docs/music-groups.md) |
 | Recaps | `trend_statistics`, `recap_metrics`, `recap_details`, `trend_rollups`; composition in `library/trend_composition` |
 | Response metrics | `scorecard`: detached ledger inputs, clustered intervals and experiment eligibility |
-| Model publication | `model_refresh` through persistence owners in one guarded transaction |
+| Model publication | `controllers.model_preparation` publishes the results of `rec.model_calculations` in one guarded transaction |
 
 Routes compose pages and controls. They do not own recommendation policy.
 Repositories own queries and writes; they do not import recommendation policy,
 Store or web orchestration. Shared settings live in `core.recommendation_settings`.
 
-Home mix cache writes use FAO compression and atomic replacement without fsyncs
-or write-time rereading. The service writes files before reserving the database
-writer, then switches publication heads and evidence references together. Its
-existing file-lifetime lease prevents orphan collection between those steps.
-Readers capture SQL descriptors before opening files outside the repository.
+Home reads the current song rankings from SQLite. A mix the listener actually
+sees keeps its song order and choice details, so later changes to the rankings
+do not change the listening history.
 
 ## Musical likeness
 
@@ -122,7 +120,7 @@ rescoring without audio extraction.
 | `measurements`, `measurement_samples` | Original scores and exact sampled inputs |
 | `predictions`, `provenance_file_writes` | Predictions and verified files identifying original contributors |
 | `recording_vibes` | Selected direct measurements and artist evidence predictions |
-| `rec_musical_links.acousticbrainz_classifiers`, `acousticbrainz_vibe_estimates` | Verified classifier inputs and fitted estimates |
+| `rec_musical_links.classifier_*`, `recordings.acousticbrainz_*` | Verified classifier probability columns and fitted estimates |
 | `served_vibe_fits` | Current Vibe scores for serving and ranking |
 
 Legacy incomplete lineage remains explicit. Exact-video reassociation changes
@@ -186,19 +184,31 @@ complete setup. Metadata coverage is a count, not a readiness percentage.
 | `rec_eligibility` | Generated-play quarantine, exclusions, feedback and length rules |
 | `rec_candidates` | Bounded ranked playable candidates |
 | `rec_ledger` | Offers, responses, deduplication and attribution |
-| `rec_proposals` | Facade over typed prepared outputs and staged bundles |
+| `rec_proposals` | Prepared outputs and saved mix selections |
 | `playlist_recipes` | Saved recipes and Clusters canvases |
 | `rec_signals` | Mood feedback, themes and graduation |
 | `artist_similarity` | Last.fm cache and canonical similarity edges |
 
-Fitting, ranking, serialization and file preparation finish outside the serving
-transaction. Bundle chunks stage in bounded commits before their heads change.
-One `ReadSnapshot.publish` transaction switches bundles/settings or
-model/vector/mode generations and acknowledges the consumed revision. Persistence
-methods join that transaction; they never commit independently. A late failure
-rolls back the whole publication. Changed dependencies reject stale model fits.
-Recommendation pools finish and publish their captured snapshot while inputs
-advance. They retain the policy actually used; serving applies current eligibility.
+Model fitting runs separately from ranking. A fit publishes its vectors and
+acknowledges the consumed request in one transaction. A failed fit leaves the
+previous model available.
+
+Each combination of surface, group and lane has one current list in
+`recommendation_pools`. Each entry in `recommendation_candidates` holds a
+recording's position, score, explanation and evaluation time. Home, Fresh,
+Vibes, On Air and explicit mix requests read these lists. A click can save a
+filtered selection. The catalog supplies current metadata and playback sources.
+The selection step checks eligibility again, including dislikes and removals.
+
+`recording_ranking` shares the latest personal score distribution across turns.
+It takes up to half a batch from new recordings and changed inputs and spends
+the remaining places on a descending pass through Library and Discovery.
+During the pass it tracks new recording IDs so an import can receive a first
+score before metadata preparation catches up. The worker saves its place
+with the ranking edits. New imports and listens can arrive
+while it runs. Completed edits stand and later passes incorporate new evidence.
+Each group turn updates one group's listening relationships. Vibe readiness
+checks one preset per turn.
 
 Vector deltas compare serialized bytes on the pinned reader. Unchanged rows keep
 their revisions; changed spaces preserve fitted key order and tied scores.
@@ -221,7 +231,7 @@ prepared-input or competing-model changes reject stale fits.
 | Capture | Up to 32 recordings per five seconds; two-second cooperative budget |
 | Basis fit | Ten seconds, 32,768 rows, 128 MiB estimate; at most once per minute |
 | Complete model fit | Twenty seconds, 512 MiB estimate; at most once per minute |
-| Recommendation pool round | At most one start per 60 minutes, shared by worker and discovery jobs |
+| Recording rankings | Up to 64 songs per turn. Every two seconds during initial catch-up or pending changes, then once a minute |
 | Detached collaborative fit cache | 64 MiB; reuse only with an exact input fingerprint |
 | Missing-input audit | Startup and every 15 minutes, at most 32 keys per slice |
 
@@ -234,21 +244,19 @@ checkpoints and last-good output. Estimates cover working data, not total RSS;
 native operations can finish after a cooperative deadline.
 
 Playback events do not queue model fits. Track exits, disconnects and
-ended events retain their distinct signals. Candidate expiry requests ranking
-only. Hourly checks compare preferences, relevant Home/mode impressions and
-decay with the last captured round. An unchanged account skips ranking. Updates
-during a round belong to the next check; they never cancel or restart it. The
-check timestamp survives restart, and an active round cannot overlap another.
+ended events retain their distinct signals. Subsequent ranking passes pick up
+expired feedback and changes to taste controls without requiring a new fit.
 
 ## Verification
 
 `tests/test_architecture.py` checks import direction, SQL-free preparation and
 publication ownership. Focused model/repository tests cover stale inputs,
-equivalence, notifications and rollback. `tests/bench_svd_background.py` measures
-full, partial and unchanged refreshes, projection publication and foreground
-availability using isolated library copies. It retains the matched full-payload
-target of less than half the replacement lock duration; historical timings are
-not current latency guarantees.
+equivalence, notifications and rollback. On an isolated library copy,
+`tests/bench_svd_background.py` checks that all five model spaces finish,
+recommendations change and Home stays responsive. The separate
+`tests/schema/check_progressive_surfaces_actual.py` check measures a new
+song’s first ranking before metadata catches up, a full catalog pass and peak
+process memory.
 
 See [test commands](../../../tests/README.md),
 [database maintenance](../core/README.md) and the

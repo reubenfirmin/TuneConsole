@@ -41,14 +41,17 @@ def maintain(store, now, *, now_fn=None):
     return daily_model_selection.maintain(store, now)
 
 
-def view(store, now, *, limit=6):
+def view(store, now, *, limit=6, offset=0):
     state = readiness(store, now)
-    runs = store.model_selection.selection_runs(limit=limit)
+    try:
+        runs = store.model_selection.selection_runs(limit=limit, offset=offset)
+    except TypeError:
+        runs = store.model_selection.selection_runs(limit=limit)
     latest = runs[0] if runs else None
-    tracked = _tracked_run(store, latest)
+    tracked = _tracked_run(store, latest) if offset == 0 else None
     display_id = str(tracked["id"]) if tracked else None
     displayed = next((r for r in runs if str(r["id"]) == display_id), None)
-    if display_id and not displayed:
+    if display_id and not displayed and offset == 0:
         displayed = store.model_selection.selection_run(display_id)
         if displayed:
             runs.append(displayed)
@@ -67,14 +70,9 @@ def view(store, now, *, limit=6):
         for candidate in run.get("grid", []):
             candidate["label"] = METHODS.get(candidate["method"], candidate["method"])
         followup["enough"] = followup.get("trials", 0) >= MIN_TRIALS
-        # Both lines share a fixed 0–100% scale. Preserve true zero rather than hiding it.
-        for key, score_key in (("previous_path", "previous_score"), ("selected_path", "score")):
-            points = followup.get("points", [])
-            for point in points:
-                point["date"] = date(point["at"])
-            start = run["ran_at"]
-            end = max(start + 1, followup.get("updated_at", start))
-            followup[key] = " ".join(f"{40 + 620 * (p['at'] - start) / (end - start):.2f},{160 - 140 * p[score_key]:.2f}" for p in points)
+        points = followup.get("points", [])
+        for point in points:
+            point["date"] = date(point["at"])
         run["followup"] = followup
     if state.get("next_at"):
         state["next_date"] = date(state["next_at"])

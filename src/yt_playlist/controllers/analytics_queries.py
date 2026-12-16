@@ -1,7 +1,5 @@
 """Complete analytics queries and commands, independent of HTTP and templates."""
-from yt_playlist.rec.ticker import periods as ticker_periods
-
-DIMENSIONS = ('genre', 'year', 'album', 'playlist', 'artist')
+from yt_playlist.rec.ticker import periods as ticker_periods, ticker_rows
 
 
 class AnalyticsQueries:
@@ -48,30 +46,46 @@ class AnalyticsQueries:
                         key = f'@playlist:{pid}'
                         counts[key] = counts.get(key, 0) + 1
                 windows[label] = counts
+            corpus = reader.charts.corpus_distribution('playlist')
         else:
-            windows = {label: reader.charts.listen_distribution(dim, since=lo, until=hi)
-                       for label, (lo, hi) in periods}
-        return {'corpus': reader.charts.corpus_distribution(dim),
+            corpus, windows = reader.charts.ticker_distributions(dim, periods)
+        top_cats = [row['cat'] for row in ticker_rows(corpus, windows)['rows'] if row['high'] > 0][:100]
+        prefix = f'@{dim}:'
+        top_ids = ([int(cat.removeprefix(prefix)) for cat in top_cats if cat.startswith(prefix)]
+                   if dim in ('artist', 'album', 'playlist') else [])
+        labels = (reader.charts.album_labels(ids=top_ids) if dim == 'album' and top_ids else
+                  reader.charts.playlist_labels(ids=top_ids) if dim == 'playlist' and top_ids else
+                  reader.charts.artist_labels(ids=top_ids) if dim == 'artist' and top_ids else {})
+        return {'corpus': corpus,
             'windows': windows,
-            'browse': reader.charts.album_browse_ids() if dim == 'album' else {},
-            'playlists': {f'@playlist:{p.id}': p.id for p in reader.playlists.get_playlists()}
-                         if dim == 'playlist' else {},
-            'thumbnails': reader.charts.ticker_thumbnails(dim) if dim in ('artist', 'album', 'playlist') else {},
-            'labels': (reader.charts.album_labels() if dim == 'album' else
-                       reader.charts.playlist_labels() if dim == 'playlist' else
-                       reader.charts.artist_labels() if dim == 'artist' else {})}
+            'browse': reader.charts.album_browse_ids(ids=top_ids) if dim == 'album' and top_ids else {},
+            'playlists': {f'@playlist:{pid}': pid for pid in top_ids if f'@playlist:{pid}' in labels} if dim == 'playlist' else {},
+            'thumbnails': reader.charts.ticker_thumbnails(dim, ids=top_ids) if dim in ('artist', 'album', 'playlist') and top_ids else {},
+            'labels': labels}
 
-    def rankings(self, days):
+    def rankings(self, dimension, days):
         now = self.now()
         with self.reader() as reader:
-            earliest, _ = reader.charts.history_bounds()
-            playlist_sessions = reader.charts.playlist_session_starts()
-            if playlist_sessions:
-                earliest = min(earliest, playlist_sessions[0][1]) if earliest is not None else playlist_sessions[0][1]
+            if dimension == 'song':
+                since = None if days is None else now - days * 86400.
+                return {'songs': reader.charts.top_tracks(100, since=since)}
+
+            if dimension == 'playlist':
+                if days is not None:
+                    periods, close_days, span_days = ticker_periods(None, now, days)
+                    min_lo = min((lo for _, (lo, _) in periods if lo is not None), default=None)
+                    sessions = reader.charts.playlist_session_starts(since=min_lo)
+                else:
+                    sessions = reader.charts.playlist_session_starts()
+                    earliest = sessions[0][1] if sessions else None
+                    periods, close_days, span_days = ticker_periods(earliest, now, days)
+                return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods, sessions),
+                        'close_days': close_days, 'span_days': span_days}
+
+            earliest = None if days is not None else reader.charts.history_bounds()[0]
             periods, close_days, span_days = ticker_periods(earliest, now, days)
-            tickers = {dim: self.ticker(reader, dim, periods, playlist_sessions) for dim in DIMENSIONS}
-            songs = reader.charts.top_tracks(100, since=None if days is None else now - days * 86400.)
-        return {'tickers': tickers, 'songs': songs, 'close_days': close_days, 'span_days': span_days}
+            return {'dimension': dimension, 'ticker': self.ticker(reader, dimension, periods),
+                    'close_days': close_days, 'span_days': span_days}
 
     def artist(self, name, browse_id=None, artist_id=None):
         # Explicit IDs take precedence over stale display names. A bad ID must
@@ -98,12 +112,17 @@ class AnalyticsQueries:
                 return None
         with self.reader() as reader:
             songs = reader.charts.artist_songs(canonical['id'], None) if canonical else []
-            saved_ids = reader.collection.saved_album_ids()
             collection = reader.collection.artist_albums(canonical['id'], None) if canonical else []
-            owners = reader.collection.saved_album_owners()
-            identities = reader.collection.canonical_album_ids(
-                [a.get('browse') for a in collection] +
-                [a.get('browse_id') for a in ((info or {}).get('albums') or [])])
+            album_browses = [
+                bid for bid in (
+                    *(a.get('browse') for a in collection),
+                    *(a.get('browse_id') for a in ((info or {}).get('albums') or ())),
+                )
+                if bid
+            ]
+            saved_ids = reader.collection.saved_album_ids(browse_ids=album_browses)
+            owners = reader.collection.saved_album_owners(browse_ids=album_browses)
+            identities = reader.collection.canonical_album_ids(album_browses)
         songs, collection = self.album_links(songs, collection)
         return {'artist': name, 'info': info, 'songs': songs, 'collection': collection,
                 'saved_ids': saved_ids, 'saved_owners': owners, 'identities': identities}
