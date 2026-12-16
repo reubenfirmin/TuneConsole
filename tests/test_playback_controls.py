@@ -711,3 +711,173 @@ const controller = new window.playbackController.constructor();
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=8)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_space_toggle_honors_state_flip_while_previous_command_response_is_pending():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback controls')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+const calls = [];
+let resolveFirstToggle, resolveSecondToggle;
+window.navigator = {locks: {request: (_, __, callback) => callback({})}};
+window.playbackStatus = {
+  snapshot: {connected: true, now_playing: {video_id: 'radiohead', paused: false, output_ready: true}},
+};
+const context = vm.createContext({
+  window, document, URLSearchParams, AbortController, AbortSignal, console,
+  setTimeout, clearTimeout,
+  fetch: url => {
+    calls.push(url);
+    if (calls.length === 1) return new Promise(resolve => { resolveFirstToggle = resolve; });
+    return new Promise(resolve => { resolveSecondToggle = resolve; });
+  },
+});
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js', 'playback-controls.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
+const pressSpace = () => {
+  const event = new Event('keydown', {cancelable: true});
+  Object.assign(event, {key: ' ', code: 'Space'});
+  document.dispatchEvent(event);
+  return event;
+};
+const flush = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  // First Space while playing dispatches pause toggle, and remains pending.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 1);
+
+  // Duplicate Space while still on the exact same (video_id, paused) state stays deduplicated.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 1);
+
+  // Live WebSocket snapshot arrives showing paused=true BEFORE the first toggle HTTP handler finishes.
+  window.playbackStatus.snapshot.now_playing.paused = true;
+  // Second Space must NOT be dropped: state flipped to paused=true.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+
+  resolveFirstToggle({ok: true, json: async () => ({ok: true})});
+  await flush();
+  assert.equal(calls.length, 2, 'Space after state flip must dispatch instead of reusing pending toggle');
+  resolveSecondToggle({ok: true, json: async () => ({ok: true})});
+  await flush();
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ownership_lock_waits_for_web_lock_release_and_inflight_acquire():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise ownership lock handoff')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+
+let holderCallbackPromise;
+let lockHeld = false;
+let releaseAsyncLock;
+let finishAsyncLockCallback;
+const channels = [];
+
+class FakeBroadcastChannel {
+  constructor(name) {
+    this.name = name;
+    this.listeners = [];
+    channels.push(this);
+  }
+  addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+  removeEventListener(type, fn) { if (type === 'message') this.listeners = this.listeners.filter(f => f !== fn); }
+  postMessage(data) {
+    for (const ch of channels) {
+      if (ch !== this && ch.name === this.name) {
+        for (const fn of [...ch.listeners]) fn({data});
+      }
+    }
+  }
+}
+
+function makeEnv({asyncAcquire = false} = {}) {
+  const window = new EventTarget();
+  const document = new EventTarget();
+  window.navigator = {
+    locks: {
+      request: async (_name, opts, fn) => {
+        if (asyncAcquire) {
+          await new Promise(resolve => { releaseAsyncLock = resolve; });
+        }
+        if (opts?.ifAvailable && lockHeld) return fn(null);
+        lockHeld = true;
+        try {
+          await fn({name: _name});
+          // Simulate browser LockManager async teardown after callback resolves.
+          await new Promise(resolve => { finishAsyncLockCallback = resolve; });
+        } finally {
+          lockHeld = false;
+        }
+      },
+    },
+  };
+  const context = vm.createContext({
+    window, document, BroadcastChannel: FakeBroadcastChannel,
+    crypto: {randomUUID: () => 'handoff-1', getRandomValues: a => a},
+    setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-sources.js', 'utf8'), context);
+  return window.playbackSources;
+}
+
+(async () => {
+  const events = [];
+  let idle = false;
+  const ownerSources = makeEnv();
+  const owner = ownerSources.createOwnershipLock({
+    onRelease: async () => { idle = true; events.push('onRelease'); },
+    isIdle: () => idle,
+  });
+  let releaseInside;
+  const heldDone = owner.whileOwned(() => new Promise(resolve => { releaseInside = resolve; }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert(owner.hasLock());
+  releaseInside();
+  await heldDone;
+
+  // Second tab requests handoff while owner still holds lock (not idle yet).
+  const receiverSources = makeEnv();
+  const receiver = receiverSources.createOwnershipLock({
+    onRelease: async () => {},
+    isIdle: () => true,
+  });
+  // Listen for the BroadcastChannel reply on the receiver channel.
+  channels[1].addEventListener('message', ({data}) => {
+    if (data?.kind === 'released') events.push('broadcast-released:' + lockHeld);
+  });
+
+  const handoffPromise = receiver.whileOwned(async () => {
+    events.push('receiver-acquired:' + lockHeld);
+    return true;
+  }, () => false, true);
+
+  await new Promise(resolve => setImmediate(resolve));
+  // Owner released JS callback, but LockManager teardown hasn't finished yet!
+  assert.equal(lockHeld, true);
+  assert(!events.some(e => e.startsWith('broadcast-released:')),
+    'released must NOT broadcast before navigator.locks finishes releasing');
+
+  finishAsyncLockCallback();
+  const acquired = await handoffPromise;
+  assert.equal(acquired, true);
+  assert(events.includes('broadcast-released:false'), events);
+  assert(events.includes('receiver-acquired:true'), events);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr

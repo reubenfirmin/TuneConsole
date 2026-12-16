@@ -354,3 +354,49 @@ def test_out_of_order_skip_and_interruption_archive_audible_plays_without_prior_
     assert [play['occurrence'] for play in plays] == [occ0, occ1]
     assert [play['exit'] for play in plays] == ['skip', 'interrupted']
     assert [play['audible_s'] for play in plays] == [2.0, 1.5]
+
+
+def test_archived_episode_interruption_without_prior_rotate_resolves_recording(queue_radio):
+    h = queue_radio
+    first_playlist = _device_playlist(h.store, 'First set', h.pool[:4])
+    second_playlist = _device_playlist(h.store, 'Second set', h.pool[4:8])
+
+    first = h.client.post('/radio/start', json={
+        'playlist_id': first_playlist, 'launch_id': 'playlist-launch-a'}).json()
+    assert first['ok'], first
+    assert h.radio.work.wait(10)
+    first_episode = first['episode_id']
+    entries = h.store.playlists.device_playlist(first['local_id'])['entries']
+    occ0, occ1 = entries[0]['id'], entries[1]['id']
+    t0 = h.radio.session.started_at - 10.0
+
+    # Skip occ0 without any /radio/rotate.
+    cont = h.client.post('/radio/continue', json={
+        'episode_id': first_episode,
+        'occurrence_id': occ0,
+        'exit': {'reason': 'skip', 'capture': 'cap-a0', 'started': t0, 'audible': 1.25},
+    }).json()
+    assert cont['ok']
+
+    # Start second playlist radio before /radio/rotate or /radio/stop arrives for occ1,
+    # archiving first_episode with occ1 not yet slotted.
+    second = h.client.post('/radio/start', json={
+        'playlist_id': second_playlist, 'launch_id': 'playlist-launch-b'}).json()
+    assert second['ok'] and second['episode_id'] != first_episode
+    assert h.radio.work.wait(10)
+
+    stopped = h.client.post('/radio/stop', json={
+        'episode_id': first_episode,
+        'occurrence_id': occ1,
+        'exit': {'reason': 'interrupted', 'capture': 'cap-a1', 'started': t0 + 2.0, 'audible': 2.75},
+    }).json()
+    assert stopped['ok'] and stopped['episode_id'] == second['episode_id']
+    assert h.radio.work.wait(5)
+
+    archived = h.store.radio_checkpoints.journal(first_episode)
+    assert archived['archived'] and not archived['partial']
+    plays = [event for event in archived['journal'] if event['kind'] == 'play']
+    assert [(play['occurrence'], play['exit'], play['audible_s'], play.get('capture')) for play in plays] == [
+        (occ0, 'skip', 1.25, 'cap-a0'),
+        (occ1, 'interrupted', 2.75, 'cap-a1'),
+    ]

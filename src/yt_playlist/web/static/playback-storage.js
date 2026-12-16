@@ -77,7 +77,7 @@
       for (const capture of pendingListens.keys()) void deliver(capture);
     }
 
-    function observeRange(current, {range, ended}) {
+    function observeRange(current, {range, ended, duration}) {
       const {listen, entry} = current;
       if (!listen || (!range && !ended) || listen.completed) return;
       const generated = entry.generated === true;
@@ -85,8 +85,12 @@
       if (range) listen.ranges = addAudibleRange(listen.ranges, ...range);
       const audible = listen.ranges.reduce((total, [start, end]) => total + end - start, 0);
       if (audible > 0) listen.startedAt ??= Date.now() / 1000 - audible;
-      const completed = generated && ended && audible >= entry.duration * .85;
-      if (!completed && (listen.sent || audible < Math.min(30, entry.duration / 2))) return;
+      const trackDuration = entry.duration > 0
+        ? entry.duration
+        : (Number.isFinite(duration) && duration > 0 ? duration : 0);
+      if (!(trackDuration > 0)) return;
+      const completed = generated && ended && audible >= trackDuration * .85;
+      if (!completed && (listen.sent || audible < Math.min(30, trackDuration / 2))) return;
       listen.sent = true;
       listen.completed = completed;
       listen.pending = {

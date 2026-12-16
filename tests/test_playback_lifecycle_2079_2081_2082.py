@@ -75,7 +75,7 @@ const context = vm.createContext({
   performance: {now: () => 1000},
   console: {debug() {}, info() {}, warn: (...args) => console.error(...args)},
   URLSearchParams,
-  CustomEvent: class { constructor(type, opts = {}) { this.type = type; this.detail = opts.detail; } },
+  CustomEvent: class extends Event { constructor(type, opts = {}) { super(type); this.detail = opts.detail; } },
   AbortController,
   AbortSignal,
   crypto: {getRandomValues: arr => { arr.fill(7); return arr; }},
@@ -213,5 +213,121 @@ vm.runInContext(fs.readFileSync('extension/worker/radio.js', 'utf8'), context);
   // Verify extension/background.js cancels retained radio intent on non-continuation navigate.
   const bg = fs.readFileSync('extension/background.js', 'utf8');
   assert.match(bg, /if\s*\(frame\.continuation\s*!==\s*true\)\s*await\s+radio\.cancel\(\)/);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+""")
+
+
+def test_2680_local_listen_captures_audible_ranges_and_duration_without_ffprobe():
+    _run_node(r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+let now = 1000;
+const fetchCalls = [];
+const storage = new Map();
+const localStorage = {
+  get length() { return storage.size; },
+  key: i => [...storage.keys()][i] ?? null,
+  getItem: k => storage.has(k) ? storage.get(k) : null,
+  setItem: (k, v) => storage.set(k, String(v)),
+  removeItem: k => storage.delete(k),
+};
+
+class FakeAudio extends EventTarget {
+  constructor() {
+    super();
+    this.src = '';
+    this.duration = NaN;
+    this.currentTime = 0;
+    this.paused = true;
+    this.ended = false;
+    this.seeking = false;
+    this.muted = false;
+    this.volume = 1;
+    this.playbackRate = 1;
+  }
+  getAttribute(name) { return name === 'src' ? (this.src || null) : null; }
+  removeAttribute(name) { if (name === 'src') this.src = ''; }
+  load() {}
+  pause() { this.paused = true; }
+  async play() { this.paused = false; }
+}
+
+const createdAudio = [];
+const windowObj = Object.assign(new EventTarget(), {
+  localStorage,
+  navigator: {locks: {request: (_name, _opts, fn) => fn({name: _name})}},
+});
+const context = vm.createContext({
+  window: windowObj,
+  document: {
+    currentScript: {src: 'http://127.0.0.1:8765/static/app-shell.js?v=test'},
+    body: {appendChild: el => { createdAudio.push(el); return el; }},
+    createElement: tag => { assert.equal(tag, 'audio'); return new FakeAudio(); },
+    addEventListener() {},
+  },
+  location: {origin: 'http://127.0.0.1:8765'},
+  performance: {now: () => now},
+  console: {debug() {}, info() {}, warn: (...args) => console.error(...args)},
+  URLSearchParams,
+  CustomEvent: class extends Event { constructor(type, opts = {}) { super(type); this.detail = opts.detail; } },
+  AbortController,
+  AbortSignal,
+  crypto: {getRandomValues: arr => { arr.fill(9); return arr; }},
+  Intl,
+  setTimeout,
+  clearTimeout,
+  fetch: async (url, opts = {}) => {
+    fetchCalls.push({url, body: opts.body ? JSON.parse(opts.body) : null});
+    if (String(url).startsWith('/playback/playlist/')) {
+      return {ok: true, status: 200, json: async () => ({
+        entry: {
+          source: 'local', localId: 'loc-1', mediaUrl: '/local-audio/loc-1',
+          recordingId: 42, recordingReference: 'ref-42', playlistId: 7, occurrenceId: 19,
+          duration: 0, generated: true, radio: {episode_id: 'ep-unprobed'},
+        },
+      })};
+    }
+    if (String(url).startsWith('/playback/local-listen/')) {
+      return {ok: true, status: 204};
+    }
+    return {ok: true, status: 200, json: async () => ({ok: true})};
+  },
+});
+
+for (const file of ['playback-sources.js', 'playback-storage.js', 'playback-radio.js', 'playback-controller.js']) {
+  vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
+}
+
+const controller = windowObj.playbackController;
+(async () => {
+  await controller.play([{
+    source: 'local', localId: 'loc-1', mediaUrl: '/local-audio/loc-1',
+    recordingId: 42, recordingReference: 'ref-42', playlistId: 7, occurrenceId: 19,
+    duration: 0, generated: true, radio: {episode_id: 'ep-unprobed'},
+  }]);
+  const audio = createdAudio[0];
+  assert(audio, 'local audio element created');
+  // Audio metadata now reveals decoded duration (60s) even though server entry.duration was 0.
+  audio.duration = 60;
+  now += 1500;
+  audio.currentTime = 1.5;
+  audio.dispatchEvent(new Event('timeupdate'));
+  const interruption = controller.radioInterruption('ep-unprobed');
+  assert.equal(interruption.occurrence_id, 19);
+  assert.equal(interruption.exit.reason, 'interrupted');
+  assert(interruption.exit.started > 0);
+  assert(Math.abs(interruption.exit.audible - 1.5) < 1e-6, 'expected 1.5s audible, got ' + interruption.exit.audible);
+
+  // Advancing past the 30s threshold submits /playback/local-listen using decoded audio.duration.
+  now += 31000;
+  audio.currentTime = 32.5;
+  audio.dispatchEvent(new Event('timeupdate'));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const listenCall = fetchCalls.find(c => c.url === '/playback/local-listen/loc-1');
+  assert(listenCall, 'expected /playback/local-listen submission without pre-probed duration');
+  assert.equal(listenCall.body.recording, 'ref-42');
+  assert(listenCall.body.audible >= 32.5);
 })().catch(err => { console.error(err); process.exitCode = 1; });
 """)

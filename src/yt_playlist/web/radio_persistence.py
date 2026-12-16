@@ -181,15 +181,21 @@ class RadioPersistence:
 
     @finalizer
     def stop_saved(self, launch_id: str | None = None, *, episode_id: str,
-                   reason: str | None = None, ending: dict | None = None, at: float | None = None):
+                   reason: str | None = None, ending: dict | None = None, at: float | None = None,
+                   track: dict | None = None):
         """Cancel saved recovery or record a final exit without requiring a live native player."""
         with self.lock:
+            resolved_track = track
+            if resolved_track is None and ending and at is not None and (occ := ending.get('occurrence')) is not None:
+                lookup = getattr(self.checkpoints, 'occurrence_track', None)
+                if lookup is not None:
+                    resolved_track = lookup(episode_id, occ)
             if ending and at is not None and self.replaced and self.replaced[0] == episode_id:
-                radio_journal.finish(self.replaced[1], at=at, **ending)
+                radio_journal.finish(self.replaced[1], at=at, **ending, track=resolved_track)
             state = self.load()
             if not state or state.get('episode_id') != episode_id:
                 if ending and at is not None and not self.paused() and hasattr(self.checkpoints, 'finish'):
-                    self.checkpoints.finish(episode_id, ending, at=at)
+                    self.checkpoints.finish(episode_id, ending, at=at, track=resolved_track)
                 return
             if launch_id is not None and state.get('launch_id') != launch_id:
                 return
@@ -197,7 +203,7 @@ class RadioPersistence:
                 if not ending or at is None:
                     return
                 journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
-                if not radio_journal.finish(journal, at=at, **ending):
+                if not radio_journal.finish(journal, at=at, **ending, track=resolved_track):
                     return
                 state['journal'] = journal
                 self._write(json.dumps(state, sort_keys=True))
@@ -205,7 +211,7 @@ class RadioPersistence:
             self.unjoined_playlist_id = None
             if ending and at is not None:
                 journal = state.get('journal') if isinstance(state.get('journal'), list) else radio_journal.historical(state)
-                radio_journal.finish(journal, at=at, **ending)
+                radio_journal.finish(journal, at=at, **ending, track=resolved_track)
                 state['journal'] = journal
             # Retain the saved queue and history; the ordinary compare-and-save
             # token prevents overwriting a concurrent replacement.

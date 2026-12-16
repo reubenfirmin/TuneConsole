@@ -215,6 +215,7 @@
   function createOwnershipLock({onRelease, isIdle}) {
     let releaseOwner = null;
     let ownerRequest = null;
+    let ownerReleased = Promise.resolve();
     let handoffChannel = null;
     let pendingOperations = 0;
 
@@ -231,10 +232,13 @@
         if (data?.kind !== 'release' || !data.id || !releaseOwner) return;
         // The old owner confirms silence before the clicked tab can start its
         // replacement. A failed source stop retains the lock and gets no reply.
-        void onRelease().then(() => {
+        void onRelease().then(async () => {
           window.tvPlaybackControls?.release();
           releaseIfIdle();
-          if (!releaseOwner) handoffChannel.postMessage({kind: 'released', id: data.id});
+          if (!releaseOwner) {
+            await ownerReleased;
+            handoffChannel.postMessage({kind: 'released', id: data.id});
+          }
         });
       });
     }
@@ -246,13 +250,15 @@
       // starting independently in each tab would permit duplicate playback.
       if (!locks) return false;
       ownerRequest ??= new Promise((resolve, reject) => {
-        locks.request('tuneconsole-playback', {ifAvailable: true}, lock => {
+        const held = Promise.resolve(locks.request('tuneconsole-playback', {ifAvailable: true}, lock => {
           if (!lock) return resolve(false);
           return new Promise(release => {
             releaseOwner = release;
             resolve(true);
           });
-        }).catch(reject);
+        }));
+        ownerReleased = held.catch(() => {});
+        held.catch(reject);
       }).finally(() => { ownerRequest = null; });
       return ownerRequest;
     }
@@ -281,6 +287,7 @@
         let owned = await acquire();
         if (!owned && handoff && handoffChannel && window.navigator?.locks) {
           await requestHandoff();
+          if (ownerRequest) await ownerRequest.catch(() => {});
           owned = await acquire();
         }
         return await (owned ? operation() : onBusy?.(window.navigator?.locks

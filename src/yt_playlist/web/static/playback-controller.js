@@ -272,7 +272,7 @@
             playbackIntentId, ...resolved};
         }
         if (entry.source === 'local') {
-          if (entry.recordingReference && entry.duration > 0) {
+          if (entry.recordingReference) {
             const listen = previous?.listen;
             start.listen = resuming && Array.isArray(listen?.ranges) && listen.mediaUrl === entry.mediaUrl &&
               listen.recording === entry.recordingReference ? listen : {
@@ -983,13 +983,17 @@
         // A YouTube Skip is an extension command, even while an app queue is
         // attached. Its song-change event will advance that queue. Do not
         // call /radio/continue or wait for a native skip acknowledgement here.
-        if (this.#nativeAction) return this.#nativeAction;
-        this.#nativeAction = this.#controlNative(action, native, actual, expectedVideo, ratingAdvance)
-          .catch(error => { console.debug('Skip dispatch failed', error); return false; })
-          .finally(() => {
-            this.#nativeAction = null;
-          });
-        return this.#nativeAction;
+        if (this.#nativeAction && this.#nativeAction.videoId === actual.video_id &&
+            this.#nativeAction.paused === actual.paused) return this.#nativeAction.promise;
+        const pending = this.#nativeAction = {
+          videoId: actual.video_id, paused: actual.paused,
+          promise: this.#controlNative(action, native, actual, expectedVideo, ratingAdvance)
+            .catch(error => { console.debug('Skip dispatch failed', error); return false; })
+            .finally(() => {
+              if (this.#nativeAction === pending) this.#nativeAction = null;
+            }),
+        };
+        return pending.promise;
       }
       // YouTube play/pause/toggle are one-way extension commands targeting the
       // live/resumable player below. Keep #current handling only for local audio,
@@ -1027,24 +1031,28 @@
       const untargetedToggle = action === 'toggle' && !expectedVideo;
       if ((action === 'play' && playing.paused === false) ||
           (action === 'pause' && playing.paused === true)) return true;
-      if (this.#nativeAction) return this.#nativeAction;
-      this.#nativeAction = this.#enqueue(() => {
-        const current = this.nativeStatus();
-        const target = current?.connected && (current.now_playing ||
-          (current.resumable_player?.ended !== true && current.resumable_player));
-        if (!current || current.last_known_player || !target?.video_id) return false;
-        if (!untargetedToggle && (target.video_id !== playing.video_id ||
-            target.playback_id !== playing.playback_id ||
-            (playing.playlist_ytm_id && target.playlist_ytm_id !== playing.playlist_ytm_id) ||
-            (playing.queue_item?.index != null && target.queue_item?.index != null &&
-             target.queue_item.index !== playing.queue_item.index))) return false;
-        return this.#controlNative(action, current, target, expectedVideo, ratingAdvance);
-      })
-        .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })
-        .finally(() => {
-          this.#nativeAction = null;
-        });
-      return this.#nativeAction;
+      if (this.#nativeAction && this.#nativeAction.videoId === playing.video_id &&
+          this.#nativeAction.paused === playing.paused) return this.#nativeAction.promise;
+      const pending = this.#nativeAction = {
+        videoId: playing.video_id, paused: playing.paused,
+        promise: this.#enqueue(() => {
+          const current = this.nativeStatus();
+          const target = current?.connected && (current.now_playing ||
+            (current.resumable_player?.ended !== true && current.resumable_player));
+          if (!current || current.last_known_player || !target?.video_id) return false;
+          if (!untargetedToggle && (target.video_id !== playing.video_id ||
+              target.playback_id !== playing.playback_id ||
+              (playing.playlist_ytm_id && target.playlist_ytm_id !== playing.playlist_ytm_id) ||
+              (playing.queue_item?.index != null && target.queue_item?.index != null &&
+               target.queue_item.index !== playing.queue_item.index))) return false;
+          return this.#controlNative(action, current, target, expectedVideo, ratingAdvance);
+        })
+          .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })
+          .finally(() => {
+            if (this.#nativeAction === pending) this.#nativeAction = null;
+          }),
+      };
+      return pending.promise;
     }
 
     async #controlNative(action, status, playing, expectedVideo = null, ratingAdvance = false) {

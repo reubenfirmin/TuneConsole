@@ -86,6 +86,27 @@ class RadioCheckpointRepo(Repo):
         return dict(row) if row else None
 
     @snapshot_read
+    def occurrence_track(self, episode, occurrence):
+        """Resolve an episode playlist occurrence to its recording and duration for late journal exits."""
+        from yt_playlist.repos.playlist_entry_rules import resolved_recording_id_sql
+        row = self.conn.execute(f'''
+            SELECT saved.id AS recording_id, t.duration_s AS duration
+            FROM radio_sessions rs
+            JOIN playlist_scopes scope ON scope.id=rs.playlist_scope_id
+            JOIN active_playlists p ON p.playlist_scope_id=rs.playlist_scope_id
+             AND (p.account_id IS rs.account_id OR (scope.kind='app' AND rs.account_id IS NULL))
+            JOIN playlist_items i ON i.playlist_id=p.id AND i.id=?
+            JOIN track_sources s ON s.id=i.track_source_id
+            JOIN catalog_tracks t ON t.id=s.id
+            JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
+            JOIN recordings current ON current.id=s.recording_id
+            JOIN recordings saved ON saved.id={resolved_recording_id_sql()}
+            WHERE rs.id=?
+            LIMIT 1
+        ''', (occurrence, episode)).fetchone()
+        return dict(row) if row else None
+
+    @snapshot_read
     def journal_observations(self, episode, start, end):
         # The same playlist can be reported by its app scope or its YouTube mirror.
         # Local listening captures carry the playlist membership instead.

@@ -106,8 +106,11 @@ class RadioCheckpoints:
             return self.repository.publish(state, phase, revision, reference, rows,
                                            file_id=file_id, expected=expected, now=now, archive=archive)
 
+    def occurrence_track(self, episode, occurrence):
+        return self.repository.occurrence_track(episode, occurrence)
+
     @finalizer
-    def finish(self, episode, ending, *, at):
+    def finish(self, episode, ending, *, at, track=None):
         with self.guard(), self.files.retained():
             header = self.repository.journal_header(episode)
             if not header or header['selected']:
@@ -115,7 +118,10 @@ class RadioCheckpoints:
             state = self.files.read(self._reference(header), kind='radio-session', owner=episode)
             events = (deepcopy(state['journal']) if isinstance(state.get('journal'), list)
                       else radio_journal.historical(state))
-            if not radio_journal.finish(events, at=at, **ending):
+            resolved_track = track
+            if resolved_track is None and (occ := ending.get('occurrence')) is not None:
+                resolved_track = self.repository.occurrence_track(episode, occ)
+            if not radio_journal.finish(events, at=at, **ending, track=resolved_track):
                 return False
             existing_end = state.get('ended_at', header['updated_at'])
             end = at if existing_end is None else max(existing_end, at)
