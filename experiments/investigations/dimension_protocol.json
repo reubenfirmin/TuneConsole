@@ -1,0 +1,28 @@
+{
+  "sample": "ca575bc124fe459c163f020f933982ad6e6fc185928ff361e0659b74b7e223b3",
+  "timezone": "America/Costa_Rica",
+  "lanes": "2397d5223961478c036643ea87938374bd345c9959cc6f109b2f143b7250c784",
+  "followup": ["Match playlist to prior confirmed mix choice and evaluate actual starts inside that playlist", "Compare artist collision rate in previous week versus earlier history where each has at least ten starts"],
+  "methods": ["personal", "exposure", "enduring", "full", "adaptive", "without each dimension"],
+  "responses": ["complete", "early", "like", "skull", "late", "pause", "return"],
+  "levels": ["id", "artist", "album", "group"],
+  "windows_days": {"recent": 7, "fast_fit_half_life": 7},
+  "dimensions": ["affinity", "appetite", "fatigue", "familiarity", "confidence", "interest"],
+  "ridge": 30,
+  "tests": {
+    "17": "Enduring versus exposure and full versus no older responses, by level and outcome",
+    "18": "Remove last-week behavior and direct actions. Compare subsequent dates",
+    "19": "Remove recent repeat pressure. Count repeat outcomes by gap, number of starts, intervening songs, excluding bounces and navigation separately",
+    "20": "Remove earlier exposure volume and distinct dates. Split heard versus unheard",
+    "21": "Shrink response estimates by independent support versus raw. Error by support and consistency",
+    "22": "Fixed versus past-error weighted blend with recent fit by source and prior artist concentration. Simulated artist schedules separately",
+    "23": "Remove group histories from the same model. Compare error, completion and artist/group breadth",
+    "24": "First unique linked action per served list in 24 hours. Compare universal equal signed forecasts, served order and purpose scores. Use album completion separately",
+    "25": "Primary top-three completion ordered by completion forecast. Compare secondary responses of these same picks, individual response forecasts, prior fixed and learned scores and reconstructed SVD/PageRank. Retain midpoint and strict coverage checks"
+  },
+  "surface_scores": {"wheelhouse":"complete", "explore":"like", "fresh":"like", "comfort":"return", "album":"complete", "other":"complete"},
+  "earlier_history_only": true,
+  "later_since": "2026-11-22",
+  "resampling": {"paired_dates": 5000, "seed": 2726},
+  "simulation": {"profiles": 9, "seeds": 48, "first_seed": 274700, "days": 60, "evaluate_last": 30}
+}

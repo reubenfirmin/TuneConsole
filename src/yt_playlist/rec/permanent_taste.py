@@ -7,14 +7,14 @@ from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.listening_calendar import day_at
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
-from yt_playlist.library.listening_evidence import GENERATED_COMPLETION_WEIGHT, generated_play, radio_list_ids, verified_completions
+from yt_playlist.library.listening_evidence import generated_play, radio_list_ids, verified_completions
 from yt_playlist.library import steering_learning
 from yt_playlist.library import listening_evidence
 from yt_playlist.library.listening_window import listening_window
 from yt_playlist.rec import layers, rec_params, recommendation_feedback, transient
 from yt_playlist.repos import live_group_queries
 
-POLICY = 'recent-graduation-v12'
+POLICY = 'recent-graduation-v13'
 PAGE_SIZE = 512
 MIN_DAYS = 3
 MAX_DAYS = 16
@@ -134,7 +134,6 @@ def _collect(reader, work, page_size):
     sessions = {account: layers.PlaybackSession(account, *state)
                 for account, state in work['sessions'].items()}
     radio, quarantined = _eligibility(reader)
-    completed = work['completed_plays']
     votes = []
     before = max(work['after'][0], work['ratings_after'][0]) if work.get('sessions_started', True) else -float('inf')
     for row, deliberate in page[:page_size]:
@@ -154,14 +153,16 @@ def _collect(reader, work, page_size):
             work['after'] = [at, row['id']]
             if 'plays' in work:
                 work['offset'] = work.get('offset', 0) + 1
-            if str(row['id']) in completed:
-                session = layers.advance_session(sessions, {'account_id': account, 'at': at})
-                votes.append((key, row['day'], session.episode, PLAY_SUPPORT * GENERATED_COMPLETION_WEIGHT,
-                              'Completed generated play', at, account, completed[str(row['id'])]))
-            elif not generated_play(row, radio):
-                session = layers.advance_session(sessions, {'account_id': account, 'at': at})
-                if key not in quarantined:
-                    votes.append((key, row['day'], session.episode, PLAY_SUPPORT, 'Play', at, account, row['day']))
+            else:
+                row = listening_evidence.admit_play(row, radio, quarantined, work['completed_plays'])
+                if row is None:
+                    continue
+            session = layers.advance_session(sessions, {'account_id': account, 'at': at})
+            proof = row.get('completed_at')
+            known = day_at(proof, row['timezone']) if proof is not None else row['day']
+            source = 'Completed generated play' if proof is not None else 'Play'
+            votes.append((key, row['day'], session.episode, PLAY_SUPPORT * row.get('weight', 1.),
+                          source, at, account, known))
     work['sessions'] = {account: [state.started_at, state.last_at] for account, state in sessions.items()}
     work['sessions_started'] = True
     axes_for = {}
@@ -276,10 +277,8 @@ def _playback_proofs(reader, cutoff, *, since=-1):
     radio, _ = _eligibility(reader)
     if not any(generated_play(row, radio) for row in rows):
         return {}, None
-    calendars = reader.history.listening_calendars()
     completed = verified_completions(reader, rows, cutoff, radio)
-    return {str(row['id']): day_at(completed[row['id']], calendars.get(row['account_id']))
-            for row in rows if row['id'] in completed}, reader.player_events.latest_id()
+    return completed, reader.player_events.latest_id()
 
 
 def _checkpoint(work):
@@ -397,12 +396,9 @@ def _prepare_current(store, now, *, page_size):
         window = listening_window(reader, now)
         stages = listening_evidence.handoff(window, admitted)
         plays = listening_evidence.unpack(stages, since)
-        calendars = reader.history.listening_calendars()
-        completed = {str(row['id']): day_at(row['completed_at'], calendars.get(row['account_id']))
-                     for row in plays if 'completed_at' in row}
         work = {'until': now, 'after': [since, -1], 'ratings_after': [since, -1],
                 'plays': plays,
-                'facets': {}, 'sessions': {}, 'sessions_started': False, 'completed_plays': completed, 'episodes': {}}
+                'facets': {}, 'sessions': {}, 'sessions_started': False, 'episodes': {}}
         while _collect(reader, work, page_size):
             check_cancellable_work()
         scoped = _supplement(reader, work['facets'], now, since=since, episodes=work['episodes'])
