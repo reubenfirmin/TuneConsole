@@ -64,7 +64,6 @@ const ownership = {
     radio_sessions: `
         radio_queue_items
     `,
-    rec_model_selection_runs: '',
     rec_served_impressions: `
         rec_feedback rec_response_events recommendation_exposure_counts
     `,
@@ -115,7 +114,6 @@ export const entityDescriptions = new Map(Object.entries({
     playlists: "The playlists TuneConsole knows about, including their names and who owns them. The songs and their order are linked to each playlist.",
     predictions: "What the computer inferred about a song, such as how well it fits a Vibe, and which model made that guess.",
     radio_sessions: "Saved On Air sessions, including what was playing and where playback reached in the queue.",
-    rec_model_selection_runs: "Runs that compare different ways of making recommendations and record how each one performed.",
     rec_served_impressions: "Recommendations TuneConsole actually showed, including what was offered, where it appeared, and when.",
     recordings: "The songs TuneConsole recognizes as distinct recordings. Several YouTube videos can point to the same recording, while a live version or cover can have its own.",
     recommendation_pools: "Current song rankings for Home, Fresh, Vibes and On Air.",

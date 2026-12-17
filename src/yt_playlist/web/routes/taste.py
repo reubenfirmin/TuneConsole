@@ -46,8 +46,6 @@ class TastePanels:
             data = taste_views.vibe_training_context(data)
         elif panel == 'settings':
             data = taste_views.settings_context(data)
-        elif panel == 'health':
-            data = taste_views.selection_context(data)
         elif panel == 'feedback':
             data = taste_views.feedback_context(data, self.ctx.now())
             artist_links.preload(
@@ -250,58 +248,6 @@ class TasteSettings:
         self.taste.reset_all(self.ctx.now())
         return _refresh()
 
-    def _autotune_status(self, request):
-        data = taste_views.selection_context(self.queries.selection(self.ctx.now()))
-        resp = self.ctx.templates.TemplateResponse(request, "_partials/autotune_status.html",
-                                          data)
-        if (data["selection"]["state"] not in ("running", "restoring")
-                and request.query_params.get("version") != data["selection"]["version"]):
-            # The poll's final (done) response tells the Model status card to refresh its vector
-            # count / dim and recompute recall@20 against the freshly tuned model.
-            resp.headers["HX-Trigger"] = "autotune-done"
-        return resp
-
-    def taste_autotune(self, request: Request):
-        raise HTTPException(status_code=409, detail="Model selection now runs automatically when there is enough listening evidence.")
-
-    def restore_model_selection(self, request: Request):
-        try:
-            self.taste.restore_selection()
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return self._autotune_status(request)
-
-    def pause_model_selection(self, request: Request):
-        self.taste.pause_selection()
-        return self._autotune_status(request)
-
-    def resume_model_selection(self, request: Request):
-        try:
-            self.taste.resume_selection()
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return self._autotune_status(request)
-
-    def taste_autotune_status(self, request: Request):
-        return self._autotune_status(request)
-
-    def model_selection_history(self, request: Request, page: int = 1):
-        per_page = 25
-        current_page = max(1, page)
-        total = self.ctx.store.model_selection.selection_runs_count() if hasattr(
-            self.ctx.store.model_selection, 'selection_runs_count') else None
-        pages = max(1, (total + per_page - 1) // per_page) if total is not None else 1
-        current_page = min(current_page, pages)
-        data = taste_views.selection_context(
-            self.queries.selection(self.ctx.now(), limit=per_page, offset=(current_page - 1) * per_page))
-        return self.ctx.templates.TemplateResponse(request, "model_selection_history.html", {
-            **data, 'history_page': current_page, 'history_pages': pages, 'history_total': total,
-        })
-
-    def taste_model_status(self, request: Request):
-        # Re-rendered when Auto-tune finishes (autotune-done) so the stat-grid reflects the new model.
-        return self.ctx.templates.TemplateResponse(request, "_partials/model_status.html", self.queries.model_status())
-
     def taste_content_maintenance(self, request: Request):
         return self.ctx.templates.TemplateResponse(request, '_partials/content_maintenance.html',
                                           self.queries.maintenance())
@@ -356,13 +302,6 @@ def build(ctx) -> APIRouter:
     router.post("/taste/param")(settings.taste_param)
     router.post("/taste/reset-param")(settings.taste_reset_param)
     router.post("/taste/reset-all")(settings.taste_reset_all)
-    router.post("/taste/autotune")(settings.taste_autotune)
-    router.post("/taste/model-selection/restore")(settings.restore_model_selection)
-    router.post("/taste/model-selection/pause")(settings.pause_model_selection)
-    router.post("/taste/model-selection/resume")(settings.resume_model_selection)
-    router.get("/taste/autotune-status")(settings.taste_autotune_status)
-    router.get("/taste/model-selection/history")(settings.model_selection_history)
-    router.get("/taste/model-status")(settings.taste_model_status)
     router.get("/taste/content-maintenance")(settings.taste_content_maintenance)
     router.post("/taste/clear-feedback")(settings.taste_clear_feedback)
     router.post("/taste/unban")(settings.taste_unban)

@@ -317,7 +317,7 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     model = "Alpine.$data(document.querySelector('.home-growth'))"
-    page.wait_for_function(f"{model} && !{model}.refreshing")
+    page.wait_for_function(f"window.Alpine && {model} && !{model}.refreshing")
     notice = page.locator('.growth-unlock-notice')
     expect(notice).to_be_hidden()
 

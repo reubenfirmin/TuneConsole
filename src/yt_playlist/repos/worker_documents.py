@@ -10,7 +10,6 @@ SCALAR_OWNERS = {
     'home_revisit_cursor': HOME,
     'artist_start_music_draft': HOME,
     'radio_used_seed_menu': PLAYBACK,
-    'rec_selection_paused': TASTE,
     'bridge_paired': SYNC,
     'enrich_active_run_id': WORKERS,
     'enrich_caught_up_at': WORKERS,

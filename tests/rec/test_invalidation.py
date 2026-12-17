@@ -15,7 +15,6 @@ from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdat
 from yt_playlist.core.migrations import regular
 from yt_playlist.composition.store import Store
 from yt_playlist.repos import recommendation_invalidation as invalidation
-from yt_playlist.repos.state_document_files import MODEL_RUNS
 
 
 TRACK_SPACES = ('rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors')
@@ -42,11 +41,6 @@ def store(native_sql_calls, without_query_timing, _pristine_current_schema, tmp_
             yield database
 
 
-def _selection_evidence(store):
-    return [(identity, started_at, MODEL_RUNS.read(store.conn, f'result:{identity}'))
-            for identity, started_at in store.conn.execute('SELECT id,started_at FROM rec_model_selection_runs')]
-
-
 def _identity_inputs(store):
     with store.conn:
         store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('key')")
@@ -54,13 +48,11 @@ def _identity_inputs(store):
         for table in (*TRACK_SPACES, *ARTIST_SPACES):
             key = '@artist:1' if table in ARTIST_SPACES else 'key'
             embeddings.publish(store.conn, table, [(key, bytes.fromhex('0000803F'))], replace=True)
-    store.model_selection.start_selection(1, {'evidence': True})
     store.rec_model.publish_model_state(recording=RecordingModelUpdate(encoder=MODEL),
                                         artist=ArtistModelUpdate(encoder=MODEL))
     return {
         'history': list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version'))),
         'subjects': list(map(tuple, store.conn.execute('SELECT id,identity_key FROM recordings'))),
-        'evidence': _selection_evidence(store),
     }
 
 
@@ -131,18 +123,17 @@ def test_refresh_retains_playable_menus_usage_and_tv_until_replacement(store, ch
 
 
 @pytest.mark.parametrize('change', ['catalog', 'artist'])
-def test_identity_invalidation_policy_preserves_eligible_spaces_and_rollback_evidence(
+def test_identity_invalidation_policy_preserves_eligible_spaces_and_history(
         change, consumer_store):
     store = consumer_store()
     try:
         original = _identity_inputs(store)
-        original_history, original_subjects, original_evidence = (
-            original[name] for name in ('history', 'subjects', 'evidence'))
+        original_history, original_subjects = (
+            original[name] for name in ('history', 'subjects'))
         track_tables, artist_tables, model = TRACK_SPACES, ARTIST_SPACES, MODEL
         history = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         assert history[:len(original_history)] == original_history
         assert list(map(tuple, store.conn.execute('SELECT id,identity_key FROM recordings'))) == original_subjects
-        assert _selection_evidence(store) == original_evidence
         vectors = {table: embeddings.rows(store.conn, table) for table in (*track_tables, *artist_tables)}
         assert all(vectors[table] == [('key', bytes.fromhex('0000803F'))] for table in track_tables)
         assert all(vectors[table] == [('@artist:1', bytes.fromhex('0000803F'))] for table in artist_tables)
@@ -164,9 +155,6 @@ def test_identity_invalidation_policy_preserves_eligible_spaces_and_rollback_evi
             assert all(count(table)==1 for table in (*track_tables,*artist_tables))
             assert all(embeddings.rows(store.conn, table) == vectors[table] for table in vectors)
         assert store.rec_refresh.revision() is not None
-        identity, version = store.conn.execute('SELECT id,identity_version FROM rec_model_selection_runs').fetchone()
-        assert (MODEL_RUNS.read(store.conn, f'result:{identity}'), version) == ({'evidence': True}, 0)
-        assert _selection_evidence(store) == original_evidence
         assert list(map(tuple, store.conn.execute(
             'SELECT * FROM schema_changes ORDER BY version'))) == history
     finally:

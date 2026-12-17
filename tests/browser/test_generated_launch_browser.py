@@ -158,6 +158,22 @@ def generation_transport(monkeypatch, generated_board_app, page):
 
 
 @pytest.fixture
+def playing_transport(generation_transport):
+    # Music keeps reporting during full page navigations. Use the simulated
+    # companion's own loop so reports end when the transport closes.
+    _, _, bridge, _ = generation_transport
+    loop = bridge._loop
+
+    def report_playing():
+        if (bridge.now_playing or {}).get('paused') is False:
+            bridge.touch_now_playing()
+        loop.call_later(2, report_playing)
+
+    loop.call_soon_threadsafe(report_playing)
+    return generation_transport
+
+
+@pytest.fixture
 def generation_app(monkeypatch, generated_board_app, page):
     with _generation_session(monkeypatch, generated_board_app, page, open_home=True) as session:
         yield session
@@ -568,11 +584,11 @@ def _mix_replaces_on_air_and_returns_to_chooser(
 
 @pytest.mark.parametrize('late_initial_read', [True], ids=['late-rating'])
 def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
-        generation_transport, generated_board_app, page, store, pytestconfig, late_initial_read):
+        playing_transport, generated_board_app, page, store, pytestconfig, late_initial_read):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
 
-    base, _, _, _ = generation_transport
+    base, _, _, _ = playing_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
     selected = ctx._test_wheelhouse
@@ -633,13 +649,13 @@ def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
 
 @pytest.mark.parametrize('paused', [False], ids=['playing'])
 def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
-        generation_transport, generated_board_app, page, store, pytestconfig, paused):
+        playing_transport, generated_board_app, page, store, pytestconfig, paused):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import PlayMusic
     from yt_playlist.composition.music_api_composition import music_api
 
-    base, _, _, frames = generation_transport
+    base, _, _, frames = playing_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio', 'mixes')
     selected = ctx._test_wheelhouse
@@ -675,6 +691,7 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
     page.route(base + '/?panel=radio&fragment=1', lambda route: (fragments.append(route.request.url), route.continue_()))
     for direct in (False, True):
         if direct:
+            assert ctx.bridge.now_playing and ctx.bridge.now_playing['paused'] is paused
             page.goto(base + '/artists')
             expect(link).to_be_visible()
         expect(link).to_have_attribute('href', '/?panel=radio#radio')
@@ -871,7 +888,7 @@ def test_playlist_radio_launch_survives_initial_status(
     expect(page.locator('.radio-session')).to_be_visible(timeout=15000)
 
 
-def test_stream_song_click_hands_playback_from_another_app_tab(
+def test_second_tab_shows_poster_without_starting_another_player(
         generation_transport, generated_board_app, page, store):
     from tests.home_fixture_support import returning_listener
 
@@ -880,6 +897,7 @@ def test_stream_song_click_hands_playback_from_another_app_tab(
     returning_listener(store, 'radio')
     started = ctx.radio.start(recording_key=ctx._test_wheelhouse[0]['key'])
     page.goto(base)
+    page.wait_for_function('!!window.playbackController')
     page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
     page.wait_for_function('''() => {
       const state = window.playbackController.state();
@@ -887,34 +905,34 @@ def test_stream_song_click_hands_playback_from_another_app_tab(
     }''')
 
     clicked = page.context.new_page()
+    errors, sockets = [], []
+    clicked.on('pageerror', lambda error: errors.append(str(error)))
+    clicked.on('websocket', lambda socket: sockets.append(socket.url))
     try:
+        current = bridge.now_playing['video_id']
         clicked.goto(base + '/#radio')
-        # A stream can refill between reading the first row and clicking its artwork.
-        first = clicked.locator('.radio-proposed-track[data-video-id]').first
-        expect(first.locator('.radio-proposed-art')).to_be_enabled(timeout=15000)
-        target = first.get_attribute('data-video-id')
-        song = clicked.locator(f'.radio-proposed-track[data-video-id="{target}"]').first
-        target_title = song.locator('.radio-proposed-song').inner_text()
-        assert target != bridge.now_playing['video_id']
-        assert clicked.evaluate('window.playbackController.state()?.restored')
-        assert not clicked.locator('.global-now-playing .hs-now').evaluate(
-            "card => card.classList.contains('paused')")
-        expect(clicked.locator('.global-now-playing .hs-eq')).to_be_hidden()
-        with clicked.expect_response(lambda response: response.url.endswith('/radio/select')) as selected_song:
-            song.locator('.radio-proposed-art').click()
-        assert selected_song.value.json()['ok']
-        clicked.wait_for_function('''video => {
-          const state = window.playbackController.state();
-          return state?.entry.videoId === video && !state.paused && !state.starting;
-        }''', arg=target, timeout=15000)
-        assert bridge.now_playing['video_id'] == target and bridge.now_playing['paused'] is False
-        expect(clicked.locator('.global-now-playing .hs-now-title')).to_have_text(target_title)
-        expect(clicked.locator('.global-now-playing').get_by_role('button', name='Pause', exact=True)).to_be_visible()
+        poster = clicked.get_by_role('button', name='Use the other tab')
+        expect(poster).to_be_visible()
+        expect(poster).to_be_disabled()
+        assert clicked.evaluate('!window.playbackController && !window.Alpine')
+        assert clicked.locator('#app-page, .global-now-playing').count() == 0
+        clicked.reload()
+        expect(poster).to_be_visible()
+        assert bridge.now_playing['video_id'] == current and not bridge.now_playing['paused']
+        waiting = "async () => (await navigator.locks.query()).pending.some(lock => lock.name === 'tuneconsole-app')"
+        clicked.wait_for_function(waiting)
+        original_poster = poster.element_handle()
+        page.reload()
+        page.wait_for_function('!!window.playbackController')
+        clicked.wait_for_function(waiting)
+        assert original_poster.evaluate('button => button.isConnected')
+        expect(poster).to_be_visible()
+        assert not errors and not sockets
     finally:
         clicked.close()
 
 
-def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
+def test_stream_song_can_retry_when_playback_lock_is_busy(
         generation_transport, generated_board_app, page, store):
     from tests.home_fixture_support import returning_listener
 
@@ -925,7 +943,7 @@ def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
     ctx.radio.start(recording_key=selected[0]['key'])
     holder = page.context.new_page()
     try:
-        holder.goto(base + '/artists')
+        holder.goto(base + '/static/favicon.svg')
         holder.evaluate('''() => {
           void navigator.locks.request('tuneconsole-playback', lock =>
             new Promise(resolve => { window.releaseTestLock = resolve; window.testLockHeld = !!lock; }));

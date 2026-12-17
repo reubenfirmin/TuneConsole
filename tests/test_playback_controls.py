@@ -774,51 +774,24 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_ownership_lock_waits_for_web_lock_release_and_inflight_acquire():
+def test_playback_lock_cannot_be_taken_from_active_player():
     node = shutil.which('node')
     if not node:
-        pytest.skip('Node.js is required to exercise ownership lock handoff')
+        pytest.skip('Node.js is required to exercise playback ownership')
     script = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 
-let holderCallbackPromise;
 let lockHeld = false;
-let releaseAsyncLock;
-let finishAsyncLockCallback;
-const channels = [];
-
-class FakeBroadcastChannel {
-  constructor(name) {
-    this.name = name;
-    this.listeners = [];
-    channels.push(this);
-  }
-  addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
-  removeEventListener(type, fn) { if (type === 'message') this.listeners = this.listeners.filter(f => f !== fn); }
-  postMessage(data) {
-    for (const ch of channels) {
-      if (ch !== this && ch.name === this.name) {
-        for (const fn of [...ch.listeners]) fn({data});
-      }
-    }
-  }
-}
-
-function makeEnv({asyncAcquire = false} = {}) {
+function makeEnv() {
   const window = new EventTarget();
   const document = new EventTarget();
   window.navigator = {
     locks: {
       request: async (_name, opts, fn) => {
-        if (asyncAcquire) {
-          await new Promise(resolve => { releaseAsyncLock = resolve; });
-        }
         if (opts?.ifAvailable && lockHeld) return fn(null);
         lockHeld = true;
         try {
           await fn({name: _name});
-          // Simulate browser LockManager async teardown after callback resolves.
-          await new Promise(resolve => { finishAsyncLockCallback = resolve; });
         } finally {
           lockHeld = false;
         }
@@ -826,8 +799,7 @@ function makeEnv({asyncAcquire = false} = {}) {
     },
   };
   const context = vm.createContext({
-    window, document, BroadcastChannel: FakeBroadcastChannel,
-    crypto: {randomUUID: () => 'handoff-1', getRandomValues: a => a},
+    window, document,
     setTimeout, clearTimeout, console,
   });
   vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-sources.js', 'utf8'), context);
@@ -835,47 +807,23 @@ function makeEnv({asyncAcquire = false} = {}) {
 }
 
 (async () => {
-  const events = [];
   let idle = false;
-  const ownerSources = makeEnv();
-  const owner = ownerSources.createOwnershipLock({
-    onRelease: async () => { idle = true; events.push('onRelease'); },
-    isIdle: () => idle,
-  });
+  const owner = makeEnv().createOwnershipLock({isIdle: () => idle});
   let releaseInside;
   const heldDone = owner.whileOwned(() => new Promise(resolve => { releaseInside = resolve; }));
   await new Promise(resolve => setImmediate(resolve));
-  assert(owner.hasLock());
+  assert(lockHeld);
   releaseInside();
   await heldDone;
 
-  // Second tab requests handoff while owner still holds lock (not idle yet).
-  const receiverSources = makeEnv();
-  const receiver = receiverSources.createOwnershipLock({
-    onRelease: async () => {},
-    isIdle: () => true,
-  });
-  // Listen for the BroadcastChannel reply on the receiver channel.
-  channels[1].addEventListener('message', ({data}) => {
-    if (data?.kind === 'released') events.push('broadcast-released:' + lockHeld);
-  });
-
-  const handoffPromise = receiver.whileOwned(async () => {
-    events.push('receiver-acquired:' + lockHeld);
-    return true;
-  }, () => false, true);
-
+  const receiver = makeEnv().createOwnershipLock({isIdle: () => true});
+  assert.equal(await receiver.whileOwned(() => true, () => false), false);
+  assert(lockHeld);
+  idle = true;
+  owner.releaseIfIdle();
   await new Promise(resolve => setImmediate(resolve));
-  // Owner released JS callback, but LockManager teardown hasn't finished yet!
-  assert.equal(lockHeld, true);
-  assert(!events.some(e => e.startsWith('broadcast-released:')),
-    'released must NOT broadcast before navigator.locks finishes releasing');
-
-  finishAsyncLockCallback();
-  const acquired = await handoffPromise;
-  assert.equal(acquired, true);
-  assert(events.includes('broadcast-released:false'), events);
-  assert(events.includes('receiver-acquired:true'), events);
+  assert.equal(lockHeld, false);
+  assert.equal(await receiver.whileOwned(() => true, () => false), true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],

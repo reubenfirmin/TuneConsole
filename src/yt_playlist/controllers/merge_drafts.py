@@ -204,10 +204,10 @@ def member_tracks(playlists, labels, sequences, *, version_groups=None):
                     ytm=p.provider_playlist_id) for n, p in enumerate(playlists)]
     tracks, orders = {}, [[] for _ in playlists]
     for member, rows in enumerate(sequences):
-        for position, (key, video, title, artist, duration, available) in enumerate(rows):
+        for position, (key, video, title, artist, duration, available, recording_id) in enumerate(rows):
             tid = 'k:' + key if key else ('v:' + video if video else '')
             row = tracks.setdefault(tid, dict(tid=tid, title=title, artist=artist, video_id=video,
-                video_ids=[], available=available, duration=duration,
+                recording_id=recording_id, video_ids=[], available=available, duration=duration,
                 present=[False] * len(playlists), pos=[None] * len(playlists)))
             if video and video not in row['video_ids']:
                 row['video_ids'].append(video)

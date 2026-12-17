@@ -27,7 +27,7 @@ def test_artist_pressure_traverses_a_repeating_neighbor_to_related_alternatives(
               '2': tracks('Underworld', 20, start=30),
               '3': [row for index in range(5) for row in tracks(f'Electronic {index}', 2)],
               '4': tracks('Distant', 20), '5': tracks('Disconnected', 20)}
-    result = group_home._group_tracks('1', groups, data, 2, 2,
+    result = group_home._group_tracks('1', groups.get, data, 2, 2,
                                      neighbors=data['adjacency'].get,
                                      order=(lambda rows: list(reversed(rows))) if vibe else None)
     counts = Counter(performer for row in result for performer in artist_variety.members(row))
@@ -40,7 +40,7 @@ def test_diverse_anchor_needs_no_neighbor_tracks():
     data = context({1: [(2, .9, .9)]})
     groups = {'1': [row for index in range(12) for row in tracks(f'Artist {index}', 2)],
               '2': tracks('Neighbor', 30)}
-    assert group_home._group_tracks('1', groups, data, 2, 2,
+    assert group_home._group_tracks('1', groups.get, data, 2, 2,
                                     neighbors=lambda _group: pytest.fail('Diverse anchor needs no graph read')) == groups['1']
 
 
@@ -52,7 +52,7 @@ def test_collaborators_and_album_caps_apply_across_group_boundaries():
                   for index in range(8)]
     alternatives = [tracks(f'Other {index}', 1)[0] for index in range(8)]
     groups = {'1': tracks('Underworld', 25), '2': collaborations + same_album + alternatives}
-    result = group_home._group_tracks('1', groups, data, 2, 2, neighbors=data['adjacency'].get)
+    result = group_home._group_tracks('1', groups.get, data, 2, 2, neighbors=data['adjacency'].get)
     counts = Counter(performer for row in result for performer in artist_variety.members(row))
     assert len(result) == 12 and counts['Underworld'] == 2
     assert max(counts.values()) == 2
@@ -65,7 +65,7 @@ def test_genuine_related_scarcity_still_fills_without_borrowing_disconnected_mus
     data = context({1: [(2, .9, .9)]} if connected else {})
     groups = {'1': tracks('Underworld', 30), '2': tracks('Underworld', 20, start=30),
               '5': [tracks(f'Unrelated {index}', 1)[0] for index in range(20)]}
-    result = group_home._group_tracks('1', groups, data, 2, 2, neighbors=data['adjacency'].get)
+    result = group_home._group_tracks('1', groups.get, data, 2, 2, neighbors=data['adjacency'].get)
     assert len(result) == len({row['key'] for row in result}) == 12
     assert {row['artist'] for row in result} == {'Underworld'}
 
@@ -77,7 +77,7 @@ def test_confirmed_versions_cannot_reenter_through_an_adjacent_group():
     alternatives = [tracks(f'Other {index}', 1)[0] for index in range(10)]
     policy = {'confirmed_memberships': {row['key']: ['same-song'] for row in anchor + versions}}
     groups = {'1': anchor, '2': versions + alternatives}
-    result = group_home._group_tracks('1', groups, data, 2, 2,
+    result = group_home._group_tracks('1', groups.get, data, 2, 2,
                                      neighbors=data['adjacency'].get, version_policy=policy)
     assert len(result) == 11, 'Confirmed versions remain excluded even if that leaves a short mix'
     assert sum(row['key'] in policy['confirmed_memberships'] for row in result) == 1

@@ -383,6 +383,11 @@ test('logical app slots rotate independently of output and dedupe native present
   await env.controller.observeYouTube({connected: true, now_playing: sample(alternate)}, performance.now() + 10);
   assert.equal(env.controller.state().entry.videoId, 'alternate-seed');
   assert.equal(rotations.length, 1, 'a different source of the same app occurrence is not a new slot');
+  const later = {...second, occurrenceId: 19, videoId: 'later', radio: {...saved.radio, position: 11}};
+  await env.controller.observeYouTube({connected: true, now_playing: {...sample(later), correcting_queue: true}},
+    performance.now() + 15);
+  assert.equal(rotations.length, 1, 'a transient wrong song must not advance the app slot');
+  assert.equal(env.controller.state().entry.occurrenceId, 17);
   await env.controller.observeYouTube({connected: true, now_playing: sample(second)}, performance.now() + 20);
   assert.equal(env.controller.state().entry.occurrenceId, 18);
   assert.equal(rotations.length, 2);

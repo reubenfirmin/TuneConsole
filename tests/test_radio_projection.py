@@ -22,6 +22,12 @@ def test_history_positions_follow_the_saved_queue_after_repeats_and_removals():
     assert all('radio_position' not in track for track in (a, b, c, removed))
 
 
+def test_missing_song_is_not_inserted_into_history_when_music_jumps_ahead():
+    tracks = [{'key': key} for key in ('FOIMAL', 'Forest of Wishes', 'Love Lights the Underground')]
+    history = history_tracks(tracks, [tracks[0], tracks[2]], 2, 2)
+    assert [row['radio_position'] for row in history] == [0, 2]
+
+
 def test_attempted_songs_remain_visible_without_becoming_listening_evidence():
     tracks = [{'key': key, **({'unplayed': True} if key in {'failed-a', 'failed-b'} else {})}
               for key in ('first', 'failed-a', 'failed-b', 'current', 'future')]

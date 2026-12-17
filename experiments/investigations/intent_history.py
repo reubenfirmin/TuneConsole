@@ -185,7 +185,7 @@ class Catalog:
 
 
 def music_scores(facts,fold,events,catalog):
-    keys,matrix = embedding_training.build_vectors_from_baskets(fold['extra'],**facts['setup'])
+    keys,matrix = embedding_training.build_vectors_from_baskets(fold['extra'], dim=facts['dim'])
     index = {k:i for i,k in enumerate(keys)}
     rows = facts['catalog']
     ix = [index.get(r['key'],-1) for r in rows]

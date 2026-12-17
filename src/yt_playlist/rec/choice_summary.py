@@ -1,5 +1,4 @@
 """Pure descriptive episode outcomes over immutable choice evidence."""
-import math
 
 from yt_playlist.rec import choice_attribution
 
@@ -52,10 +51,9 @@ def summarize(decisions, formats, choice_days):
     """Episode/day counts and finite-record coverage, never one trial per generated track.
 
     A return requires a fresh deliberate choice after a previously confirmed start on an earlier
-    local listening day. Continued autoplay alone cannot produce a return. Completion describes the observed
-    playhead under the existing exit rule; it does not claim attentive listening or enjoyment.
+    local listening day. Continued autoplay alone cannot produce a return.
     """
-    from yt_playlist.library.listen_derive import classify_exit
+    from yt_playlist.library.listen_derive import response_class
     rows = {format: {'observed_exit_episodes': 0, 'completion_episodes': 0,
                      'early_exit_episodes': 0, 'unknown_ending_episodes': 0,
                      'known_coverage_episodes': 0, 'mean_track_coverage': None, 'return_days': 0}
@@ -88,11 +86,7 @@ def summarize(decisions, formats, choice_days):
                 state['videos'].add(video)
             if event['kind'] != 'experience' or details.get('kind') not in {'track_exit', 'ended', 'bye'}:
                 continue
-            position, duration = details.get('position'), details.get('duration')
-            if not all(isinstance(value, (int, float)) and math.isfinite(value)
-                       for value in (position, duration)) or position < 0:
-                continue
-            classification = classify_exit(position, duration)
+            classification = response_class(details)
             if classification == 'unknown':
                 continue
             state['exits'].add(video)

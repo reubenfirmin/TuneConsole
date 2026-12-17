@@ -43,13 +43,14 @@ def write(tmp_path, native=None, **changes):
     return path, group
 
 
-def test_averaging_native_excerpts_preserves_declared_moderate_activation_mapping(tmp_path):
+def test_cruise_peaks_at_one_third_arousal_and_takes_the_median_excerpt(tmp_path):
     path, _group = write(tmp_path)
     model = runtime.load(path)
     quiet, forceful = [.1] + [0.] * 199, [.9] + [0.] * 199
-    assert runtime.score(model, [quiet, forceful])['score'] == pytest.approx(.9)
-    mean_mapped = (runtime.score(model, [quiet])['score'] + runtime.score(model, [forceful])['score']) / 2
-    assert mean_mapped == pytest.approx(.5)
+    gentle = [1 / 3] + [0.] * 199
+    assert runtime.score(model, [gentle])['score'] == pytest.approx(.9)
+    assert runtime.score(model, [quiet, forceful])['score'] == pytest.approx(.5125)
+    assert runtime.score(model, [quiet, gentle, forceful])['score'] == pytest.approx(.55)
     assert runtime.score(model, [quiet])['sample_count'] == 1
 
 
@@ -58,8 +59,8 @@ def test_each_native_source_is_exposed_before_equal_combination(tmp_path):
     payload['deam']['model']['intercept'][0] = .2
     path, _group = write(tmp_path, payload)
     actual = runtime.score(runtime.load(path), [[.1] + [0.] * 199])
-    assert actual['source_scores'] == pytest.approx({'pmemo': .5, 'deam': .2})
-    assert actual['score'] == pytest.approx(.35)
+    assert actual['source_scores'] == pytest.approx({'pmemo': .55, 'deam': .25})
+    assert actual['score'] == pytest.approx(.4)
 
 
 def test_source_replay_rejects_errors_that_cancel_in_the_ensemble():
@@ -84,7 +85,7 @@ def test_cruise_override_preserves_five_shared_scores_and_overall_classification
     for vibe in group['labels']:
         if vibe != 'cruise':
             assert active['suitability'][vibe] == off['suitability'][vibe]
-    assert active['suitability']['cruise'] == pytest.approx(.5)
+    assert active['suitability']['cruise'] == pytest.approx(.55)
     assert sum(active['suitability'].values()) != pytest.approx(1.)
 
 

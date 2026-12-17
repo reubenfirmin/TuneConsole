@@ -1,10 +1,27 @@
 function trackDetails(videoId, status, recordingId = null) {
+  let ratingRead;
   return {
     videoId, recordingId, status, busy: false, playingRequest: false, error: '', destroyed: false,
     init() {
       this.status = window.tcRatings.current(this) || this.status;
     },
-    destroy() { this.destroyed = true; },
+    // Reload can render before a save and mount after the old page cleared
+    // its pending click. Only the detail page needs this read, not each row.
+    async refreshRating() {
+      const ratings = window.tcRatings;
+      if (!recordingId || ratings.current(this)) return;
+      const version = ratings.version();
+      ratingRead = new AbortController();
+      try {
+        const response = await ratings.read(this, AbortSignal.any([ratingRead.signal, AbortSignal.timeout(5000)]));
+        if (!response.ok) return;
+        const result = await response.json();
+        if (!this.destroyed) ratings.observe({recordingId, videoId}, result.status, version);
+      } catch (error) {
+        if (!this.destroyed) console.debug('Track rating unavailable', error);
+      }
+    },
+    destroy() { this.destroyed = true; ratingRead?.abort(); },
     ratingChanged(detail) {
       if (this.recordingId && detail.recordingId ? detail.recordingId === this.recordingId :
           this.videoId && detail.videoId === this.videoId) {

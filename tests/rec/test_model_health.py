@@ -33,6 +33,13 @@ def worker_for(store, monkeypatch):
     return worker
 
 
+def test_health_waits_for_fresh_checks_after_track_selector_retirement(store):
+    store.rec_proposals.put_proposals(model_health.SURFACE, {
+        'version': 2, 'inputs': 'previous', 'temporal': {'method': 'item2vec'}}, 1000)
+    view = model_health.view(store, 1001)
+    assert view['health_pending'] and not view['health_ready'] and 'temporal' not in view
+
+
 def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, monkeypatch):
     worker = worker_for(store, monkeypatch)
     calls = []

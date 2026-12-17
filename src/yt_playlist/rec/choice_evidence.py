@@ -150,7 +150,7 @@ def _model_context(store, now, *, facet_leans=None):
               "collaborative_inputs": recording.fit_fingerprint,
               "album_feedback": album_feedback_state.state(store),
               "format_preference": store.settings.get_setting("home_format"),
-              "method": store.settings.get_setting("rec_embed_method"),
+              "method": "svd",
               "dim": store.settings.get_setting("rec_dim")}
     def taste(value):
         import base64
@@ -298,7 +298,9 @@ def refresh_report(store, now):
         'group_learning': group_learning.POLICY,
         'halflife': rec_params.get_param(store, 'choice_halflife_d'),
         'attribution': rec_params.get_param(store, 'choice_attribution_h'),
+        'exit_rules': list(rec_params.exit_rules(store)),
         'horizon': rec_params.get_param(store, 'recent_horizon_days'),
+        "qualification": rec_params.get_params(store, ("choice_saved_days", "permanent_support")),
         'album_identity': [2, store.collection.album_alias_revision()],
         'listener_policy': [choice_statistics.INTEREST_POLICY, choice_timezone(store),
                             {str(account): zone for account, zone in store.history.listening_calendars().items()}],

@@ -17,16 +17,16 @@ def test_member_tracks_groups_alternate_versions_and_orders_contiguously():
     p1 = _pl(1, 'Train A')
     p2 = _pl(2, 'Train B')
     seq_a = [
-        ('k-open', 'v-open', 'Opening', 'Artist One', 200, 1),
-        ('k-mid', 'v-mid', 'Middle', 'Artist Two', 210, 1),
-        ('k-lg-617', 'v-lg-617', 'L&G Psychedelic', 'Almunia', 377, 1),
-        ('k-end', 'v-end', 'Closing', 'Artist Three', 220, 1),
+        ('k-open', 'v-open', 'Opening', 'Artist One', 200, 1, 1),
+        ('k-mid', 'v-mid', 'Middle', 'Artist Two', 210, 1, 2),
+        ('k-lg-617', 'v-lg-617', 'L&G Psychedelic', 'Almunia', 377, 1, 3),
+        ('k-end', 'v-end', 'Closing', 'Artist Three', 220, 1, 4),
     ]
     seq_b = [
-        ('k-open', 'v-open', 'Opening', 'Artist One', 200, 1),
-        ('k-lg-554', 'v-lg-554', 'L&G Psychedlic', 'Almunia', 354, 1),
-        ('k-unique-b', 'v-ub', 'Detour', 'Artist Four', 190, 1),
-        ('k-end', 'v-end', 'Closing', 'Artist Three', 220, 1),
+        ('k-open', 'v-open', 'Opening', 'Artist One', 200, 1, 1),
+        ('k-lg-554', 'v-lg-554', 'L&G Psychedlic', 'Almunia', 354, 1, 5),
+        ('k-unique-b', 'v-ub', 'Detour', 'Artist Four', 190, 1, 6),
+        ('k-end', 'v-end', 'Closing', 'Artist Three', 220, 1, 4),
     ]
     members, tracks = member_tracks([p1, p2], {1: 'Main'}, [seq_a, seq_b])
     assert len(members) == 2
@@ -70,8 +70,8 @@ def test_member_tracks_groups_alternate_versions_and_orders_contiguously():
 ])
 def test_merge_shares_two_edits_between_title_and_artist(title, artist, grouped):
     _, tracks = member_tracks([_pl(1, 'A'), _pl(2, 'B')], {}, [
-        [('long', 'v1', 'L&G Psychedelic', 'Almunia', 377, 1)],
-        [('short', 'v2', title, artist, 354, 1)],
+        [('long', 'v1', 'L&G Psychedelic', 'Almunia', 377, 1, 1)],
+        [('short', 'v2', title, artist, 354, 1, 2)],
     ])
     assert len(tracks) == 2
     assert tracks[0]['alt_group'] == tracks[1]['alt_group']
@@ -80,9 +80,9 @@ def test_merge_shares_two_edits_between_title_and_artist(title, artist, grouped)
 
 def test_only_cannot_exclude_a_distant_song_through_a_chain_of_typos():
     members, tracks = member_tracks([_pl(1, 'A'), _pl(2, 'B')], {}, [
-        [('first', 'v1', 'Sunrise', 'Almunia', 200, 1),
-         ('last', 'v3', 'Sunshine', 'Almunia', 300, 1)],
-        [('middle', 'v2', 'Sunrine', 'Almunia', 250, 1)],
+        [('first', 'v1', 'Sunrise', 'Almunia', 200, 1, 1),
+         ('last', 'v3', 'Sunshine', 'Almunia', 300, 1, 3)],
+        [('middle', 'v2', 'Sunrine', 'Almunia', 250, 1, 2)],
     ])
     params = edit({'excluded': [], 'pick': {}}, members, tracks, 'only', 'k:middle')
     assert len(params['excluded']) == 1
@@ -94,8 +94,8 @@ def test_edit_only_selects_one_version_switches_and_preserves_multi_select():
         [p1, p2],
         {1: 'Main'},
         [
-            [('k-a', 'v-a', 'Song Name (Live)', 'Artist', 240, 1)],
-            [('k-b', 'v-b', 'Song Name', 'Artist', 210, 1)],
+            [('k-a', 'v-a', 'Song Name (Live)', 'Artist', 240, 1, 1)],
+            [('k-b', 'v-b', 'Song Name', 'Artist', 210, 1, 2)],
         ],
     )
     params = {'excluded': [], 'pick': {}, 'sort': 'playlist', 'mode': 'interleaved', 'keep': '1'}

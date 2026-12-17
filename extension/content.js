@@ -7,7 +7,7 @@
 (() => {
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
-  const RECEIVER_REVISION = 34;
+  const RECEIVER_REVISION = 37;
   const targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
@@ -104,10 +104,23 @@
     return {ok: true};
   };
 
-  const clickNext = (videoId, snapshot, ratingAdvance = false) => {
+  const requestNext = ({videoId, intentId, ratingAdvance = false}, snapshot) => {
     if (!videoId || !snapshot || snapshot.videoId !== videoId) {
       return {ok: false, error: "The playing song changed. Try again."};
     }
+    // Chrome copies CustomEvent detail between worlds. Receive the result
+    // synchronously during dispatch so a stale skip can retire immediately.
+    let status;
+    const onResult = event => {
+      if (event.detail?.intentId === intentId) status = event.detail.status;
+    };
+    window.addEventListener('tc-next-result', onResult);
+    try {
+      window.dispatchEvent(new CustomEvent('tc-next', {detail: {videoId, intentId}}));
+    } finally {
+      window.removeEventListener('tc-next-result', onResult);
+    }
+    if (status !== 'accepted') return {ok: false, stale: status === 'stale'};
     if (snapshot.brandKnown === true) {
       try {
         chrome.runtime.sendMessage({type: "pevent", kind: "next", videoId,
@@ -115,22 +128,6 @@
           brandId: snapshot.brandId || "", brandKnown: true, ratingAdvance});
       } catch (e) {}
     }
-    // MAIN can accept this Skip while a saved queue refresh is still pending,
-    // including when Music's own 1-song queue has its Next button disabled.
-    if (!window.dispatchEvent(new CustomEvent('tc-next', {cancelable: true}))) {
-      return {ok: true};
-    }
-    // Prefer the player's direct nextVideo() API in MAIN world before falling back to the DOM button.
-    if (!window.dispatchEvent(new CustomEvent('tc-player-next', {cancelable: true}))) {
-      return {ok: true};
-    }
-    const control = document.querySelector("ytmusic-player-bar .next-button");
-    const button = control && (control.querySelector("button") || control);
-    if (!button || control.disabled || button.disabled ||
-        control.getAttribute("aria-disabled") === "true" || button.getAttribute("aria-disabled") === "true") {
-      return {ok: false, error: "The player has no next song available."};
-    }
-    button.click();
     return {ok: true};
   };
 
@@ -331,6 +328,12 @@
   };
   const onCommand = (msg, _sender, sendResponse) => {
     if (receiver.stopped) return;
+    // The worker cancels future deliveries. A Next already here may still
+    // be waiting for the player probe, even when the video is now paused.
+    if (msg.type === 'pause' || msg.type === 'pause-for-tv' ||
+        (msg.type === 'player-control' && msg.action === 'pause')) {
+      if (receiver.nextIntent) receiver.nextIntent.cancelled = true;
+    }
     if (msg.type === "sensor-ping") {
       // Fetch readiness needs only this receiver. Health also asks MAIN to sample immediately,
       // so timer throttling in background tabs does not look like a failed sensor.
@@ -350,13 +353,18 @@
     }
     if (msg.type === "next") {
       // One retained worker intent may arrive again after a lost reply or worker
-      // suspension. Keep its execution in this document, beside the native click,
+      // suspension. Keep its execution in this document, beside the navigation,
       // so an uncertain response can never turn one request into two advances.
       const command = retainedCommand('nextIntent', msg, sendResponse);
       if (!command) return true;
       const {finish} = command;
+      const intent = receiver.nextIntent;
       probePlayer(snapshot => {
         try {
+          if (intent?.cancelled || intent !== receiver.nextIntent) {
+            finish({ok: false, stale: true});
+            return;
+          }
           if (!snapshot?.videoId || msg.brandId !== undefined && !snapshot.brandKnown) {
             command.retry();
             finish({ok: false});
@@ -371,14 +379,13 @@
             finish({ok: false, stale: true});
             return;
           }
-          const result = clickNext(msg.videoId, snapshot, msg.ratingAdvance === true);
+          const result = requestNext(msg, snapshot);
           if (result.ok) {
             finish({ok: true, attempted: true});
           } else {
-            // A missing button is safe to retry. A different song is a stale
-            // occurrence and must not become a command for that new song.
-            if (snapshot?.videoId === msg.videoId) command.retry();
-            finish({...result, stale: !!snapshot?.videoId && snapshot.videoId !== msg.videoId});
+            if (snapshot.videoId !== msg.videoId) result.stale = true;
+            if (!result.stale) command.retry();
+            finish(result);
           }
         }
         catch (e) { finish({ok: false, attempted: true, error: String(e)}); }
@@ -553,6 +560,7 @@
         metadataVerified: np.metadataVerified === true,
         videoVerified: np.videoVerified === true,
         outputReady: np.outputReady === true, ended: np.ended === true, playbackFailure: np.playbackFailure,
+        correctingQueue: np.correctingQueue === true,
         likeStatus, videoId: vid, playlist: lst, queueItem: np.queueItem, albumBrowseId, position, duration, paused: !!np.paused,
         durationVideoId: np.durationVideoId,
         muted: !!np.muted, bindingConflict: !!np.bindingConflict,
@@ -571,6 +579,7 @@
       metadataVerified: np.metadataVerified === true,
       videoVerified: np.videoVerified === true,
       outputReady: np.outputReady === true, ended: np.ended === true, playbackFailure: np.playbackFailure,
+      correctingQueue: np.correctingQueue === true,
       likeStatus, videoId: vid, playlist: lst, queueItem: np.queueItem, albumBrowseId, position, duration,
       durationVideoId: np.durationVideoId, bindingConflict: !!np.bindingConflict,
       listeningId: np.listeningId,

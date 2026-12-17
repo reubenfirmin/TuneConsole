@@ -57,9 +57,8 @@ data-curve-recording="{{ track.recording_id or '' }}" data-curve-video="{{ track
     {% if not reading.songs %}
       <p class="learning-context">{{ 'No listening in an active session.' if identity == 'now' else 'No listening recorded today.' }}</p>
     {% elif reading.compared %}
-    {% if reading.mixes.rows or reading.moves.up or reading.moves.down %}
-    <div class="listening-effects-content">
     {% if reading.mixes.rows %}
+    <div class="listening-effects-content">
     <section class="listening-mix-comparison" aria-label="Music for mixes with {{ title }} listening">
     <h5>Music for mixes</h5>
       <div class="listening-bar-key"><span>Before</span><span>After</span></div>
@@ -73,34 +72,12 @@ data-curve-recording="{{ track.recording_id or '' }}" data-curve-video="{{ track
       {% endfor %}
       </ul>
     </section>
-    {% endif %}
-
-    {% if reading.moves.up or reading.moves.down %}
-    <div class="listening-move-sections">
-      {% for direction, label in [('up', 'Moving up'), ('down', 'Moving down')] %}
-      {% if reading.moves[direction] %}
-      <section class="listening-move-section" aria-label="{{ label }} with {{ title }} listening">
-        <h5>{{ label }}</h5>
-        <ul class="listening-song-moves">
-          {% for row in reading.moves[direction] %}
-          <li {{ curve(tracks[row.key]) }}>
-            <div class="listening-move-song">{{ song(tracks[row.key]) }}</div>
-            <div class="listening-move-detail"><span>#{{ row.before }} to #{{ row.after }}</span>
-              <small>{% if direction == 'up' %}{% if row.cause == 'score' %}{{ row.reason }} raises this song's relative score{% else %}Other songs fall more with {{ row.reason|lower }}{% endif %}{% else %}{% if row.cause == 'score' %}{{ row.reason }} lowers this song's relative score{% else %}Other songs gain more from {{ row.reason|lower }}{% endif %}{% endif %}</small></div>
-          </li>
-          {% endfor %}
-        </ul>
-      </section>
-      {% endif %}
-      {% endfor %}
-    </div>
-    {% endif %}
     </div>
     {% else %}
       <p class="learning-context">{% if not reading.enabled %}Listening adjustment is off.
-        {% elif reading.mixes.superseded %}Now takes priority for mixes; no additional song-ranking changes from Today.
-        {% elif reading.unfinished %}No recommendation changes yet; {{ reading.unfinished }} {{ 'play needs' if reading.unfinished == 1 else 'plays need' }} a confirmed finish.
-        {% elif reading.unmatched %}No recommendation changes yet; {{ reading.unmatched }} {{ 'song is' if reading.unmatched == 1 else 'songs are' }} not matched to similar music yet.
+        {% elif reading.mixes.superseded %}Now takes priority for mixes.
+        {% elif reading.unfinished %}No recommendation changes yet. {{ reading.unfinished }} {{ 'play needs' if reading.unfinished == 1 else 'plays need' }} a confirmed finish.
+        {% elif reading.unmatched %}No recommendation changes yet. {{ reading.unmatched }} {{ 'song is' if reading.unmatched == 1 else 'songs are' }} not matched to similar music yet.
         {% else %}No recommendation changes from this listening.{% endif %}</p>
     {% endif %}
     {% endif %}

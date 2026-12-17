@@ -2,7 +2,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from yt_playlist.web.chart_series import candle_geometry, comparison_paths, frequency_polygon
+from yt_playlist.web.chart_series import candle_geometry, frequency_polygon
 
 
 def test_chart_formats_and_missing_evidence():
@@ -47,16 +47,6 @@ def test_radial_units_and_missing_comparisons():
     assert 'sound-dot' not in comparisons.signed_pair(None, None)
     assert 'left:0.000000%' in comparisons.signed_pair(None, 0)
     assert 'width:0%' in comparisons.interval_dot(0, 0, 0)
-
-
-def test_comparison_paths_share_elapsed_time_and_fixed_scale():
-    points = [dict(at=100, previous_score=0, score=1), dict(at=101, previous_score=.5, score=0)]
-    assert comparison_paths(points, 100, 104) == {
-        'previous_path': '40.00,160.00 195.00,90.00',
-        'selected_path': '40.00,20.00 195.00,160.00',
-    }
-    assert comparison_paths(points[:1], 100, 100)['selected_path'] == '40.00,20.00'
-    assert comparison_paths([], 100, 100) == {'previous_path': '', 'selected_path': ''}
 
 
 def test_frequency_polygon_preserves_empty_bins_and_marks_only_observed_bands():

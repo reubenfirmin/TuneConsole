@@ -453,11 +453,15 @@ class History:
     def taste_replay_page(self, after, until, *, limit):
         return self.repository.taste_replay_page(after, until, limit=limit)
 
-    def taste_rating_page(self, after, until, *, limit, active=False):
-        return self.repository.taste_rating_page(after, until, limit=limit, active=active)
+    def taste_rating_page(self, after, until, *, limit, active=False, before=None, timeline=False):
+        return self.repository.taste_rating_page(after, until, limit=limit, active=active, before=before,
+                                                 timeline=timeline)
 
     def taste_rating_revision(self, through):
         return self.repository.taste_rating_revision(through)
+
+    def local_completion_added(self, cutoff, now):
+        return self.repository.local_completion_added(cutoff, now)
 
     def taste_play_extent(self, through):
         return self.repository.taste_play_extent(through)

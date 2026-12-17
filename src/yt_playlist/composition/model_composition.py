@@ -19,7 +19,6 @@ def capture(reader):
         elif not profiles[artist]['families']:
             profiles[artist].update(families=profile['families'], subs=profile['subs'])
     return model_calculations.PreparationInputs(
-        method=settings.get_setting('rec_embed_method') or 'svd',
         dim=int(settings.get_setting('rec_dim') or embedding_training.DIM),
         baskets=embedding_training.canonical_baskets(baskets),
         weights=(embedding_training.cooc_weights(reader.rec_query.play_counts())
@@ -38,10 +37,8 @@ def _destination_state(target, tables, *, check_recording=False, check_artist=Fa
     recording = rec_model.recording_state() if check_recording else None
     artist = rec_model.artist_state() if check_artist else None
     return {
-        'method': settings.get_setting('rec_embed_method') or 'svd',
         'dim': int(settings.get_setting('rec_dim') or embedding_training.DIM),
         'cooc_weighting': settings.get_setting('rec_cooc_weighting') == '1',
-        'restore_pending': bool(settings.get_setting('rec_selection_restore')),
         'heads': {table: rec_model.vectors.head(table) for table in sorted(tables)},
         'recording_generation': recording.generation if recording is not None else None,
         'recording_fit': recording.fit_fingerprint if recording is not None else None,
@@ -59,20 +56,3 @@ def preparation(store):
         current_destination=lambda tables, **kw: _destination_state(store, tables, **kw),
         record_deferred=lambda reasons: store.maintenance_diagnostics.record('deferred', reasons=reasons),
     )
-
-
-def followup(store):
-    from yt_playlist.controllers.model_followup import ModelFollowup
-    return ModelFollowup(store.model_selection, store.settings, store.history, store.rec_evidence,
-        forecast=lambda previous, selected, now: forecast(store, previous, selected, now))
-
-
-def forecast(store, previous, selected, now):
-    from yt_playlist.rec.model_forecasts import forecast as calculate
-    with store.read_snapshot() as snapshot:
-        reader = snapshot.store
-        baskets = reader.rec_evidence.rec_baskets()
-        weights = (embedding_training.cooc_weights(reader.rec_query.play_counts())
-                   if reader.settings.get_setting('rec_cooc_weighting') == '1' else None)
-        context = reader.history.history_keys_before(now) | reader.model_selection.selection_play_keys(0, now)
-    return calculate(baskets, previous, selected, context, weights=weights)

@@ -76,7 +76,7 @@ def _threshold(size, *, minimum=4):
 
 def _config(store):
     return [store.settings.get_setting(key) for key in
-            ('rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_selection_restore')]
+            ('rec_dim', 'rec_cooc_weighting')]
 
 
 def _object_bytes(value):

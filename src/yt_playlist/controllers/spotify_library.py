@@ -187,7 +187,7 @@ def _save_receipt(store, account_id, fingerprint, transfer):
         account_id, fingerprint, transfer)
 
 
-def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receipts):
+def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receipts, *, credit=None):
     """The local playlist is the import result. Only the playlist mirror publishes it."""
     transfer = receipts.get(fingerprint)
     resumed = transfer is not None
@@ -202,7 +202,15 @@ def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receip
 
     # Source slots are occurrences, not a set of video IDs. The deterministic
     # local creation key survives a stop between the SQL commit and this receipt.
-    positions = list(transfer.get("source_video_ids") or ())
+    existing_local = transfer.get('local_playlist_id')
+    if existing_local and store.playlists.device_playlist(existing_local) is None:
+        existing_local = None
+        for field in ('local_playlist_id', 'source_video_ids', 'pending_slots'):
+            transfer.pop(field, None)
+        transfer.update(complete=False, order_verified=False)
+    # A provider-only receipt can help matching, but none of its slots count as
+    # locally saved. Rebuild from the current matches, including alternate IDs.
+    positions = list(transfer.get("source_video_ids") or ()) if existing_local else []
     positions.extend([None] * (len(playlist["resolution"]) - len(positions)))
     selected = []
     newly_resolved = set()
@@ -222,19 +230,6 @@ def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receip
     if not selected:
         raise ValueError('Spotify playlist has no verified YouTube songs')
     creation_key = f'spotify:{account_id}:{fingerprint}'
-    existing_local = transfer.get('local_playlist_id')
-    if existing_local and store.playlists.device_playlist(existing_local) is None:
-        # The previously imported local playlist was deleted. Clear the local
-        # reference and source slots so a fresh local playlist can be linked.
-        for field in ('local_playlist_id', 'source_video_ids', 'pending_slots'):
-            transfer.pop(field, None)
-        transfer.update(complete=False, order_verified=False)
-        existing_local = None
-        positions = [row['match']['videoId'] if row.get('match') else None for row in playlist['resolution']]
-        selected = [(index, row['match']) for index, row in enumerate(playlist['resolution']) if row.get('match')]
-        newly_resolved = {slot for slot, _ in selected}
-        if not selected:
-            raise ValueError('Spotify playlist has no verified YouTube songs')
     prior_remote = transfer.get('ytm_playlist_id')
     attempt = None
     if not existing_local and (prior_remote or transfer.get('marker')):
@@ -246,7 +241,6 @@ def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receip
         else:
             attempt = {'kind': 'create', 'prior_remote': prior_remote, 'title': playlist['name'],
                        'marker': transfer.get('marker') or creation_key, 'started_at': now}
-        newly_resolved.update(slot for slot, _ in selected)
     previous_ids = set()
     if existing_local:
         # A prior interrupted local save can already have written the slot
@@ -267,6 +261,8 @@ def _save_spotify_playlist(store, account_id, playlist, fingerprint, now, receip
     # Interrupted imports used to leave locally saved slots pending until
     # YouTube acknowledged them. Credit those occurrences once on resume.
     newly_resolved.update(transfer.pop('pending_slots', ()))
+    if credit is not None:
+        transfer['import_credit'] = {**credit, 'added': credit['added'] + len(newly_resolved)}
     transfer.update(local_playlist_id=local_id, source_video_ids=positions,
                     complete=all(positions), order_verified=True,
                     last_run_added=len(newly_resolved), updated_at=now)
@@ -349,6 +345,7 @@ def _save_spotify_playlists(store, account_id, playlists, fingerprints, now, rep
             progress.update('Transferring playlists', index + 1, len(playlists))
         source_name = normalize(playlist['name'])
         transfer = playlist_state.get(fingerprint)
+        credit = progress.playlist_credit(index, transfer) if progress else None
         track_count = len(playlist["tracks"])
         deleted_local = (
             transfer is not None
@@ -409,7 +406,7 @@ def _save_spotify_playlists(store, account_id, playlists, fingerprints, now, rep
         report['details']['playlists'].append(row)
         try:
             transfer, resumed = _save_spotify_playlist(
-                store, account_id, playlist, fingerprint, now, playlist_state)
+                store, account_id, playlist, fingerprint, now, playlist_state, credit=credit)
         except WorkClosing:
             raise
         except Exception as exc:

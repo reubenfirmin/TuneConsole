@@ -6,8 +6,6 @@ from yt_playlist.repos import genre_identity, recording_library
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.core.sql import chunked, in_placeholders
 
-_DEFAULT_AXIS_MATCH_ROWS = genre_identity.axis_match_rows
-
 
 def require_valid_redirect(conn, key, redirect_key, *, previous_key=None):
     old_key = key if previous_key is None else previous_key
@@ -46,22 +44,8 @@ class GenreRepo(Repo):
     def axis_matches(self, labels):
         if not labels:
             return {}
-        source = getattr(self._store, '_evidence_source', self._store)
-        db_epoch = getattr(source, 'db_epoch', None)
-        if (genre_identity.axis_match_rows is not _DEFAULT_AXIS_MATCH_ROWS
-                or not getattr(self.conn, '_is_reader', False)
-                or db_epoch is None
-                or db_epoch(self.conn) is None):
-            return genre_identity.axis_match_rows(self.conn, labels)
-        index = self._epoch_cached(
-            '_genre_axis_index_cache',
-            ('genre_catalog', 'genre_alias'),
-            lambda: genre_identity.build_axis_index(
-                self.conn.execute('SELECT key,name,family_key,redirect_key FROM genre_catalog').fetchall(),
-                self.conn.execute('SELECT label_key,label,genre_key FROM genre_alias').fetchall(),
-            ),
-        )
-        return genre_identity.lookup_axis_matches(index, labels)
+        return self._store.memoized_read(
+            ('genre-axis', tuple(labels)), lambda: genre_identity.axis_match_rows(self.conn, labels))
 
     @lookup_read
     def family_members(self, families):
@@ -94,21 +78,15 @@ class GenreRepo(Repo):
 
     @snapshot_read
     def matcher_facts(self):
-        redirects, enabled, labels = self._epoch_cached(
-            '_genre_matcher_facts_cache',
-            ('genre_catalog', 'genre_alias'),
-            self._load_matcher_facts,
-        )
-        return {'redirects': dict(redirects), 'enabled': dict(enabled), 'labels': list(labels)}
+        return self._store.memoized_read('genre-matcher-facts', self._load_matcher_facts)
 
     def _load_matcher_facts(self):
-        redirects = tuple(self._redirects().items())
-        enabled = tuple(self.conn.execute(
+        enabled = dict(self.conn.execute(
             'SELECT key,name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL'))
-        labels = tuple(tuple(row) for row in self.conn.execute(
+        labels = [tuple(row) for row in self.conn.execute(
             'SELECT name,key FROM genre_catalog UNION ALL SELECT key,key FROM genre_catalog '
-            'UNION ALL SELECT label,genre_key FROM genre_alias'))
-        return redirects, enabled, labels
+            'UNION ALL SELECT label,genre_key FROM genre_alias')]
+        return {'redirects': self._redirects(), 'enabled': enabled, 'labels': labels}
 
     @lookup_read
     def catalog_state(self):
@@ -170,16 +148,14 @@ class GenreRepo(Repo):
 
     @lookup_read
     def get_genre_whitelist(self) -> list:
-        names = self._epoch_cached(
-            '_genre_whitelist_cache',
-            ('genre_catalog',),
-            lambda: tuple(sorted(
+        return self._store.memoized_read(
+            'genre-whitelist',
+            lambda: sorted(
                 (r["name"] for r in self.conn.execute(
                     'SELECT name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL')),
                 key=str.lower,
-            )),
+            ),
         )
-        return list(names)
 
     @lookup_read
     def saved_preferences(self):
@@ -201,14 +177,9 @@ class GenreRepo(Repo):
     @snapshot_read
     def all_genres(self) -> list:
         """Every distinct non-blank genre we've collected, case-insensitively alpha-sorted."""
-        names = self._epoch_cached(
-            '_all_genres_cache',
-            ('recordings', 'genre_catalog'),
-            self._load_all_genres,
-        )
-        return list(names)
+        return self._store.memoized_read('all-genres', self._load_all_genres)
 
-    def _load_all_genres(self) -> tuple[str, ...]:
+    def _load_all_genres(self) -> list[str]:
         rows = self.conn.execute(f"""
             WITH raw_genres AS (
                 SELECT DISTINCT r.effective_genre_key, r.effective_unresolved_genre
@@ -224,4 +195,4 @@ class GenreRepo(Repo):
             WHERE COALESCE(g.name, raw.effective_unresolved_genre) IS NOT NULL
               AND COALESCE(g.name, raw.effective_unresolved_genre) <> ''
         """).fetchall()
-        return tuple(sorted((r["genre"] for r in rows), key=str.lower))
+        return sorted((r["genre"] for r in rows), key=str.lower)

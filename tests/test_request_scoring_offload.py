@@ -16,7 +16,7 @@ from tests.taste_support import _client
 from tests.test_eclecticism import publish_profiles
 from yt_playlist.library import eclecticism, personal_scores
 from yt_playlist.composition import road_trip_composition
-from yt_playlist.rec import embedding_vectors as vectors, rec_params, road_trip_candidates as candidates, scoring, score_weights, score_traces, taste_context, summary_inputs, surfaces
+from yt_playlist.rec import embedding_vectors as vectors, rec_params, road_trip_candidates as candidates, scoring, score_weights, score_traces, track_ranking, summary_inputs, surfaces
 from tests import road_trip_support as road_trip
 
 
@@ -77,10 +77,10 @@ def test_2011_taste_sample_and_comparison_reuse_prepared_scores_and_trace_only_d
     store = file_backed_store
     _, now, _ = _seed_taste_corpus(store, count=80)
 
-    # Exact reference from full-population score_with_traces.
-    pt = taste_context.playlist_taste(store, now=now)
-    model_keys, V, idx = vectors.load_vectors(store)
-    ref_scores, ref_traces = score_traces.score_with_traces(store, pt, model_keys, V, idx, now)
+    reference = track_ranking.prepare(store, now)
+    ref_scores = reference.scores
+    model_keys = list(ref_scores)
+    ref_traces = reference.traces(store, model_keys)
 
     # Background worker prepares shared personal scores once.
     assert personal_scores.prepare(store, now) is True
@@ -142,17 +142,18 @@ def test_2011_control_change_invalidates_prepared_scores_without_serving_stale_v
     rec_params.set_param(store, 'axis_weight_cap', 2.0)
 
     load_calls = []
-    orig_load = vectors.load_vectors
-    monkeypatch.setattr(vectors, 'load_vectors', lambda *a, **kw: (load_calls.append(1), orig_load(*a, **kw))[1])
+    prepare = track_ranking.prepare
+    monkeypatch.setattr(track_ranking, 'prepare', lambda *a, **kw: (load_calls.append(1), prepare(*a, **kw))[1])
+    monkeypatch.setattr(vectors, 'load_vectors', lambda *a, **kw: pytest.fail('Vector read during preview'))
 
     after = surfaces.taste_comparison(store, now, keys=baseline_keys, limit=12)
     # Single scoring pass on cache miss (never twice like before!).
     assert len(load_calls) == 1
 
     # Verify fresh scores match exact full-population scoring under the new cap.
-    pt = taste_context.playlist_taste(store, now=now)
-    model_keys, V, idx = orig_load(store)
-    ref_scores, ref_traces = score_traces.score_with_traces(store, pt, model_keys, V, idx, now)
+    reference = prepare(store, now)
+    ref_scores = reference.scores
+    ref_traces = reference.traces(store, ref_scores)
     for row in after:
         assert row['score'] == pytest.approx(ref_scores[row['key']])
         _assert_trace_equal(row['trace'], ref_traces[row['key']])

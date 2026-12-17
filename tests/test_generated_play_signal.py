@@ -7,7 +7,7 @@ The app's own suggestions must not come back to it as evidence of taste, or it t
 what drives the Home "You're into X recently" card.
 """
 from tests.derived_rating_support import seed_like
-from yt_playlist.composition import listening_composition as layers
+from yt_playlist.library import listening_evidence
 from yt_playlist.rec import transient
 from yt_playlist.util import genre_map
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -111,9 +111,9 @@ def test_now_and_session_share_generated_playback_quarantine(store):
     s.playlists.set_playlist_tracks(mine, [tid, organic])
     s.history.record_play_event(iid, "generated|machine", "v_gen", 1000, playlist_ytm_id="PLGEN")
     s.history.record_play_event(iid, "chosen|person", "v_own", 1001, playlist_ytm_id="PLMINE")
-    assert [row["identity_key"] for row in layers.eligible_plays(s, 0, 1001)] == ["chosen|person"]
+    assert [row["identity_key"] for row in listening_evidence.eligible_plays(s, 0, 1001)] == ["chosen|person"]
     # Retained source policy survives removal of the generated playlist itself.
     s.playlists.remove_playlist(gen)
-    assert [row["identity_key"] for row in layers.eligible_plays(s, 0, 1001)] == ["chosen|person"]
+    assert [row["identity_key"] for row in listening_evidence.eligible_plays(s, 0, 1001)] == ["chosen|person"]
     s.history.record_play_event(iid, "generated|machine", "v_gen", 5000)
-    assert len(layers.eligible_plays(s, 0, 5000)) == 2
+    assert len(listening_evidence.eligible_plays(s, 0, 5000)) == 2

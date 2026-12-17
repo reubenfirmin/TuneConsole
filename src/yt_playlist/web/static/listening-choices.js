@@ -73,7 +73,7 @@
   function scan() {
     document.querySelectorAll('[data-choice-opportunity]').forEach(observe);
   }
-  document.addEventListener('DOMContentLoaded', scan);
+  document.addEventListener('alpine:initialized', scan);
   document.addEventListener('htmx:afterSwap', scan);
   document.addEventListener('listening-options', scan);
   document.addEventListener('home:mix-settled', event => observe(event.target));

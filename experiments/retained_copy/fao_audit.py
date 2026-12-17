@@ -18,7 +18,6 @@ BOUNDARIES = {
  'native SQLite custody': {
   'core/db_checkpoint.py': ('_wal_checkpoint_due',),
   'repos/repair.py': ('_publish_backup',),
-  'core/playback_inbox_upgrade.py': ('_retire',),
  },
  'retired storage or lock cleanup': {
   'controllers/managed_file_retention.py': ('ManagedFileRetention._prune_retired',),

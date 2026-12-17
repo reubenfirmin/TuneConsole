@@ -95,6 +95,12 @@ def test_saved_recording_difference_overrides_matching_upload_in_cleanup_and_mer
     entries[-1]['recording_id'] = recording
     store.playlists.replace_device_playlist(copy, [
         (e['id'], e['track_source_id'], e['recording_id'], e['recording_reference']) for e in entries])
+    # A row refreshed on its own must stay on the same song as the full page.
+    row = store.charts.playlist_tracks_detail(copy)[-1]
+    assert row['recording_id'] == recording and row['title'] == 'Another recording'
+    assert row['occurrence_id'] == entries[-1]['id']
+    assert store.charts.playlist_track_detail(copy, row['video_id']) == (len(entries), row)
+    assert store.charts.playlist_track_cells(copy)[-1]['identity_key'] == row['identity_key']
     cleanup = web.get('/cleanup').text
     assert 'Keep this one' not in cleanup
     assert f'/merge?ids={keep},{copy}&amp;return=/cleanup%23near' in cleanup

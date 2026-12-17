@@ -28,7 +28,15 @@ import pytest
     "seed_spa_rewrite", "seed_other_document", "seed_later", "seed_repeat", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request",
     "manual_saved", "manual_synced", "manual_other_account", "manual_repeat",
     "manual_missing_row", "manual_missing_row_repeat", "manual_missing_row_wrong_playlist",
-    "manual_other_playlist", "manual_seed_attach", "manual_navigation_unavailable",
+    "manual_other_playlist", "manual_seed_attach", "manual_navigation_unavailable", "manual_navigation_rejoin",
+    "manual_pending_stop", "manual_pending_replacement", "manual_pending_changed_song", "manual_pending_pause",
+    "rejoin_same", "rejoin_stop", "rejoin_playlist", "rejoin_account", "rejoin_seed",
+    "rejoin_target", "rejoin_pause", "rejoin_played", "rejoin_expired",
+    "retry_end_gap", "retry_end_gap_backend", "retry_end_gap_long", "retry_ignored", "retry_stop", "retry_replacement",
+    "retry_new_session", "retry_alias", "retry_moved", "retry_pause", "retry_expired", "retry_repeat",
+    "omitted_end", "omitted_sample", "omitted_alias", "omitted_expiry", "omitted_stop",
+    "omitted_replaced", "omitted_next", "omitted_healthy", "omitted_pause", "omitted_manual",
+    "omitted_no_controller", "omitted_local",
     "same_song_different_playlist",
     "trimmed_row_index", "trimmed_row_index_repeat", "trimmed_row_index_other_playlist",
     "native_unavailable_then_ready", "player_ahead_of_selected_row",
@@ -37,7 +45,7 @@ import pytest
     "same_size_wrong_order", "stale_history",
     "prefix_desync_not_synced",
     "non_selected_counterpart_synced", "player_substituted_slot_matches_and_learns_alias",
-    "next_counterpart_does_not_hijack", "force_refresh_bypasses_8s_cooldown",
+    "next_counterpart_uses_saved_video", "force_refresh_bypasses_8s_cooldown",
     "video_id_groups_alias_sync",
 ])
 def test_radio_native_refresh_and_playlist_view(scenario):
@@ -59,12 +67,12 @@ let selected = null, counterpart = null, savedIndex;
 let rowCounterparts = {};
 let rowPlaylists = {};
 let videoIdGroups = null;
-if (scenario === 'non_selected_counterpart_synced' || scenario === 'next_counterpart_does_not_hijack') {
+if (scenario === 'non_selected_counterpart_synced' || scenario === 'next_counterpart_uses_saved_video') {
   expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE'];
   nativeIds = ['BpzJgFM78us', 'Izvb_hYd1io', 'Xn37eZ3rTfs'];
   rowCounterparts = {2: ['lnHEm3zSGrE']};
-  current = scenario === 'next_counterpart_does_not_hijack' ? 'Izvb_hYd1io' : 'BpzJgFM78us';
-  selected = savedIndex = scenario === 'next_counterpart_does_not_hijack' ? 1 : 0;
+  current = scenario === 'next_counterpart_uses_saved_video' ? 'Izvb_hYd1io' : 'BpzJgFM78us';
+  selected = savedIndex = scenario === 'next_counterpart_uses_saved_video' ? 1 : 0;
 }
 if (scenario === 'player_substituted_slot_matches_and_learns_alias') {
   expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE', 'next4'];
@@ -207,7 +215,11 @@ const rows = () => pageIds.map(id => ({data: {
     playNavigationEndpoint: {watchEndpoint: {videoId: id, playlistId: 'PLSESSION'}},
   }}}},
 }}));
-const window = {addEventListener(type, callback, options) {
+const nextResults = [];
+const window = {dispatchEvent(event) {
+  assert.equal(event.type, 'tc-next-result');
+  nextResults.push(event.detail.status);
+}, addEventListener(type, callback, options) {
   listeners.push({type, callback, signal: options.signal});
 }};
 const context = vm.createContext({window, URL, URLSearchParams, AbortController, HTMLElement: class {},
@@ -282,6 +294,180 @@ if (scenario === 'same_song_different_playlist') {
   process.exit(0);
 }
 
+if (scenario.startsWith('rejoin_')) {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  const frame = {playlist, videoIds: expected, advanceFrom: {indices: [1], brandId: ''}};
+  observer.update(frame);
+  observer.nativeNext();
+  observer.cancel({disconnected: true});
+  assert.equal(observer.inspect().expected, null);
+  now += scenario === 'rejoin_expired' ? 130000 : 26000;
+  if (scenario === 'rejoin_stop') observer.cancel();
+  if (scenario === 'rejoin_pause') {
+    video.paused = true;
+    listeners.find(l => l.type === 'pause').callback({target: video});
+    video.paused = false;
+  }
+  if (scenario === 'rejoin_played') current = 'v3';
+  observer.checkAdvance();
+  assert.equal(navigations.length, 0);
+  const restored = {...frame};
+  if (scenario === 'rejoin_playlist') restored.playlist = 'OTHER';
+  if (scenario === 'rejoin_account') restored.advanceFrom = {indices: [1], brandId: 'OTHER'};
+  if (scenario === 'rejoin_seed') restored.seedPlayback = {playbackId: 'replacement'};
+  if (scenario === 'rejoin_target') restored.videoIds = ['v1','v2','new'];
+  observer.update(restored);
+  observer.checkAdvance();
+  if (scenario === 'rejoin_same') {
+    assert.equal(navigations[0].watchEndpoint.videoId, 'v3');
+    current = 'v3';
+    observer.checkAdvance();
+  }
+  current = initialVideo;
+  observer.update(frame);
+  now += 3000;
+  observer.checkAdvance();
+  assert.equal(navigations.length, scenario === 'rejoin_same' ? 1 : 0);
+  process.exit(0);
+}
+
+if (scenario.startsWith('omitted_')) {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  expected = [...Array.from({length:45}, (_, i) => 'track' + i),
+    'ZzaqnOmV2fw', '9IqCAFk22Kc', 'Nim2CLdJ-0M'];
+  nativeIds = [...expected.slice(0, 46), expected[47]];
+  current = endpoint.watchEndpoint.videoId = expected[45];
+  selected = savedIndex = 45;
+  const frame = {playlist, videoIds: expected, refresh: true, advanceFrom: {indices: [45, 46], brandId: ''},
+    videoIdGroups: expected.map((v, i) => i === 46 ? [v, 'alternate'] : [v])};
+  const enforceNext = {videoId: expected[46], index: 46, endedVideoId: current};
+  const sample = () => observer.checkAdvance({videoId: current, outputReady: true,
+    paused: false, brandKnown: true, brandId: ''});
+  assert.equal(observer.update(frame).mismatch, 'native[46]=Nim2CLdJ-0M saved[46]=9IqCAFk22Kc');
+  sample();
+  if (scenario !== 'omitted_sample') {
+    video.ended = true;
+    listeners.find(l => l.type === 'ended').callback({target: video, stopImmediatePropagation() {}});
+    assert.equal(navigations.length, 1);
+    video.ended = false;
+  }
+  current = endpoint.watchEndpoint.videoId = scenario === 'omitted_healthy' ? expected[46] : expected[47];
+  selected = savedIndex = 46;
+  if (scenario === 'omitted_stop') observer.cancel();
+  if (scenario === 'omitted_replaced') observer.update({...frame, seedPlayback: {playbackId: 'new'}});
+  if (scenario === 'omitted_next') observer.nativeNext();
+  if (scenario === 'omitted_pause') {
+    video.readyState = 4;
+    video.paused = true;
+    listeners.find(l => l.type === 'pause').callback({target: video});
+  }
+  if (scenario === 'omitted_local') {
+    observer.update({...frame, advanceFrom: {brandId: '', indices: [], localAfter: [45]}});
+  }
+  if (scenario === 'omitted_manual') {
+    observer.update({...frame, videoIds: [...expected, 'requested-next'],
+      advanceFrom: {brandId: '', indices: [45, 46, 47]}});
+    listeners.find(l => l.type === 'tc-next').callback({detail: {intentId: 'skip', videoId: current}});
+    assert.equal(navigations.at(-1).watchEndpoint.videoId, 'requested-next');
+    current = 'requested-next';
+    assert.equal(sample(), false);
+    process.exit(0);
+  }
+  now += 2100;
+  if (['omitted_stop', 'omitted_replaced', 'omitted_next', 'omitted_healthy',
+       'omitted_pause', 'omitted_local'].includes(scenario)) {
+    assert.equal(sample(), false);
+    assert.equal(navigations.length, 1);
+    process.exit(0);
+  }
+  if (scenario === 'omitted_no_controller') {
+    app.polymerController = null;
+    assert.equal(sample(), true);
+    now += 16000;
+    assert.equal(sample(), false);
+    assert.equal(navigations.length, 1);
+    process.exit(0);
+  }
+  assert.equal(sample(), true);
+  assert.equal(navigations.length, scenario === 'omitted_sample' ? 1 : 2);
+  assert(navigations.every(n => n.watchEndpoint.videoId === expected[46]));
+  assert.equal(navigations.at(-1).watchEndpoint.index, undefined, 'avoid the stale native index');
+  assert.equal(navigations.at(-1).watchEndpoint.playlistId, playlist);
+  const attempts = navigations.length;
+  assert.notEqual(observer.update({...frame, enforceNext}).enforce.status, 'confirmed');
+  assert.equal(navigations.length, attempts);
+  if (scenario === 'omitted_expiry') now += 16000;
+  else current = scenario === 'omitted_alias' ? 'alternate' : expected[46];
+  assert.equal(sample(), false);
+  now += 3000;
+  current = expected[47];
+  assert.equal(sample(), false);
+  observer.update({...frame, enforceNext});
+  assert.equal(navigations.length, attempts, 'late recovery must not restart a completed or expired transition');
+  process.exit(0);
+}
+
+if (scenario.startsWith('retry_')) {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  if (scenario === 'retry_repeat') {
+    expected = ['v1', 'v2', 'v2', 'v4'];
+    selected = savedIndex = 1;
+  }
+  const frame = {playlist, videoIds: expected, advanceFrom: {indices: [1, 2], brandId: ''},
+    videoIdGroups: expected.map((v, i) => i === 2 ? [v, 'alternate'] : [v])};
+  observer.update(frame);
+  if (scenario.startsWith('retry_end_gap')) {
+    const controller = app.polymerController;
+    app.polymerController = null;
+    video.ended = true;
+    let intercepted = false;
+    listeners.find(l => l.type === 'ended').callback({target: video, stopImmediatePropagation() { intercepted = true; }});
+    assert.equal(intercepted, true);
+    observer.update(frame);
+    observer.checkAdvance();
+    assert.equal(navigations.length, 0);
+    app.polymerController = controller;
+    now += scenario === 'retry_end_gap_long' ? 30000 : 1400;
+    const enforceNext = {videoId: 'v3', index: 2, endedVideoId: 'v2'};
+    if (scenario === 'retry_end_gap_backend') observer.update({...frame, enforceNext});
+    observer.checkAdvance();
+    assert.equal(navigations.length, 1);
+    observer.update({...frame, enforceNext});
+    assert.equal(navigations.length, 1);
+    assert.equal(navigations[0].watchEndpoint.videoId, 'v3');
+    process.exit(0);
+  }
+  listeners.find(l => l.type === 'tc-next').callback({detail: {intentId: 'one', videoId: current}});
+  assert.deepEqual(nextResults, ['accepted']);
+  observer.update(frame);
+  now += 1000;
+  observer.checkAdvance();
+  assert.equal(navigations.length, 1, 'allow Music to finish the first command');
+  if (scenario === 'retry_stop') observer.cancel();
+  if (scenario === 'retry_replacement') observer.update({...frame, videoIds: ['v1', 'v2', 'new']});
+  if (scenario === 'retry_new_session') observer.update({...frame, seedPlayback: {playbackId: 'new'}});
+  if (scenario === 'retry_alias') current = 'alternate';
+  if (scenario === 'retry_moved') current = 'v4';
+  if (scenario === 'retry_pause') video.paused = true;
+  if (scenario === 'retry_expired') now += 30000;
+  now += 1500;
+  observer.checkAdvance();
+  assert.equal(navigations.length, scenario === 'retry_ignored' ? 2 : 1);
+  if (scenario === 'retry_ignored') {
+    assert.deepEqual(navigations[1], navigations[0]);
+    current = 'v3';
+    observer.checkAdvance();
+  }
+  // Returning to the original song cannot revive a retired request.
+  current = 'v2';
+  video.paused = false;
+  observer.update(frame);
+  now += 3000;
+  observer.checkAdvance();
+  assert.equal(navigations.length, scenario === 'retry_ignored' ? 2 : 1);
+  process.exit(0);
+}
+
 if (scenario.startsWith('manual_')) {
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
   if (scenario === 'manual_synced') nativeIds = expected;
@@ -294,7 +480,9 @@ if (scenario.startsWith('manual_')) {
     if (scenario === 'manual_missing_row_repeat') expected = ['v1', 'v2', 'v3', 'v2', 'v4'];
   }
   if (scenario === 'manual_other_playlist') playlist = 'OTHER';
-  if (scenario === 'manual_navigation_unavailable') app.polymerController = null;
+  const controller = app.polymerController;
+  if (scenario.startsWith('manual_navigation_') || scenario.startsWith('manual_pending_'))
+    app.polymerController = null;
   const token = 'a'.repeat(32);
   if (scenario === 'manual_seed_attach') {
     playlist = nativePlaylist = 'RDAMVMv2';
@@ -305,12 +493,40 @@ if (scenario.startsWith('manual_')) {
     indices: [1], brandId: scenario === 'manual_other_account' ? 'OTHER' : '',
   }, ...(scenario === 'manual_seed_attach' ? {seedPlayback: {videoId: 'v2', playbackId: token}} : {})};
   observer.update(frame);
-  let cancelled = false;
   const skip = listeners.find(listener => listener.type === 'tc-next').callback;
-  skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
-  const shouldAdvance = ['manual_saved', 'manual_repeat', 'manual_missing_row',
+  const request = () => ({detail: {intentId: 'one', videoId: initialVideo}});
+  skip(request());
+  if (!app.polymerController) {
+    assert.deepEqual(nextResults, []);
+    assert.equal(navigations.length, 0);
+    if (scenario === 'manual_pending_stop') {
+      observer.cancel();
+      observer.update(frame);
+    }
+    if (scenario === 'manual_pending_replacement') observer.update({...frame, videoIds:['v1','v2','new']});
+    if (scenario === 'manual_pending_changed_song') current = 'v3';
+    if (scenario === 'manual_pending_pause') {
+      video.paused = true;
+      listeners.find(l => l.type === 'pause').callback({target: video});
+      video.paused = false; // Play must not resurrect the earlier skip.
+    }
+    app.polymerController = controller;
+    if (scenario === 'manual_navigation_rejoin') {
+      observer.cancel({disconnected: true});
+      skip(request());
+      assert.deepEqual(nextResults, []);
+      assert.equal(navigations.length, 0);
+      observer.update(frame);
+    }
+    const retry = request();
+    skip(retry);
+    if (scenario.startsWith('manual_pending_')) assert.deepEqual(nextResults, ['stale']);
+    current = initialVideo;
+  }
+  const shouldAdvance = ['manual_saved', 'manual_synced', 'manual_navigation_unavailable', 'manual_navigation_rejoin',
+    'manual_repeat', 'manual_missing_row',
     'manual_missing_row_wrong_playlist', 'manual_other_playlist', 'manual_seed_attach'].includes(scenario);
-  assert.equal(cancelled, shouldAdvance);
+  assert.equal(nextResults.includes('accepted'), shouldAdvance);
   assert.equal(navigations.length, shouldAdvance ? 1 : 0);
   if (navigations.length) {
     assert.deepEqual(navigations[0].watchEndpoint,
@@ -493,15 +709,14 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   assert.equal(afterAdvance.savedIndex, 3);
   assert.equal(afterAdvance.playback_synced, true);
   current = initialVideo;
-} else if (scenario === 'next_counterpart_does_not_hijack') {
+} else if (scenario === 'next_counterpart_uses_saved_video') {
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
   observer.update({playlist: 'PLSESSION', videoIds: expected, refresh: true,
     advanceFrom: {indices: [1], brandId: ''}});
-  let cancelled = false;
   const skip = listeners.find(listener => listener.type === 'tc-next').callback;
-  skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
-  assert.equal(cancelled, false, 'counterpart next track already loaded must not hijack manual Next');
-  assert.equal(navigations.length, 0);
+  skip({});
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: expected[2], playlistId: 'PLSESSION', index: 2});
 } else if (scenario === 'force_refresh_bypasses_8s_cooldown') {
   const first = update(true, expected, false);
   assert.equal(first.refresh, 'requested');
@@ -979,7 +1194,7 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
 } else if (scenario === 'reinjection') {
   vm.runInContext(code, context);
   assert.equal(window.__tcRadioSession, observer);
-  assert.equal(listeners.length, 2);
+  assert.equal(listeners.length, 3);
   const firstListeners = [...listeners];
   let disposed = 0;
   window.__tcRadioSession = {version: -1, dispose() { observer.dispose(); disposed++; }};

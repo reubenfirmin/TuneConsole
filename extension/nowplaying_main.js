@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 31; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 34; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -575,12 +575,21 @@
       // Send account availability even before the player is ready, so DOM fallback can safely
       // attribute a play without borrowing identity from a previous track.
       reportListening();
+      // A missing or changing Music queue must never suppress player presence.
+      var correctingQueue = false;
+      try {
+        correctingQueue = window.__tcRadioSession?.checkAdvance?.({
+          videoId: info.videoId, outputReady, paused: !v || v.paused,
+          brandKnown: identity.brandKnown, brandId: identity.brandId,
+        });
+      } catch (_) {}
       window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcSensorRevision: SENSOR_REVISION,
                            __tcSensorProbeId: probeId,
                            __tcNow: { title: meta.title, artist: meta.artist, thumbnail: meta.thumbnail,
                                       metadataVerified: meta.verified,
                                       videoVerified: !!info.videoId,
                                       outputReady: outputReady,
+                                      correctingQueue: correctingQueue === true,
                                       playbackFailure: playbackFailure,
                                       videoId: info.videoId, playlist: info.playlist, queueItem: info.queueItem,
                                       listeningId: listening.id,
@@ -611,7 +620,10 @@
     if (control.disabled || button.disabled || control.getAttribute("aria-disabled") === "true" ||
         button.getAttribute("aria-disabled") === "true") return;
     var v = nativeVideo();
-    if (observe(v).videoId) post("next", {});
+    if (observe(v).videoId) {
+      post("next", {});
+      window.__tcRadioSession?.nativeNext?.();
+    }
   }
   function periodicSample() {
     if (typeof document !== "undefined" && document.hidden) {
@@ -621,18 +633,6 @@
     }
     sample();
   }
-  function onPlayerNext(ev) {
-    if (poller.stopped) return;
-    try {
-      var host = document.querySelector("ytmusic-player");
-      var player = document.querySelector("#movie_player");
-      if (!player || typeof player.nextVideo !== "function") player = host && host.playerApi;
-      if (player && typeof player.nextVideo === "function") {
-        player.nextVideo();
-        ev.preventDefault();
-      }
-    } catch (e) {}
-  }
   function onVisibility() {
     if (typeof document !== "undefined" && !document.hidden && !poller.stopped) sample();
   }
@@ -640,7 +640,6 @@
   window.addEventListener("message", onProbe);
   window.addEventListener("click", onNext, true);
   window.addEventListener("playing", onPlaying, true);
-  window.addEventListener("tc-player-next", onPlayerNext);
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("visibilitychange", onVisibility);
   }
@@ -657,7 +656,6 @@
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);
     window.removeEventListener("playing", onPlaying, true);
-    window.removeEventListener("tc-player-next", onPlayerNext);
     if (typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", onVisibility);
     }

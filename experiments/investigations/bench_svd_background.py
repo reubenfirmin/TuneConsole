@@ -200,10 +200,9 @@ def measure(path, *, full_generation=False, refresh=None, projection=None, inlin
                        if reader.settings.get_setting("rec_cooc_weighting") == "1" else None)
             metadata.update(dim=dim, baskets=len(baskets),
                             memberships=sum(map(len, baskets)),
-                            largest_basket=max(map(len, baskets), default=0), weighted=weights is not None,
-                            configured_method=reader.settings.get_setting("rec_embed_method") or "svd")
+                            largest_basket=max(map(len, baskets), default=0), weighted=weights is not None)
             keys, vectors = timed("full_fit", training.build_vectors_from_baskets)(
-                baskets, dim=dim, method="svd", weights=weights)
+                baskets, dim=dim, weights=weights)
             metadata["tracks"] = len(keys)
             rows = timed("serialization", lambda: [
                 (key, vectors[i].tobytes()) for i, key in enumerate(keys)])()

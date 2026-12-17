@@ -231,7 +231,7 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
     details = store.radio_catalog.recording_details(['k1|a'])
     assert details['k1|a']['title'] == 'Song 1'
 
-    # measured_scores uses epoch cache on reader and invalidates on write.
+    # Measured scores are shared by presets within a single pinned view.
     digest = '0' * 64
     with store.conn:
         m1 = store.conn.execute(
@@ -244,11 +244,11 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
             "VALUES (?,'energize',0.8,1.0,'audio_measurement',?)",
             (rid1, m1),
         )
-    with store.read_view() as view:
+    with store.read_view(pinned=True) as view:
         repo = type(store.vibe_predictions.repository)(view)
         assert [tuple(r) for r in repo.measured_scores(preset='energize')] == [('energize', 0.8)]
         assert repo.measured_scores(preset='relax') == []
-        # Repeat read hits _epoch_cached without executing SQL again.
+        # A repeated read needs no new score query.
         executed = []
         view.conn.set_trace_callback(executed.append)
         try:
@@ -256,7 +256,7 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
         finally:
             view.conn.set_trace_callback(None)
         assert not any('recording_vibes' in sql for sql in executed), executed
-        # Mutate DB commit epoch cleanly via writer connection and verify invalidation.
+        # A concurrent change is visible only in the next snapshot.
         with store.conn:
             m2 = store.conn.execute(
                 "INSERT INTO measurements(recording_id,vibe,score,support,source,input_digest) "
@@ -268,6 +268,7 @@ def test_2361_playlist_refresh_measured_scores_member_sources_and_details(file_b
                 "VALUES (?,'relax',0.6,1.0,'audio_measurement',?)",
                 (rid2, m2),
             )
+        assert repo.measured_scores(preset='relax') == []
     with store.read_view() as view2:
         repo2 = type(store.vibe_predictions.repository)(view2)
         assert [tuple(r) for r in repo2.measured_scores(preset='relax')] == [('relax', 0.6)]

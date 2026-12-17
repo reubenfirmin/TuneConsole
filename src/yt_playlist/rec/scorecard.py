@@ -2,7 +2,7 @@
 import math
 import statistics
 
-from yt_playlist.library.listen_derive import classify_exit
+from yt_playlist.library.listen_derive import response_class
 
 
 def recommendation_scorecard(store, start, end, outcome_window_h=24, min_impressions=100,
@@ -110,7 +110,7 @@ def summarize(inputs, start, end, outcome_window_h=24, min_impressions=100):
         state = states.get(attribution.nearest(key, event["at"]))
         if state is None:
             continue
-        outcome = classify_exit(event["position"], event["duration"])
+        outcome = response_class(event)
         if outcome in ("skip", "completion"):
             state[outcome] = True
         if event["duration"] and event["duration"] > 0 and event["position"] is not None:

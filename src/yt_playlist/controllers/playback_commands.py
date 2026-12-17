@@ -104,6 +104,21 @@ class PlaybackCommands:
         return actual_entry({'albumId': match['album_id'], 'recordingId': match['recording_id']},
                             playing, self.tracks)
 
+    def _paused_radio_source(self, session, playing):
+        # Music can omit its playlist while paused. The app's retained context
+        # and the observed song can identify the return link without supplying
+        # a queue entry that could advance playback.
+        context = playing.get('playlist_context')
+        if (not playing.get('paused') or playing.get('playlist_ytm_id') or not context
+                or playing.get('brand_known') is not True):
+            return False
+        account = self.identity(playing.get('brand_id') or '')
+        if account is None:
+            return False
+        playlist = self.playlists.playback_context_playlist(account, normalize_playlist_id(context))
+        return bool(playlist and playlist.id == session.get('local_id')
+                    and matching_rows(session['tracks'], playing, self.tracks))
+
     def status(self, *, reader=None):
         bridge = self.player
         session = self.radio.state(reader=reader) if self.radio is not None else {}
@@ -175,7 +190,7 @@ class PlaybackCommands:
                 (native_entry is not None
                  and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
                 or (source_playlist_id is not None and source_playlist_id == session.get('local_id')))
-            if session.get('active') and radio_matches:
+            if session.get('active') and (radio_matches or self._paused_radio_source(session, playing)):
                 source = dict(kind='radio', title=session['title'], url='/?panel=radio#radio', external=False)
             playing = {**playing, 'source': source, 'snapshot_age': max(0, self.monotonic() - seen) if seen else 0}
         resumable = (resumable_raw if bridge.connected and resumable_raw

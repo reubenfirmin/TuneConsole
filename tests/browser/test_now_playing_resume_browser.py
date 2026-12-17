@@ -95,11 +95,7 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge):
     page = h.context.new_page()
     try:
         page.goto(base + '/artists')
-        # The extension can open its own app tab during setup. This journey
-        # owns one app document; a second one can acquire its playback lock.
-        for tab in h.context.pages:
-            if tab != page and tab.url.startswith(base + '/'):
-                tab.close()
+        page.wait_for_function('!!window.playbackController')
         page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
         _wait_for_song(music, videos[0])
         query = parse_qs(urlsplit(music.url).query)

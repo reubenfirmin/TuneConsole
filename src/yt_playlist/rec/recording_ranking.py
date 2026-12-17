@@ -16,7 +16,7 @@ def started(store):
 
 
 def _placements(reader, subjects, cached, now, year_cuts):
-    scores = cached.recording_percentiles if cached else {}
+    scores = cached.recording_scores if cached else {}
     cuts = cached.deep_cuts if cached else {}
     seeds = cached.seeds if cached else ()
     keys = [row['identity_key'] for row in subjects.values() if row]
@@ -44,14 +44,14 @@ def _placements(reader, subjects, cached, now, year_cuts):
         # modeled matches, with no invented taste score.
         priority = (fit or 0.) * weights.get('lane:neighbourhood', 1.)
         cut = cuts.get(key, 0.) * weights.get('lane:deep_cut', 1.)
-        if cut > priority or (cut and key in seeds):
+        if cut and (cut > priority or key in seeds):
             result['wheelhouse'][rid] = RankingChange(rid, -cut, fit,
                 f"A deep cut from {track['artist']}, who you play a lot", 'deep_cut')
         elif key not in seeds:
             result['wheelhouse'][rid] = RankingChange(rid, -priority, fit,
-                'In your taste neighbourhood' if fit is not None else '', 'neighbourhood')
-        discovery = (fit if fit is not None else .5 / (len(scores) + 1)) / (1 + plays)
-        reason = 'Never played, from your library' if not plays else f'Barely played ({plays}×), worth another spin'
+                'In your taste neighbourhood' if priority > 0 else '', 'neighbourhood')
+        discovery = cached.ranking.explore.get(key, 0.) if cached and cached.ranking else (fit or 0.)
+        reason = 'Never played, from your library' if not plays else f'Played {plays}×, worth another spin'
         result['explore'][rid] = RankingChange(rid, -discovery, discovery, reason, 'explore')
         if (heard['liked'] or plays >= rest.repeated_plays) and (last is None or last <= rest.month):
             # Favor the longer rest between recordings with the same play count.
@@ -86,7 +86,8 @@ def _placements(reader, subjects, cached, now, year_cuts):
         item = {'musical': profiles.get(key)}
         if key:
             value = musical_character.intensity(item)
-            radio.append(RankingChange(rid, rid, scores.get(key), intensity_band=radio_intensity.band(value),
+            radio.append(RankingChange(rid, rid, cached.radio_scores.get(key) if cached else None,
+                                       intensity_band=radio_intensity.band(value),
                                        genre_key=genres.get(key) or ''))
         else:
             radio.append(RankingChange(rid, None))

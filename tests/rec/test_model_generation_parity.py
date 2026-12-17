@@ -72,8 +72,8 @@ def test_consumer_schema_keeps_real_revision_guards_and_foreign_keys(parity_sche
     assert parity_schema._revision_script
 
 
-@pytest.fixture(scope='module', params=['svd', 'item2vec'])
-def parity(request, tmp_path_factory, parity_schema):
+@pytest.fixture(scope='module')
+def parity(tmp_path_factory, parity_schema):
     store = Store(tmp_path_factory.mktemp('model-parity') / 'models.db')
     with closing(store.conn):
         initialize_consumer(store, parity_schema)
@@ -82,8 +82,7 @@ def parity(request, tmp_path_factory, parity_schema):
         store.conn.execute('PRAGMA synchronous=OFF')
         store.conn.execute('PRAGMA wal_autocheckpoint=0')
         tids = seed_completed_catalog(store)
-        store.settings.set_setting('rec_embed_method', request.param)
-        yield {'store': store, 'method': request.param, 'tids': tids}
+        yield {'store': store, 'tids': tids}
 
 
 def test_catalog_keeps_eighty_tracks_three_genres_and_eight_overlapping_baskets(parity):

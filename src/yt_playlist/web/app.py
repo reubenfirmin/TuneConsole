@@ -5,7 +5,7 @@ import re
 import signal
 import threading
 import time
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -471,8 +471,6 @@ def create_app(store, client_provider, *, now_fn=time.time,
         updater = FlatpakUpdater()
     ctx.updater = updater
     ctx.storage_maintenance = StorageMaintenance(store)
-    _shell_lock = threading.Lock()
-    _shell_cache = (None, None)
     _onboarding_cache = (None, False)
 
     def _with_reader(reader, fn):
@@ -483,42 +481,20 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     def _shell_state(reader):
         def load(view):
-            nonlocal _shell_cache
-            epoch = store.db_epoch(view.conn)
-            cached_epoch, cached_values = _shell_cache
-            if epoch is not None and cached_epoch == epoch and cached_values is not None:
-                return cached_values
             settings = view.settings.get_settings(
                 ('early_adopter_notice', 'onboard_player_tour_dismissed', 'last_sync_at')
             )
-            values = {
+            return {
                 'early_adopter_notice': settings.get('early_adopter_notice'),
                 'player_tour_dismissed': settings.get('onboard_player_tour_dismissed') == '1',
                 'last_sync_at': settings.get('last_sync_at'),
-                'has_proposals': None,
             }
-            if epoch is not None:
-                with _shell_lock:
-                    _shell_cache = (epoch, values)
-            return values
         return _with_reader(reader, load)
 
     def _has_shell_proposals(reader):
         def check(view):
-            nonlocal _shell_cache
-            epoch = store.db_epoch(view.conn)
-            state = _shell_state(view)
-            has_proposals = state['has_proposals']
-            if has_proposals is None:
-                has_proposals = any(
-                    view.rec_proposals.has_proposals(surface) for surface in
-                    ('album_prepared', 'adaptive_group_preview'))
-                if epoch is not None:
-                    with _shell_lock:
-                        cached_epoch, cached_values = _shell_cache
-                        if cached_epoch == epoch and cached_values is not None:
-                            _shell_cache = (epoch, {**cached_values, 'has_proposals': has_proposals})
-            return has_proposals
+            return any(view.rec_proposals.has_proposals(surface)
+                       for surface in ('album_prepared', 'adaptive_group_preview'))
         return _with_reader(reader, check)
 
     def maintenance_notice(reader=store, *, include_pending=False):
@@ -578,29 +554,26 @@ def create_app(store, client_provider, *, now_fn=time.time,
             return complete
         return _with_reader(reader, check)
 
-    def setup_pending(reader, defer=None):
-        if not _setup_completed(reader):
-            return True
-        return bool(ctx.jobs.find_active_library()) and _shell_state(reader)['last_sync_at'] is None
+    def shell_checks(reader, settings):
+        def setup_pending():
+            if not _setup_completed(reader):
+                return True
+            return bool(ctx.jobs.find_active_library()) and settings()['last_sync_at'] is None
 
-    shell_checks = {
-        'storage_maintenance_status': maintenance_notice,
-        'initial_setup_pending': setup_pending,
-        'early_adopter_notice': lambda reader: _shell_state(reader)['early_adopter_notice'],
-        'player_tour_dismissed': lambda reader: _shell_state(reader)['player_tour_dismissed'],
-    }
-    templates.env.globals.update({name: partial(check, store) for name, check in shell_checks.items()})
+        return {
+            'storage_maintenance_status': partial(maintenance_notice, reader),
+            'initial_setup_pending': setup_pending,
+            'early_adopter_notice': lambda: settings()['early_adopter_notice'],
+            'player_tour_dismissed': lambda: settings()['player_tour_dismissed'],
+        }
 
-    def home_shell_context(request):
-        shell = getattr(request.state, 'home_shell', None)
-        if shell is None:
-            return {}
-        # Home already holds a read session for the selected panel.
-        reader, defer = shell
-        return {**{name: partial(check, reader) for name, check in shell_checks.items()},
-                'initial_setup_pending': partial(setup_pending, reader, defer)}
+    def shell_context(request):
+        # Share one lazy settings query per render, including Home's pinned reader.
+        reader = getattr(request.state, 'home_shell', store)
+        return shell_checks(reader, cache(partial(_shell_state, reader)))
 
-    templates.context_processors.append(home_shell_context)
+    templates.env.globals.update(shell_checks(store, partial(_shell_state, store)))
+    templates.context_processors.append(shell_context)
     # BackgroundJobs registers sync with the sole coordinator. Connection state
     # controls whether its scheduled turn has useful work; it owns no daemon.
     app.state.ctx = ctx                                        # exposed for tests/introspection

@@ -2,6 +2,8 @@
 from contextlib import ExitStack, contextmanager
 from functools import cache
 
+from yt_playlist.core.db_context import request_view
+
 from yt_playlist.controllers.home_query import HomeQuery, PANELS
 from yt_playlist.controllers.home_navigation import HomeNavigation
 from yt_playlist.composition import updatecheck
@@ -41,7 +43,10 @@ def open_home(ctx, now, *, jobs, timing, defer, **options):
     with ExitStack() as session:
         with timing.measure('read_admission'):
             # Each response owns its WAL view independently of worker locks.
-            reader = session.enter_context(store.read_view(pinned=True))
+            with timing.measure('reader_acquire'):
+                current = request_view(store)
+            with timing.measure('reader_pin' if current is not None else 'reader_open_and_pin'):
+                reader = session.enter_context(store.read_view(pinned=True))
         writer = reader if paused else store
         # Home can enqueue the offered cards while the evidence worker owns maintenance.
         board_writer = store if not activity_paused and getattr(store, 'choice_capture', None) else writer

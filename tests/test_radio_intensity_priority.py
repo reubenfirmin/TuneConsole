@@ -199,7 +199,7 @@ def test_intensity_switches_groups_within_the_genre_and_relabels_each_stream(int
     pools, quiet = intensity_inputs.pools, intensity_inputs.quiet
     if theme == 1:
         for track in pools['5']:
-            intensity_inputs.profiles[track['key']]['vibes']['intensity_fits']['energize']['score'] = .4
+            intensity_inputs.profiles[track['key']]['vibes']['intensity_fits']['energize']['score'] = .35
     assert len(quiet) == 110 > CLUSTER_POOL_LIMIT
     seed = pools['1'][0]
     c = candidate(store, theme=theme, comfort=1)
@@ -218,7 +218,7 @@ def test_intensity_switches_groups_within_the_genre_and_relabels_each_stream(int
     assert len(directions.public([], transition=0)) == 4
     for branch in directions.slots:
         assert len(branch['tracks']) == 6
-        expected_intensity = .4 if theme == 1 else .04
+        expected_intensity = .35 if theme == 1 else .04
         assert branch['cluster_id'] in ({'5'} if theme == 1 else {'9'})
         assert branch['label'] == ('Electronic' if theme == 1 else 'Ambient')
         assert all(musical_character.intensity(t) == expected_intensity for t in branch['tracks'])
@@ -283,7 +283,7 @@ def test_full_on_share_advances_with_playback_and_keeps_softer_variety(
     assert directions.energy_start == 7
 
 
-@pytest.mark.parametrize('score', [.30, .96],
+@pytest.mark.parametrize('score', [.38, .96],
                          ids=['softer-candidates', 'same-intensity'])
 def test_full_on_share_without_a_closer_softer_band(intensity_inputs, request, score):
     pools = intensity_inputs.pools
@@ -393,7 +393,7 @@ def test_indexed_fully_themed_pins_genre_across_all_selection_paths(intensity_in
     store = intensity_inputs.store
     pools, quiet = intensity_inputs.pools, intensity_inputs.quiet
     for track in pools['5']:
-        intensity_inputs.profiles[track['key']]['vibes']['intensity_fits']['energize']['score'] = .4
+        intensity_inputs.profiles[track['key']]['vibes']['intensity_fits']['energize']['score'] = .35
     seed = pools['1'][0]
     c = candidate(store, energy=energy)
     request.addfinalizer(c.close)
@@ -497,7 +497,7 @@ def test_chill_retune_keeps_the_range_with_real_genre_pinned_candidates(
     if calm_in_genre:
         for track in intensity_inputs.pools['5']:
             fit = intensity_inputs.profiles[track['key']]['vibes']['intensity_fits']['energize']
-            fit['score'] = .4
+            fit['score'] = .35
 
     # Retain the prepared-data fixture, but exercise real selection and direction
     # composition instead of the controller fixture's supplied candidate picks.
@@ -526,7 +526,7 @@ def test_chill_retune_keeps_the_range_with_real_genre_pinned_candidates(
     for track in [*future, *previews]:
         if calm_in_genre:
             assert track['genre'] == 'Electronic'
-        assert musical_character.intensity(track) <= .5
+        assert musical_character.intensity(track) <= .35
 
 
 @pytest.mark.parametrize('restored', [False, True])

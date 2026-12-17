@@ -176,7 +176,7 @@ def test_diagnostic_cursor_batches_iteration_calls(store, monkeypatch):
     assert len(calls) <= 12, len(calls)
 
 
-def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epoch(
+def test_asset_version_freezes_in_packaged_install_and_shell_reads_settings_once_per_request(
         file_backed_store, monkeypatch):
     store = file_backed_store
     store.settings.set_setting('early_adopter_notice', 'Welcome notice')
@@ -199,7 +199,7 @@ def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epo
         assert 'Welcome notice' in first.text
         assert len(scandirs) == 1
 
-        # Subsequent renders perform zero static scans and zero shell settings queries.
+        # Each render reads fresh settings in a single query without rescanning assets.
         shell_queries = []
         original_exec = DiagnosticCursor.execute
 
@@ -217,9 +217,9 @@ def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epo
         assert second.status_code == 200
         assert 'Welcome notice' in second.text
         assert len(scandirs) == 1
-        assert shell_queries == []
+        assert len(shell_queries) == 1
 
-        # Updating the setting bumps the DB epoch and invalidates the shell cache immediately.
+        shell_queries.clear()
         store.settings.set_setting('early_adopter_notice', '')
         third = client.get('/setup')
         assert third.status_code == 200
@@ -227,7 +227,7 @@ def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epo
         assert len(shell_queries) == 1
 
 
-def test_pinned_request_read_preserves_shell_cache_and_rejects_concurrent_write_epoch(
+def test_pinned_request_reads_settings_once_and_isolates_concurrent_writes(
         file_backed_store, monkeypatch):
     store = file_backed_store
     store.settings.set_setting('early_adopter_notice', 'Pinned notice')
@@ -255,7 +255,8 @@ def test_pinned_request_read_preserves_shell_cache_and_rejects_concurrent_write_
         second = client.get('/')
         assert second.status_code == 200
         assert 'Pinned notice' in second.text
-        assert shell_queries == []
+        assert len(shell_queries) == 1
+        shell_queries.clear()
 
         store.settings.set_setting('early_adopter_notice', '')
         third = client.get('/')
@@ -263,19 +264,17 @@ def test_pinned_request_read_preserves_shell_cache_and_rejects_concurrent_write_
         assert 'Pinned notice' not in third.text
         assert len(shell_queries) == 1
 
-    # Leaving read_view(pinned=True) inside RequestRead must close its read transaction,
-    # and a concurrent writer commit while pinned must invalidate db_epoch() for that view.
+    # The same request sees a concurrent commit only after releasing the snapshot.
     import threading
     with RequestRead(store).entered() as scope:
         with store.read_view(pinned=True) as view:
             assert view.conn.in_transaction
-            epoch_before = store.db_epoch(view.conn)
-            assert epoch_before is not None
+            assert view.settings.get_setting('early_adopter_notice') == ''
             writer = threading.Thread(
                 target=store.settings.set_setting, args=('early_adopter_notice', 'Concurrent write'))
             writer.start()
             writer.join(timeout=5)
             assert not writer.is_alive()
-            assert store.db_epoch(view.conn) is None
+            assert view.settings.get_setting('early_adopter_notice') == ''
         assert not scope.view().conn.in_transaction
-        assert store.db_epoch(scope.view().conn) is not None
+        assert scope.view().settings.get_setting('early_adopter_notice') == 'Concurrent write'

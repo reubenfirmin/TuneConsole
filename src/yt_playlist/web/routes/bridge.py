@@ -31,7 +31,7 @@ EXTENSION_ORIGIN = f"chrome-extension://{EXTENSION_ID}"
 EXTENSION_ORIGINS = {EXTENSION_ORIGIN, f"chrome-extension://{DEV_EXTENSION_ID}"}
 
 _Amplitude = Annotated[float, Field(strict=True, ge=0, le=1)]
-_Bucket = Annotated[int, Field(strict=True, ge=0, lt=playback_curves.BUCKETS)]
+_Bucket = Annotated[int, Field(strict=True, ge=0)]
 _Levels = Annotated[list[tuple[_Bucket, _Amplitude, _Amplitude]], Field(min_length=1, max_length=64)]
 _Recording = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
 _CurveVideo = Annotated[str, Field(pattern=r'^video:[a-zA-Z0-9_-]{1,128}$')]
@@ -42,14 +42,18 @@ def _curve_root(store):
     return file_paths.root_for_database(store._db_path, store._evidence_key, 'playback-curves')
 
 
-def record_levels(ctx, source, play_id, levels):
+def record_levels(ctx, source, play_id, bucket_count, levels):
     if not isinstance(source, str) or not 0 < len(source) <= 256:
         return
     if not isinstance(play_id, str) or not 0 < len(play_id) <= 128:
         return
+    if type(bucket_count) is not int or not 1 <= bucket_count <= playback_curves.MAX_BUCKETS:
+        return
     try:
         levels = _level_adapter.validate_python(levels)
     except ValidationError:
+        return
+    if any(index >= bucket_count or power > peak * peak + 1e-9 for index, power, peak in levels):
         return
     store = ctx.store
     if store.activity_paused:
@@ -57,9 +61,10 @@ def record_levels(ctx, source, play_id, levels):
     with sql_only_request_read(), store.read_view() as reader:
         recording = reader.tracks.recording_for_source(source)
     if recording:
-        measured = playback_curves.add_levels(_curve_root(store), recording, levels)
+        measured, base = playback_curves.add_levels(
+            _curve_root(store), recording, levels, bucket_count=bucket_count)
         if live := getattr(ctx, 'live_events', None):
-            live.playback_levels(recording, play_id, measured)
+            live.playback_levels(recording, play_id, bucket_count, measured, base)
 
 
 class PlaylistPlayingSlot(BaseModel):
@@ -130,16 +135,16 @@ def build(ctx, *, observations=None) -> APIRouter:
 
     @router.post('/playback/curves')
     def track_curves(recordings: Annotated[list[_Recording | _CurveVideo], Field(max_length=64)]):
-        # Provider results may have only a video ID. Resolve them in one read,
-        # then release SQLite before reading the same per-recording files.
+        # Resolve videos and earlier recording IDs in one snapshot. Release
+        # SQLite before reading the per-recording files.
         videos = [ref[6:] for ref in recordings if isinstance(ref, str)]
         ids = {ref for ref in recordings if isinstance(ref, int)}
-        known = {}
-        if videos:
-            with sql_only_request_read(), ctx.store.read_view() as reader:
-                _, known = music_api(ctx, store=reader).repository.recording_references((), videos)
+        with sql_only_request_read(), ctx.store.read_view() as reader:
+            repository = music_api(ctx, store=reader).repository
+            _, known = repository.recording_references((), videos)
             ids.update(known.values())
-        return {'videos': known, 'curves': playback_curves.measured_curves(_curve_root(ctx.store), ids)}
+            origins = repository.recording_curve_origins(ids)
+        return {'videos': known, 'curves': playback_curves.measured_curves(_curve_root(ctx.store), ids, origins)}
 
     router.websocket("/bridge/ws")(endpoint.bridge_ws)
     return router
@@ -411,7 +416,7 @@ class BridgeMessages:
             if self.store is None or not isinstance(video, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video):
                 return
             self.observations.submit_independent(
-                record_levels, self.ctx, video, msg.get('playId'), msg.get('levels'))
+                record_levels, self.ctx, video, msg.get('playId'), msg.get('bucketCount'), msg.get('levels'))
         elif kind == 'player-closed':
             self.bridge.clear_players()
         elif kind == 'now-heartbeat':

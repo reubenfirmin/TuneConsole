@@ -45,10 +45,10 @@ const tuneConsole = (() => {
 
   // A completed refresh retires the worker retry, but the tab continues
   // enforcing the saved order. Release both on Stop without pausing Music.
-  async function releaseQueue() {
+  async function releaseQueue(disconnected = false) {
     await radio.cancel();
     const musicTabs = await tabs.list();
-    await Promise.allSettled(musicTabs.map(tab => radio.cancelTab(tab.id)));
+    await Promise.allSettled(musicTabs.map(tab => radio.cancelTab(tab.id, disconnected)));
   }
 
   async function dispatch(frame) {
@@ -69,7 +69,7 @@ const tuneConsole = (() => {
       return;
     }
     if (frame?.type === 'radio-session') {
-      if (frame.stop) return serializeControl(releaseQueue);
+      if (frame.stop) return serializeControl(() => releaseQueue());
       // A selected stream is intent, not a handshake. The companion applies
       // its boundary/update locally; independent player events report reality.
       await serializeControl(() => radio.stage(frame),
@@ -114,13 +114,14 @@ const tuneConsole = (() => {
       if (transport.connected) queueReleased = false;
       else if (!queueReleased) {
         queueReleased = true;
-        void serializeControl(releaseQueue).catch(error => warn('Queue release failed', error));
+        void serializeControl(() => releaseQueue(true)).catch(error => warn('Queue release failed', error));
       }
       site.publish(); setup.publish();
     },
     onOpen: async () => { await sensors.probe(); sensors.resync(); playback.tick(); radio.tick(); playlists.tick(); songRatings.tick(); }});
 
   chrome.runtime.onMessage.addListener(site.receive);
+  chrome.runtime.onMessageExternal?.addListener(site.receivePlayer);
   chrome.runtime.onMessage.addListener(setup.receive);
   chrome.runtime.onMessage.addListener(playback.receive);
   chrome.runtime.onConnectExternal?.addListener(port => {

@@ -196,8 +196,25 @@ def test_radio_catalog_prefers_youtube_over_local_and_falls_back_to_sibling_artw
         [RankingChange(rec_shared, 0, 0.9), RankingChange(rec_sibling, 1, 0.8)],
         evaluated_at=100,
     )
-    ranks = {row['recording_id']: row for row in store.radio_catalog.tuning_ranks('radio', 'wheelhouse')}
+    statements = []
+    with store.read_view() as reader:
+        reader.conn.set_trace_callback(statements.append)
+        try:
+            rows = reader.radio_catalog.tuning_ranks('radio', 'wheelhouse')
+            assert not any('cover_track_default' in sql for sql in statements)
+            shortlist = [row for row in rows if row['recording_id'] == rec_sibling]
+            selected = reader.recommendations.hydrate_radio_ranks(shortlist)
+        finally:
+            reader.conn.set_trace_callback(None)
+    artwork_queries = [sql for sql in statements if 'cover_track_default' in sql]
+    assert len(artwork_queries) == 1
+    assert f"WHERE t.id IN ({shortlist[0]['source_id']})" in artwork_queries[0]
+    assert selected[0]['thumbnail'] == 'https://example.org/sibling.jpg'
+    assert all({'title', 'album', 'year', 'thumbnail'}.isdisjoint(row) for row in rows)
+    ranks = {row['recording_id']: row for row in store.recommendations.hydrate_radio_ranks(rows)}
     assert ranks[rec_shared]['video_id'] == 'ytObs123456'
+    assert ranks[rec_shared]['title'] == 'Prologo'
+    assert ranks[rec_shared]['album'] == 'Album One'
     assert ranks[rec_shared]['local_id'] is None
     assert ranks[rec_shared]['thumbnail'] == 'https://example.org/prologo.jpg'
     assert ranks[rec_sibling]['local_id'] == 'local-sib'
@@ -496,6 +513,7 @@ class FakeAudio {
   removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
   getAttribute(name) { return name === 'src' ? this.src ?? null : null; }
   removeAttribute(name) { if (name === 'src') delete this.src; }
+  remove() { assert.equal(this.getAttribute('src'), null); }
   load() {}
   pause() {}
   async play() { localStarted.push(this.src); }

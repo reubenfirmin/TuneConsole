@@ -70,7 +70,7 @@
     <div class="artist-start-help-actions">
       <button class="btn btn-primary artist-start-primary" type="button" @click="stage = 'artists'">Back to my picks</button>
       <button class="btn-ghost" type="button" @click="spotifySteps = !spotifySteps" :aria-expanded="spotifySteps">How to request my files</button>
-      <a href="/setup?tab=import" target="_blank" rel="noopener">I already have my files</a>
+      <a href="/setup?tab=import">I already have my files</a>
     </div>
     <div class="artist-start-export" x-show="spotifySteps" x-cloak>
       <p>In <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener">Spotify’s privacy settings</a>, request the files you want:</p>

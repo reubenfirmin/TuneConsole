@@ -33,16 +33,17 @@ def test_tilt_leans_toward_the_sound_of_recent_plays(file_backed_store):
     assert s.rec_query.track_content() == dict.fromkeys(measurements, ('Techno', '2000'))
     assert model_support.build_content_model(s) == len(measurements)
     iid = s.accounts.upsert_account("main", None, True)
-    s.history.record_play_event(iid, "hi1|a", "hi1", 1000.0, source_timezone="UTC")
+    s.history.record_play_event(iid, "hi1|a", "hi1", 1000.0 - 86400., source_timezone="UTC")
 
     tilt = transient.audio_centroid_tilt(s, now=1000.0)
     assert tilt is not None
-    assert abs(float(np.linalg.norm(tilt)) - 1.0) < 1e-6    # unit direction
+    expected = .5 ** (1 / rec_params.get_param(s, 'play_halflife_d'))
+    assert abs(float(np.linalg.norm(tilt)) - expected) < 1e-6
 
     _, CV, cidx = embed.load_content_vectors(s)
     sim_hi = float(CV[cidx["hi2|a"]] @ tilt)               # other high-energy track
     sim_lo = float(CV[cidx["lo|b"]] @ tilt)                # low-energy track
-    assert sim_hi > sim_lo, "tilt should sit nearer the high-energy sound just played"
+    assert sim_hi > sim_lo, "tilt should sit nearer the high-energy sound played yesterday"
 
     # This same genuine fitted model owns warm scoring and its disable control.
     # The played track is outside the candidate index, so only audio can steer.

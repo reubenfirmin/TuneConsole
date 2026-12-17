@@ -40,7 +40,8 @@ def test_home_vibe_repeats_keep_context_and_clear_does_not_support_pattern(store
     recurring_vibe_selections.record(store, 'relax', None, morning + learning.DAY)
     rows = recurring_vibe_selections.observations(store, FIRST_DAY, morning + learning.DAY)
     ideas = recurring_vibe_selections.developing(rows)
-    assert ideas == [{'preset': 'relax', 'situation': 'hour_wide=6', 'choices': 2, 'days': 2}]
+    assert ideas == [{'preset': 'relax', 'situation': 'hour_wide=6', 'choices': 2, 'days': 2,
+                      'evidence_dates': ['2026-10-01', '2026-10-02']}]
     fitted = recurring_vibe_selections.fit(rows, now=morning + learning.DAY, half_life=30)
     assert fitted['contexts'] == {}
     source = recurring_choice_display._vibe_source({'decisions': {'home_vibe': fitted},
@@ -68,7 +69,8 @@ def test_home_vibe_separate_mornings_survive_one_continuous_playback_session(sto
     assert [row.day for row in rows] == ['2026-10-01', '2026-10-02']
     assert rows[0].at == morning + 20
     assert recurring_vibe_selections.developing(rows) == [
-        {'preset': 'relax', 'situation': 'hour_wide=6', 'choices': 2, 'days': 2}]
+        {'preset': 'relax', 'situation': 'hour_wide=6', 'choices': 2, 'days': 2,
+         'evidence_dates': ['2026-10-01', '2026-10-02']}]
     recurring_vibe_selections.record(store, '', 'relax', morning + learning.DAY + 10)
     assert [row.day for row in recurring_vibe_selections.observations(
         store, FIRST_DAY, morning + learning.DAY + 10)] == ['2026-10-01']
@@ -180,6 +182,118 @@ def test_home_vibe_requires_later_contextual_choices_before_serving():
     later = recurring_vibe_selections.fit(rows, now=rows[-1].at, half_life=30)
     assert any(estimate['effects'].get('vibe:relax', 0) > 0
                and estimate['gain'] > 0 for estimate in later['contexts'].values())
+    assert later['contexts']['hour=8']['effects']['vibe:relax'] > 0
+    assert later['contexts']['hour=16']['effects']['vibe:relax'] < 0
+    assert len(later['contexts']['hour=8']['evidence_dates']) == 16
+
+
+def test_vibe_uses_displayed_slots_and_only_matching_prepared_session(store, monkeypatch):
+    from yt_playlist.library import mix_listening
+
+    account = store.accounts.upsert_account('main', None, True)
+    at = FIRST_DAY + 8 * 3600
+    session = SimpleNamespace(account=account, started_at=at - 600)
+    monkeypatch.setattr(recurring_vibe_selections, 'active_session', lambda *_: session)
+    observed = dict(session_started_at=session.started_at, session_plays=5, last_play_at=at - 120,
+                    trajectory=['jazz', 'electronic'])
+    monkeypatch.setattr(mix_listening, 'observed_context', lambda *_: observed)
+    recurring_vibe_selections.record(store, 'relax', None, at)
+    session.started_at = at + 60
+    recurring_vibe_selections.record(store, 'energize', 'relax', at + 90)
+    first, second = recurring_vibe_selections.observations(store, FIRST_DAY, at + 90)
+    assert first.options[first.selected][0] == 2 and second.options[second.selected][0] == 5
+    assert first.contexts['session_stage'] == 'active'
+    assert first.contexts['source_genre'] == 'electronic' and first.contexts['previous_genre'] == 'jazz'
+    assert first.contexts['listening_gap'] == '0'
+    assert not {'session_stage', 'source_genre', 'previous_genre', 'listening_gap'} & second.contexts.keys()
+
+
+@pytest.mark.parametrize('invalid', ['{', 'null', '[["cruise",4],["energize",5]]',
+                                    '[["relax",2],["cruise",3]]', '[["relax",2],["relax",2]]'])
+def test_invalid_vibe_menu_preserves_request_without_comparisons(store, invalid):
+    selections = recurring_vibe_selections
+    selections.record(store, 'relax', None, FIRST_DAY, visible=invalid)
+    row, = selections.observations(store, FIRST_DAY - 1, FIRST_DAY)
+    assert row.options == (selections.OPTIONS[0],)
+    assert selections.fit([row], now=FIRST_DAY, half_life=30)['choices'] == 0
+
+
+def test_vibe_incomplete_menus_never_compare_hidden_presets(store, monkeypatch):
+
+    selections = recurring_vibe_selections
+    monkeypatch.setattr(selections, 'choice_timezone', lambda _: 'UTC')
+    partial = json.dumps([['relax', 2], ['cruise', 4]])
+    now = FIRST_DAY + 16 * learning.DAY
+    for day in range(16):
+        for hour, preset, menu in ((8, 'relax', partial), (16, 'cruise', partial), (20, 'energize', None)):
+            selections.record(store, preset, None, FIRST_DAY + day * learning.DAY + hour * 3600, visible=menu)
+    rows = selections.observations(store, FIRST_DAY, now)
+    assert rows[1].options == (selections.OPTIONS[0], selections.OPTIONS[2])
+    assert rows[1].selected == 1
+    assert rows[2].options == (selections.OPTIONS[3],)
+    report = selections.fit(rows, now=now, half_life=30)
+    assert report['choices'] == 32
+    assert report['contexts']['hour=8']['effects']['vibe:relax'] > 0
+    for context in report['contexts'].values():
+        assert context['effects'].keys() <= {'vibe:relax', 'vibe:cruise'}
+
+    # Morning and afternoon each show a different menu. A change of menu
+    # alone must never establish evidence against an unseen Energize card.
+    mixed = [replace(row, options=selections.OPTIONS[:3]) if row.selected == 0
+             else replace(row, selected=3, options=selections.OPTIONS)
+             for row in rows if len(row.options) > 1]
+    assert not selections.fit(mixed, now=now, half_life=30)['contexts']
+
+
+def test_morning_vibe_changes_one_draw_and_keeps_the_actual_menu_and_ranks(store, monkeypatch):
+    from yt_playlist.core.recurring_choice_contract import SURFACE
+    from yt_playlist.rec import group_home, home_prepared
+
+    for module in (recurring_choices, recurring_vibe_selections, recurring_choice_composition):
+        monkeypatch.setattr(module, 'choice_timezone', lambda _: 'UTC')
+    menu = json.dumps([[name, slot] for slot, name in enumerate(recurring_vibe_selections.PRESETS, 2)])
+    for day in range(16):
+        for hour, preset in ((8, 'relax'), (16, 'energize')):
+            recurring_vibe_selections.record(store, preset, None, FIRST_DAY + day * learning.DAY + hour * 3600,
+                                             visible=menu)
+    now = FIRST_DAY + 16 * learning.DAY + 8 * 3600
+    recurring_choice_composition.prepare(store, now)
+    document = recurring_choices.publication(store)['document']
+    document['mix_facets'] = {'quiet': {'vibe:relax': 1.}, 'loud': {'vibe:energize': 1.}}
+    store.rec_proposals.put_proposals(SURFACE, document, now)
+    data = {'preview': {'groups': [{'group_id': name} for name in ('quiet', 'loud')]},
+            'allocation': {'quiet': .5, 'loud': .5}, 'context': {'at': now}}
+    morning = group_home.current_context(store, data, now, steered=False)
+    assert morning['allocation']['quiet'] > .5
+    assert group_home.current_context(store, data, now + 8 * 3600, steered=False)['allocation']['quiet'] < .5
+    assert group_home.current_context(store, data, now + 12 * 3600, steered=False)['allocation'] == data['allocation']
+    assert group_home.current_context(store, data, now, steered=True)['allocation'] == data['allocation']
+    cards = [dict(experiment_id=key, lane='explore', label=title, note='', group_id=key,
+                  allocation_evidence=dict(baseline=.5, projected=morning['allocation'][key]))
+             for key, title in (('quiet', 'Mellow'), ('loud', 'Driving'))]
+    result = SimpleNamespace(protos=cards, slots=[{'proto': cards[0]}, {}, {'proto': cards[1]}],
+                             epoch='morning', vibe=None, choice_context=morning['context'])
+    home_prepared.present_mix_choices(store, result, {}, now)
+    offer = cards[0]['recipe']['opportunity_id']
+    choice_evidence.respond(store, offer, 'visible', now + 1, visible=['quiet', 'loud'])
+    choice_evidence.respond(store, offer, 'choice', now + 2, option_id='quiet')
+    project_choices(store)
+    captured = choice_evidence.opportunity(store, offer)['recurring']['projection']
+    assert captured['source'] == 'home_vibe' and captured['context'] == 'hour=8'
+    assert len(captured['evidence_dates']) == 16
+    recurring_choice_composition.prepare(store, now + 3)
+    check = recurring_choices.publication(store)['document']['live_checks']['mix_card']
+    pair, = check['comparisons']
+    assert pair == dict(day='2026-10-17', offer_id=offer, selected='quiet', positions={'quiet': 1, 'loud': 3},
+                        source='home_vibe', context='hour=8', publication_id=captured['publication_id'],
+                        ordinary_rank=1.5, pattern_rank=1.)
+    ledger = store.rec_ledger.evidence()
+    menu, = ledger.records('opportunity')
+    for source, context in (('home_vibe', 'hour=16'), ('unknown', 'hour=8')):
+        menu['recurring']['projection'].update(source=source, context=context)
+        choice, = learning.observations([menu], ledger.records('response'), now + 3,
+                                        attribution=3600, since=now)['mix_card']
+        assert learning.live_pair(choice) is None
 
 
 def test_home_vibe_event_keeps_account_session_and_local_calendar(store):
@@ -226,6 +340,47 @@ def test_recurring_correction_can_serve_flat_current_groups(monkeypatch):
     correction = recurring_choices.correction(None, 150., 'mix_card', None, captured)
     assert correction is not None and correction.publication_id == 'flat-fit'
     assert recurring_choices.correction(None, 150., 'mix_card', 'old-generation', captured) is None
+
+
+def test_only_first_pattern_that_changes_draw_odds_applies(store, monkeypatch):
+    from yt_playlist.library import mix_listening
+    from yt_playlist.rec import group_home, musical_character
+    from yt_playlist.util import genre_catalog
+
+    def report(cue):
+        return {'contexts': {'hour=8': {'effects': {cue: 1.}, 'days': 14, 'aliases': {}}}}
+
+    now = FIRST_DAY + 8 * 3600
+    observed = {}
+    monkeypatch.setattr(mix_listening, 'observed_context', lambda *_: observed)
+    monkeypatch.setattr(recurring_choices, 'choice_timezone', lambda _: 'UTC')
+    facets = {'a': {'vibe:relax': 1., 'era:1980': 1.}, 'b': {'intensity:high': 1., 'era:1980': 1.}}
+    doc = dict(generation=None, at=now, expires_at=now + learning.DAY, timezone='UTC',
+               audio_version=musical_character.VERSION, taxonomy_version=genre_catalog.REVISION,
+               decisions=dict(mix_card=report('era:1980'), home_vibe=report('vibe:relax')),
+               listening=report('intensity:high'), mix_facets=facets)
+    monkeypatch.setattr(recurring_choices, 'publication', lambda _: dict(id=23, document=doc))
+    data = dict(context={}, allocation={'a': .5, 'b': .5},
+                preview=dict(groups=[dict(group_id='a'), dict(group_id='b')]))
+
+    def draw():
+        result = group_home.current_context(store, data, now, steered=False)
+        change = result['context']['recurring_selection']['projection']
+        return (change and change['source']), result['allocation']['a'] / result['allocation']['b']
+
+    # Both cards have the same era, so its pattern cannot affect this draw.
+    assert draw() == ('home_vibe', pytest.approx(exp(.2)))
+    del facets['b']['era:1980']
+    assert draw() == ('mix_card', pytest.approx(exp(.2)))
+    doc['decisions'].clear()
+    assert draw() == ('listening', pytest.approx(exp(-.2)))
+    observed['supported_now'] = True
+    assert draw() == (None, 1.)
+    observed.clear()
+    data['preview']['groups'][1]['display'] = False
+    assert draw() == (None, 1.)
+    for target in ('radio_seed', 'radio_switch'):
+        assert recurring_choices.correction(store, now, target, None, recurring_choices.context(now, 'UTC')) is None
 
 
 def comparisons(*, position_only=False, late=False):
@@ -348,6 +503,34 @@ def test_ledger_requires_visible_alternatives_and_keeps_the_original_offer(store
     assert compile_at(at + 6)['radio_seed'][0].selected == 1
 
 
+def test_only_deliberate_comparable_mix_choices_count_once_across_menus(store):
+    for menu in ('one', 'copy', 'automatic', 'panel'):
+        issue(store, menu, FIRST_DAY, decision='mix_card')
+        choice_evidence.respond(store, menu, 'visible', FIRST_DAY + 1, visible=list(CUES),
+                                details={'panel_only': menu == 'panel'})
+        if menu != 'automatic':
+            choice_evidence.respond(store, menu, 'choice', FIRST_DAY + 2, option_id='jazz',
+                                    details={'receipt_id': 'click' if menu != 'panel' else 'other'})
+        choice_evidence.respond(store, menu, 'start', FIRST_DAY + 3, option_id='jazz')
+    project_choices(store)
+    ledger = store.rec_ledger.evidence()
+    menus = list(ledger.records('opportunity'))
+    responses = list(ledger.records('response'))
+    rows = learning.observations(menus, responses, FIRST_DAY + 4, attribution=3600, since=FIRST_DAY)
+    only, = rows['mix_card']
+    assert only.corroborated_at == FIRST_DAY + 3
+    assert only.offer_id in ('one', 'copy')
+    assert learning.live_pair(only) is None
+    continued = [dict(row, details={'continuation': True}) if row['kind'] == 'start' else row
+                 for row in responses]
+    unconfirmed, = learning.observations(menus, continued, FIRST_DAY + 4,
+                                         attribution=3600, since=FIRST_DAY)['mix_card']
+    assert unconfirmed.corroborated_at is None
+    for menu in menus:
+        menu['options'][0].pop('position')
+    assert not learning.observations(menus, responses, FIRST_DAY + 4, attribution=3600, since=FIRST_DAY)['mix_card']
+
+
 def test_replay_keeps_local_choice_evidence_when_calendar_changes(store, monkeypatch):
     start = FIRST_DAY + 12 * 3600
     issue(store, 'older-calendar', start)
@@ -452,7 +635,7 @@ def test_publication_survives_reopen_and_revisits_corrected_evidence(tmp_path, m
     try:
         for index, choice in enumerate(comparisons()):
             order = tuple(next(key for key in CUES if CUES[key] == cues) for _, cues in choice.options)
-            identity = issue(store, f'offer-{index}', choice.at - 2, order=order)
+            identity = issue(store, f'offer-{index}', choice.at - 2, order=order, decision='mix_card')
             choice_evidence.respond(store, identity, 'visible', choice.at - 1, visible=list(order))
             choice_evidence.respond(store, identity, 'choice', choice.at, option_id=order[choice.selected])
         project_choices(store)
@@ -467,13 +650,13 @@ def test_publication_survives_reopen_and_revisits_corrected_evidence(tmp_path, m
     try:
         morning = now + 8 * 3600
         captured = recurring_choices.context(morning, 'UTC')
-        served = recurring_choices.correction(reopened, morning, 'radio_seed', None, captured)
+        served = recurring_choices.correction(reopened, morning, 'mix_card', None, captured)
         assert served is not None and served.publication_id == first['id']
         assert served.score(CUES['jazz']) > served.score(CUES['electronic'])
         for guard in ({'steered': True}, {'live': True}):
-            assert recurring_choices.correction(reopened, morning, 'radio_seed', None, captured, **guard) is None
+            assert recurring_choices.correction(reopened, morning, 'mix_card', None, captured, **guard) is None
         assert recurring_choices.correction(reopened, morning, 'radio_switch', None, captured) is None
-        assert recurring_choices.correction(reopened, now + learning.DAY, 'radio_seed', None, captured) is None
+        assert recurring_choices.correction(reopened, now + learning.DAY, 'mix_card', None, captured) is None
         first_choice = next(comparisons())
         first_option = first_choice.options[first_choice.selected][1]
         selected = next(key for key in CUES if CUES[key] == first_option)
@@ -483,7 +666,7 @@ def test_publication_survives_reopen_and_revisits_corrected_evidence(tmp_path, m
         recurring_choice_composition.prepare(reopened, morning)
         updated = recurring_choices.publication(reopened)
         assert updated['id'] != first['id']
-        assert updated['document']['decisions']['radio_seed']['choices'] == 127
+        assert updated['document']['decisions']['mix_card']['choices'] == 127
         from yt_playlist.repos.state_document_files import PATTERNS
         with reopened.conn.atomic():
             PATTERNS.write(reopened.conn, 'current', {**updated, 'document': {}})
@@ -527,7 +710,6 @@ def test_recurring_now_admits_each_qualified_play_once_and_rebuilds_on_completio
     assert store.history.import_listening_events(account, [('generated', 'generated', start + 300)],
                                                  source_timezone='UTC') == (0, 0)
     monkeypatch.setattr('yt_playlist.rec.choice_evidence.daily_due', lambda *args: False)
-    monkeypatch.setattr('yt_playlist.rec.daily_model_selection.due', lambda *args: False)
     maintenance = MaintenanceCommands(store, lambda: now, None)
     assert maintenance.choices_due()
     assert recurring_choice_composition.prepare(store, now) is False
@@ -592,8 +774,10 @@ def test_listening_contexts_shift_multiple_directions_with_half_weight_and_one_c
     at = now + 8 * 3600
     for decision in ('mix_card', 'radio_seed', 'radio_switch'):
         correction = recurring_choices.correction(store, at, decision, 'groups-1', captured)
-        expected = chosen['contexts']['hour=8'] if decision == 'radio_seed' else morning
-        assert correction.effects == expected['effects']
+        if decision in ('radio_seed', 'radio_switch'):
+            assert correction is None
+            continue
+        assert correction.effects == morning['effects']
         assert correction.score(CUES['jazz']) > 0 > correction.score(CUES['electronic'])
         for guard in ({'steered': True}, {'live': True}):
             assert recurring_choices.correction(store, at, decision, 'groups-1', captured, **guard) is None

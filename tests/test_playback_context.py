@@ -198,6 +198,26 @@ def test_unrelated_retained_context_cannot_acquire_playlist_listen_or_exit_attri
     assert snapshot['playlist_context'] == playlist.playlist_scope_id
 
 
+def test_paused_radio_return_link_requires_active_context_and_matching_song(store):
+    _, playlist, _, recording = saved_queue(store)
+    session = dict(active=True, local_id=playlist.id, title='On Air',
+                   tracks=[dict(video_id='saved', recording_id=recording)])
+    paused = dict(video_id='saved', paused=True, brand_known=True, brand_id='',
+                  playlist_context=playlist.playlist_scope_id, album_browse_id='MPRE_album')
+    player = NS(connected=True, now_playing=paused)
+    commands = command(player, store, radio=NS(state=lambda **_: session))
+    status = commands.status()['now_playing']
+    assert status['source']['url'] == '/?panel=radio#radio'
+    assert 'queue_entry' not in status
+
+    for change in ({'video_id': 'unrelated'}, {'playlist_context': 'PL_OTHER'}, {'brand_known': False}):
+        player.now_playing = {**paused, **change}
+        assert commands.status()['now_playing']['source']['kind'] == 'album'
+    session['active'] = False
+    player.now_playing = paused
+    assert commands.status()['now_playing']['source']['kind'] == 'album'
+
+
 @pytest.mark.parametrize('retained', [False, True])
 def test_album_status_matches_an_existing_song_and_retains_actual_recording(store, retained):
     _, playlist, _, saved_recording = saved_queue(store)

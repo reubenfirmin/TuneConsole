@@ -28,7 +28,6 @@ def report(file_backed_store, monkeypatch):
     monkeypatch.setattr(recurring_vibe_selections, 'choice_timezone', lambda _: 'UTC')
     monkeypatch.setattr(recurring_vibe_selections, 'active_session', lambda *_: None)
     monkeypatch.setattr('yt_playlist.rec.choice_evidence.daily_due', lambda *_: False)
-    monkeypatch.setattr('yt_playlist.rec.daily_model_selection.due', lambda *_: False)
     recurring_vibe_selections.record(store, 'relax', None, MORNING)
     recurring_vibe_selections.record(store, 'relax', 'relax', MORNING + DAY)
     now = MORNING + DAY + 600

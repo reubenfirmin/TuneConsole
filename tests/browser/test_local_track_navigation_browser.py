@@ -30,7 +30,7 @@ def local_navigation_app(store, tmp_path, monkeypatch):
         files[f'local-song-{index}'] = {
             'root': str(folder), 'file': path.name, 'revision': file_revision(path.stat()),
             'duration': 1, 'title': f'Song {index:02}', 'artist': 'Artist', 'tagged': True,
-            'audio_digest': str(index), 'artwork_stream': None,
+            'artwork_stream': None,
             'identification': {'verified': True, 'title': f'Song {index:02}', 'artist': 'Artist',
                                'recording_id': f'00000000-0000-4000-8000-{index:012d}',
                                'release_details': []},

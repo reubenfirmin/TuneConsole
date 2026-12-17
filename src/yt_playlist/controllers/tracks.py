@@ -202,6 +202,9 @@ class Tracks:
     def resolve_recording(self, recording_id):
         return self.repository.resolve_recording(recording_id)
 
+    def choice_recordings(self, ids):
+        return self.repository.choice_recordings(ids)
+
     def recording_for_entry(self, source_id):
         return self.repository.recording_for_entry(source_id)
 

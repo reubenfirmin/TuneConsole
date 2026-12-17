@@ -1,14 +1,56 @@
 import pytest
 
 from yt_playlist.composition import playback_feedback
-from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
+from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE
 from yt_playlist.rec import choice_attribution, choice_evidence, choice_learning, measurement
 from yt_playlist.rec import permanent_taste, rec_params, score_weights
+from yt_playlist.rec import search_choices
 
 
 def drain(store):
     while playback_feedback.drain(store, limit=128):
         pass
+
+
+def test_search_requires_a_real_selection_and_matching_song_for_playback_credit(store):
+    store.tracks.upsert_track('song', 'Song', 'Artist')
+    recording = store.tracks.recording_for_source('song')
+    key = store.tracks.identity_key_for_video('song')
+    option = dict(id=str(recording), recording_id=recording)
+    shown = choice_evidence.issue(store, 'search', [option], 100, context={})
+    choice_evidence.respond(store, shown, 'visible', 101, visible=[str(recording)])
+    drain(store)
+    choice_evidence.compile_report(store, 102)
+    assert choice_learning.contexts(store, 102) == []
+    selected = search_choices.choose(store, recording, 'click', 103)
+    drain(store)
+    choice_evidence.compile_report(store, 104)
+    context, = choice_learning.contexts(store, 104)
+    assert (context['format'], context['option_id'], context['keys']) == ('search', str(recording), [key])
+    assert not store.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE)['tracks']
+    for _ in range(2):
+        search_choices.played(store, selected, {'recordingId': recording, 'videoId': 'song'}, 105)
+    drain(store)
+    report = choice_evidence.compile_report(store, 106)
+    assert report['formats']['search']['starts'] == 1
+    support = store.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE)['tracks']
+    assert list(support) == [key] and len(support[key]) == 1
+    choice_evidence.respond(store, selected, 'withdraw', 107, details={'action_id': selected + ':choice'})
+    drain(store)
+    choice_evidence.compile_report(store, 108)
+    assert choice_learning.contexts(store, 108) == []
+    assert not store.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE)['tracks']
+
+
+def test_choice_snapshot_keeps_only_alternatives_visible_before_click_and_deduplicates_receipt():
+    menu = [{'id': 'hidden'}, {'id': 'pick', 'label': 'Mix'}, {'id': 'later'}]
+    offers = {key: dict(id=key, at=1, options=menu, format='mixes') for key in ('a', 'b')}
+    rows = [dict(id=key + kind + str(at), at=at, opportunity_id=key, kind=kind, option_id='pick',
+                 visible=[value], details={'receipt_id': 'one-click'})
+            for key in offers for kind, value, at in
+            [('visible', 'pick', 2), ('choice', 'pick', 3), ('visible', 'later', 4)]]
+    action, = choice_attribution.actions(offers, rows, 100)
+    assert action['alternatives'] == [(2, menu[1])]
 
 
 @pytest.mark.parametrize('format', ['albums', 'mixes', 'radio'])
@@ -56,6 +98,12 @@ def test_confirmed_choice_uses_one_episode_in_taste(store, format, legacy_contex
     assert decision['offer']['episode_id'] == 'episode'
     assert sum(row['kind'] == 'start' for row in decision['outcomes']) == 1
 
+    assert decision['alternatives'] == [(1, decision['option'])]
+    if format == 'radio':
+        assert choice_learning.contexts(store, at + 101) == []
+        permanent_taste.prepare(store, at + 3601)
+        assert not store.rec_proposals.get_proposals(PERMANENT_SURFACE)['facets']
+        return
     for now, layer in ((at + 101, 'now'), (at + 3601, 'session'), (at + day, 'recent')):
         interest, = choice_learning.contexts(store, now)
         assert interest['choice_action_id'] == 'deliberate' and interest['at'] == chosen_at
@@ -63,8 +111,11 @@ def test_confirmed_choice_uses_one_episode_in_taste(store, format, legacy_contex
         assert [name for name, weight in interest['layer_weights'].items() if weight > 0] == [layer]
     permanent_taste.prepare(store, at + 3601)
     baseline = store.rec_proposals.get_proposals(PERMANENT_SURFACE)
-    assert baseline['facets']['genre:techno']['days'] == 1
-    assert baseline['facets']['genre:techno']['support'] == 1
+    if format == 'albums':
+        assert not baseline['facets']
+    else:
+        assert baseline['facets']['genre:techno']['days'] == 1
+        assert baseline['facets']['genre:techno']['support'] == 1
     assert baseline['weights'] == {}
 
 def test_outcome_stays_with_original_choice_after_reselecting_the_same_option(store):
@@ -123,9 +174,15 @@ def test_verified_choices_share_graduation_support_with_organic_playback(store, 
     expected_units = 3 if close_at_midnight else 2
     assert interest['days'] == interest['episodes'] == expected_units
     assert interest['sustained'] == close_at_midnight
-    assert bool(interest['layer_weights']['saved']) == close_at_midnight
+    assert sum(w > 0 for w in interest["layer_weights"].values()) == 1
+    later, = choice_learning.contexts(store, now + day)
+    assert bool(later["layer_weights"]["saved"]) == close_at_midnight
     permanent_taste.prepare(store, now)
     baseline = store.rec_proposals.get_proposals(PERMANENT_SURFACE)
+    if format == 'albums':
+        assert baseline['facets']['genre:techno']['support'] == .25
+        assert not baseline['weights']
+        return
     assert baseline['facets']['genre:techno']['support'] == expected_units
     assert ('genre:techno' in baseline['weights']) == close_at_midnight
     if format == 'mixes' and close_at_midnight:
@@ -138,7 +195,7 @@ def test_verified_choices_share_graduation_support_with_organic_playback(store, 
         assert axis not in permanent_only.recent
 
 
-@pytest.mark.parametrize('format', ['albums', 'mixes', 'radio'])
+@pytest.mark.parametrize('format', ['albums', 'mixes'])
 def test_new_one_off_choices_preserve_standing_context_and_withdrawal(store, format):
     day = 86400
     first = 20 * day + 600

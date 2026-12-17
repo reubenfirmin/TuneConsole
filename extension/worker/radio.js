@@ -80,10 +80,11 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
     return {...result, done: result.playback_synced === true && !result.enforce?.needed};
   }
 
-  async function cancelTab(tabId) {
+  async function cancelTab(tabId, disconnected = false) {
     await chrome.scripting.executeScript({
       target: {tabId}, world: "MAIN",
-      func: () => window.__tcRadioSession?.cancel(),
+      func: disconnected => window.__tcRadioSession?.cancel({disconnected}),
+      args: [disconnected],
     });
   }
 

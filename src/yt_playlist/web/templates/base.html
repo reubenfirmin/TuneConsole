@@ -2,7 +2,7 @@
 {% set path = request.url.path if request else "/" %}
 {% set spa_nav = request is defined and request and request.headers is defined and request.headers.get('x-app-nav') == '1' %}
 {% set maintenance = {'active': false, 'warning': false, 'banner_message': ''} if (read_recovery or spa_nav) else storage_maintenance_status() %}
-<html lang="en" data-library-writes-paused="{{ 'true' if maintenance.active else 'false' }}">
+<html lang="en" data-library-writes-paused="{{ 'true' if maintenance.active else 'false' }}"{% if not spa_nav %} data-app-tab="pending"{% endif %}>
 <head>
   <meta charset="utf-8">
   {% if not spa_nav %}<meta name="viewport" content="width=device-width, initial-scale=1">{% endif %}
@@ -17,8 +17,11 @@
   {% endif %}
   <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   {% if not spa_nav %}
-  <script defer src="/static/storage-maintenance.js?v={{ asset_v }}"></script>
+  <script src="/static/app-tab.js?v={{ asset_v }}" data-extension-ids="{{ audio_vibe_extension_ids|join(',') }}"></script>
+  <script defer src="/static/vendor/htmx.min.js?v={{ asset_v }}"></script>
   <script type="application/json" id="detail-link-config">{{ detail_link_config|tojson }}</script>
+  <template id="app-scripts">
+  <script defer src="/static/storage-maintenance.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith(('/playlist/', '/setup')) %}
   <script defer src="/static/vendor/sortable.min.js?v={{ asset_v }}"></script>
@@ -40,7 +43,6 @@
   <script type="module"{% if path == '/' %} async{% endif %} src="/static/audio-vibe-collection.js?v={{ asset_v }}"></script>
   {% endif %}
   {% set setup_pending = false if read_recovery else initial_setup_pending() %}
-  {% if not spa_nav %}<template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>{% endif %}
   {% if path == '/' %}
   <script defer src="/static/home-shell.js?v={{ asset_v }}" data-includes="{{ home_shell_scripts }}" data-page-scripts="home"></script>
   {% else %}
@@ -102,9 +104,12 @@
   {% block page_assets %}{% endblock %}
   {% if not spa_nav %}
   <script defer src="/static/vendor/alpine.min.js?v={{ asset_v }}"></script>
+  </template>
+  <template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>
+  <template id="other-tab">{% include "_partials/other_tab.html" %}</template>
   {% endif %}
 </head>
-<body{% if not spa_nav %} data-player-tour-dismissed="{{ 'true' if not read_recovery and player_tour_dismissed() else 'false' }}"{% endif %}>
+<body{% if not spa_nav %} hx-disable data-player-tour-dismissed="{{ 'true' if not read_recovery and player_tour_dismissed() else 'false' }}"{% endif %}>
   {% set tools_active = path.startswith(('/cleanup', '/move', '/actions', '/setup', '/network', '/enrich', '/discovery', '/model-admin', '/schema-admin', '/share', '/commands', '/mcp')) %}
   {% if spa_nav %}
   <span class="setup-status" data-setup-pending="{{ 'true' if setup_pending else 'false' }}" hidden></span>

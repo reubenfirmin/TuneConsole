@@ -84,4 +84,4 @@ def _publish_album(store, browse_id, album, fallback, title, artist, entries, co
         store.collection.cache_album_tracklist(
             browse_id, title, artist, best_thumb(album.get("thumbnails")) or fallback.get("thumbnail"), [],
             video_ids=video_ids,entries=entries,credits=album.get('artists'),
-            year=album.get('year'),album_type=album.get('type'))
+            year=album.get('year'),album_type=album.get('type'), audio_playlist_id=album.get('audioPlaylistId'))

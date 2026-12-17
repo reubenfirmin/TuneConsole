@@ -86,24 +86,28 @@ def test_disabled_play_source_cannot_dilute_mood_signal(transient_store):
         store, 1000, np.eye(2), {"a|x": 0, "b|y": 1}), [1, 0])
 
 
-def test_today_ranking_contribution_fades_then_resets_at_local_midnight(store):
+def test_today_group_contribution_fades_then_resets_at_local_midnight(store):
     midnight = 1000 * DAY
     now = midnight + 3600
     iid = store.accounts.upsert_account("main", None, True)
     keys = ["a|x", "b|y", "other|z"]
-    V = np.array([[1, 0], [1, 0], [0, 1]], dtype=np.float32)
-    idx = {k: i for i, k in enumerate(keys)}
+    from yt_playlist.composition.listening_composition import layer_plays
+    from yt_playlist.rec.group_viz import reading
     for index, key in enumerate(keys[:2], 1):
         assert store.history.record_play_event(iid, key, f'v{index}', midnight + index * 60,
                                                source_timezone='UTC')
     rec_params.set_param(store, "now_min_events", 2)
     rec_params.set_param(store, "session_halflife_h", 4)
-    rec_params.set_param(store, "audio_transient_w", 0)
-    base = np.zeros(3)
-    fresh = scoring._mood_components(base, store, now, V, idx)["session"]
-    assert fresh[0] > 0
+
+    def influence(at):
+        shares, _, _ = reading(at, layer_plays(store, at).today, dict.fromkeys(keys, 'jazz'),
+                               rec_params.get_param(store, 'now_min_events'),
+                               half=rec_params.get_param(store, 'session_halflife_h'))
+        return shares.get('jazz', 0.)
+
+    fresh = influence(now)
+    assert fresh > 0
     for hours, divisor in ((4, 2), (12, 8)):
-        aged = scoring._mood_components(base, store, now + hours * 3600, V, idx)["session"]
-        np.testing.assert_allclose(aged, fresh / divisor)
-    assert scoring._mood_components(base, store, midnight + DAY - 1, V, idx)["session"][0] > 0
-    assert not scoring._mood_components(base, store, midnight + DAY, V, idx)["session"].any()
+        assert influence(now + hours * 3600) == pytest.approx(fresh / divisor)
+    assert influence(midnight + DAY - 1) > 0
+    assert influence(midnight + DAY) == 0

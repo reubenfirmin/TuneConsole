@@ -30,10 +30,10 @@ window.tcRatings = (() => {
     try { window.localStorage?.setItem(storageKey, JSON.stringify(queue)); }
     catch (error) { console.debug('[Rating] pending capture storage unavailable', error); }
   };
-  const read = action => fetch(action.recordingId
+  const read = (action, signal = AbortSignal.timeout(5000)) => fetch(action.recordingId
     ? `/track/recording/${action.recordingId}/rating`
     : `/track/rating?video_id=${encodeURIComponent(action.videoId)}`, {
-      cache: 'no-store', signal: AbortSignal.timeout(5000),
+      cache: 'no-store', signal,
     });
   const flush = (reconcileCaptured = false) => {
     if (running) return running;
@@ -109,6 +109,7 @@ window.tcRatings = (() => {
   // remove it. pageshow follows component initialization, including Alpine.
   return {
     flush,
+    read,
     version() { return revision; },
     observe,
     current(subject) { return chosen.get(key(subject))?.likeStatus || saved.get(key(subject)); },

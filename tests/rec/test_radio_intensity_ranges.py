@@ -21,18 +21,34 @@ def scores(items):
     return [radio_intensity.evidence(item) for item in items]
 
 
+@pytest.mark.parametrize('share,low,high', [
+    (0, 0, .35), (.12, 0, .506), (.25, 0, .675), (.5, 0, 1),
+    (.75, .325, 1), (.88, .494, 1), (1, .65, 1),
+])
+def test_energy_window_keeps_both_boundaries_in_live_and_prepared_choices(share, low, high):
+    assert radio_intensity.energy_window(share) == (low, high)
+    pref = radio_intensity.preference(share, 0, rng=Random(2830))
+    for score in (low, high):
+        assert radio_intensity.narrow([track(score)], pref) == [track(score)]
+        assert radio_intensity.band_priority(radio_intensity.band(score), pref) < float('inf')
+    for score in (low - .0001, high + .0001):
+        if 0 <= score <= 1:
+            assert not radio_intensity.narrow([track(score)], pref)
+
+
 def test_chill_session_rejects_full_on_even_at_a_scheduled_lift():
     # Retained specialist intensities from the reported session (#1933).
     calm = [track(value) for value in (.25636, .26636, .25267, .25872, .27060)]
-    candidates = [*calm, track(.541406), track(.8047414629754197), track(None)]
+    candidates = [*calm, track(.41), track(.541406), track(.8047414629754197), track(None)]
     chosen = []
     rng = Random(1933)
     for position in range(400):
         eligible = radio_intensity.narrow(candidates, radio_intensity.preference(.08, position, rng=rng))
         chosen.extend(scores(eligible))
         assert eligible
-        assert all(value is not None and value < .6 for value in scores(eligible))
-    assert .541406 in chosen  # Modest lifts remain possible.
+        assert all(value is not None and value <= .454 for value in scores(eligible))
+    assert .41 in chosen  # Modest lifts remain possible.
+    assert .541406 not in chosen
     assert .8047414629754197 not in chosen
     assert sum(value < .3 for value in chosen) > len(chosen) / 2
 
@@ -56,7 +72,9 @@ def test_full_on_admits_a_broad_range_including_below_slider_scores(share):
     # Eligibility is distinct from the outcome of a finite weighted sample.
     # Even a rare low band remains usable if it is the available continuation.
     preference = radio_intensity.preference(share, 0, rng=rng)
-    assert all(radio_intensity.narrow([candidate], preference) == [candidate] for candidate in candidates)
+    for candidate in candidates:
+        allowed = share < 1 or radio_intensity.evidence(candidate) >= .65
+        assert radio_intensity.narrow([candidate], preference) == ([candidate] if allowed else [])
     assert sum(value >= .72 for value in choices) > len(choices) / 2
 
 
@@ -84,18 +102,18 @@ def test_band_draw_stays_fixed_through_probes_and_final_choice():
 
 def test_boundary_bands_keep_permitted_scores_and_filter_exact_values():
     preference = radio_intensity.preference(.071, 0, rng=Random(1933))
-    assert radio_intensity.band_priority(radio_intensity.band(.57), preference) < float('inf')
-    assert radio_intensity.narrow([track(.57)], preference) == [track(.57)]
-    assert radio_intensity.narrow([track(.58)], preference) == []
+    assert radio_intensity.band_priority(radio_intensity.band(.442), preference) < float('inf')
+    assert radio_intensity.narrow([track(.442)], preference) == [track(.442)]
+    assert radio_intensity.narrow([track(.443)], preference) == []
 
 
 def test_high_mix_keeps_softer_variety_without_extreme_calm():
-    candidates = [track(value) for value in (.04, .4, .62, .72, .96)]
+    candidates = [track(value) for value in (.04, .4, .5, .62, .72, .96)]
     previous = track(.96)
     rng = Random(1933)
     choices = [scores(radio_intensity.narrow(candidates, radio_intensity.preference(.85, 3, previous, rng=rng)))[0]
                for _ in range(200)]
-    assert set(choices) == {.4, .62, .72}
+    assert set(choices) == {.5, .62, .72}
 
 
 def test_no_fallback_outside_the_chill_session_range():
@@ -175,7 +193,7 @@ def test_chill_relaxes_genre_pin_to_keep_chill_intensity_when_no_chill_tracks_ma
     pick = candidates.next_track([seed], mix_position=6)
     assert pick is not None
     assert pick.get('_radio_relaxed_genre') == 'electronic'
-    assert radio_intensity.evidence(pick) <= .58
+    assert radio_intensity.evidence(pick) <= .454
 
 
 def test_chill_startup_uses_the_range_aware_picker(intensity_inputs, request, monkeypatch):

@@ -99,8 +99,6 @@ def test_now_and_session_use_explicit_gates_windows_and_decay():
     assert layers.now_mode_mix(evidence, now, window_h=6, min_events=2)[:2] == ({1: .5, 2: .5}, 2)
     shares, count, _ = layers.session_mode_mix(evidence, now, min_events=2, halflife_h=4)
     assert count == 2 and shares == pytest.approx({1: 2 / 3, 2: 1 / 3})
-    np.testing.assert_allclose(layers.session_tilt(evidence.latest, now, np.eye(2), evidence.index,
-        min_events=2, halflife_h=4), [.5, .25])
     coverage = layers.evidence_coverage(evidence, now, window_h=1)
     assert coverage['now']['total'] == 1 and coverage['session']['total'] == 2
 
@@ -138,8 +136,8 @@ def test_detached_walk_conserves_mass_including_isolated_tracks():
 def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay():
     matrix = np.array([[2., 0.], [0., 0.]])
     result = scoring.mood_components_from_inputs([.2, .4], matrix, np.array([.5, 0.]),
-        np.array([-.125, 0.]), recent_weight=.6, session_alpha=.8, audio_boost=None, audio_weight=1.)
-    np.testing.assert_allclose(result['combined'], [.2 + .6 * .5 - .1, .4])
+        recent_weight=.6, audio_boost=None, audio_weight=1.)
+    np.testing.assert_allclose(result['combined'], [.2 + .6 * .5, .4])
     assert score_weights.discovery_multiplier(0., 2., 2.) is None
     assert graduation.mood_contributions(['a', 'a', 'unknown'], {'genre:jazz': ['a']}, 2.) == {'genre:jazz': 1.}
     assert graduation.mood_contributions(['a'], {'genre:jazz': ['a']}, -2.) == {}
@@ -148,7 +146,7 @@ def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay
 
 def preparation_inputs():
     content = content_model.ContentInputs(['a', 'b'], {'a': ('Jazz', 1960), 'b': ('Rock', 1990)}, {})
-    return model_calculations.PreparationInputs(method='svd', dim=2, baskets=[['a', 'b']], weights=None,
+    return model_calculations.PreparationInputs(dim=2, baskets=[['a', 'b']], weights=None,
         recording_fit=None, artist_fit=None,
         content=content, previous={'model': None, 'inputs': None, 'revision': '', 'library': [], 'discovered': []},
         discoveries=[], axes={'Jazz': ('jazz', None), 'Rock': ('rock', None)},
@@ -165,6 +163,17 @@ def test_model_fingerprints_chain_through_new_content_and_reuse_unchanged_fits()
     fitted = replace(captured, previous=reference, recording_fit=recording.fit_fingerprint,
                      artist_fit=first['artist'].fit_fingerprint)
     assert model_calculations.calculate(fitted, 101)['vectors'] == {}
+    # A change in canonical artist credits does not require a recording refit.
+    baskets = [[f'artist-{i}', f'artist-{(i + 1) % 60}'] for i in range(60)]
+    artists = model_calculations.calculate(replace(fitted, artist_baskets=baskets), 101)
+    assert 'rec_vectors' not in artists['vectors']
+    assert artists['artist'].fit_fingerprint != fitted.artist_fit
+    rows = artists['vectors']['rec_artist_vectors']
+    assert len(rows) == 60
+    assert all(len(vector) == 48 * np.dtype(np.float32).itemsize for _, vector in rows)
+    tracks = model_calculations.calculate(replace(fitted, dim=3), 101)
+    assert 'rec_vectors' in tracks['vectors']
+    assert 'rec_artist_vectors' not in tracks['vectors']
     modified = replace(fitted, content=content_model.ContentInputs(['a', 'b'],
         {'a': ('Jazz', 1960), 'b': ('Jazz', 1990)}, {}))
     changed = model_calculations.calculate(modified, 102, new_generation=lambda: 'changed')
@@ -198,7 +207,7 @@ def test_detached_evaluation_retains_missing_and_causal_boundaries(monkeypatch):
                         lambda *args, **kw: (keys, np.array([[1., 0.], [1., .1], [0., 1.]])))
     result = eval_recs.causal_recall(baskets=[keys], coverage={'source': 'captured'}, weights=None,
         before={'before'}, after={'organic', 'generated'}, generated={'generated'},
-        cutoff=100, end=200, k=1, dim=2, method='svd')
+        cutoff=100, end=200, k=1, dim=2)
     assert result['trials'] == result['hits'] == result['generated_excluded'] == 1
     assert result['recall'] == 1.
     assert eval_recs.holdout_window((None, None)) == 1

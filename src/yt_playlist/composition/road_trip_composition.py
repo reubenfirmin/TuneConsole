@@ -93,8 +93,14 @@ def acquisition(store):
 def drafts(store, *, now, work, spawn):
     from yt_playlist.controllers.road_trip_drafts import RoadTripDrafts
     from yt_playlist.rec import measurement, road_trip_candidates as candidates
+    from yt_playlist.repos.music_api import MusicAPIRepo
+
+    def draft_recordings(keys):
+        with store.read_view() as reader:
+            return MusicAPIRepo(reader).recording_references(keys, ())[0]
+
     return RoadTripDrafts(store.road_trip, transitions(store), acquisition(store), now=now,
         work=work, spawn=spawn, artist_genre=lambda name: candidates.artist_genre(store, name),
         served=store.rec_ledger.has_served_request, identity=store.tracks.identity_key_for_video,
-        identity_keys=store.tracks.identity_keys_for_videos,
+        identity_keys=store.tracks.identity_keys_for_videos, draft_recordings=draft_recordings,
         record=lambda *args, **kw: measurement.record_recommendations(store, *args, **kw))

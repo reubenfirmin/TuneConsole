@@ -105,7 +105,7 @@ def test_global_fit_and_midpass_changes(file_backed_store, monkeypatch):
     store = file_backed_store
     keys = [add_song(store, i) for i in range(5)]
     scores = dict(zip(keys, [.95, .94, .05, .04, .01]))
-    personal_score_cache.put(store, PersonalScores((), 1, 100, SimpleNamespace(scores=scores), {}, None))
+    personal_score_cache.put(store, PersonalScores((), 1, 100, None, {}, None, recording_scores=scores))
     apply = store.recommendations.repository.apply_ranking_batch
     def changing(placements, progress, now, cuts):
         store.rec_model.record_feedback('home', keys[-1], 'dislike', now=now)

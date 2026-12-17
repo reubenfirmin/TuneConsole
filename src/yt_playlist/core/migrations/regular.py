@@ -7,6 +7,7 @@ from yt_playlist.repos.schema_inspection import reuse_objects, reuse_tables
 
 from .. import destination_schema
 from ..schema_contract import MigrationError
+from . import local_file_origins, retire_embedding_selection
 from .runner import Context, _release_changes, release_version
 
 
@@ -20,9 +21,27 @@ class Change:
     name: str
     apply: Callable | None = None
     validate: Callable | None = None
+    after_commit: Callable | None = None
 
 
-POST_RELEASE_CHANGES = ()
+def _album_audio_queues(conn, context):
+    conn.execute('ALTER TABLE album_provider_ids ADD COLUMN audio_playlist_id TEXT')
+    conn.execute('CREATE INDEX ix_album_audio_queue ON album_provider_ids(audio_playlist_id,album_id) '
+                 'WHERE audio_playlist_id IS NOT NULL')
+
+
+def _validate_album_audio_queues(conn):
+    if not conn.execute("SELECT 1 FROM pragma_table_info('album_provider_ids') "
+                        "WHERE name='audio_playlist_id' AND type='TEXT'").fetchone():
+        raise MigrationError('Missing album playback queue identity')
+
+
+POST_RELEASE_CHANGES = (
+    Change(388, 'independent_local_file_origins', local_file_origins.apply, local_file_origins.validate),
+    Change(389, 'album_audio_queues', _album_audio_queues, _validate_album_audio_queues),
+    Change(390, 'retire_embedding_selection', retire_embedding_selection.apply,
+           retire_embedding_selection.validate, retire_embedding_selection.collect),
+)
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES
 
 
@@ -61,6 +80,8 @@ def migrate(conn, *, clock=time.time):
                 change.validate(conn)
                 conn.execute('INSERT INTO schema_changes VALUES (?,?,?)', (change.version, change.name, now))
                 conn.commit()
+                if change.after_commit:
+                    change.after_commit(conn)
             except BaseException:
                 conn.rollback()
                 raise

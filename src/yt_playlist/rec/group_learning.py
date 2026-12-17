@@ -264,13 +264,18 @@ def recurring_mix_allocation(store, preview, allocation, correction):
     import math
     from yt_playlist.rec import recurring_choices
 
-    groups = [group for group in preview['groups'] if group['group_id'] in allocation]
+    groups = [group for group in preview['groups']
+              if group.get('display', True) and allocation.get(group['group_id'], 0.) > 0.]
+    if len(groups) < 2:
+        return allocation
     axes = store.memoized_read(('recurring-group-genres',
                                 tuple((group['group_id'], tuple(tuple(label) for label in group.get('genres', ())))
                                       for group in groups)),
         lambda: store.genres.feature_axes({label for group in groups for label, _ in group.get('genres', ())}))
     scores = {group['group_id']: correction.score(recurring_choices.group_cues(group, axes)
               | correction.mix_facets.get(group['group_id'], {})) for group in groups}
+    if len(set(scores.values())) == 1:
+        return allocation
     weights = {identity: weight * math.exp(scores.get(identity, 0.)) for identity, weight in allocation.items()}
     total = sum(weights.values())
     return {identity: weight / total for identity, weight in weights.items()} if total else allocation

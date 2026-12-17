@@ -9,7 +9,7 @@ from yt_playlist.core.activity import Activity, WorkClosing
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.recommendation_pools import RankingChange
 from yt_playlist.core.work_diagnostics import CpuDiagnostics
-from yt_playlist.core.worker_coordinator import Again
+from yt_playlist.core.worker_coordinator import Again, WorkerCoordinator
 from yt_playlist.core.worker_ledger import WorkerLedger
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.rec import album_choices, choice_evidence, home_prepared, maintenance, recording_ranking
@@ -137,22 +137,21 @@ def test_vibe_pool_cutoff_and_unchanged_progress_skip_writes(store):
     assert store.conn.total_changes == after_first
 
 
-def test_rec_worker_rank_uses_read_view_epoch_and_removes_cooldown_sweep(file_backed_store, monkeypatch):
+def test_rec_worker_rank_rechecks_scoped_inputs_without_an_idle_sweep(file_backed_store, monkeypatch):
     worker = RecWorker(SimpleNamespace(store=file_backed_store, now_fn=lambda: 1000.0, logger=logging.getLogger('test')))
     monkeypatch.setattr(recording_ranking, 'run_batch', lambda *a, **kw: False)
     monkeypatch.setattr(worker._group_rankings, 'run', lambda *a, **kw: False)
     monkeypatch.setattr(worker._vibe_readiness, 'run', lambda *a, **kw: False)
 
     assert worker._rank_recordings() == Again(60)
-    assert worker._rank_db_epoch is not None
-
-    epoch_calls = []
-    orig_db_epoch = type(file_backed_store).db_epoch
-    monkeypatch.setattr(type(file_backed_store), 'db_epoch', lambda self, conn=None: (
-        epoch_calls.append(getattr(self, '_read_only', False)), orig_db_epoch(self, conn))[1])
+    captures = []
+    capture = file_backed_store.capture_revisions
+    monkeypatch.setattr(file_backed_store, 'capture_revisions', lambda deps: (
+        captures.append(deps), capture(deps))[1])
 
     assert worker._rank_recordings() == Again(300)
-    assert epoch_calls and all(epoch_calls)
+    assert len(captures) == 1
+    assert ('recording_vibes', '') in captures[0]
 
 
 def test_rec_worker_day_rollover_single_batch_triggers_downstream_passes(file_backed_store, monkeypatch):
@@ -206,16 +205,15 @@ def test_retention_skips_idle_history_finalizer_and_suppresses_idle_execution(fi
     assert all(v in (0, False) for v in result.values())
     assert finalized == []
 
-    # With a retained non-prunable playback-documents row, clean maintain_runtime_history marks epoch
-    # on canonical store so pooled reader has_prunable_history returns False and skips subsequent finalizer.
+    # A retained rating document should not keep scheduling cleanup.
     aid = file_backed_store.accounts.upsert_account('main', 'Main', is_master=True)
     file_backed_store.player_events.record_player_event(
         aid, 'rate', 'vid-keep', None, None, None, '{"httpStatus": 200}', 100.0,
     )
-    assert file_backed_store.retention.managed.repository.has_prunable_history(1000.0) is True
     file_backed_store.retention.maintain_runtime_history(1000.0)
-    finalized.clear()
+    assert finalized == []
     assert file_backed_store.retention.managed.repository.has_prunable_history(1000.0) is False
+    file_backed_store.settings.set_setting('unrelated_setting', '1')
     file_backed_store.retention.maintain_runtime_history(1000.0)
     assert finalized == []
 
@@ -240,6 +238,28 @@ def test_retention_skips_idle_history_finalizer_and_suppresses_idle_execution(fi
 
     retention.run()
     assert executions.records() == []
+
+
+def test_retention_worker_rechecks_event_ownership_without_using_the_writer(file_backed_store):
+    store = file_backed_store
+    account = store.accounts.upsert_account('main', 'Main', is_master=True)
+    event = store.player_events.record_player_event(
+        account, 'rate', 'retained', None, None, None, '{"httpStatus": 200}', 100.0)
+    repo = store.retention.managed.repository
+    assert repo.maintain_history(1000.0)['playback_events'] == 0
+    coordinator = WorkerCoordinator(writer=store)
+    try:
+        def due():
+            return repo.has_prunable_history(1000.0)
+
+        assert not coordinator.submit(due, key='check retained rating').result(5)
+        with store.conn:
+            store.conn.execute('DELETE FROM player_events WHERE id=?', (event,))
+        assert coordinator.submit(due, key='check orphaned rating').result(5)
+        assert store.retention.maintain_runtime_history(1000.0)['playback_events'] == 1
+    finally:
+        coordinator.shutdown()
+        assert coordinator.join(5)
 
 
 def test_orphans_contention_backs_off_to_idle_window(file_backed_store, monkeypatch):
@@ -298,10 +318,16 @@ def test_youtube_playback_sync_skips_unchanged_mirror_and_radio_idle_not_recorde
     assert len(request_calls) == 1
     assert len(dispatched) == 1
 
-    # Second idle poll with identical DB epoch & mirror skips building request.
+    # Recheck the local queue, but do not resend an identical request.
+    store.settings.set_setting('unrelated_setting', '1')
     assert playback.sync(delivery) is False
-    assert len(request_calls) == 1
     assert len(dispatched) == 1
+
+    # Another video ID for the same recording can appear without a playlist edit.
+    req = PlaybackRequest('PL-1', ('v1', 'v2'), refresh=True, video_id_groups=(('v1', 'alt'), ('v2',)))
+    assert playback.sync(delivery) is True
+    assert len(dispatched) == 2
+    assert dispatched[-1]['videoIdGroups'] == [['v1', 'alt'], ['v2']]
 
     # Idle radio monitor tick does not append a worker_ledger row.
     executions = WorkerExecutions(WorkerLedger(tmp_path / 'radio_workers'), now=lambda: 100.0, monotonic=lambda: 1.0)
@@ -412,38 +438,32 @@ def test_memoized_home_grooming_skips_redundant_writes_and_evidence_suppresses_s
     assert executions.records() == []
 
 
-def test_projections_db_epoch_cache_and_catalog_groom_backoff(file_backed_store, monkeypatch):
-    fingerprint_calls = []
+def test_projections_schedule_only_changed_inputs_and_catalog_groom_backs_off(file_backed_store, monkeypatch):
+    scheduled = []
     fake_fps = {}
-    monkeypatch.setattr(maintenance, 'input_fingerprints', lambda store, kinds, now: (
-        fingerprint_calls.append(kinds),
-        {k: fake_fps.setdefault(k, ({}, 0, None, True)) for k in kinds},
-    )[1])
+    monkeypatch.setattr(maintenance, 'input_fingerprints', lambda store, kinds, now: {
+        k: fake_fps.setdefault(k, ({}, 0, None, True)) for k in kinds})
 
     projections = maintenance.Projections(
         file_backed_store,
         lambda: 1000.0,
         logging.getLogger('test'),
         accepting=lambda: True,
-        schedule=lambda pending: True,
+        schedule=lambda pending: scheduled.append(pending) or True,
         execute=lambda *a: None,
     )
-    # Populate completed for whatever surfaces poll() requests, then verify caching.
     projections.poll()
     projections.completed.update(fake_fps)
     projections.active.clear()
-    fingerprint_calls.clear()
+    scheduled.clear()
 
     projections.poll()
-    assert len(fingerprint_calls) == 1
-    projections.poll()
-    projections.poll()
-    assert len(fingerprint_calls) == 1
-
-    # Writing to DB bumps db_epoch and invalidates the fast path.
     file_backed_store.settings.set_setting('proj-wake', '1')
     projections.poll()
-    assert len(fingerprint_calls) == 2
+    assert not scheduled
+    fake_fps['cleanup'] = ({'playlists': 1}, 0, None, True)
+    projections.poll()
+    assert scheduled == [{'cleanup': True}]
 
     # Catalog groom backs off 60s when nothing is due.
     worker = RecWorker(SimpleNamespace(store=file_backed_store, now_fn=lambda: 1000.0, logger=logging.getLogger('test')))

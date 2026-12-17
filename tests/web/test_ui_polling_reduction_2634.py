@@ -34,7 +34,7 @@ def test_2634_live_ws_delivers_maintenance_and_heartbeat(store, monkeypatch):
             assert 'tab-1' in app.state._ui_presence._pages
 
 
-def test_2634_enrich_polling_visibility_and_query_cache(store, monkeypatch):
+def test_2634_enrich_polling_visibility_and_fresh_idle_stats(store, monkeypatch):
     app = create_app(store, lambda: {}, background_work=False)
     with TestClient(app, base_url='http://127.0.0.1') as client:
         html = client.get('/enrich').text
@@ -53,9 +53,10 @@ def test_2634_enrich_polling_visibility_and_query_cache(store, monkeypatch):
 
         monkeypatch.setattr(reports, 'stats_snapshot', counting_snapshot)
         commands = Ctx.enrichment_commands(app.state.ctx)
-        commands.query()
-        commands.query()
-        assert calls == 1
+        before = commands.query()['library_cov']['total']
+        store.tracks.upsert_track('fresh', 'Fresh', 'Artist', library=True)
+        assert commands.query()['library_cov']['total'] == before + 1
+        assert calls == 2
 
 
 def test_2634_track_history_noop_204_and_shared_read_snapshots(store, monkeypatch):

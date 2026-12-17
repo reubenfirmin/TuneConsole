@@ -17,6 +17,36 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
+def test_duplicate_window_returns_to_the_original_player(installed_bridge, output_path):
+    from playwright.sync_api import expect
+
+    h = installed_bridge
+    base = h.worker.evaluate('TC_CONFIG.appOrigin')
+    main = h.context.new_page()
+    main.goto(base + '/artists')
+    main.wait_for_function('!!window.playbackController')
+    main.evaluate('window.originalPlayer = window.playbackController')
+    extra = h.context.new_page()
+    extra.goto(base + '/playlists')
+    expect(extra.get_by_role('button', name='Use the other tab')).to_be_enabled()
+    with h.context.expect_page() as window:
+        h.worker.evaluate("chrome.windows.create({url: 'about:blank'})")
+    duplicate = window.value
+    duplicate.set_viewport_size({'width': 1440, 'height': 900})
+    duplicate.goto(base + '/#radio')
+    poster = duplicate.get_by_role('button', name='Use the other tab')
+    expect(poster).to_be_enabled()
+    duplicate.evaluate('document.fonts.ready')
+    duplicate.screenshot(path=Path(output_path) / 'duplicate-window.png')
+    with duplicate.expect_event('close'):
+        poster.press('Enter')
+    assert main.evaluate('window.originalPlayer === window.playbackController')
+    assert main.url == base + '/artists'
+    expect(extra.get_by_role('button', name='Use the other tab')).to_be_visible()
+    assert h.worker.evaluate('chrome.tabs.query({active: true, lastFocusedWindow: true})')[0]['url'] == main.url
+
+
+@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
 @pytest.mark.parametrize('dual_source', [True, False], ids=['youtube-copy', 'local-only-opener'])
 def test_on_air_youtube_preference_and_local_opener_handoff(installed_bridge, tmp_path, monkeypatch, dual_source):
     from tests.browser.test_mixed_playback_browser import audio_fixture
@@ -254,6 +284,7 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     page = h.context.new_page()
     page.goto(base + ('/#radio' if on_air_visible else '/artists'))
+    page.wait_for_function('!!window.playbackController')
     page.evaluate('window.__retainedPlayer = window.playbackController')
     music = _music(h, '?playing=true&v=prior')
     # This On Air queue belongs to the primary account. Keep the native player
@@ -270,17 +301,19 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         }}]
       }})}}};
       document.body.append(staleQueue);
-      document.querySelector('.next-button button').onclick = () => {
-        fixture.clicks.push('next');
-        const index = Number(fixture.videoId.slice(-4)) + 1;
-        fixture.videoId = 'native' + String(index).padStart(4, '0');
+      const app = document.createElement('ytmusic-app');
+      app.polymerController = {};
+      document.body.append(app);
+      app.addEventListener('yt-navigate', event => {
+        const {index, videoId} = event.detail.endpoint.watchEndpoint;
+        fixture.videoId = videoId;
         fixture.title = 'Song ' + index;
         const url = new URL(location.href);
         url.searchParams.set('v', fixture.videoId);
         url.searchParams.set('index', index);
         history.replaceState({}, '', url);
         fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
-      };
+      });
     </script>'''
     music.route('https://music.youtube.com/watch?*', lambda route: route.fulfill(
         content_type='text/html', body=primary_player))
@@ -330,6 +363,9 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
     music.evaluate('window.__retainedMusic = fixture')
     other = h.context.new_page()
     other.goto(base + '/artists')
+    poster = other.get_by_role('button', name='Use the other tab')
+    expect(poster).to_be_enabled()
+    assert other.evaluate('window.playbackController === undefined')
     for index in ((2, 3) if pointer_next else (1, 2)):
         # Actual in-document autoplay: keep the media, document token and native
         # playlist; change its current item without an end packet or /play.
@@ -358,7 +394,7 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
             return state?.index === index && state.entry.title === 'Song ' + index && !state.paused;
         }''', arg=index, timeout=15000)
         expect(page.locator('.hs-now-title')).to_have_text(f'Song {index}')
-        expect(other.locator('.hs-now-title')).to_have_text(f'Song {index}')
+        expect(poster).to_be_visible()
         if on_air_visible:
             expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[f'native{index:04d}']['key'])
         h.eventually(lambda: ctx.radio.session.position == index and
@@ -384,7 +420,10 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         'playlists': list(remote.playlists.keys()),
     }
     assert len(h.store.playlists.device_playlist(started['local_id'])['entries']) == (6 if pointer_next else 5)
-    other.close()
+    with other.expect_event('close'):
+        poster.click()
+    assert page.evaluate('window.__retainedPlayer === window.playbackController')
+    assert h.worker.evaluate('chrome.tabs.query({active: true, currentWindow: true})')[0]['url'] == page.url
     music.close()
     page.close()
 

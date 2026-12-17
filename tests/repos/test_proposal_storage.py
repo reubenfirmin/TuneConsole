@@ -18,7 +18,6 @@ from yt_playlist.repos import tv_recommendation_state
     ('album_menu_refresh', {'epoch': 0, 'exclude': []}, recommendation_requests, 'read', False),
     ('home_shown', {'epoch': 1, 'signatures': []}, home_offers, 'read', False),
     ('tv_preparation', {'failed': False}, recommendation_work, 'read', False),
-    ('daily_model_schedule', {'next_at': 0}, recommendation_work, 'read', False),
     ('listening_edition', {'text': 'Ready'}, listening_outputs, 'encoded', True),
     ('album_prepared', {'tracks': []}, home_outputs, 'encoded', False),
 ])

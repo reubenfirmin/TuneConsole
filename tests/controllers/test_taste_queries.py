@@ -24,7 +24,7 @@ def query():
         coverage=Mock(spec_set=['scope_coverage']),
         history=Mock(spec_set=['spotify_history_stats']), settings=Mock(spec_set=['get_setting']),
         readings=Mock(spec_set=['mix_choices', 'overview', 'group_view', 'groups_published', 'group_progress',
-            'engine', 'maintenance', 'selection', 'album_feedback', 'transparency',
+            'engine', 'maintenance', 'album_feedback', 'transparency',
             'vibe_training', 'vibe_accuracy', 'liked_landscape', 'eclecticism']),
         breadth=Mock(), ranked=Mock(), tuning=Mock())
     controller = TasteQueries(ports.model, ports.tracks, ports.discovery, ports.proposals,
@@ -45,19 +45,18 @@ def test_overview_only_acquires_visible_facts_and_reuses_choice_profiles():
     assert not ports.evidence.mock_calls and not ports.ranked.mock_calls
 
 
-def test_health_joins_kpis_and_selection_without_loading_listening_models():
+def test_health_joins_kpis_without_loading_listening_models():
     controller, ports = query()
     ports.coverage.scope_coverage.return_value = {'library': {'total': 0, 'genre': 0, 'modeled': 0},
                                                    'unmodeled_keys': set()}
     ports.evidence.basket_summary.return_value = (1, {'excluded': 0, 'no_group': 0, 'awaiting_model': 0})
-    ports.readings.engine.return_value = {'dimensions': 64}
+    ports.readings.engine.return_value = {'dim': 64}
     ports.readings.maintenance.return_value = {'state': 'ready'}
     result = controller.panel('health', 100)
-    assert result['coverage'] == 0 and result['dimensions'] == 64 and result['baskets'] == 1
+    assert result['coverage'] == 0 and result['dim'] == 64 and result['baskets'] == 1
     ports.breadth.assert_not_called()
     ports.readings.liked_landscape.assert_not_called()
     ports.readings.eclecticism.assert_not_called()
-    ports.readings.selection.assert_called_once_with(100, limit=6, offset=0)
     ports.readings.vibe_training.assert_not_called()
     assert not ports.model.mock_calls
     ports.readings.transparency.assert_not_called()
@@ -104,7 +103,7 @@ def test_health_explains_each_unmodeled_recording_once():
         'library': {'total': 5, 'genre': 2, 'modeled': 2},
         'unmodeled_keys': {'excluded', 'ungrouped', 'waiting'}}
     ports.evidence.basket_summary.return_value = (1, {'excluded': 1, 'no_group': 1, 'awaiting_model': 1})
-    ports.readings.engine.return_value = {'vectors': 99}
+    ports.readings.engine.return_value = {'dim': 48}
     result = controller.model_status()
     assert result['vectors'] == 2
     assert result['model_gap'] == {'excluded': 1, 'no_group': 1, 'awaiting_model': 1}
@@ -213,26 +212,9 @@ def test_detached_comparison_keeps_entries_exits_lane_fallback_and_trace_deltas(
     assert current == captured
 
 
-def test_feedback_and_selection_commands_preserve_effects_and_reject_unsafe_transitions():
+def test_feedback_command_preserves_effects():
     model = Mock(spec_set=['clear_feedback', 'unban'])
-    selection = Mock(spec_set=['active_run_id', 'request_restore', 'request_pause', 'restore_pending', 'request_resume'])
-    command = Taste(None, model, selection=selection)
+    command = Taste(None, model)
     command.clear_feedback()
     command.unban('key', 100)
     assert model.mock_calls == [call.clear_feedback(), call.unban('key', 100)]
-    selection.active_run_id.return_value = None
-    with pytest.raises(ValueError, match='no model selection'):
-        command.restore_selection()
-    selection.request_restore.assert_not_called()
-    selection.active_run_id.return_value = '7'
-    command.restore_selection()
-    selection.request_restore.assert_called_once_with('7')
-    command.pause_selection()
-    selection.request_pause.assert_called_once_with()
-    selection.restore_pending.return_value = True
-    with pytest.raises(ValueError, match='finish restoring'):
-        command.resume_selection()
-    selection.request_resume.assert_not_called()
-    selection.restore_pending.return_value = False
-    command.resume_selection()
-    selection.request_resume.assert_called_once_with()

@@ -55,9 +55,6 @@ def test_runtime_operations_keep_settings_clean_and_reject_direct_writes(store):
     assert local_filename_formats.load(store.settings) == formats
 
     store.settings.set_setting('home_mix_vibe', 'concentrate')
-    store.settings.set_setting('rec_selection_paused', '1')
-    store.settings.set_setting('rec_selection_paused', '')
-    assert store.settings.get_setting('rec_selection_paused') == ''
     store.settings.set_setting('bridge_paired', '1')
     assert store.settings.get_setting('bridge_paired') == '1'
 

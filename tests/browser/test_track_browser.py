@@ -268,6 +268,33 @@ def test_heart_waits_for_a_recording_match(song_app, page, tmp_path, request):
     eventually(lambda: ('owned-song', 'LIKE') in song_app['main'].rated)
 
 
+@pytest.mark.parametrize('initial', ['INDIFFERENT', 'LIKE'])
+def test_track_reload_with_html_rendered_before_rating_was_saved(song_app, page, initial):
+    from yt_playlist.library.ratings import record_observations
+
+    store = song_app['store']
+    recording = store.tracks.recording_for_source('owned-song')
+    record_observations(store, song_app['main_id'], {'owned-song': initial}, source='api', now=10)
+    url = f"{song_app['base']}/track/recording/{recording}"
+    stale = page.request.get(url)
+    assert stale.ok
+    page.goto(url)
+    heart = page.locator('.track-heart')
+    expect(heart).to_have_attribute('aria-pressed', str(initial == 'LIKE').lower())
+    heart.click()
+    page.evaluate('window.tcRatings.flush()')
+    saved = 'LIKE' if initial == 'INDIFFERENT' else 'INDIFFERENT'
+    assert store.tracks.recording_rating_status(recording) == saved
+    assert page.evaluate("JSON.parse(localStorage.getItem('tuneconsole-rating-captures'))") == []
+
+    # Reload took its snapshot before the write, but mounts after the old page
+    # received confirmation and removed the pending click from local storage.
+    page.route(url, lambda route: route.fulfill(response=stale), times=1)
+    page.reload()
+    for button in (heart, page.locator('#track-variants .like-btn')):
+        expect(button).to_have_attribute('aria-pressed', str(saved == 'LIKE').lower())
+
+
 def test_metadata_copies_share_hearts_in_rows_and_details(song_app, page, tmp_path, request):
     from yt_playlist.library.local_music import file_revision
     from yt_playlist.library.ratings import record_observations
@@ -673,6 +700,67 @@ def test_local_album_without_art_can_be_saved_and_unsaved_offline(song_app, page
         animation => Number.isFinite(animation.effect.getTiming().iterations)
     ).map(animation => animation.finished.catch(() => {})))''')
     page.screenshot(path=Path(request.config.getoption('output')) / 'local-album-unsaved-offline.png', full_page=True)
+
+
+@pytest.mark.parametrize('other_available', [False, True], ids=['unavailable', 'both-available'])
+def test_versions_highlight_the_playing_youtube_upload(song_app, page, request, other_available):
+    store = song_app['store']
+    old, playing = '-hw9EPEI860', 'D2rum_ClQM8'
+    title = 'And Then the Rain Falls (Album Edit)'
+    for video, duration, artist in [(old, 836, 'Blue Amazon'), (playing, 835, 'Blue Amazon, Vicky Webb')]:
+        store.tracks.upsert_track(video, title, artist, 'The Javelin', duration,
+                                  available=video == playing or other_available, thumbnail='/static/nag/identities.webp')
+    recording = store.tracks.recording_for_source(playing)
+    store.tracks.associate_youtube_item(old, recording, source='test', evidence={'verified': True},
+                                        now=1, same_recording=True)
+    status = dict(connected=True, now_playing=dict(video_id=playing, title=title, artist='Blue Amazon'))
+    push = mock_playback(page, status)
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.goto(f"{song_app['base']}/track/recording/{recording}")
+    versions = page.locator('#track-variants')
+    inactive = versions.locator(f'tr[data-vid="{old}"]')
+    active = versions.locator('tr.now-playing')
+    expect(active).to_have_attribute('data-vid', playing)
+
+    def queue_upload(video, paused=False):
+        entry = dict(source='youtube', videoId=video, recordingId=recording, title=title, artist='Blue Amazon')
+        page.evaluate('''state => {
+            window.playbackController.state = () => state;
+            window.dispatchEvent(new CustomEvent('playback-state', {detail: state}));
+        }''', dict(entry=entry, paused=paused))
+        expect(active).to_have_count(1)
+        expect(active).to_have_attribute('data-vid', video)
+
+    queue_upload(playing)
+    if other_available:
+        expect(inactive).to_have_css('filter', 'none')
+        for video, paused in [(playing, True), (playing, False), (old, False)]:
+            status['now_playing'].update(video_id=video, paused=paused)
+            push()
+            page.wait_for_function('''([video, paused]) => {
+                const now = window.playbackStatus.snapshot.now_playing;
+                return now.video_id === video && now.paused === paused;
+            }''', arg=[video, paused])
+            # YouTube can switch uploads before the app queue catches up.
+            expect(active).to_have_attribute('data-vid', video)
+            queue_upload(video, paused)
+        versions.screenshot(path=Path(request.config.getoption('output')) / 'playing-upload.png')
+        return
+    expect(inactive.locator('.track-variant-source-status')).to_have_text(
+        'This upload is no longer available on YouTube.')
+    expect(inactive).to_have_css('filter', 'grayscale(1)')
+    expect(inactive.locator('.entity-thumbnail')).to_be_visible()
+    expect(inactive.locator('.song-menu-trigger')).to_be_enabled()
+    expect(inactive.locator('.track-variant-variation a')).to_have_attribute(
+        'href', f'https://music.youtube.com/watch?v={old}')
+    expect(active).to_have_css('filter', 'none')
+    expect(active.locator('.track-variant-source-status')).to_have_count(0)
+    versions.screenshot(path=Path(request.config.getoption('output')) / 'unavailable-upload.png')
+    # An unlisted counterpart can have exactly the old upload's title and artist.
+    status['now_playing']['video_id'] = 'another-upload'
+    push()
+    page.wait_for_function("window.playbackStatus.snapshot.now_playing.video_id === 'another-upload'")
+    expect(inactive).not_to_have_class(re.compile(r'\bnow-playing\b'))
 
 
 def test_native_counterpart_highlights_planned_row_without_fuzzy_version_matching(song_app, page):

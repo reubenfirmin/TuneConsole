@@ -43,6 +43,8 @@ def test_radio_learns_exact_video_length_and_keeps_progress_across_navigation(in
     try:
         page.set_viewport_size({'width': 1600, 'height': 1000})
         page.goto(base + '/artists')
+        # The app loads its player scripts after acquiring the main tab lock.
+        page.wait_for_function('typeof window.playbackController?.play === "function"')
         page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
         _wait_for_song(music, video_id)
         query = parse_qs(urlsplit(music.url).query)

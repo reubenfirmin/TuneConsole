@@ -1,11 +1,11 @@
-"""Fixed work-state contracts for daily model selection and TV preparation."""
+"""TV preparation checkpoints and video history."""
 import json
 import re
 
 from yt_playlist.repos.state_document_files import WORKERS
 from yt_playlist.core.recommendation_content import finite
 
-SURFACES = ('daily_model_schedule', 'tv_preparation')
+SURFACES = ('tv_preparation',)
 TV_POOL_LIMIT = 60
 TV_QUEUE_LIMIT = 12
 TV_DRAW_KEY = 'tv_draw'
@@ -26,10 +26,6 @@ def parse(surface, value, built_at):
     finite(built_at)
     if not isinstance(value, dict):
         raise ValueError('Recommendation work state must be an object')
-    if surface == 'daily_model_schedule':
-        if set(value) - {'next_at'}:
-            raise ValueError('Unknown daily schedule field')
-        return (finite(value['next_at']), built_at) if value else None
     if surface == 'tv_preparation':
         if set(value) - {'failed', 'at'} or (value and type(value.get('failed')) is not bool):
             raise ValueError('Invalid TV preparation state')
@@ -39,10 +35,7 @@ def parse(surface, value, built_at):
 
 def write(conn, surface, value, built_at):
     row = parse(surface, value, built_at)
-    if surface == 'daily_model_schedule':
-        document = {'next_at': row[0], 'saved_at': row[1]} if row is not None else None
-    else:
-        document = {**value, 'saved_at': built_at} if row is not None else None
+    document = {**value, 'saved_at': built_at} if row is not None else None
     if document is None:
         WORKERS.clear(conn, surface)
     else:

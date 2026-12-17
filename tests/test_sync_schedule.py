@@ -228,6 +228,36 @@ def test_retaining_a_failed_listing_keeps_child_deadlines_and_blocks_ineffective
     assert client.reads["listing"] == 2
 
 
+def test_reused_playlists_keep_progress_files_across_checkpoints_and_retry(file_backed_store):
+    store = file_backed_store
+    iid = store.accounts.upsert_account("Main", None, True)
+    client = CountedClient(3)
+    client.partial = {"PL1"}
+    sync.sync_all(store, {iid: client}, 100, automatic=True)
+
+    def playlist_progress():
+        return {
+            row["provider_playlist_id"]: (
+                row["revision"],
+                sync_state.SYNC.reference(store.conn, f"scope:{row['playlist_scope_id']}")[0],
+            )
+            for row in sync_state.cursors(store.conn) if row["collection"] == "playlist"
+        }
+
+    before = playlist_progress()
+    assert set(before) == {"PL0", "PL1", "PL2"}
+    sync.sync_all(store, {iid: client}, 101, automatic=True)
+    assert playlist_progress() == before
+
+    client.partial.clear()
+    sync.sync_all(store, {iid: client}, 100 + RETRY_BASE_S, automatic=True)
+    after = playlist_progress()
+    assert after["PL0"] == before["PL0"]
+    assert after["PL2"] == before["PL2"]
+    assert after["PL1"][0] == before["PL1"][0] + 1
+    assert after["PL1"][1] != before["PL1"][1]
+
+
 def test_interrupted_import_reopens_and_resumes_after_committed_playlists(file_backed_store, monkeypatch):
     from yt_playlist.core.activity import WorkClosing
 

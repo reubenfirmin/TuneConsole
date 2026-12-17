@@ -1,7 +1,7 @@
 """Switch a live stream through the real player and installed MV3 extension.
 
 Music's queue fetch and provider are controlled; DOM, audio, bridge, selection,
-saved occurrences and cross-tab playback all use their production paths.
+saved occurrences and playback all use their production paths.
 """
 import json
 import re
@@ -121,6 +121,49 @@ NATIVE_QUEUE = '''<script>
   });
   document.body.append(app);
 </script>'''
+
+
+def skip_during_controller_gap(page, music, *, pause=False):
+    """Expose a stale Next through both Music controls until navigation recovers."""
+    music.evaluate('''() => {
+        const app = document.querySelector('ytmusic-app');
+        fixture.controller = app.polymerController;
+        app.polymerController = null;
+        fixture.blindSkips = 0;
+        const blindNext = () => { fixture.blindSkips++; fixture.advanceNative(); };
+        document.querySelector('ytmusic-player').playerApi.nextVideo = blindNext;
+        document.querySelector('.next-button button').onclick = blindNext;
+        window.addEventListener('tc-next', () => { fixture.requestAt = performance.now(); },
+            {capture: true, once: true});
+    }''')
+    before = music.evaluate('fixture.videoId')
+    dock = page.locator('.global-now-playing')
+    dock.get_by_role('button', name='Next / skip', exact=True).click()
+    if pause:
+        music.wait_for_function('fixture.requestAt !== undefined')
+        if pause == 'music':
+            music.wait_for_function('performance.now() - fixture.requestAt >= 3300')
+            music.locator('#play-pause-button button').click()
+        else:
+            dock.get_by_role('button', name='Pause', exact=True).click()
+        music.wait_for_function("document.querySelector('video').paused")
+        expect(dock.get_by_role('button', name='Play', exact=True)).to_be_visible()
+    music.wait_for_function('performance.now() - fixture.requestAt >= 1400', timeout=10000)
+    assert music.evaluate('fixture.videoId') == before
+    assert music.evaluate('fixture.blindSkips') == 0
+    assert music.evaluate('fixture.watchCommands') == []
+    music.evaluate("document.querySelector('ytmusic-app').polymerController = fixture.controller")
+    if pause:
+        # Let the retained worker retry come due with a working controller.
+        music.evaluate("fixture.sample()")
+        music.wait_for_timeout(3500)
+        assert music.evaluate('fixture.watchCommands') == []
+        assert music.evaluate('fixture.videoId') == before
+        assert music.evaluate("document.querySelector('video').paused")
+        dock.get_by_role('button', name='Play', exact=True).click()
+        music.wait_for_function("!document.querySelector('video').paused")
+        assert music.evaluate('fixture.videoId') == before
+        dock.get_by_role('button', name='Next / skip', exact=True).click()
 
 
 def trace_radio_starts(monkeypatch):
@@ -272,7 +315,7 @@ def test_queue_observer_retries_when_music_navigates_between_injections(installe
     h.eventually(lambda: h.worker.evaluate('typeof globalThis.releaseInstallation === "function"'))
     assert music.evaluate('!!window.__tcRadioSession')
     music.goto('https://music.youtube.com/watch?playing=true&v=first&list=PL_fixture')
-    assert music.evaluate('!window.__tcRadioSession')
+    assert music.evaluate('!window.__tcRadioSession?.inspect().expected')
     h.worker.evaluate('globalThis.releaseInstallation()')
     music.wait_for_function("window.__tcRadioSession?.inspect().expected?.playlist === 'PL_fixture'", timeout=8000)
     assert music.evaluate('window.__tcRadioSession.inspect().expected.videoIds') == ['first', 'second']
@@ -284,9 +327,13 @@ def test_queue_observer_retries_when_music_navigates_between_injections(installe
     ('end', 8, True), ('next', 8, True), ('end', 0, True), ('end', 0, False),
     ('next', 0, False), ('other-player', None, False), ('other-row', None, False),
     ('other-missing', 0, False), ('stop', None, False), ('disconnect', 0, False),
-    ('other-reconnect', 0, False),
+    ('other-reconnect', 0, False), ('end-gap', 0, False), ('next-pause', 0, False),
+    ('music-pause', 0, False), ('reconnect-next', None, False), ('restart-native', None, False),
+    ('reconnect-native', None, False), ('restart-next', None, False),
+    ('omitted', None, True),
 ], ids=['ended', 'next', 'opener-delayed', 'opener-held', 'opener-next',
-        'other-player', 'other-row', 'other-missing', 'stop', 'disconnect', 'other-reconnect'])
+        'other-player', 'other-row', 'other-missing', 'stop', 'disconnect', 'other-reconnect', 'end-gap', 'next-pause',
+        'music-pause', 'reconnect-next', 'restart-native', 'reconnect-native', 'restart-next', 'omitted'])
 def test_resume_past_stale_opener_with_one_unidentified_row(
         installed_bridge, stream_mirror, monkeypatch, action, missing_row, restore):
     h = installed_bridge
@@ -380,8 +427,122 @@ def test_resume_past_stale_opener_with_one_unidentified_row(
             fixture.setMedia(); fixture.sample();
             await media.play();
         }''', [[videos[10], videos[3], videos[6]], action != 'other-player'])
-    if action == 'next':
+    if action.startswith(('reconnect-', 'restart-')):
+        # Music selects the right row twice without ever switching the media.
+        music.evaluate('''ids => {
+            fixture.nativeIds = ids;
+            fixture.missingPlaylist = false;
+            const queue = document.querySelector('ytmusic-player-queue').queue.store.store;
+            const state = queue.getState;
+            fixture.selected = 10;
+            queue.getState = () => {
+                const result = state();
+                result.queue.selectedItemIndex = fixture.selected;
+                return result;
+            };
+            document.querySelector('.next-button button').onclick = () => { fixture.selected = 11; };
+            document.querySelector('ytmusic-app').addEventListener('yt-navigate', event => {
+                if (!fixture.acceptNavigation) {
+                    fixture.selected = event.detail.endpoint.watchEndpoint.index;
+                    event.stopImmediatePropagation();
+                }
+            }, true);
+        }''', videos)
+        button = (music.locator('.next-button button') if action.endswith('-native') else
+                  page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True))
+        button.click()
+        music.wait_for_function('fixture.selected === 11')
+        button.click()
+        assert music.evaluate('fixture.videoId') == videos[10]
+
+        def offline():
+            music.wait_for_function('!window.__tcRadioSession.inspect().expected')
+            music.evaluate('fixture.acceptNavigation = true; fixture.sample()')
+            assert music.evaluate('fixture.watchCommands') == []
+
+        if action.startswith('restart-'):
+            h.restart_backend(while_offline=offline)
+            ctx = h.app.state.ctx
+            monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: stream_mirror})
+            ctx.radio.prepare()
+        else:
+            h.drop_connection()
+            offline()
+        music.wait_for_function('window.__tcRadioSession.inspect().expected?.videoIds.length === 13')
+        _sample(h, music)
+        music.wait_for_function('id => fixture.videoId === id', arg=videos[11], timeout=8000)
+        music.wait_for_function('!document.querySelector("video").paused && document.querySelector("video").currentTime > .1')
+        assert music.evaluate('fixture.watchCommands.map(w => w.index)') == [11]
+        assert not errors
+        return
+    if action == 'omitted':
+        # Keep the current song but omit its successor. Music ignores the
+        # first command and plays the following row at the stale index.
+        music.evaluate("""ids => {
+            fixture.nativeIds = ids;
+            fixture.missingPlaylist = fixture.omitIds = false;
+            const media = document.querySelector('video');
+            document.querySelector('ytmusic-app').addEventListener('yt-navigate', event => {
+                const watch = event.detail.endpoint.watchEndpoint;
+                if (!fixture.wrongStart) {
+                    event.stopImmediatePropagation();
+                    fixture.wrongStart = watch;
+                    queueMicrotask(async () => {
+                        fixture.advanceNative();
+                        await media.play();
+                        fixture.sample();
+                    });
+                } else if (!fixture.allowCorrection) {
+                    event.stopImmediatePropagation();
+                } else if (watch.index === undefined) {
+                    // Model a lookup by video ID within the saved playlist.
+                    watch.index = window.__tcRadioSession.inspect().expected.videoIds.indexOf(watch.videoId);
+                }
+            }, true);
+            fixture.sample();
+            media.currentTime = media.duration - .15;
+        }""", videos[:11] + videos[12:])
+        expect(page.locator('.hs-now-title')).to_have_text(titles[videos[12]])
+        assert music.evaluate('fixture.wrongStart.videoId') == videos[11]
+        assert h.bridge.now_playing['correcting_queue']
+        assert radio.session.position == 10
+        music.evaluate('fixture.allowCorrection = true')
+        music.wait_for_function('id => fixture.videoId === id', arg=videos[11], timeout=10000)
+    elif action in ('next-pause', 'music-pause'):
+        skip_during_controller_gap(page, music, pause='music' if action == 'music-pause' else True)
+    elif action == 'next' and missing_row == 0:
+        dock = page.locator('.global-now-playing')
+        link = dock.get_by_role('link', name=re.compile(r'^Back to radio:'))
+        expect(link).to_have_attribute('href', '/?panel=radio#radio')
+        dock.get_by_role('button', name='Pause', exact=True).click()
+        music.wait_for_function("document.querySelector('video').paused")
+        expect(dock.get_by_role('button', name='Play', exact=True)).to_be_visible()
+        expect(link).to_have_attribute('href', '/?panel=radio#radio')
+        page.reload()
+        expect(dock.get_by_role('button', name='Play', exact=True)).to_be_visible()
+        expect(link).to_have_attribute('href', '/?panel=radio#radio')
+        assert radio.session.position == 10
+        dock.get_by_role('button', name='Play', exact=True).click()
+        music.wait_for_function("!document.querySelector('video').paused")
+        expect(link).to_have_attribute('href', '/?panel=radio#radio')
+        skip_during_controller_gap(page, music)
+    elif action == 'next':
         page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
+    elif action == 'end-gap':
+        music.evaluate("""() => {
+            const app = document.querySelector('ytmusic-app');
+            fixture.controller = app.polymerController;
+            app.polymerController = null;
+            const media = document.querySelector('video');
+            media.currentTime = media.duration - .15;
+        }""")
+        music.wait_for_function("document.querySelector('video').ended")
+        music.wait_for_timeout(1400)
+        assert music.evaluate('fixture.watchCommands') == []
+        music.evaluate("""() => {
+            document.querySelector('ytmusic-app').polymerController = fixture.controller;
+            fixture.sample();
+        }""")
     else:
         music.evaluate("const media = document.querySelector('video'); media.currentTime = media.duration - .15")
     music.wait_for_function('id => fixture.videoId !== id', arg=videos[10], timeout=10000)
@@ -392,6 +553,7 @@ def test_resume_past_stale_opener_with_one_unidentified_row(
         assert not errors
         return
     assert music.evaluate('fixture.videoId') == videos[11]
+    music.wait_for_function("!document.querySelector('video').paused && document.querySelector('video').currentTime > .05")
     assert music.evaluate('fixture.playlist') == 'PL_MIRROR_1'
     assert music.evaluate('fixture.watchCommands.map(w => w.videoId)') == [videos[11]]
     expect(page.locator('.hs-now-title')).to_have_text(titles[videos[11]])
@@ -490,6 +652,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     page.on('pageerror', lambda error: browser_messages.append(str(error)))
     page.set_viewport_size({'width': 1600, 'height': 1100})
     page.goto(base + '/#radio')
+    page.wait_for_function('!!window.playbackController')
     page.evaluate('window.__retainedPlayer = window.playbackController')
     music = _music(h, '?playing=true&v=prior')
     primary = Path('tests/browser/fixtures/music_player.html').read_text().replace(
@@ -540,10 +703,6 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     # Establish that saved queue before measuring the later replacement.
     music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
                             arg=videos[:3])
-    # Prepare the second tab before withholding a reply. Loading an unrelated
-    # page must not consume the real control request's five-second lifetime.
-    other = h.context.new_page()
-    other.goto(base + '/artists')
     remote.hold = delayed_publication
     if delayed_observation:
         # Radio commands have no reply. Hold the independent actual-queue
@@ -644,7 +803,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     if missed_dispatch:
         # The stream choice succeeds without a receipt. If its dispatch was
         # lost and Music starts the old successor, adopt that actual song in
-        # both app pages and the saved queue before continuing the chosen stream.
+        # the app and the saved queue before continuing the chosen stream.
         music.evaluate('''() => {
             const video = document.querySelector('video');
             video.loop = false; video.currentTime = video.duration - .15;
@@ -652,7 +811,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         music.wait_for_function('id => fixture.videoId === id && !document.querySelector("video").paused', arg=videos[1])
         _sample(h, music)
         page.wait_for_function('id => window.playbackController.state()?.entry.videoId === id', arg=videos[1])
-        expect(other.locator('.hs-now-title')).to_have_text('Song 1')
+        expect(page.locator('.hs-now-title')).to_have_text('Song 1')
         expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[videos[1]]['key'])
         heard.append(videos[1])
         h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
@@ -672,7 +831,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)', arg=repaired)
     for offset, video in enumerate(videos[selected_next:selected_next + 2]):
         if delayed_refresh and offset == 0:
-            page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
+            skip_during_controller_gap(page, music)
             music.wait_for_function('id => fixture.videoId === id', arg=video, timeout=10000)
         else:
             # Music's target listener would use its stale loaded successor
@@ -705,17 +864,6 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
                 'heard': radio.session.heard, 'dispatches': dispatches, 'messages': browser_messages,
             }, indent=2))
             page.screenshot(path=artifacts / f'stream-{capture_name}-transition-{offset}.png', full_page=True)
-            raise
-        try:
-            expect(other.locator('.hs-now-title')).to_have_text(title)
-        except AssertionError:
-            (artifacts / 'stream-title-mismatch.json').write_text(json.dumps({
-                'bridge': h.bridge.now_playing,
-                'music': music.evaluate('''() => ({url: location.href, videoId: fixture.videoId,
-                    title: fixture.title, bar: document.querySelector('ytmusic-player-bar .title').textContent,
-                    watch: fixture.watchCommands, nativeIds: fixture.nativeIds})'''),
-                'other': other.evaluate('window.playbackStatus.snapshot'),
-            }, indent=2))
             raise
         expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[video]['key'])
         if (delayed_publication or delayed_observation) and not missed_dispatch and offset == 0:
@@ -802,6 +950,5 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     if delayed_observation:
         assert not remote.observation.pending()
     assert videos[2] not in heard
-    other.close()
     music.close()
     page.close()

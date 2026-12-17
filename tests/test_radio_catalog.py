@@ -140,6 +140,7 @@ def test_current_rank_confidence_belongs_to_the_selected_intensity_axis(store, e
 
 
 @pytest.mark.parametrize('energize,release,relax', [
+    (.33, .1, .32), (.33, .1, .65), (.616719, .39, .32),
     (.5, .1, .85), (.5, .1, .1), (None, None, .8), (.9, .1, 1.), (None, .2, None),
 ])
 def test_live_query_and_profile_agree_on_chill_evidence(store, energize, release, relax):

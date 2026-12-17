@@ -257,12 +257,12 @@ def observe_hydrated_groups(prepared, loaded, monkeypatch):
 
 @pytest.mark.parametrize('energy,electronic_intensity,contrast_intensity,expect_contrast', [
     pytest.param(.5, .5, .5, True, id='neutral'),
-    pytest.param(1, .5, .5, True, id='same-band'),
+    pytest.param(1, .65, .65, True, id='same-band'),
     pytest.param(1, .896, .894, True, id='high-band-tie'),
     pytest.param(0, .104, .107, True, id='low-band-tie'),
-    pytest.param(1, .501, .499, False, id='outside-full-on-range'),
-    pytest.param(1, .501, .489, False, id='adjacent-weaker-band'),
-    pytest.param(1, .5, .1, False, id='worse-band'),
+    pytest.param(1, .65, .649, False, id='outside-full-on-range'),
+    pytest.param(1, .661, .649, False, id='adjacent-weaker-band'),
+    pytest.param(1, .65, .1, False, id='worse-band'),
 ])
 def test_eclectic_reaches_same_tier_contrast_beyond_card_previews(
         store, genre_pools, monkeypatch, energy, electronic_intensity, contrast_intensity, expect_contrast):
@@ -324,7 +324,7 @@ def test_eclectic_reaches_same_tier_contrast_beyond_card_previews(
         assert len(loaded) <= GENRE_POOL_LIMIT
 
 
-@pytest.mark.parametrize('contrast_intensity,electronic_intensity', [(.48, .52)])
+@pytest.mark.parametrize('contrast_intensity,electronic_intensity', [(.38, .42)])
 def test_apply_chill_ranks_current_scores_even_without_prepared_bands(
         store, genre_pools, monkeypatch, contrast_intensity, electronic_intensity):
     seed = first_track(genre_pools)
@@ -444,8 +444,7 @@ def test_automatic_continuation_reads_current_intensity_for_pinned_groups(store,
         assert musical_character.intensity(tracks[0]) == .97
 
 
-@pytest.mark.parametrize("energy", [0, .5, 1])
-@pytest.mark.parametrize('electronic_intensity', [.5])
+@pytest.mark.parametrize('energy,electronic_intensity', [(0, .35), (.5, .5), (1, .65)])
 def test_eclectic_actively_changes_genre_beyond_nearest_clusters(
         store, genre_pools, monkeypatch, energy, electronic_intensity, prepared_genre_inputs):
     def forbidden(*args, **kwargs):
@@ -517,12 +516,12 @@ def test_chill_review_reaches_deep_genre_contrast_and_respects_its_exclusion(
             for selected in (pick, anchor):
                 assert selected and genre(selected) == expected
                 assert selected['video_id'] not in excluded
-                assert musical_character.intensity(selected) <= .5
+                assert musical_character.intensity(selected) <= .35
                 if expected == 'jazz':
                     assert selected['key'] == contrast['key']
 
 
-@pytest.mark.parametrize('electronic_intensity', [.5])
+@pytest.mark.parametrize('electronic_intensity', [.35])
 def test_chill_review_continues_across_genres_on_current_ranked_input(
         store, genre_pools, electronic_intensity, prepared_genre_inputs, monkeypatch):
     """Keep the existing six-song genre result while observing the actual reads."""
@@ -548,7 +547,7 @@ def test_chill_review_continues_across_genres_on_current_ranked_input(
             pick = reader.next_track(history, target=seed)
             assert pick and genre(pick) != genre(history[-1])
             assert reader.cluster_for(pick) in genre_pools
-            assert musical_character.intensity(pick) == .5
+            assert musical_character.intensity(pick) == electronic_intensity
             assert 0 < len(scores) <= GENRE_POOL_LIMIT * CLUSTER_POOL_LIMIT
             history.append(pick)
         assert rank_reads

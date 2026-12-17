@@ -24,7 +24,7 @@ NOW_PLAYING_EXPIRY_S = 8.0
 PAUSED_NOW_PLAYING_EXPIRY_S = 30.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
-    'playlist_ytm_id', 'playlist_context', 'queue_item',
+    'playlist_ytm_id', 'playlist_context', 'queue_item', 'correcting_queue',
     'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail', 'metadata_verified',
     'album_browse_id', 'album_context',
     'duration', 'duration_verified', 'playback_id', 'playback_failure',
@@ -163,15 +163,17 @@ class LiveEvents:
         for loop, wake in targets:
             self._wake_client(loop, wake)
 
-    def playback_levels(self, recording, play_id, levels):
+    def playback_levels(self, recording, play_id, bucket_count, levels, base):
         # Slow sockets need the latest value for each heard bucket. A single
         # latest sample would lose earlier buckets while the socket is busy.
         targets = []
         with self._lock:
             for client in self._clients:
-                buckets = client.levels.setdefault((recording, play_id), {})
+                update = client.levels.setdefault((recording, play_id, bucket_count), {'levels': {}})
+                if base is not None:
+                    update['base'] = base
                 for level in levels:
-                    buckets[level[0]] = level
+                    update['levels'][level[0]] = level
                 if 'playback-levels' not in client.pending:
                     client.pending.add('playback-levels')
                     targets.append((client.loop, client.wake))
@@ -181,8 +183,9 @@ class LiveEvents:
     def pop_levels(self, client):
         with self._lock:
             updates, client.levels = client.levels, {}
-        return [{'recording_id': recording, 'play_id': play_id, 'levels': list(buckets.values())}
-                for (recording, play_id), buckets in updates.items()]
+        return [{**update, 'recording_id': recording, 'play_id': play_id, 'bucket_count': count,
+                 'levels': list(update['levels'].values())}
+                for (recording, play_id, count), update in updates.items()]
 
     def bridge_changed(self, kind: str, previous=None, current=None) -> None:
         if kind == 'touch' or (kind == 'observe' and not _is_significant_observation(previous, current)):
@@ -369,7 +372,7 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                         live.set_sync(client, bool(message.get('sync')))
                 elif kind == 'playback-levels':
                     await run_in_threadpool(record_levels, ctx, message.get('localId'),
-                                            message.get('playId'), message.get('levels'))
+                                            message.get('playId'), message.get('bucketCount'), message.get('levels'))
                 elif kind == 'heartbeat':
                     handler = getattr(ctx, 'on_ws_heartbeat', None)
                     if callable(handler):

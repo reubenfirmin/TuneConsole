@@ -66,12 +66,14 @@ def test_player_thumb_changes_and_app_actions(installed_bridge, brand):
     held = []
     app.route('**/track/recording/*/rating', lambda route: held.append(route)
               if route.request.method == 'POST' else route.continue_())
+    music.evaluate("id => fixture.prepareNext(id)", second + '-next')
     skull.click()
     h.eventually(lambda: h.bridge.now_playing.get('video_id') == second + '-next' and held)
     held[0].continue_()
     h.eventually(lambda: any(r['url'].endswith('/like/dislike') and r['body']['target']['videoId'] == second
                              for r in h.requests))
-    assert music.evaluate('fixture.clicks') == ['next']
+    assert music.evaluate('fixture.clicks') == []
+    assert music.evaluate('fixture.watchCommands.map(w => w.videoId)') == [second + '-next']
     assert h.store.tracks.item_rating(owner, second)['status'] == 'DISLIKE'
     assert h.store.tracks.item_rating(other, second) is None
 

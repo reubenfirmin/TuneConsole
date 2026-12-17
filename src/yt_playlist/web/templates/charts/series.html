@@ -8,20 +8,6 @@
 <div class="learning-trend-axis"><span>{{ '%g'|format(horizon) }} days ago</span><span>Today</span></div>
 {% endmacro %}
 
-{% macro model_comparison(f, start_date, unchanged) %}
-<figure class="selection-chart">
-  <figcaption>Later plays predicted over time <span>{{ f.trials }} later tracks</span></figcaption>
-  <div class="selection-chart-plot">
-    <div class="selection-axis" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
-    <svg viewBox="40 20 620 140" preserveAspectRatio="none" role="img" aria-label="Prediction matches since model selection, from zero to one hundred percent">
-      <g class="selection-grid"><path d="M40 20H660 M40 90H660 M40 160H660"/></g>
-      {% if not unchanged %}<polyline class="previous" points="{{ f.previous_path }}"/>{% endif %}<polyline class="selected" points="{{ f.selected_path }}"/>
-    </svg>
-  </div>
-  <div class="selection-chart-dates"><span>{{ start_date }}</span><span>{{ f.updated_date }}</span></div>
-</figure>
-{% endmacro %}
-
 {% macro run_timeline(chart_series, chart_height, chart_bottom, run_ticks, time_ticks, selected_series, latest_run_id) %}
 <div class="enrich-run-chart" role="region" aria-label="Enrichment run chart">
   <svg viewBox="0 0 1160 {{ chart_height }}" role="img" aria-label="First checks and repeat checks over time">

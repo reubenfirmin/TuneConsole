@@ -251,7 +251,7 @@ def test_historical_fit_checks_memory_before_training(no_database, monkeypatch):
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets',
                         lambda *a, **kw: pytest.fail('fit exceeded memory admission'))
     with pytest.raises(model_calculations.MemoryBudgetExceeded):
-        eval_recs._causal_window(store, 100, 200, 20, 4, 'svd', memory_bytes=1)
+        eval_recs._causal_window(store, 100, 200, 20, 4, memory_bytes=1)
 
 
 def test_projection_target_sample_is_bounded_and_repeatable(store):

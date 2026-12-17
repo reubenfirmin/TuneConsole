@@ -64,7 +64,7 @@
                 <p>{{ settings|join(' and ') }} changed the {{ factor|lower }}.</p>
                 {% endfor %}
                 {% if d %}<p>
-                  {% if d.lane == 'neighbourhood' %}This song matches your playlists, listening history and preferences.
+                  {% if d.lane == 'neighbourhood' %}This song was ranked using listener evidence and your controls.
                   {% elif d.lane == 'deep_cut' %}You play {{ row.track.artist }} often, but have played this song less.
                   {% elif d.lane == 'rotation' %}It appears in playlists with songs you play often.
                   {% endif %}

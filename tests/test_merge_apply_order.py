@@ -130,11 +130,13 @@ def test_apply_matches_the_rendered_editor_for_every_ordering_mode(merge, store,
         assert web.get(f"/merge?ids={ids}").status_code == 200
         for field, value in (("sort", sort), ("mode", mode)):
             preview = complete_merge_update(web, f"/merge/update?ids={ids}", data={"field": field, "value": value})
-        shown = re.findall(r'class="tk-t" href="/track/([^?"/]+)', preview.text)
-        assert shown == expected
+        shown = [int(value) for value in re.findall(r'class="tk-t" href="/track/recording/(\d+)"', preview.text)]
+        assert shown == [store.tracks.recording_for_source(video) for video in expected]
         response = web.post(f"/merge/apply?ids={ids}")
         assert response.status_code == 200 and response.headers.get("HX-Redirect")
-        assert [e["primary_video_id"] for e in store.playlists.device_playlist(keep)["entries"]] == shown
+        entries = store.playlists.device_playlist(keep)["entries"]
+        assert [e["recording_id"] for e in entries] == shown
+        assert [e["primary_video_id"] for e in entries] == expected
         assert store.playlists.get_playlist(other) is None
         assert store.actions.get_draft(ids) is None
 

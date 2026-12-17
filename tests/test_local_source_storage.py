@@ -1,9 +1,11 @@
 """Registered source rows own local paths and survive installed-registry cutover."""
 import json
 from yt_playlist.core import sqlite as sqlite3
+from yt_playlist.core.db_revisions import Revisions
 import wave
 from copy import deepcopy
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,9 +34,68 @@ def snapshot(folder):
         files[f'local-file-{index}'] = {
             'root': str(folder), 'file': path.name, 'revision': file_revision(path.stat()),
             'duration': 1, 'title': f'Song {index}', 'artist': 'Artist', 'album': 'Album',
-            'tagged': True, 'audio_digest': str(index), 'artwork_stream': None,
+            'tagged': True, 'artwork_stream': None,
         }
     return {'folders': {str(folder): {'identity': file_revision(folder.stat())[:2]}}, 'files': files}
+
+
+@pytest.fixture
+def released_local_store(tmp_path):
+    from yt_playlist.composition.store import Store
+    from yt_playlist.core.migrations import schema_bootstrap
+
+    store = Store(tmp_path / 'released.db')
+    try:
+        with store.conn.atomic():
+            schema_bootstrap.install_release(store.conn, 1.)
+        store._bind_repositories()
+        store._snapshot_revisions = Revisions(store.conn)
+        yield store
+    finally:
+        store.conn.close()
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_upgrade_separates_copies_and_preserves_source_choices(released_local_store, tmp_path, missing):
+    from yt_playlist.core.local_source_policy import file_origin
+
+    store = released_local_store
+    original = snapshot(tmp_path)
+    origin = file_origin(json.dumps(['shared', None, 1]))
+    for row in original['files'].values():
+        row.update(recording_origin=origin, audio_digest='shared')
+    store.tracks.publish_local_music(original, 10)
+    first, second = saved_sources(store)
+    assert first[1] == second[1]
+    playlist = store.playlists.create_device_playlist('Local', [(a, b, origin) for a, b, _ in (first, second)])
+    capture = str(uuid4())
+    assert store.history.repository.record_local_listen('local-file-1', capture, origin, 1, False, True, 15, 'UTC')
+    if missing:
+        original['missing_files'] = {'local-file-1': original['files'].pop('local-file-1')}
+        store.tracks.publish_local_music(original, 16)
+    Revisions.unbind(store.conn)
+    with store.conn.atomic():
+        for identity in ('local-file-0', 'local-file-1'):
+            name = 'file:' + identity
+            document = LOCAL.read(store.conn, name)
+            del document['details']['recording_origin']
+            LOCAL.write(store.conn, name, document)
+        store.conn.execute("INSERT INTO item_ratings(recording_id,recording_reference,status,source,observed_at) "
+                           "VALUES (?,?,'LIKE','api',20)", (first[1], origin))
+    store.init_schema()
+    updated = store.tracks.load_local_music(30)
+    assert all('audio_digest' not in row for group in ('files', 'missing_files') for row in updated[group].values())
+    left, right = saved_sources(store)
+    assert left[:2] == first[:2] and right[0] == second[0] and right[1] != left[1]
+    assert store.history.repository.local_listen_event(capture)['recording_id'] == right[1]
+    assert list(map(tuple, store.conn.execute(
+        'SELECT track_source_id,recording_id FROM playlist_items WHERE playlist_id=? ORDER BY position',
+        (playlist,)))) == [left[:2], right[:2]]
+    assert {row[0] for row in store.conn.execute("SELECT recording_id FROM item_ratings WHERE status='LIKE'")} == {
+        left[1], right[1]}
+    updated['files'].update(updated.pop('missing_files'))
+    store.tracks.publish_local_music(updated, 40)
+    assert saved_sources(store) == [left, right]
 
 
 def test_scan_refresh_during_publication_does_not_hide_new_files_from_identification(store, tmp_path, monkeypatch):
@@ -144,7 +205,7 @@ def test_scan_retains_previous_files_until_last_publication(store, tmp_path, mon
     local = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False, now=lambda: 20)
     monkeypatch.setattr(local, '_schedule_retry', lambda: None)
     sample = original['files']['local-file-0']
-    files = {f'new-{i}': dict(sample, file=f'{i + 10}.wav', title=f'New {i}', audio_digest=f'digest{i}')
+    files = {f'new-{i}': dict(sample, file=f'{i + 10}.wav', title=f'New {i}')
              for i in range(34)}
     saved_counts = []
     publish = store.tracks.publish_local_sources

@@ -76,7 +76,7 @@ def test_hearts_count_recordings_instead_of_contexts_or_generation_saves(store):
     assert row == dict(days=1, sessions=1, songs_played=0, finished=0, skipped=0, liked=2)
 
 
-def test_search_is_persisted_without_inventing_playback_or_contextual_learning(store):
+def test_search_learns_the_selected_recording_once_without_inventing_playback(store):
     store.tracks.observe_track('searched', 'Searched song', 'Artist')
     recording = store.tracks.recording_for_source('searched')
     offer = search_choices.choose(store, recording, 'same-action', 100)
@@ -97,7 +97,10 @@ def test_search_is_persisted_without_inventing_playback_or_contextual_learning(s
     report = choices.compile_report(store, 108)
     assert report['intent']['rows']['search'] == dict(
         days=1, sessions=1, songs_played=1, finished=0, skipped=0, liked=1)
-    assert not store.rec_proposals.get_proposals('choice_interests')['contexts']
+    context, = store.rec_proposals.get_proposals('choice_interests')['contexts']
+    assert context['format'] == 'search' and context['option_id'] == str(recording)
+    assert context['episodes'] == context['days'] == 1
+    assert context['keys'] == [store.tracks.identity_key_for_video('searched')]
     assert not choices.replay(store, 109)['source_ids']
     assert report['intent']['start'] == report['intent']['end']
 
@@ -147,6 +150,9 @@ def test_search_heart_context_survives_matching_but_rejects_another_recording(st
         wait_for_application_projection(store)
         assert choices.compile_report(store, 122)['intent']['rows']['search'] == dict(
             days=1, sessions=2, songs_played=0, finished=0, skipped=0, liked=1)
+        context, = store.rec_proposals.get_proposals('choice_interests')['contexts']
+        assert context['option_id'] == str(copy)
+        assert context['keys'] == [store.tracks.identity_key_for_video('search-copy')]
     hearts = [event for event in store.rec_ledger.evidence().records('response')
               if event['id'].startswith('rating:')]
     assert len(hearts) == 1

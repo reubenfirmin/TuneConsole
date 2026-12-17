@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.recurring_choice_contract import DIMENSIONS, MAX_CONTEXTS, MAX_DIRECTIONS
 from yt_playlist.library.listening_evidence import GENERATED_COMPLETION_WEIGHT
-from yt_playlist.rec.recurring_choice_fit import DAY, MIN_TRAIN_DAYS, date_splits
+from yt_playlist.rec.recurring_choice_fit import DAY, MIN_TRAIN_DAYS, date_splits, pattern_dates
 
 
 @dataclass(frozen=True)
@@ -21,8 +21,7 @@ class Play:
 
 def _support(rows):
     return {'direct': sum(row.weight == 1. for row in rows),
-            'generated': sum(row.weight == GENERATED_COMPLETION_WEIGHT for row in rows),
-            'days': len({row.day for row in rows})}
+            'generated': sum(row.weight == GENERATED_COMPLETION_WEIGHT for row in rows)}
 
 
 def _axis(cue):
@@ -117,7 +116,7 @@ def _candidates(rows, now, half_life):
                        if cue in baseline and abs(estimate[cue] - baseline[cue]) > .01}
             if not effects:
                 continue
-            result[f'{name}={value}'] = {**_support(matching),
+            result[f'{name}={value}'] = {**_support(matching), **pattern_dates(matching),
                 'episodes': len({row.episode for row in matching}),
                 'direct_days': len({row.day for row in matching if row.weight == 1.}),
                 'effects': effects, 'aliases': {cue: aliases[cue] for cue in effects if cue in aliases}}
@@ -125,7 +124,7 @@ def _candidates(rows, now, half_life):
 
 
 def fit(plays, *, now, half_life):
-    report = {**_support(plays), 'contexts': {}}
+    report = {**_support(plays), 'days': len({row.day for row in plays}), 'contexts': {}}
     rows = [row for row in plays if row.cues]
     if candidates := _candidates(rows, now, half_life):
         report['candidates'] = candidates
@@ -171,7 +170,7 @@ def fit(plays, *, now, half_life):
         matching = recent[value]
         expected = _means(matching, directions, now, half_life, prior=recent_baseline)
         total = sum(expected.values())
-        report['contexts'][f'{name}={value}'] = {**_support(matching), 'gain': min(1., gain),
+        report['contexts'][f'{name}={value}'] = {**_support(matching), **pattern_dates(matching), 'gain': min(1., gain),
             'direct_days': len({row.day for row in matching if row.weight == 1.}),
             'validation_days': len({row.day for row in later[value]}),
             'effects': {cue: weight - recent_baseline[cue] for cue, weight in expected.items()},

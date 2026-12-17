@@ -2,6 +2,11 @@
 from yt_playlist.rec.parameter_specs import *
 from yt_playlist.rec.parameter_specs import _clamp
 from yt_playlist.controllers.taste import Taste
+from yt_playlist.library.listen_derive import ExitRules
+
+
+def exit_rules(store):
+    return ExitRules(*get_params(store, ('choice_' + field for field in ExitRules._fields)).values())
 
 
 def get_param(store, name):

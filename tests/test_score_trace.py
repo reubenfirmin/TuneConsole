@@ -86,29 +86,12 @@ def test_taste_sample_items_carry_trace_but_normal_serving_does_not(store):
     assert observed and all(item.trace is not None for item in observed)
     assert [item.key for item in observed] == [item.key for item in normal]
     assert [item.score for item in observed] == pytest.approx([item.score for item in normal])
-    supported, unsupported = [], []
     for item in observed:
-        vector = vectors[index[item.key]]
-        assert np.linalg.norm(vector) > 0
-        positive = sorted(
-            ((name, float(weight * np.dot(centroid, vector) / (np.linalg.norm(vector) + 1e-9)))
-             for name, centroid, weight in zip(taste.titles, taste.centroids, taste.weights)),
-            key=lambda row: -row[1])
-        positive = [(name, value) for name, value in positive if value > 0][:3]
-        contexts = item.trace["contexts"]
-        if not positive:
-            assert contexts == []
-            unsupported.append(item.key)
-            continue
-        supported.append(item.key)
-        assert 0 < len(contexts) <= 3
-        assert [row["name"] for row in contexts] == [name for name, _ in positive]
-        assert [row["contribution"] for row in contexts] == pytest.approx(
-            [value for _, value in positive])
-        assert all(row["contribution"] > 0 for row in contexts)
-        assert [row["contribution"] for row in contexts] == sorted(
-            (row["contribution"] for row in contexts), reverse=True)
-    assert supported and unsupported_key in unsupported
+        # Neither side of a playlist centroid supplies listener evidence.
+        assert item.trace["contexts"] == []
+        assert item.trace["goal"] == 'wheelhouse'
+        assert item.trace["final"] == item.score == 0.
+    assert unsupported_key in {item.key for item in observed}
 
 
 def test_taste_comparison_retains_suppressed_baseline_track_with_reason(store):
@@ -159,7 +142,8 @@ def test_named_previews_only_vary_saved_parameters_and_trace_the_served_ranking(
     for row in rows:
         values = [result['trace'] for result in row['results']]
         assert len({trace['combined'] for trace in values}) == 1
-        assert all(trace['final'] == pytest.approx(trace['rank_base'] * trace['axis_applied']) for trace in values)
+        assert all(trace['final'] == pytest.approx(np.tanh(trace['combined'] + np.log(trace['axis_applied'])))
+                   for trace in values)
     assert any(row['results'][1]['trace']['final'] < row['results'][2]['trace']['final'] for row in rows)
 
 

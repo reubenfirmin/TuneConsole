@@ -92,12 +92,21 @@ class RadioCheckpoints:
                 raise ValueError('Radio episode identity cannot be reassigned or resurrected')
             revision = existing['revision'] + 1 if existing else 1
             phase = radio_checkpoint.normalize(state)['phase']
-            queue = policy.queue(state)
+            now = time.time()
+            started = set()
+            if existing and state.get('position', -1) > 0 and state.get('started_at') is not None:
+                occurrences, plays = self.repository.queue_observations(
+                    owner, state['local_id'], state['started_at'], now)
+                # Queue selection can precede output. Use the same scoped
+                # playback evidence as the journal, including short local plays.
+                visits = radio_journal.timeline(state.get('journal', []), plays, ())
+                heard = {event.get('occurrence') for event in visits if event['kind'] == 'play'}
+                started = {i for i, occurrence in enumerate(occurrences) if occurrence in heard}
+            queue = policy.queue(state, started)
             # Metadata reconciliation can change a title/artist key while
             # this session is playing. Its saved recording IDs stay valid.
             rows = [(position, track['recording_id'], None, None, status)
                     for position, (track, status) in enumerate(queue)]
-            now = time.time()
             archive = None
             if head and head['id'] != owner:
                 previous = self.journal(head['id'], until=now, replaced=replaced)

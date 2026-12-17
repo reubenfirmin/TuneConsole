@@ -8,7 +8,7 @@ Correlated menus are capped at one unit per musical group and UTC day.
 import math
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.library.listen_derive import classify_exit
+from yt_playlist.library.listen_derive import response_class
 from yt_playlist.rec import rec_params
 
 WEIGHTS = ('choice', 'open', 'start', 'completion', 'promotion', 'early_exit')
@@ -34,7 +34,7 @@ def admitted_decisions(offers, responses, now, excluded, *, params, formats=('mi
                        choice_implies_visible=False):
     """Check clocks and visibility before a controller resolves retained descriptors."""
     since = now - params['window_d'] * 86400
-    visible, selections, actions = {}, {}, {}
+    visible, selections, actions, origins, onsets = {}, {}, {}, {}, {}
     withdrawn = {event['details'].get('action_id') for event in responses
                  if event['kind'] == 'withdraw' and event['observed_at'] <= now and event['at'] <= now}
     for event in sorted(responses, key=lambda e: (e['at'], e['kind'] != 'visible', e['observed_at'], e['id'])):
@@ -53,7 +53,24 @@ def admitted_decisions(offers, responses, now, excluded, *, params, formats=('mi
                 # the browser's separate visibility report did not arrive.
                 visible.setdefault(oid, set()).add(event['option_id'])
             selections.setdefault(oid, []).append((event['option_id'], set(visible.get(oid, ())), event['at']))
+            origins[oid, event['option_id'], event['id']] = event['at']
         if event['option_id'] is not None:
+            details = event.get('details') or {}
+            key = oid, event['option_id']
+            if origin := details.get('choice_action_id'):
+                if not isinstance(origin, str) or (*key, origin) not in origins:
+                    continue
+                decision_at = origins[*key, origin]
+            elif details.get('start_at') is not None:
+                decision_at = onsets.get((*key, details['start_at']))
+                if decision_at is None:
+                    continue
+            else:
+                decision_at = event['at']
+            if event['kind'] == 'start' or (event['kind'] == 'experience' and not details.get('kind')):
+                onsets[*key, event['at']] = decision_at
+            if decision_at != event['at']:
+                event = {**event, 'decision_at': decision_at}
             actions.setdefault((oid, event['option_id']), []).append(event)
     for oid, offer, chosen, seen, at, start, end in _decisions(offers, visible, selections):
         if offer['format'] not in formats or not since < offer['at'] <= now:
@@ -84,18 +101,15 @@ def observations(decisions, excluded, *, params, expanded_options, rating_advanc
             if not rough_composition and (not option.get('genres_complete') or not option['genres']):
                 excluded['missing_context'] += 1
                 continue
-            events = [event for event in actions.get((oid, option_id), []) if start <= event['at'] < end]
+            events = [event for event in actions.get((oid, option_id), [])
+                      if start <= event.get('decision_at', event['at']) < end]
             kinds = {event['kind'] for event in events}
             completion = early = False
             for event in events:
                 details = event.get('details') or {}
-                position, duration = details.get('position'), details.get('duration')
                 if event['kind'] != 'experience' or details.get('kind') not in {'track_exit', 'ended', 'bye'}:
                     continue
-                if not all(isinstance(value, (int, float)) and math.isfinite(value)
-                           for value in (position, duration)) or position < 0:
-                    continue
-                classification = classify_exit(position, duration)
+                classification = response_class(details)
                 completion |= classification == 'completion'
                 early |= (classification == 'skip' and details['kind'] == 'track_exit'
                           and details.get('player_event_id') not in rating_advances)

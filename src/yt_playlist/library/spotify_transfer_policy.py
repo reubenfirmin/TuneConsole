@@ -34,8 +34,10 @@ def pending(report):
 
 class ImportProgress:
     """Resume by export position. Names and even entire playlists can repeat."""
-    def __init__(self, source, previous, publish, *, reassess=False):
+    def __init__(self, source, previous, publish, *, import_id=None, reassess=False):
         self.source, self.publish = source, publish
+        self.import_id = import_id
+        self.receipt_totals = {}
         self.matches = previous.get('matches', {})
         self.report = {}
         self.positions, self.saved, self.selected = {}, {}, {}
@@ -54,6 +56,19 @@ class ImportProgress:
         tracks = iter(details.get('unmatched_tracks', ()))
         for index, item in self.saved['playlists'].items():
             self.missing[index] = list(islice(tracks, item.get('tracks_unmatched', 0)))
+
+    def playlist_credit(self, index, receipt):
+        # A receipt can reach disk before the batch report. A later import of
+        # the same ZIP, or another copy of this playlist, gets its own count.
+        if self.import_id is None:
+            return None
+        position = self.positions['playlists'][index]
+        prior = (receipt or {}).get('import_credit', {})
+        added = self.saved['playlists'].get(position, {}).get('tracks_added', 0)
+        if prior.get('import_id') == self.import_id and prior['position'] == position:
+            added = max(added, prior['added'])
+        self.receipt_totals[position] = added
+        return dict(import_id=self.import_id, position=position, added=added)
 
     def recognize_saved_albums(self, skip_reason):
         # A queued import retains earlier ambiguous results. Recheck those
@@ -86,15 +101,16 @@ class ImportProgress:
                 row = {**item, 'position': index}
                 if group == 'playlists':
                     previous = rows.get(index, {})
-                    # The receipt can be confirmed after the last job checkpoint.
-                    # Retain this job's saved occurrences even if the next pass
-                    # finds the mirror already complete.
+                    # Each pass reports only new local additions. The receipt
+                    # and checkpoint cover overlapping work, so never sum them.
+                    saved = previous.get('tracks_added', 0)
+                    prior = self.receipt_totals.get(index, saved)
+                    row['tracks_added'] += prior
                     pending_count = previous.get('pending_additions', 0)
-                    if pending_count and row.get('reason') == 'previously_imported':
+                    if (prior or pending_count) and row.get('reason') == 'previously_imported':
                         row.update(status='imported', reason='resumed')
                     if row['status'] in ('imported', 'partial'):
-                        row['tracks_added'] = max(row['tracks_added'], pending_count)
-                    row['tracks_added'] += previous.get('tracks_added', 0)
+                        row['tracks_added'] = max(row['tracks_added'], saved + pending_count)
                     self.missing[index] = [next(tracks) for _ in range(row['tracks_unmatched'])]
                 rows[index] = row
             merged[group] = [rows[i] for i in sorted(rows)]

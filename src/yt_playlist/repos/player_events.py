@@ -202,12 +202,13 @@ class PlayerEventsRepo(Repo):
 
     @synchronized
     def completion_events(self, since, until):
-        with keyed_reads(self._store, 'player_events', ('tick', 'state', 'ended', 'track_exit', 'bye')):
+        with keyed_reads(self._store, 'player_events', ('tick', 'state', 'ended', 'track_exit', 'bye', 'next')):
             return [dict(row) for row in self.conn.execute(
-                'SELECT account_id,video_id,playlist_ytm_id,kind,position,duration,playback_state,paused,at '
+                'SELECT id,account_id,video_id,playlist_ytm_id,kind,position,duration,playback_state,paused,at,'
+                'muted,tab_muted,rating_advance,continuation '
                 'FROM player_events INDEXED BY ix_player_event_recent '
-                "WHERE at BETWEEN ? AND ? AND kind IN ('tick','state','ended','track_exit','bye') "
-                'AND video_id IS NOT NULL AND position IS NOT NULL '
+                "WHERE at BETWEEN ? AND ? AND kind IN ('tick','state','ended','track_exit','bye','next') "
+                'AND video_id IS NOT NULL '
                 'ORDER BY at,id', (since, until))]
 
     @synchronized
@@ -220,9 +221,9 @@ class PlayerEventsRepo(Repo):
     def completion_evidence_added(self, after_id, through, now):
         """Delays can add an ending after the start or recover earlier progress."""
         return self.conn.execute(
-            'SELECT 1 FROM player_events WHERE at<=? AND video_id IS NOT NULL AND position IS NOT NULL '
-            "AND (((id>? OR at>?) AND kind IN ('ended','track_exit','bye')) "
-            "OR (id>? AND at<=? AND kind IN ('tick','state'))) LIMIT 1",
+            'SELECT 1 FROM player_events WHERE at<=? AND video_id IS NOT NULL '
+            "AND (((id>? OR at>?) AND kind IN ('ended','track_exit','bye','next','state')) "
+            "OR (id>? AND at<=? AND kind='tick')) LIMIT 1",
             (now, after_id, through, after_id, through)).fetchone() is not None
 
     @synchronized
@@ -231,7 +232,7 @@ class PlayerEventsRepo(Repo):
         with keyed_reads(self._store, 'player_events', ('track_exit', 'bye', 'next')):
             rows = self.conn.execute(
                 "SELECT (SELECT identity_key FROM catalog_tracks WHERE video_id = pe.video_id LIMIT 1) AS key, "
-                "pe.position AS position, pe.duration AS duration, pe.at AS at "
+                "pe.id,pe.kind,pe.position,pe.duration,pe.at "
                 "FROM player_events pe WHERE pe.kind IN ('track_exit', 'bye') AND pe.at >= ? " + _LISTENING_EXIT +
                 "ORDER BY pe.at DESC", (since_ts,)).fetchall()
         return [dict(row) for row in rows]
@@ -256,9 +257,8 @@ class PlayerEventsRepo(Repo):
             )}
 
     @synchronized
-    def recording_skip_candidates(self, since_ts, until_ts, *, minimum_position, maximum_position,
-                                  maximum_ratio, keys=None):
-        """Read explicit advances and measured exits that could count as skips."""
+    def recording_skip_candidates(self, since_ts, until_ts, *, keys=None):
+        """Keep sought exits until the listener can apply the audible-time rules."""
         if keys == []:
             return []
         clause = (' AND r.identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
@@ -269,16 +269,13 @@ class PlayerEventsRepo(Repo):
                     FROM player_events WHERE kind='next' AND at BETWEEN ? AND ?
                     AND rating_advance = 1
                 )
-                SELECT r.identity_key AS key, pe.account_id, pe.kind, pe.position, pe.duration, pe.at
+                SELECT r.identity_key AS key, pe.id, pe.account_id, pe.kind, pe.position, pe.duration, pe.at
                 FROM player_events pe JOIN track_sources y ON y.video_id=pe.video_id
                 JOIN recordings r ON r.id=y.recording_id
                 LEFT JOIN advances advance ON pe.kind<>'next' AND {_RATING_ADVANCE_MATCH}
                 WHERE pe.kind IN ('track_exit','bye','next')
-                AND (pe.kind='next' OR (pe.position BETWEEN ? AND ?
-                    AND pe.duration>0 AND CAST(pe.position AS REAL)/pe.duration<=?))
                 AND pe.at BETWEEN ? AND ?
                 AND advance.id IS NULL AND {_UNMARKED_EXIT}{clause}
                 ORDER BY pe.at,pe.id
-            """, (since_ts - _RATING_ADVANCE_WINDOW, until_ts, minimum_position, maximum_position,
-                  maximum_ratio, since_ts, until_ts, *(keys or []))).fetchall()
+            """, (since_ts - _RATING_ADVANCE_WINDOW, until_ts, since_ts, until_ts, *(keys or []))).fetchall()
         return [dict(row) for row in rows]

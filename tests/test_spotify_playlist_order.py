@@ -57,12 +57,12 @@ def _order(t):
     return [track["videoId"] for track in t[3]._tracks[t[3].created[0][0]]]
 
 
-def _settle(t, *, movable=None):
+def _settle(t):
     from tests.test_playlist_mirroring import settle_mirror
 
     store, identity, _, client = t
     playlist, = store.playlists.get_playlists()
-    return settle_mirror(store.youtube, playlist.id, {identity: client}, movable_video_ids=movable)
+    return settle_mirror(store.youtube, playlist.id, {identity: client})
 
 
 def _state(t):
@@ -282,6 +282,35 @@ def test_saved_conflict_recovers_two_inner_insertions_without_overwriting_real_e
     assert _settle(transfer) == 'confirmed' and len(client.created) == 1 and not client.removed
 
 
+def test_partial_playlist_retries_count_each_local_addition_once(transfer):
+    from unittest.mock import Mock
+    from yt_playlist.library.spotify_library import import_selected, load_spotify_library
+    from yt_playlist.library.spotify_transfer_policy import ImportProgress
+
+    store, account, raw, client = transfer
+    source = load_spotify_library(raw)
+    source['playlists'].insert(0, dict(name='Already done', tracks=[]))
+    initial = {'details': {'playlists': [dict(name='Already done', status='skipped',
+        reason='empty', tracks_added=0, tracks_unmatched=0)]}}
+
+    def attempt(previous):
+        progress = ImportProgress(source, previous, Mock(), import_id=42)
+        return progress.finish(import_selected(store, progress.selected, client, account, 101, progress=progress))
+
+    partial = attempt(initial)
+    assert partial['tracks_imported'] == 2
+    # Lose the partial checkpoint and retry while the lookup still fails.
+    partial = attempt(initial)
+    assert partial['tracks_imported'] == 2
+    client.failed_title = None
+    assert attempt(partial)['tracks_imported'] == 3
+    # Replaying the old checkpoint must not add its two songs to the final three.
+    recovered = attempt(partial)
+    assert [row['tracks_added'] for row in recovered['details']['playlists']] == [0, 3]
+    assert recovered['tracks_imported'] == 3
+    assert not client.created
+
+
 def test_shutdown_after_local_save_counts_only_the_newly_resolved_slot(transfer):
     from unittest.mock import Mock
     from yt_playlist.core.work_budget import WorkClosing
@@ -325,7 +354,7 @@ def test_destination_additions_and_duplicate_occurrences_keep_their_slots(transf
     client.failed_title = None
     report = _run(t, 101)
     assert report["playlists_imported"] == 1 and report['tracks_imported'] == 1
-    assert _settle(t, movable={"yt-One", "yt-Two", "yt-Three"}) == "confirmed"
+    assert _settle(t) == "confirmed"
     assert _order(t) == ["user-x", "yt-One", "user-y", "yt-Two", "user-x", "user-z", "yt-Three"]
     assert not client.removed and not client.deleted
     assert all(kwargs["moveItem"][0].startswith("set-yt-")

@@ -20,79 +20,12 @@ def observed_radio_ui(action_evidence, radio_ui):
 _JUNCTION_SNAPSHOT = '''session => {
       const control = session.querySelector('.radio-tune').getBoundingClientRect();
       const cx = control.x + control.width / 2, cy = control.y + control.height / 2;
-      const paths = ['line', 'flow'].map(name => {
-        const path = session.querySelector('.radio-junction-' + name);
-        const matrix = path.getScreenCTM(), length = path.getTotalLength();
-        const hub = Alpine.$data(session.closest('.radio-home')).junctionHub;
-        const clip = session.querySelector('#radio-junction-clearance path');
-        const count = 256;
-        const points = Array.from({length: count + 1}, (_, i) =>
-          path.getPointAtLength(length * i / count));
-        // The outline's bottom edge and the flow's turnaround are symmetric.
-        // Sample those directly rather than depending on arc-length spacing.
-        const commands = getComputedStyle(path).d.match(/[MLCZ]|-?\\d+(?:\\.\\d+)?(?:e[-+]?\\d+)?/gi);
-        let at = 0, current, previous, maxJoinAngle = 0, maxStemSlope = 0;
-        const feet = [];
-        while (at < commands.length) {
-          const command = commands[at++];
-          const point = () => [+commands[at++], +commands[at++]];
-          if (command === 'Z') break;
-          if (command === 'M' || command === 'L') {
-            current = point(); previous = null;
-          } else if (command === 'C') {
-            const a = point(), b = point(), end = point();
-            const middleY = (current[1] + 3 * a[1] + 3 * b[1] + end[1]) / 8;
-            if (middleY > hub.y + hub.ry + 4 && middleY < 111) {
-              const dx = (a[0] - current[0] + 2 * (b[0] - a[0]) + end[0] - b[0]) * matrix.a;
-              const dy = (a[1] - current[1] + 2 * (b[1] - a[1]) + end[1] - b[1]) * matrix.d;
-              maxStemSlope = Math.max(maxStemSlope, Math.abs(dx / dy));
-            }
-            const tangent = [a[0] - current[0], a[1] - current[1]];
-            // CSS serializes path coordinates to six significant digits. Tiny
-            // endpoint handles outside the visible SVG cannot establish a kink.
-            if (previous && current[1] > 0 && current[1] < 111.8 &&
-                Math.min(Math.hypot(...previous), Math.hypot(...tangent)) > .5) {
-              const cross = previous[0] * tangent[1] - previous[1] * tangent[0];
-              const dot = previous[0] * tangent[0] + previous[1] * tangent[1];
-              maxJoinAngle = Math.max(maxJoinAngle, Math.abs(Math.atan2(cross, dot)));
-            }
-            previous = [end[0] - b[0], end[1] - b[1]];
-            current = end;
-          }
-          if (current?.[1] === 112) feet.push(current[0]);
-        }
-        const bottom = name === 'flow' ? points.filter(point => point.y >= 111.9).map(point => point.x) : feet;
-        const stemX = (Math.min(...bottom) + Math.max(...bottom)) / 2;
-        // Check the unmasked contour too: any arm crossing the hub's vertical
-        // center must pass BELOW the control, during movement and when settled.
-        const crossings = [];
-        for (let i = 1; i < points.length; i++) {
-          const a = points[i - 1], b = points[i];
-          if ((a.x - hub.x) * (b.x - hub.x) < 0) {
-            const y = a.y + (b.y - a.y) * (hub.x - a.x) / (b.x - a.x);
-            if (y > 0 && y < 112) crossings.push(y);
-          }
-        }
-        const visible = points.filter(point => clip.isPointInFill(point));
-        const unmaskedClearance = Math.min(...points.map(point => {
-          const screen = point.matrixTransform(matrix);
-          return Math.hypot((screen.x - cx) / (control.width / 2 + 1),
-            (screen.y - cy) / (control.height / 2 + 1));
-        }));
-        const clearance = Math.min(...visible.map(point => {
-          const screen = point.matrixTransform(matrix);
-          return Math.hypot((screen.x - cx) / (control.width / 2 + 1),
-            (screen.y - cy) / (control.height / 2 + 1));
-        }));
-        return {d: getComputedStyle(path).d,
-          stemX: new DOMPoint(stemX, 112).matrixTransform(matrix).x, clearance, unmaskedClearance, maxJoinAngle, maxStemSlope,
-          underControl: crossings.every(y => y > (control.bottom + 1 - matrix.f) / matrix.d),
-          crossings, bottomOfControl: (control.bottom + 1 - matrix.f) / matrix.d,
-          clipped: points.length - visible.length};
-      });
       const model = Alpine.$data(session.closest('.radio-home'));
-      return {control: {x: control.x, y: control.y, width: control.width, height: control.height}, paths,
-        x: model.junctionX, fork: model.junctionForkX};
+      const {x, activeX, top, height, slot, active} = model.streamHelix();
+      const gap = session.querySelector('.radio-junction-space').getBoundingClientRect();
+      return {control: [cx, cy, control.width],
+        topError: Math.abs(top-gap.top), bottomError: Math.abs(top+height-gap.bottom),
+        stemX: x, ghostX: activeX, slot, active};
     }'''
 
 
@@ -153,50 +86,51 @@ def motion_costs(monkeypatch, record_property, request, page):
 
 
 def _assert_accepted_junction_shape(session):
-    """Compare both actual rendered contours with the frozen approved routing.
-
-    A clearance mask or smooth tangents alone cannot pass this check: removing
-    the broad shoulders or drawing through the hub changes the measured shape.
-    """
-    differences = session.evaluate('''session => {
+    """The ribbon crossings alternate sides, leaving illuminated gaps down the axis."""
+    samples = session.evaluate('''session => {
       const model = Alpine.$data(session.closest('.radio-home'));
-      return ['line', 'flow'].map((name, index) => {
-        const path = session.querySelector('.radio-junction-' + name);
-        const reference = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        reference.setAttribute('d', acceptedRadioJunction(model, model.artworkView.connectedSlot, !!index));
-        const matrix = path.getScreenCTM();
-        const samples = shape => {
-          const length = shape.getTotalLength();
-          const count = Math.ceil(length * Math.max(matrix.a, matrix.d) / 3);
-          return Array.from({length: count + 1}, (_, i) => shape.getPointAtLength(length * i / count))
-            .filter(point => point.y >= 0 && point.y <= 112)
-            .map(point => point.matrixTransform(matrix));
-        };
-        const distance = (from, to) => {
-          const grid = new Map(), key = (x, y) => x + ':' + y;
-          for (const point of to) {
-            const cell = key(Math.floor(point.x / 8), Math.floor(point.y / 8));
-            if (!grid.has(cell)) grid.set(cell, []);
-            grid.get(cell).push(point);
-          }
-          return Math.max(...from.map(point => {
-            const x = Math.floor(point.x / 8), y = Math.floor(point.y / 8);
-            let closest = Infinity;
-            for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
-              for (const other of grid.get(key(x + dx, y + dy)) || [])
-                closest = Math.min(closest, Math.hypot(point.x - other.x, point.y - other.y));
-            if (!Number.isFinite(closest))
-              closest = Math.min(...to.map(other => Math.hypot(point.x - other.x, point.y - other.y)));
-            return closest;
-          }));
-        };
-        const actual = samples(path), accepted = samples(reference);
-        return {name, difference: Math.max(distance(actual, accepted), distance(accepted, actual)),
-          x: model.junctionX, fork: model.junctionForkX, hub: {...model.junctionHub}};
+      const canvas = document.querySelector('canvas.radio-wave-landscape');
+      const gl = canvas.getContext('webgl2');
+      model.drawWaves();
+      const card = session.querySelector('.radio-direction[data-slot="' + model.artworkView.connectedSlot + '"]')
+        .getBoundingClientRect();
+      const top = session.querySelector('.radio-playlist').getBoundingClientRect().bottom;
+      const center = card.left + card.width/2;
+      const scale = canvas.width/model.waveFrame.width;
+      const height = Math.round((card.top-top)*scale);
+      const width = 2*Math.ceil(height*.065);
+      const x0 = Math.floor(center*scale) - width/2;
+      const y0 = canvas.height - Math.round(card.top*scale);
+      const rgba = new Uint8Array(width*height*4);
+      gl.readPixels(x0, y0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      const pixel = (x, t) => {
+        const row = Math.floor((1-t)*height);
+        return 4*(row*width+Math.floor(center*scale+x*height)-x0);
+      };
+      const alpha = (x,t) => rgba[pixel(x,t)+3];
+      // Sample the axial light in the open spaces between crossings.
+      const turns = Array.from({length:11}, (_,i) => (i+1)/12);
+      const beam = turns.map(t => {
+        const p = pixel(0,t);
+        return Math.max(rgba[p],rgba[p+1],rgba[p+2])*rgba[p+3]/255;
       });
+      const ribbons = turns.flatMap(t => [-1,1].map(side =>
+        Math.max(...Array.from({length:Math.ceil(.024*height)}, (_, i) => alpha(side*(.028+i/height),t)))));
+      // At a crossing both ribbons lie on the same side of the axis.
+      const crossings = turns.slice(0,-1).map((t,i) => {
+        const side = i%2 ? -1 : 1;
+        return Math.max(...[.01,.015,.02,.025].map(x => alpha(side*x,t+1/24)));
+      });
+      const spill = new Uint8Array(4);
+      gl.readPixels(Math.floor(center*scale), y0+height+1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, spill);
+      return {ribbons, crossings, beam, spill:[...spill], glass: turns.flatMap(t => [alpha(-.019,t),alpha(.019,t)]),
+        fittings: [.02,.98].map(t => alpha(0,t))};
     }''')
-    for row in differences:
-        assert row['difference'] is not None and row['difference'] < 4, row
+    assert min(samples['ribbons'] + samples['crossings']) == 255, samples
+    assert min(samples['fittings']) >= 235, samples
+    assert min(samples['beam']) > 105, samples['beam']
+    assert max(samples['spill'][:3]) > 125 and samples['spill'][3] > 155, samples['spill']
+    assert any(0 < a < 200 for a in samples['glass']), samples['glass']
 
 
 def _settle_junction(page, session):
@@ -216,39 +150,43 @@ def _assert_junction_motion(page, session, initial, target_x, *, dense=False):
     _settle_junction(page, session)
     final = _junction_snapshot(session)
     if dense:
-        assert len({round(frame['x'], 2) for frame in frames}) > 6
-        assert max(abs(frame['x'] - frame['fork']) for frame in frames) > 10
+        assert len({round(frame['stemX'], 2) for frame in frames}) > 6
     for frame in [*frames, final]:
         assert frame['control'] == initial['control'], 'The tuning control must stay fixed'
-        for path in frame['paths']:
-            if dense:
-                assert path['unmaskedClearance'] >= 1, 'Unmasked route crosses the tuning control'
-            assert path['clearance'] >= 1, f'Junction enters the tuning control: {path}'
-            assert path['underControl'], f'The bend must pass below the control: {path["crossings"]}, bottom {path["bottomOfControl"]}'
-            assert path['maxJoinAngle'] < .005, f'Junction has an angular curve join: {path["maxJoinAngle"]}'
-            assert path['maxStemSlope'] < 3, f'The lower stem forms a horizontal shoulder: {path["maxStemSlope"]}'
-    for index, name in enumerate(('outline', 'dotted route')):
-        start = initial['paths'][index]['stemX']
-        end = final['paths'][index]['stemX']
-        assert abs(end - target_x) < 2, f'{name} must arrive at the previewed queue'
-        assert abs(end - start) > 20, f'{name} must move visibly'
-        positions = [frame['paths'][index]['stemX'] for frame in frames[1:]]
-        low, high = sorted((start, end))
-        intermediate = {round(x, 1) for x in positions if low + 2 < x < high - 2}
-        assert len(intermediate) >= 3, f'{name} must move through multiple intermediate positions'
-        assert len({frame['paths'][index]['d'] for frame in frames}) >= 4
+        assert frame['topError'] < 1 and frame['bottomError'] < 1
+    start, end = initial['stemX'], final['stemX']
+    assert abs(end - target_x) < 2
+    assert abs(end - start) > 20
+    low, high = sorted((start, end))
+    intermediate = {round(f['stemX'], 1) for f in frames if low + 2 < f['stemX'] < high - 2}
+    assert len(intermediate) >= 3
 
 
 @pytest.mark.parametrize('width', [1440])
 def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(page, radio_ui, width):
     api = radio_ui
     page.set_viewport_size({'width': width, 'height': 1000})
-    page.add_script_tag(content=Path(__file__).with_name('radio_junction_baseline.js').read_text())
     api.playlist = web_templates().get_template('_partials/radio_playlist.html').render(
         session=api.ready, tracks=api.tracks)
     api.state = api.ready
     session = page.locator('.radio-session')
     expect(session).to_be_visible(timeout=10000)
+    page.wait_for_function("Alpine.$data(document.querySelector('.radio-home')).waveLabel")
+    # Reproduce measuring the fixed WebGL canvas while Home slides into view.
+    offset = session.evaluate('''async session => {
+      const panel = session.closest('.dash-radio');
+      const model = Alpine.$data(session.closest('.radio-home'));
+      const slide = panel.getAnimations().find(a => a.animationName === 'dash-in');
+      slide.currentTime = 0;
+      slide.play();
+      model.measureQueues();
+      await slide.finished;
+      await new Promise(requestAnimationFrame);
+      const button = session.querySelector('.radio-tune').getBoundingClientRect();
+      return [model.recordHub.x - button.left - button.width/2,
+              model.recordHub.y - button.top - button.height/2];
+    }''')
+    assert offset == pytest.approx([0, 0], abs=.5)
     page.clock.install()
     try:
         for slot in range(4):
@@ -257,18 +195,42 @@ def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(p
             queue.hover(force=True)
             _settle_junction(page, session)
             _assert_accepted_junction_shape(session)
-            for path in _junction_snapshot(session)['paths']:
-                assert path['clearance'] >= 1
-                assert path['underControl']
-                assert path['maxJoinAngle'] < .005
+            state = _junction_snapshot(session)
+            assert state['topError'] < 1 and state['bottomError'] < 1
+            assert (state['slot'], state['active']) == (slot, 0)
+            assert (state['ghostX'] is None) == (slot == 0)
+            if slot:
+                assert abs(state['ghostX'] - playing) < 1
+            else:
+                playing = state['stemX']
             expect(page.locator('.radio-launch .gen-loader')).to_have_count(0)
             capture(page, path=f'/tmp/tuneconsole-411-final-{width}-stream-{slot + 1}.png')
         expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', '0')
+
+        def attach(route):
+            proposal = route.request.post_data_json['proposal_id']
+            api.state = {**api.state, 'directions': [
+                {**branch, 'active': branch['id'] == proposal} for branch in api.state['directions']]}
+            route.fulfill(json={'ok': True, **api.state, 'entries': []})
+
+        page.route('**/radio/select', attach)
+        for slot in (3, 1, 2):
+            queue = session.locator(f'.radio-direction[data-slot="{slot}"]')
+            queue.locator('.radio-direction-heading').click()
+            expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', str(slot))
+            page.mouse.move(0, 0)
+            page.locator('.radio-menu > summary').focus()
+            _settle_junction(page, session)
+            state = _junction_snapshot(session)
+            box = queue.bounding_box()
+            assert state['ghostX'] is None and state['active'] == slot
+            assert abs(state['stemX'] - box['x'] - box['width']/2) < 1
+            _assert_accepted_junction_shape(session)
     finally:
         page.clock.resume()
 
 
-def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page, radio_ui):
+def test_artwork_evolves_slowly_and_keeps_playback_time_when_hidden(page, radio_ui):
     api = radio_ui
     page.clock.install()
     page.emulate_media(reduced_motion='reduce')
@@ -279,87 +241,54 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     api.playlist = templates.get_template('_partials/radio_playlist.html').render(session=api.ready, tracks=api.tracks)
     api.state = api.ready
     expect(page.locator('.radio-session')).to_be_visible(timeout=6000)
-    expect(page.locator('.radio-wave-landscape path')).to_have_count(14)
+    expect(page.locator('canvas.radio-wave-landscape')).to_be_visible()
     page.wait_for_function('Alpine.$data(document.querySelector(".radio-home")).artworkRunning')
-    flow = page.locator('.radio-junction-flow')
-    expect(flow).to_have_css('animation-name', 'radio-stream-drift')
-    expect(flow).to_have_css('animation-duration', '16s')
-    expect(flow).to_have_css('animation-timing-function', 'linear')
-    circulation = flow.evaluate('''el => {
-      const length = el.getTotalLength();
-      const samples = Array.from({length: 1000}, (_, i) => {
-        const distance = (i + .5) / 1000 * length;
-        const point = el.getPointAtLength(distance);
-        return {x: point.x, y: point.y,
-          dy: el.getPointAtLength(distance + .5).y - el.getPointAtLength(distance - .5).y};
-      });
-      const left = samples.find(p => p.x < 180 && p.y > 12 && p.y < 28);
-      const right = samples.find(p => p.x > 820 && p.y > 12 && p.y < 28);
-      const start = el.getPointAtLength(0), end = el.getPointAtLength(length);
-      return {downLeft: left?.dy > 0, upRight: right?.dy < 0,
-        closed: Math.hypot(start.x - end.x, start.y - end.y) < .01};
-    }''')
-    assert circulation == {'downLeft': True, 'upRight': True, 'closed': True}
-    # The small dots have their own smooth clock, independent of the evolving
-    # landscape. Four dash periods make the repeat visually seamless.
-    offsets = flow.evaluate('''el => {
-      const animation = el.getAnimations().find(a => a.animationName === 'radio-stream-drift');
-      animation.pause();
-      const offsets = [0, 1000, 15999, 16000].map(time => {
-        animation.currentTime = time;
-        return parseFloat(getComputedStyle(el).strokeDashoffset);
-      });
-      animation.play();
-      return offsets;
-    }''')
-    assert -2 < offsets[1] - offsets[0] < -1.5
-    assert abs(offsets[2] + 28) < .01
-    assert abs(offsets[3] - offsets[0]) < .01
-    expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
-    initial = page.locator('#radio-landscape-0').evaluate('el => getComputedStyle(el).d')
-    page.clock.pause_at(page.evaluate('Date.now()') + 100)
+    running = 'Alpine.$data(document.querySelector(".radio-home")).artworkRunning'
+    canvas = page.locator('canvas.radio-wave-landscape')
+    expect(canvas).to_have_css('transition-duration', '0s')
+    sample = 'Array.from(Alpine.$data(document.querySelector(".radio-home")).waveLine(0).points)'
+    initial = page.evaluate(sample)
+    page.clock.pause_at(page.evaluate('Date.now()') + 500)
     page.clock.run_for(16)
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
     page.clock.run_for(500)
     elapsed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
     page.clock.resume()
     assert .0041 < elapsed < .0046  # The fastest fold takes twelve minutes.
-    expect(page.locator('#radio-landscape-0')).not_to_have_css('d', initial)
-    expect(flow).not_to_have_css('stroke-dashoffset', '0px')
+    assert page.evaluate(sample) != initial
 
     bounds = page.evaluate('''() => {
       const model = Alpine.$data(document.querySelector('.radio-home'));
-      const original = model.artworkPhase, layer = document.querySelector('.radio-wave-landscape');
-      const probe = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      layer.append(probe);
+      const original = model.artworkPhase;
       const boxes = [], shapes = new Map();
       for (const minute of [0, 1, 3, 6, 12, 30, 60, 180, 360, 720, 11.999, 12.001]) {
         model.artworkPhase = minute * Math.PI * 2 / 12;
         const samples = [];
+        const xs = [], ys = [];
         for (let line = 0; line < 14; line++) {
-          probe.setAttribute('style', model.landscapeStyle(line) + '; transition: none !important');
-          const box = probe.getBBox();
-          boxes.push({x: box.x, y: box.y, width: box.width, height: box.height});
-          const length = probe.getTotalLength();
+          const p = model.waveLine(line).points;
+          const x = p.filter((_,i) => !(i%2)), y = p.filter((_,i) => i%2);
+          xs.push(...x);
+          ys.push(...y);
           for (const fraction of [.2, .4, .6, .8]) {
-            const point = probe.getPointAtLength(length * fraction);
-            samples.push([point.x, point.y]);
+            const i = Math.floor(x.length * fraction);
+            samples.push([x[i], y[i]]);
           }
         }
+        boxes.push({x: Math.min(...xs), y: Math.min(...ys),
+          width: Math.max(...xs)-Math.min(...xs), height: Math.max(...ys)-Math.min(...ys)});
         shapes.set(minute, samples);
       }
       const displacement = (a, b) => shapes.get(a).reduce((sum, point, i) =>
         sum + Math.hypot(point[0] - shapes.get(b)[i][0], point[1] - shapes.get(b)[i][1]), 0) / shapes.get(a).length;
       model.artworkPhase = original;
-      probe.remove();
       // A session's seeded motion may return near its starting shape at one
       // particular instant. Require substantial evolution over the sampled
       // listening period rather than a specific old thirty-minute trajectory.
       const maximumChange = Math.max(...[1, 3, 6, 12, 30, 60, 180, 360, 720]
         .map(minute => displacement(0, minute)));
       return {boxes, maximumChange, boundaryStep: displacement(11.999, 12.001),
-        width: model.drawingSpace.width,
-        height: model.drawingSpace.historyHeight + model.drawingSpace.gapHeight};
+        width: model.waveFrame.width, height: model.waveFrame.height};
     }''')
     assert bounds['maximumChange'] > bounds['width'] * .08
     assert bounds['boundaryStep'] < bounds['width'] * .001
@@ -374,19 +303,28 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
         capture(page, path=f'/tmp/tuneconsole-radio-evolution-{minute}.png')
     page.evaluate('phase => { Alpine.$data(document.querySelector(".radio-home")).artworkPhase = phase; }', phase)
 
+    page.wait_for_function("Alpine.$data(document.querySelector('.radio-home')).waveLabel")
+    canvas.evaluate("""canvas => {
+      const gl = canvas.getContext('webgl2');
+      const compile = gl.createProgram.bind(gl);
+      window.newRadioPrograms = 0;
+      gl.createProgram = () => { window.newRadioPrograms++; return compile(); };
+    }""")
     page.get_by_role('tab').first.click()
     expect(page.locator('.radio-space-field')).to_be_hidden()
-    expect(flow).to_have_css('animation-play-state', 'paused')
+    assert not page.evaluate(running)
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
+    hidden_shape = page.evaluate(sample)
     page.clock.fast_forward(30_000)
-    assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') == phase
+    assert not page.evaluate(running)
     page.get_by_role('tab', name='On air', exact=True).click()
     expect(page.locator('.radio-space-field')).to_be_visible()
-    # A frame may run between the click and this check, but hidden time must
-    # not be replayed or reset the drawing.
+    page.wait_for_function("Alpine.$data(document.querySelector('.radio-home')).waveLabel")
+    assert page.evaluate('window.newRadioPrograms') == 0
     resumed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
-    assert phase <= resumed < phase + .01
-    expect(flow).to_have_css('animation-play-state', 'running')
+    assert .26 <= resumed - phase < .3
+    assert page.evaluate(sample) != hidden_shape
+    assert page.evaluate(running)
     page.clock.run_for(300)
     assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') > phase
     page.emulate_media(reduced_motion='no-preference')
@@ -399,10 +337,10 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
       Object.defineProperty(document, 'hidden', {configurable: true, value: true});
       document.dispatchEvent(new Event('visibilitychange'));
     }''')
-    expect(flow).to_have_css('animation-play-state', 'paused')
+    assert not page.evaluate(running)
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
     page.clock.fast_forward(30 * 60_000)
-    assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') == phase
+    assert not page.evaluate(running)
     # Isolate the short resumed-frame measurement from browser round trips.
     # Tab transitions above retain their normal asynchronous browser clock.
     page.clock.pause_at(page.evaluate('Date.now() / 1000') + .1)
@@ -411,13 +349,13 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
       document.dispatchEvent(new Event('visibilitychange'));
       return Alpine.$data(document.querySelector('.radio-home')).artworkPhase;
     }''')
-    assert resumed == phase
-    expect(flow).to_have_css('animation-play-state', 'running')
+    assert 15.70 < resumed - phase < 15.75
+    assert page.evaluate(running)
     page.clock.run_for(250)
-    change = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
+    change = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - resumed
     assert 0 < change < .003
     # A stalled visible frame also drops elapsed time instead of racing through it.
-    phase += change
+    phase = resumed + change
     page.clock.fast_forward(30 * 60_000)
     change = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
     assert 0 <= change < .003
@@ -436,6 +374,8 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
       // phase at the last synchronous boundary before the old page is disposed.
       window.addEventListener('app-page-leaving', () => {
         window.leavingPhase = model.artworkPhase;
+        const {width, height} = model.waveFrame;
+        window.leavingShape = Array.from(model.waveLine(4).points, (v,i) => v / (i % 2 ? height : width));
       }, {once: true});
       return {playlistId: model.artworkPlaylistId, seed: model.artworkSeed};
     }''')
@@ -448,6 +388,7 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
     assert saved['playlistId'] == drawing['playlistId'] and saved['seed'] == drawing['seed']
     assert saved['phase'] == page.evaluate('window.leavingPhase')
     assert saved['phase'] >= 15
+    shape = page.evaluate('window.leavingShape')
 
     # Home can finish mounting before the deferred Radio panel exists. Hold
     # the returning panel's status until its artwork can be observed.
@@ -461,14 +402,18 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
         if (!model.artworkPlaylistId) return;
         window.resumedArtwork = {playlistId: model.artworkPlaylistId,
           phase: model.artworkPhase, seed: model.artworkSeed};
+        // The session may resume before the first viewport measurement.
+        const {width, height} = model.waveFrame;
+        window.resumedShape = Array.from(model.waveLine(4).points, (v,i) => v / (i % 2 ? height : width));
         queueMicrotask(() => Alpine.release(effect));
       });
     }''')
     api.hold_radio = False
     api.push_live('radio')
     expect(page.locator('.radio-session')).to_be_visible(timeout=6000)
-    assert page.evaluate('window.resumedArtwork') == saved
-    expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
+    assert page.evaluate('window.resumedArtwork') == {key: saved[key] for key in ('playlistId', 'phase', 'seed')}
+    assert page.evaluate('window.resumedShape') == pytest.approx(shape, abs=1e-6)
+    expect(page.locator('canvas.radio-wave-landscape')).to_have_css('transition-duration', '0s')
 
 
 def test_record_cover_changes_immediately_when_replaying_history(page, observed_radio_ui, request):
@@ -546,7 +491,6 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     # Keep the page entrance from moving the viewport coordinates while the
     # test drives the Radio animation with the Playwright clock.
     page.add_style_tag(content='main { animation-name: none; }')
-    page.add_script_tag(content=Path(__file__).with_name('radio_junction_baseline.js').read_text())
     api.ready = {**api.ready, 'directions': [
         {**branch, 'tracks': api.tracks[branch['slot'] + 1:branch['slot'] + 7]}
         for branch in api.ready['directions']]}
@@ -571,9 +515,22 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     expect(session.get_by_role('columnheader', name='Genre', exact=True)).to_have_count(1)
     expect(rows.last).to_contain_text('2001')
     expect(rows.last).to_contain_text('ambient')
-    assert session.locator('.radio-empty-row').count() >= 2
+    blanks = session.locator('.radio-empty-row')
+    initial_blanks = blanks.count()
+    assert initial_blanks >= 2
+    expect(session.locator('.radio-history-space')).to_have_attribute('aria-hidden', 'true')
+    assert blanks.evaluate_all("""rows => rows.every(row => !row.textContent.trim()
+        && !row.querySelector('a, button, img, svg') && getComputedStyle(row).pointerEvents === 'none'
+        && getComputedStyle(row.cells[0]).borderBottomStyle === 'solid')""")
+    assert abs(blanks.last.bounding_box()['height'] - rows.first.bounding_box()['height']) < 1
+    last_blank = blanks.last.bounding_box()
+    assert abs(last_blank['y'] + last_blank['height'] - rows.first.bounding_box()['y']) < 1
     scroller = session.locator('.radio-track-scroll')
-    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
+    pane = session.locator('.radio-playlist')
+    expect(pane).to_have_css('padding', '6px 9px')
+    assert '0.54' in pane.evaluate('el => getComputedStyle(el).backgroundColor')
+    bottom = height / 2 - 16 - 6
+    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - bottom) < 3
     expect(scroller).to_have_css('border-bottom-width', '0px')
     expect(session.locator('.radio-direction-label')).to_have_count(0)
     expect(session.locator('.radio-queue-art img')).to_have_count(12)
@@ -603,20 +560,33 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     playing(3)
     expect(rows).to_have_count(3, timeout=6000)
     expect(rows.last).to_have_attribute('aria-current', 'true')
-    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
+    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - bottom) < 3
     expect(drawing.locator('.radio-record-cover')).to_have_attribute('href', api.tracks[2]['thumbnail'])
+    expect(blanks).to_have_count(initial_blanks - 2)
     playing(12)
     expect(rows).to_have_count(12, timeout=6000)
     expect(rows.last).to_have_attribute('aria-current', 'true')
-    expect(session.locator('.radio-empty-row')).to_have_count(0)
+    expect(blanks).to_have_count(0)
     expect(drawing).to_be_visible()
     assert drawing.bounding_box()['height'] > 80
-    assert scroller.evaluate('el => el.scrollTop') > 0
-    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
+    page.wait_for_function("""() => {
+        const list = document.querySelector('.radio-track-scroll');
+        return list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop < 1;
+    }""", timeout=3000)
+    frame = scroller.evaluate("""list => {
+        const rim = getComputedStyle(list.closest('.radio-playlist'), '::after');
+        const track = getComputedStyle(list, '::-webkit-scrollbar-track');
+        return {gradient: rim.backgroundImage, pointer: rim.pointerEvents,
+                track: track.backgroundColor, radius: parseFloat(getComputedStyle(list).borderRadius)};
+    }""")
+    assert 'linear-gradient' in frame['gradient'] and frame['pointer'] == 'none'
+    assert frame['radius'] > 0 and '0.78' in frame['track'], frame
+    assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - bottom) < 3
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded-current.png')
     # Live status refreshes must leave the user free to scroll back through earlier tracks.
     scroller.evaluate('el => el.scrollTop = 0')
-    api.push_live('radio')
+    playing(13)
+    expect(rows).to_have_count(13)
     page.evaluate('() => new Promise(requestAnimationFrame)')
     assert scroller.evaluate('el => el.scrollTop') == 0
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded.png')
@@ -628,8 +598,9 @@ def _exercise_preview_motion(page, session, width):
     # Scroll the queue into view before measuring either endpoint.
     other.scroll_into_view_if_needed()
     page.mouse.move(0, 0)
+    page.wait_for_function("Alpine.$data(document.querySelector('.radio-home')).waveLabel")
     page.clock.install()
-    page.clock.pause_at(page.evaluate('Date.now() / 1000') + .1)
+    page.clock.pause_at(page.evaluate('Date.now() / 1000') + 1)
     _settle_junction(page, session)
     selections = []
 
@@ -662,8 +633,7 @@ def _exercise_preview_motion(page, session, width):
     expect(other).not_to_have_class('radio-direction is-preview')
     assert selections == []
 
-    # The approved refinement is specifically the middle two streams, including
-    # reversing the pull before its shoulders catch up with the foot.
+    # Reverse the slide between the two middle streams before it settles.
     other.hover(force=True)
     _settle_junction(page, session)
     _assert_accepted_junction_shape(session)
@@ -672,9 +642,7 @@ def _exercise_preview_motion(page, session, width):
     third.hover(force=True)
     page.clock.run_for(128)
     moving = _junction_snapshot(session)
-    for path in moving['paths']:
-        assert path['maxJoinAngle'] < .005
-        assert path['clearance'] >= 1
+    assert moving['topError'] < 1 and moving['bottomError'] < 1
     box = third.bounding_box()
     _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2, dense=width == 1440)
     _assert_accepted_junction_shape(session)
@@ -683,7 +651,7 @@ def _exercise_preview_motion(page, session, width):
     turning = _junction_snapshot(session)
     third.hover(force=True)
     immediate = _junction_snapshot(session)
-    assert abs(immediate['paths'][0]['stemX'] - turning['paths'][0]['stemX']) < 1
+    assert abs(immediate['stemX'] - turning['stemX']) < 1
     box = third.bounding_box()
     _assert_junction_motion(page, session, turning, box['x'] + box['width'] / 2)
     _assert_accepted_junction_shape(session)

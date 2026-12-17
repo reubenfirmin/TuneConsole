@@ -21,18 +21,6 @@ from yt_playlist.core.worker_coordinator import Again, BACKGROUND, INTERACTIVE
 logger = logging.getLogger(__name__)
 
 
-def _store_epoch(store):
-    if store is None:
-        return None
-    read_view = getattr(store, 'read_view', None)
-    if callable(read_view):
-        with read_view() as reader:
-            db_epoch = getattr(reader, 'db_epoch', None)
-            return db_epoch() if callable(db_epoch) else None
-    db_epoch = getattr(store, 'db_epoch', None)
-    return db_epoch() if callable(db_epoch) else None
-
-
 @dataclass(frozen=True)
 class PlaybackRequest:
     playlist: str
@@ -62,7 +50,6 @@ class QueueDelivery:
     retries: int = 0
     projection_number: int = 0
     observed_videos: Callable[[], dict[int, tuple[str, ...]]] | None = None
-    last_sync_key: object = None
     lock: RLock = field(default_factory=RLock, repr=False)
 
 
@@ -129,17 +116,12 @@ class YouTubePlayback:
         connection = getattr(self.bridge, 'connection_id', None)
         with delivery.lock:
             if delivery.last_connection_id != connection:
-                delivery.last_request = delivery.last_sync_key = None
+                delivery.last_request = None
             delivery.projection_number += 1
             number = delivery.projection_number
         observed = delivery.observed_videos() if delivery.observed_videos else None
-        observed_key = tuple(sorted(observed.items())) if observed else None
-        epoch = _store_epoch(getattr(self.youtube, '_store', None)) if mirror is not None else None
-        sync_key = ((mirror['provider_playlist_id'], mirror['local_revision'], mirror.get('account_id'),
-                     delivery.seed, delivery.require_seed, observed_key, epoch)
-                    if mirror is not None and epoch is not None else None)
-        if sync_key is not None and delivery.last_request is not None and delivery.last_sync_key == sync_key:
-            return False
+        # Alternate videos and local handoffs can change without a playlist edit.
+        # Deduplicate the complete queue we want Music to play on this connection.
         extra = {'observed_videos': observed} if observed else {}
         request = self.request(delivery.playlist_id, mirror=mirror, seed_playback=delivery.seed, **extra)
         if request is None or (delivery.require_seed and (
@@ -148,13 +130,10 @@ class YouTubePlayback:
         with delivery.lock:
             if number == delivery.projection_number and self.current(delivery):
                 if delivery.last_request == request:
-                    if sync_key is not None:
-                        delivery.last_sync_key = sync_key
                     return False
                 if self.dispatch(request, intent=delivery.intent):
                     delivery.last_request = request
                     delivery.last_connection_id = connection
-                    delivery.last_sync_key = sync_key
                     return True
         return False
 
@@ -247,7 +226,6 @@ class YouTubePlayback:
         with delivery.lock:
             if self.current(delivery) and self.dispatch(enforced, intent=delivery.intent):
                 delivery.last_request = enforced
-                delivery.last_sync_key = None
                 return True
         return False
 

@@ -10,7 +10,7 @@ from threadpoolctl import threadpool_limits
 
 from yt_playlist.library import personal_scores
 from yt_playlist.rec import (candidate_policy, fresh_pool, group_home, group_learning, group_viz,
-                             home_cards, model_setup, rec_params, recording_ranking, stored_groups, vector_math)
+                             embedding_training, home_cards, rec_params, recording_ranking, stored_groups, vector_math)
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.rec.taste_analysis import era_distribution, taste_breadth
 from yt_playlist.repos import live_group_queries
@@ -100,7 +100,8 @@ def select(reader, now, count):
     graph = {i:1+degree[j] for i,j in indices.items()}
     eligible = reader.rec_evidence.eligible_keys() & {r['key'] for r in rows if r['library']}
     baskets = musical_baskets(music_inputs(reader),eligible)
-    music = percentile(musical_neighbors(rows,baskets,model_setup.current_setup(reader),labels))
+    dim = int(reader.settings.get_setting('rec_dim') or embedding_training.DIM)
+    music = percentile(musical_neighbors(rows, baskets, dim, labels))
     local_music = dict(zip(indices,break_ties(percentile(local),music)))
     data = group_home.inputs(reader,now)
     if data['vibe_rank'].preset:

@@ -237,17 +237,15 @@ def _refresh_source(conn, recording, field):
         recording_selection.refresh(conn, (recording,))
 
 
-def prune_routine_selections(conn, *, after_id=0, limit=2048):
-    """Prune routine automatic select rows that carry no repair evidence."""
-    if not conn.in_transaction:
-        raise RuntimeError('Metadata history pruning requires an outer transaction')
+def routine_selections(conn, *, after_id=0, limit=2048):
+    """Find one page of automatic selections that carry no repair evidence."""
     rows = conn.execute(
         f"SELECT id, recording_id FROM {TABLE} "
         "WHERE operation='select' AND id>? ORDER BY id LIMIT ?",
         (int(after_id), int(limit)),
     ).fetchall()
     if not rows:
-        return 0, 0
+        return [], 0
     next_cursor = rows[-1][0] if len(rows) == limit else 0
     by_recording = {}
     for event_id, rec_id in rows:
@@ -259,6 +257,14 @@ def prune_routine_selections(conn, *, after_id=0, limit=2048):
         for event_id in ids:
             if str(event_id) not in proofs:
                 removable.append((event_id,))
+    return removable, next_cursor
+
+
+def prune_routine_selections(conn, *, after_id=0, limit=2048):
+    """Recheck the repair evidence in the transaction that removes the rows."""
+    if not conn.in_transaction:
+        raise RuntimeError('Metadata history pruning requires an outer transaction')
+    removable, next_cursor = routine_selections(conn, after_id=after_id, limit=limit)
     if removable:
         conn.executemany(f'DELETE FROM {TABLE} WHERE id=?', removable)
     return len(removable), next_cursor

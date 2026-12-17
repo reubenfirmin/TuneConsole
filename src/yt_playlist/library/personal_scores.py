@@ -1,19 +1,14 @@
-"""Shared worker-prepared personal scores for Taste previews/comparisons and Road Trip.
-
-Prepared scores mirror the exact live personal scoring policy (collaborative and
-content spaces) and are invalidated immediately on any database write to a
-contributing table/setting or when wall-clock expiry boundaries pass.
-"""
-from dataclasses import dataclass, field
-from functools import cached_property
+"""Prepare listener decisions for Library ranking and previews. Road Trip still uses vectors."""
+from dataclasses import dataclass, field, replace
 
 from yt_playlist.core import personal_score_cache, rec_model_policy
-from yt_playlist.rec import vector_math
 from yt_playlist.core.db_context import _REQUEST_READ
 from yt_playlist.core.work_diagnostics import maintenance_job
 from yt_playlist.core.worker_coordinator import _CURRENT, finalize
 from yt_playlist.library.listening_window import listening_window
-from yt_playlist.rec import embedding_vectors as vectors, mix_tuning, rec_params, scoring, score_weights, taste_context
+from yt_playlist.rec import (embedding_vectors as vectors, mix_tuning, rec_params,
+                             scoring, score_weights, taste_context, track_ranking, vector_math)
+from yt_playlist.repos import listener_state
 
 
 PHASE = 'prepare personal scores'
@@ -21,9 +16,7 @@ DECAY_TICK_S = 3600
 
 _SETTING_KEYS = frozenset({
     *(rec_params.SETTING_PREFIX + spec.name for spec in rec_params.PARAMS),
-    rec_model_policy.PERMANENT_SURFACE,
     'listening_timezone',
-    'rec_embed_method',
     'rec_dim',
     'rec_cooc_weighting',
     'rec_content_model',
@@ -67,6 +60,8 @@ DEPENDENCIES = frozenset({
     ('mix_choice_descriptor_genres', ''),
     ('mix_choice_descriptors', ''),
     ('recording_embedding_files', ''),
+    ('collection_file_writes', 'key:owner:' + listener_state.FILES[rec_model_policy.PERMANENT_SURFACE]),
+    ('collection_file_writes', 'key:owner:' + listener_state.FILES[rec_model_policy.CHOICE_SUPPORT_SURFACE]),
     ('collection_file_writes', 'key:owner:' + rec_model_policy.SESSION_WEIGHTS),
     *mix_tuning.PUBLICATION_INPUTS,
     *(('settings', 'key:' + key) for key in _SETTING_KEYS),
@@ -97,13 +92,49 @@ class PersonalScores:
     deep_cuts: dict[str, float] = field(default_factory=dict)
     seeds: frozenset[str] = frozenset()
 
-    @cached_property
-    def recording_percentiles(self):
-        """Normalize once per completed score set, never within a worker batch."""
-        scores = vector_math.percentile_scores(self.content_scores or {})
-        if self.collaborative is not None:
-            scores.update(vector_math.percentile_scores(self.collaborative.scores))
-        return scores
+    recording_scores: dict[str, float] = field(default_factory=dict)
+    worker_prepared: bool = False
+    ranking: track_ranking.TrackRanking | None = None
+    radio_scores: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def sweep_scores(self):
+        return self.recording_scores, self.ranking.explore if self.ranking else {}, self.radio_scores
+
+
+def _radio_scores(reader, ranking, now):
+    """Keep the pre-existing On Air input isolated until the graph-only cutover (#2733)."""
+    scores = {key: value for key, facts in ranking.evidence.items()
+              for level, _, value, _, _ in facts.subjects if level == 'recording' and value}
+    positive = {key: value for key, value in scores.items() if value > 0}
+    if positive:
+        weighted = score_weights._apply_axis_weights(reader, positive, now)
+        scores.update(vector_math.percentile_scores(weighted))
+    return scores
+
+
+@dataclass(frozen=True)
+class Preview:
+    stamp: tuple
+    prepared_at: float
+    expires_at: float
+    ranking: track_ranking.TrackRanking
+
+
+def listener_ranking(reader, now):
+    """A request can refresh explanations without replacing a worker sweep."""
+    stamp = capture_stamp(reader)
+    if stamp is not None:
+        current = _get_cached(reader)
+        if _valid(current, stamp, now) and current.worker_prepared:
+            return current.ranking
+        preview = personal_score_cache.preview(reader)
+        if _valid(preview, stamp, now):
+            return preview.ranking
+    ranking = track_ranking.prepare(reader, now)
+    if stamp is not None and capture_stamp(reader) == stamp:
+        personal_score_cache.put_preview(reader, Preview(stamp, now, _expiry(reader, now, ranking), ranking))
+    return ranking
 
 
 def _owner(store):
@@ -161,8 +192,10 @@ def capture_stamp(store):
     return _capture_stamp(store) if _is_cacheable_reader(store) else None
 
 
-def _expiry(reader, now):
+def _expiry(reader, now, ranking=None):
     deadline = now + DECAY_TICK_S
+    if ranking is not None and ranking.expires_at is not None:
+        deadline = min(deadline, ranking.expires_at)
     feedback_expiry = reader.rec_model.next_feedback_expiry(now)
     if feedback_expiry is not None:
         deadline = min(deadline, feedback_expiry)
@@ -237,6 +270,12 @@ def _get_cached(store):
 
 
 def _store_cached(store, entry):
+    # A preview can refresh the vector scores between ranking batches. Carry
+    # forward the last complete worker inputs until the next worker turn.
+    if not entry.worker_prepared and (prior := _get_cached(store)) is not None:
+        entry = replace(entry, recording_scores=prior.recording_scores, ranking=prior.ranking,
+                        radio_scores=prior.radio_scores,
+                        deep_cuts=prior.deep_cuts, seeds=prior.seeds)
     personal_score_cache.put(store, entry)
 
 
@@ -245,23 +284,27 @@ def clear(store):
 
 
 def prepare(store, now, *, include_content=True):
-    """Prepare and publish personal collaborative (and optionally content) scores in the background."""
+    """Prepare listener and preview scores once for the whole population."""
     with maintenance_job(PHASE), store.read_snapshot() as snapshot:
         reader = snapshot.store
         stamp = _capture_stamp(reader)
         if stamp is None:
             return False
         existing = _get_cached(store)
-        if _valid(existing, stamp, now) and (not include_content or existing.content_scores is not None):
+        if (_valid(existing, stamp, now) and existing.worker_prepared
+                and (not include_content or existing.content_scores is not None)):
             return False
+        ranking = track_ranking.prepare(reader, now)
+        recording_scores = {key: value for key, value in ranking.scores.items() if value}
+        radio_scores = _radio_scores(reader, ranking, now)
         collab = _compute_collaborative(reader, now)
         if include_content:
             content_scores, content_gen = _compute_content_scores(reader, now)
         else:
             content_scores, content_gen = None, None
         cuts = reader.rec_candidates.deep_cuts(limit=int(rec_params.get_param(reader, 'modes_pool_limit')))
-        seeds = reader.rec_query.top_played_keys(limit=8) if collab is not None else ()
-        expires_at = _expiry(reader, now)
+        seeds = reader.rec_query.top_played_keys(limit=8) if recording_scores else ()
+        expires_at = _expiry(reader, now, ranking)
         snapshot.release_reader()
         # Keep the captured stamp. Exact previews still check it, while the
         # recording worker can use this completed calculation during an import.
@@ -272,6 +315,10 @@ def prepare(store, now, *, include_content=True):
             collaborative=collab,
             content_scores=content_scores,
             content_generation=content_gen,
+            recording_scores=recording_scores,
+            ranking=ranking,
+            radio_scores=radio_scores,
+            worker_prepared=True,
             deep_cuts=vector_math.percentile_scores({row['key']: row['artist_plays'] for row in cuts}),
             seeds=frozenset(seeds),
         )
@@ -346,14 +393,7 @@ def driver_scores(reader, now, candidate_keys, *, stamp=None, allow_stale=False)
         # Collaborative was already prepared, only content scores need one-time fill.
         content_scores, content_gen = _compute_content_scores(reader, now)
         if not borrowed and stamp is not None and _valid(entry, stamp, now) and _capture_stamp(reader) == stamp:
-            _store_cached(reader, PersonalScores(
-                stamp=stamp,
-                prepared_at=entry.prepared_at,
-                expires_at=entry.expires_at,
-                collaborative=collab,
-                content_scores=content_scores,
-                content_generation=content_gen,
-            ))
+            _store_cached(reader, replace(entry, content_scores=content_scores, content_generation=content_gen))
         for key in missing:
             if key in content_scores:
                 scores[key] = content_scores[key]

@@ -170,51 +170,30 @@ class ManagedFileRetentionRepo(Repo):
     def _state_owner(self):
         return getattr(self._store, '_evidence_source', self._store)
 
-    def _prune_playback_event_documents(self, *, limit=512, max_scan=2048):
-        """Retire per-tick/state playback-document receipts so orphan collection reclaims them."""
+    def _retired_playback_documents(self, *, limit=512, max_scan=2048):
+        """Find disposable telemetry and documents whose event was deleted."""
+        cursor = getattr(self._state_owner(), '_playback_event_doc_cursor', 0)
+        rows = self.conn.execute("""
+            SELECT doc.id, substr(doc.owner_id, 7), event.kind
+            FROM collection_file_writes doc
+            LEFT JOIN player_events event ON event.id=CAST(substr(doc.owner_id, 7) AS INTEGER)
+            WHERE doc.kind='playback-documents' AND doc.file_status='ready'
+              AND doc.owner_id>='event:' AND doc.owner_id<'event;' AND doc.id>?
+            ORDER BY doc.id LIMIT ?
+        """, (cursor, max_scan)).fetchall()
+        removable = []
+        for row_id, suffix, kind in rows:
+            if suffix.isdigit() and (kind is None or kind in _PRUNABLE_PLAYBACK_EVENT_KINDS):
+                removable.append(row_id)
+                if len(removable) == limit:
+                    return removable, row_id
+        return removable, rows[-1][0] if len(rows) == max_scan else 0
+
+    def _prune_playback_event_documents(self):
         owner = self._state_owner()
-        cursor = getattr(owner, '_playback_event_doc_cursor', 0)
-        deleted = 0
-        scanned = 0
-        while scanned < max_scan and deleted < limit:
-            page_size = min(512, max_scan - scanned)
-            rows = self.conn.execute(
-                "SELECT id,owner_id FROM collection_file_writes "
-                "WHERE kind='playback-documents' AND file_status='ready' "
-                "AND owner_id>='event:' AND owner_id<'event;' AND id>? "
-                "ORDER BY id LIMIT ?",
-                (cursor, page_size),
-            ).fetchall()
-            if not rows:
-                cursor = 0
-                break
-            cursor = rows[-1][0]
-            scanned += len(rows)
-            event_rows = []
-            for row_id, owner_id in rows:
-                suffix = owner_id[6:]
-                if suffix.isdigit():
-                    event_rows.append((row_id, int(suffix)))
-            if event_rows:
-                event_ids = sorted({event_id for _, event_id in event_rows})
-                event_kinds = {}
-                for batch in chunked(event_ids):
-                    marks = in_placeholders(batch)
-                    event_kinds.update(self.conn.execute(
-                        f'SELECT id,kind FROM player_events WHERE id IN ({marks})', batch,
-                    ))
-                remove_ids = [
-                    row_id for row_id, event_id in event_rows
-                    if event_id not in event_kinds or event_kinds[event_id] in _PRUNABLE_PLAYBACK_EVENT_KINDS
-                ]
-                deleted += collection_file_writes.delete_identities(
-                    self.conn, 'playback-documents', remove_ids[: max(0, limit - deleted)], id_column='id',
-                )
-            if len(rows) < page_size:
-                cursor = 0
-                break
-        owner._playback_event_doc_cursor = cursor
-        return deleted
+        remove_ids, owner._playback_event_doc_cursor = self._retired_playback_documents()
+        return collection_file_writes.delete_identities(
+            self.conn, 'playback-documents', remove_ids, id_column='id')
 
     def _prune_raw_telemetry(self, now, *, limit=1024):
         placeholders = in_placeholders(_PRUNABLE_RAW_TELEMETRY_KINDS)
@@ -235,7 +214,7 @@ class ManagedFileRetentionRepo(Repo):
 
     @snapshot_read
     def has_prunable_history(self, now):
-        from yt_playlist.repos import credit_retention, individual_rankings
+        from yt_playlist.repos import credit_retention, individual_rankings, metadata_history
 
         conn = self.conn
         if conn.execute(
@@ -290,26 +269,17 @@ class ManagedFileRetentionRepo(Repo):
         ).fetchone() is not None:
             return True
         owner = self._state_owner()
-        db_epoch_fn = getattr(owner, 'db_epoch', None)
-        cur_epoch = db_epoch_fn(conn) if callable(db_epoch_fn) else None
-        metadata_after = int(getattr(owner, '_metadata_select_prune_after', 0))
-        if (metadata_after > 0
-                or cur_epoch is None
-                or cur_epoch != getattr(owner, '_clean_metadata_select_epoch', None)):
-            if conn.execute(
-                "SELECT 1 FROM recording_metadata_events WHERE operation='select' AND id>? LIMIT 1",
-                (metadata_after,),
-            ).fetchone() is not None:
-                return True
-        playback_cursor = int(getattr(owner, '_playback_event_doc_cursor', 0))
-        if (playback_cursor > 0
-                or cur_epoch is None
-                or cur_epoch != getattr(owner, '_clean_playback_doc_epoch', None)):
-            if conn.execute(
-                "SELECT 1 FROM collection_file_writes WHERE kind='playback-documents' AND id>? LIMIT 1",
-                (playback_cursor,),
-            ).fetchone() is not None:
-                return True
+        # Advance over retained pages on the reader. Only a page containing
+        # removable rows needs a writer, which rechecks the same page.
+        selections, after = metadata_history.routine_selections(
+            conn, after_id=getattr(owner, '_metadata_select_prune_after', 0))
+        if selections:
+            return True
+        owner._metadata_select_prune_after = after
+        documents, cursor = self._retired_playback_documents()
+        if documents:
+            return True
+        owner._playback_event_doc_cursor = cursor
         return False
 
     @synchronized
@@ -337,18 +307,6 @@ class ManagedFileRetentionRepo(Repo):
                 'pools_removed': pools_removed,
                 'pool_candidates_trimmed': pool_candidates_trimmed,
             }
-        db_epoch_fn = getattr(owner, 'db_epoch', None)
-        if callable(db_epoch_fn):
-            epoch = db_epoch_fn(self.conn)
-            if epoch is not None:
-                if pruned_metadata == 0 and next_after == 0:
-                    owner._clean_metadata_select_epoch = epoch
-                else:
-                    owner._clean_metadata_select_epoch = None
-                if result['playback_events'] == 0 and getattr(owner, '_playback_event_doc_cursor', 0) == 0:
-                    owner._clean_playback_doc_epoch = epoch
-                else:
-                    owner._clean_playback_doc_epoch = None
         return result
 
     @synchronized

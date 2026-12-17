@@ -5,7 +5,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from yt_playlist.web.chart_series import candle_geometry, comparison_paths, frequency_polygon
+from yt_playlist.web.chart_series import candle_geometry, frequency_polygon
 from yt_playlist.rec.eclecticism import AXES
 from yt_playlist.web.rose import preference_geometry
 from yt_playlist.web.enrichment_chart import history_chart
@@ -115,8 +115,6 @@ def render_gallery(output: Path) -> None:
                  points=[dict(t=t, n=1), dict(t=t + 3600, n=n)])
             for i, t, n in [(1, start + day, 12), (2, start + 6 * day, 150)]]
     timeline = [dict(t=start + i * day, n=n) for i, n in enumerate([1, 50, 120, 390, 420, 920, 1100])]
-    model = [dict(at=i, previous_score=a, score=b)
-             for i, a, b in [(0, 0, .1), (1, .45, .4), (3, .3, .6), (6, .5, .75)]]
     page = env.get_template("chart_gallery.html").render(
         listening=listening_sample(),
         stories=story_samples(),
@@ -125,7 +123,6 @@ def render_gallery(output: Path) -> None:
         track_times=[start + i * day + j * 3600 for i, n in [(0, 1), (2, 3), (3, 2), (9, 4)]
                      for j in range(n)],
         enrichment=history_chart(timeline, runs, 1100),
-        comparison=dict(trials=80, updated_date='Oct 7', **comparison_paths(model, 0, 6)),
         polygon=dict(label='Measured from audio', style='sample',
                      **frequency_polygon([0, 0, 2, 5, 8, 3, 0, 1, 0, 0])),
         series_scripts=[(static / name).read_text() for name in

@@ -1,10 +1,9 @@
-"""Guarded reads of local audio, embedded metadata, artwork and decoded audio hashes."""
+"""Guarded reads of local audio, embedded metadata and artwork."""
 import json
 import logging
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -166,23 +165,3 @@ def read_artwork(root, row):
     except (OSError, subprocess.SubprocessError):
         logger.debug('Could not read embedded artwork for %s', row['file'], exc_info=True)
     return None
-
-
-def audio_digest(root, row, decoder):
-    if not decoder:
-        return None
-    demuxer = AUDIO_FORMATS[Path(row['file']).suffix.lower()][1]
-    try:
-        with open_registered_audio(root, row) as audio:
-            fd = audio.fileno()
-            result = subprocess.run([
-                decoder, '-v', 'error', '-xerror', '-nostdin', '-protocol_whitelist', 'file', '-f', demuxer,
-                '-i', f'/dev/fd/{fd}', '-map', '0:a:0', '-c:a', 'pcm_f64le', '-f', 'hash', '-hash', 'sha256', 'pipe:1',
-            ], capture_output=True, check=True, timeout=30, pass_fds=(fd,))
-            if file_revision(os.fstat(fd)) != row['revision']:
-                raise FileNotFoundError(row['file'])
-        match = re.fullmatch(rb'SHA256=([a-f0-9]{64})\s*', result.stdout)
-        return match[1].decode('ascii') if match else None
-    except subprocess.SubprocessError:
-        logger.debug('Could not hash local audio %s', row['file'], exc_info=True)
-        return None

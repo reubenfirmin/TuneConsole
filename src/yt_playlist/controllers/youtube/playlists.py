@@ -267,8 +267,7 @@ class YouTubeController:
             raise ValueError('More than one playlist has this mirror creation marker')
         return matches[0] if matches else None
 
-    def reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                         movable_video_ids=None, defer_uncertain=False):
+    def reconcile_mirror(self, playlist_id, clients, *, observe_only=False, defer_uncertain=False):
         """Read remote state before any write; one playlist is one bounded worker unit."""
         if self._saving_import_keys and not observe_only:
             saved = self.playlists.device_playlist(playlist_id)
@@ -285,7 +284,6 @@ class YouTubeController:
             self._mirroring.add(playlist_id)
         try:
             return self._reconcile_mirror(playlist_id, clients, observe_only=observe_only,
-                                          movable_video_ids=movable_video_ids,
                                           defer_uncertain=defer_uncertain)
         finally:
             with self._mirror_locks[playlist_id]:
@@ -517,8 +515,7 @@ class YouTubeController:
             return None
         return current
 
-    def _reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                          movable_video_ids=None, defer_uncertain=False):
+    def _reconcile_mirror(self, playlist_id, clients, *, observe_only=False, defer_uncertain=False):
         state = self.repository.mirror_state(playlist_id)
         if state is None:
             return 'missing'
@@ -593,8 +590,7 @@ class YouTubeController:
                 return 'pending_create'
             state = self.repository.mirror_state(playlist_id)
             projected = self.projection(state)
-        return self._read_mirror(playlist_id, client, state, projected, attempt,
-                                 observe_only=observe_only, movable_video_ids=movable_video_ids)
+        return self._read_mirror(playlist_id, client, state, projected, attempt, observe_only=observe_only)
 
     def observe_playlist_sources(self, state, projected, remote, tracks):
         """Retain verified substitutes from a complete read, including a lost write reply."""
@@ -602,7 +598,7 @@ class YouTubeController:
             return state
         return self._current_mirror_target(state)
 
-    def _read_mirror(self, playlist_id, client, state, projected, attempt, *, observe_only, movable_video_ids):
+    def _read_mirror(self, playlist_id, client, state, projected, attempt, *, observe_only):
         remote_id = state["provider_playlist_id"]
         detail = with_retry(lambda: playlist_if_present(client, remote_id))
         if self._current_mirror_target(state) is None:
@@ -637,10 +633,6 @@ class YouTubeController:
             projected = self.projection(state)
         recordings = PlaylistRecordings(state)
         projected = recordings.provider_order(projected, remote)
-        if movable_video_ids:
-            movable = {recordings.identity(video) for video in movable_video_ids}
-            movable_video_ids = {item['video_id'] for item in projected
-                                 if recordings.identity(item['video_id']) in movable}
         if (attempt and attempt.get('kind') == 'create' and attempt.get('videos')
                 and recordings.order(remote[:len(attempt['videos'])]) !=
                     [recordings.identity(video) for video in attempt['videos']]):
@@ -652,13 +644,12 @@ class YouTubeController:
             # TuneConsole owns generated queues. A saved interrupted update or
             # remote edit is work to repair from this read, never a conflict to
             # ask the listener to resolve. Always use the current local order.
-            return self._repair_mirror(playlist_id, client, state, projected, detail,
-                observe_only=observe_only, movable_video_ids=movable_video_ids)
+            return self._repair_mirror(playlist_id, client, state, projected, detail, observe_only=observe_only)
         return self._reconcile_user_playlist(playlist_id, client, state, projected, detail, remote, attempt,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+                                             observe_only=observe_only)
 
     def _reconcile_user_playlist(self, playlist_id, client, state, projected, detail, remote, attempt, *,
-                                 observe_only, movable_video_ids):
+                                 observe_only):
         baseline = state['mirror_baseline']
         recordings = PlaylistRecordings(state)
         observed = recordings.order(remote)
@@ -713,7 +704,7 @@ class YouTubeController:
                 # A newer local edit replaces the browser's remaining positive
                 # requirements; already completed additions remain useful work.
                 return self._repair_mirror(playlist_id, client, state, projected, detail,
-                    observe_only=observe_only, movable_video_ids=movable_video_ids)
+                                           observe_only=observe_only)
             if (observed == [recordings.identity(video) for video in attempt['videos']]
                     and detail.get('title') == attempt['title']):
                 confirmed = self._confirmed_baseline(state, projected, remote, detail=detail)
@@ -736,7 +727,7 @@ class YouTubeController:
                 return 'pending_update'
         return self._apply_user_edits(playlist_id, client, state, projected, detail, remote, baseline,
             import_edits=remote_changed and not partial_append and not retry_order,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+            observe_only=observe_only)
 
     def _recover_update(self, playlist_id, state, projected, remote, detail, attempt):
         """Distinguish a lagging reorder from new edits after a completed append."""
@@ -771,7 +762,7 @@ class YouTubeController:
         return 'conflict'
 
     def _apply_user_edits(self, playlist_id, client, state, projected, detail, remote, baseline, *,
-                          import_edits, observe_only, movable_video_ids):
+                          import_edits, observe_only):
         remote_id = state["provider_playlist_id"]
         desired = [item["video_id"] for item in projected]
         remote_videos = [item["video_id"] for item in remote]
@@ -832,8 +823,7 @@ class YouTubeController:
                     state['mirror_baseline'], [{**item} for item in baseline['items']], title=remote_title):
                 return 'changed'
             return 'imported'
-        return self._repair_mirror(playlist_id, client, state, projected, detail,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+        return self._repair_mirror(playlist_id, client, state, projected, detail, observe_only=observe_only)
 
     @staticmethod
     def _baseline_unchanged(state, projected, remote, remote_title):
@@ -849,8 +839,7 @@ class YouTubeController:
                           for item, remote_item in zip(projected, remote)]
         return saved_items == observed_items
 
-    def _repair_mirror(self, playlist_id, client, state, projected, detail, *, observe_only=False,
-                       movable_video_ids=None):
+    def _repair_mirror(self, playlist_id, client, state, projected, detail, *, observe_only=False):
         """Reconcile current provider occurrences to the saved local projection."""
         remote_id = state['provider_playlist_id']
         remote = remote_items(detail)
@@ -934,7 +923,6 @@ class YouTubeController:
             client.edit_playlist(remote_id, title=state['title'])
 
         result = restore_playlist_sequence(client, remote_id, desired, saved_membership=True,
-                                            movable_video_ids=movable_video_ids,
                                             restore_missing=restoring_repeats and set(desired).issubset(observed),
                                             validate_target=validate_target)
         if not result.complete:

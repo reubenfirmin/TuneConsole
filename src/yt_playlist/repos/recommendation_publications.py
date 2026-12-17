@@ -480,6 +480,52 @@ class RecommendationPublicationsRepo(Repo):
         return dict(self.conn.execute('WITH ' + inputs +
             ' SELECT identity_key,plays FROM ' + names['listening_day_counts'], keys))
 
+    @snapshot_read
+    def group_mix_rows(self, slots, group_key):
+        """Use the published order directly for members of one current Library group.
+
+        Relative order is enough to pick a mix. Only the chosen tracks need their
+        absolute positions, which include candidates outside this group.
+        """
+        selectors = ','.join('(?,?,?,?)' for _ in slots)
+        params = tuple(value for index, slot in enumerate(slots) for value in (index, *slot))
+        pools = f'''
+            WITH requested(slot,surface,mode_key,purpose) AS (VALUES {selectors}),
+            ranked AS MATERIALIZED (
+                SELECT s.slot,p.id AS pool_id,c.recording_id,c.order_key AS rank,c.score
+                FROM taste_groups g
+                CROSS JOIN group_members gm ON gm.group_id=g.id
+                CROSS JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=gm.recording_id
+                CROSS JOIN requested s
+                JOIN recommendation_pools p ON p.surface=s.surface AND p.mode_key=s.mode_key
+                    AND p.pool_key=s.purpose
+                CROSS JOIN recommendation_candidates c ON c.pool_id=p.id AND c.recording_id=gm.recording_id
+                WHERE g.external_key=? AND g.name IS NOT NULL
+            )'''
+        return self._ranks_with_metadata(pools, (*params, group_key), slots, None, None, False)
+
+    @snapshot_read
+    def selected_group_rows(self, slot, recordings):
+        """Count predecessors on the order index for just the rotated card.
+
+        The published order breaks ties by recording ID. Unresolved entries
+        have a NULL ID and occupy positions before resolved ties.
+        """
+        if not recordings:
+            return {}
+        rows = self.conn.execute(f'''
+            SELECT c.recording_id,c.pool_id,c.score,
+                (SELECT count(*) FROM recommendation_candidates a
+                 WHERE a.pool_id=c.pool_id AND a.order_key<c.order_key) +
+                (SELECT count(*) FROM recommendation_candidates a
+                 WHERE a.pool_id=c.pool_id AND a.order_key=c.order_key
+                   AND (a.recording_id IS NULL OR a.recording_id<c.recording_id)) AS rank
+            FROM recommendation_pools p
+            CROSS JOIN recommendation_candidates c ON c.pool_id=p.id
+            WHERE p.surface=? AND p.mode_key=? AND p.pool_key=?
+              AND c.recording_id IN ({in_placeholders(recordings)})''', (*slot, *recordings))
+        return {row['recording_id']: row for row in rows}
+
     def _ranks_with_metadata(self, pools, params, slots, fresh_start, vibe, scored_only):
         # Each library lane keeps its own rank. Fresh uses the first source
         # that ranks a recording, in the same order the Fresh picker consumes.
@@ -619,13 +665,37 @@ class RecommendationPublicationsRepo(Repo):
                 credits.row_factory = None
                 for recording_id, artist_id in credits.fetchall():
                     facts[recording_id].setdefault('additional_credits', []).append(artist_id)
-        rank_key = itemgetter(2)
+        rank_key = itemgetter(2, 4)
         for slot, ranks in zip(slots, ranks_by_slot, strict=True):
             if slot[1] is None:
                 ranks.sort(key=lambda row: (row[0] != 'all', row[0], row[2]))
             else:
                 ranks.sort(key=rank_key)
         return ranks_by_slot, facts
+
+    @snapshot_read
+    def radio_display_details(self, source_ids):
+        """Load display fields only for the playable sources chosen for the shortlist."""
+        ids = tuple(dict.fromkeys(source_ids))
+        if not ids:
+            return {}
+        rows = self.conn.execute(f'''
+            SELECT t.id,t.title,t.album,t.mb_year AS year,
+                   CASE WHEN t.thumbnail IS NOT NULL AND t.thumbnail<>''
+                             AND t.thumbnail NOT LIKE '%cover_track_default%'
+                             AND t.thumbnail NOT LIKE '%cover_album_default%'
+                        THEN t.thumbnail
+                        ELSE COALESCE((SELECT s.effective_thumbnail FROM track_sources s
+                                       WHERE s.recording_id=t.recording_id
+                                         AND s.effective_thumbnail IS NOT NULL
+                                         AND s.effective_thumbnail<>''
+                                         AND s.effective_thumbnail NOT LIKE '%cover_track_default%'
+                                         AND s.effective_thumbnail NOT LIKE '%cover_album_default%'
+                                       ORDER BY (s.source_type<>'youtube'), s.id LIMIT 1),
+                                      t.thumbnail) END AS thumbnail
+            FROM catalog_tracks t WHERE t.id IN ({in_placeholders(ids)})
+        ''', ids)
+        return {row['id']: row for row in rows}
 
     @snapshot_read
     def candidate_details(self, videos):
@@ -669,11 +739,6 @@ class RecommendationPublicationsRepo(Repo):
                 f't.available,{LIKED} AS liked FROM catalog_tracks t {RATING_JOIN} '
                 f'{source_filter}', (*cte_params, *rating_params, *params)).fetchall()
 
-    @snapshot_read
-    def catalog_read_version(self):
-        return self.conn.execute('PRAGMA data_version').fetchone()[0]
-
-    @snapshot_read
     @snapshot_read
     def selected_rows(self, surface, selections):
         """Capture exact bounded selections from committed rank pools."""

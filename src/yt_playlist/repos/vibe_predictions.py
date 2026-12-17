@@ -827,49 +827,22 @@ class VibePredictionsRepo(Repo):
 
     @snapshot_read
     def measured_scores(self, *, preset=None):
-        rows = self._epoch_cached(
-            '_measured_scores_cache',
-            ('recording_vibes', 'vibe_definitions', 'recordings'),
-            lambda: tuple(self.conn.execute(f'''
+        rows = self._store.memoized_read(
+            'measured-vibe-scores',
+            lambda: [tuple(row) for row in self.conn.execute(f'''
                 WITH eligible AS NOT MATERIALIZED ({recording_library.ENRICHMENT_SQL})
                 SELECT fit.vibe, fit.score
                 FROM recording_vibes fit
                 JOIN vibe_definitions d ON fit.vibe=d.vibe AND d.kind='specialist'
                 JOIN eligible USING(recording_id)
                 WHERE fit.source='audio_measurement' AND fit.support>0
-            ''').fetchall()),
+            ''')],
         )
         if preset is None:
-            return list(rows)
+            return rows
         return [row for row in rows if row[0] == preset]
 
     def memoized_report(self, key, calculate):
-        source = getattr(self._store, '_evidence_source', self._store)
-        cache = getattr(source, '_vibe_report_cache', None)
-        if key == 'vibe-category-boundaries':
-            if not getattr(self._store, '_read_only', False) and not getattr(self._lock, 'held_by_current_thread', False):
-                with self._store.read_view(pinned=False) as view:
-                    stamp = source.db_epoch(view.conn)
-                    if stamp is not None and cache is not None and (entry := cache.get(key)) is not None and entry[0] == stamp:
-                        return entry[1]
-                    value = calculate(type(self)(view))
-                    if stamp is not None:
-                        if cache is None:
-                            cache = {}
-                            source._vibe_report_cache = cache
-                        cache[key] = (stamp, value)
-                    return value
-            with self._lock:
-                stamp = source.db_epoch(self.conn)
-                if stamp is not None and cache is not None and (entry := cache.get(key)) is not None and entry[0] == stamp:
-                    return entry[1]
-                value = self._store.memoized_read(key, lambda: calculate(self))
-                if stamp is not None:
-                    if cache is None:
-                        cache = {}
-                        source._vibe_report_cache = cache
-                    cache[key] = (stamp, value)
-                return value
         with self.report_reader() as reader:
             return reader._store.memoized_read(key, lambda: calculate(reader))
 

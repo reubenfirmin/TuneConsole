@@ -536,29 +536,26 @@ def test_deferred_full_fit_reuses_exact_svd_inputs_then_retrains_on_changed_bask
     build = content_model.build_library_content
     calls = []
     def counted(*args, **kwargs):
-        calls.append(kwargs['method'])
+        calls.append(kwargs['dim'])
         return train(*args, **kwargs)
-    restore_run = store.model_selection.start_selection(
-        900, {'status': 'applied', 'previous': {'method': 'svd', 'dim': 16},
-              'selected': {'method': 'svd', 'dim': 16}, 'grid': []})
     def changed_after_svd(inputs, *, genre_axes=None):
         audio(store, ids[0], 300 + len(calls))
-        store.settings.set_setting('rec_selection_restore', str(restore_run))
+        store.settings.set_setting('rec_dim', '32')
         return build(inputs,genre_axes=genre_axes)
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets', counted)
     with monkeypatch.context() as patch:
         patch.setattr(content_model, 'build_library_content', changed_after_svd)
         assert model_composition.preparation(store).rebuild(1000, fit_cache=cache) is None
-        store.settings.delete_setting('rec_selection_restore')
+        store.settings.set_setting('rec_dim', '16')
         audio(store, ids[0], 400)
         assert model_composition.preparation(store).rebuild(1001, fit_cache=cache) is None
-        store.settings.delete_setting('rec_selection_restore')
-    assert calls == ['svd']
+        store.settings.set_setting('rec_dim', '16')
+    assert calls == [16]
     assert model_composition.preparation(store).rebuild(1002, fit_cache=cache)
-    assert calls == ['svd']
+    assert calls == [16]
     store.tracks.set_track_genre(ids[0], 'Classical')
     assert model_composition.preparation(store).rebuild(1003, fit_cache=cache)
-    assert calls == ['svd', 'svd']
+    assert calls == [16, 16]
     assert store.rec_model.rec_vectors_count() == len(ids)
     assert profiles.call_count == discoveries.call_count == baskets.call_count == 4
     clustering.assert_not_called()

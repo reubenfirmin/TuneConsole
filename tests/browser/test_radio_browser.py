@@ -39,7 +39,8 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
     with ThreadPoolExecutor(max_workers=1) as worker, TestClient(app) as client:
         assert worker.submit(controller.start).result()['ok']
         worker.submit(settled, controller).result()
-        worker.submit(play, controller, 'v3').result()
+        for song in ('v1', 'v2', 'v3'):
+            worker.submit(play, controller, song).result()
 
         def playlist(route):
             response = client.get("/radio/playlist")
@@ -49,11 +50,22 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
         radio_ui.state = controller.status()
         rows = page.locator(".radio-session table tbody tr[data-vid]")
         expect(rows).to_have_count(3, timeout=6000)
+        rows.first.locator('.pl-play').focus()
+        page.evaluate("""() => {
+            window.playButton = document.activeElement;
+            window.historyArt = document.querySelector('.radio-history-art');
+            window.fadedRows = [];
+            document.addEventListener('transitionstart', event => {
+                if (event.target.matches('.radio-history tr') && event.propertyName === 'opacity')
+                    fadedRows.push(event.target.dataset.vid);
+            });
+        }""")
 
         clock[0] += 165
         worker.submit(play, controller, "v3").result()
         history = ["v1", "v2", "v3"]
         for song in ('v4', 'v5', 'v4'):
+            rows.evaluate_all("rows => { window.previousPlays = rows }")
             worker.submit(play, controller, song).result()
             radio_ui.state = controller.status()
             entry = worker.submit(controller.recordings.entries, controller.session,
@@ -66,6 +78,10 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
             assert rows.evaluate_all("rows => rows.map(row => row.dataset.vid)") == history
             expect(rows.last).to_have_attribute("aria-current", "true")
             expect(page.locator(".radio-session tr[aria-current=true]")).to_have_count(1)
+            assert rows.evaluate_all("""rows => previousPlays.every((row, i) => rows[i] === row)
+                && document.activeElement === playButton && historyArt.isConnected""")
+            page.wait_for_function("count => fadedRows.length >= count", arg=len(history) - 3, timeout=3000)
+            assert page.evaluate("fadedRows") == history[3:]
         assert controller.ctx.bridge.now_playing is None
         assert controller.ctx.store.history.play_events_since(0) == []
         page.screenshot(path=Path(output_path) / 'radio-app-slot-history.png')
@@ -487,6 +503,43 @@ def test_unconfirmed_launch_picks_up_late_app_job_receipt_automatically(page, ra
     assert len(starts) == 1
     assert attempt in radio_ui.launch_reads
     assert radio_ui.stops == []
+
+
+def test_history_metadata_keeps_existing_controls_and_updates_only_changed_cells(page, radio_ui):
+    api = radio_ui
+    template = web_templates().get_template('_partials/radio_playlist.html')
+    api.playlist = template.render(session=api.ready, tracks=api.tracks)
+    api.state = api.ready
+    row = page.locator('.radio-history tr').first
+    expect(row).to_be_visible()
+    page.locator('.radio-menu summary').click()
+    page.evaluate("""() => {
+        window.originalCells = [...document.querySelector('.radio-history tr').cells];
+        window.originalOptions = document.querySelector('.radio-menu');
+    }""")
+    with page.expect_response('**/radio/playlist'):
+        api.state = {**api.ready, 'metadata_revision': 1}
+    page.wait_for_function("!Alpine.$data(document.querySelector('.radio-home')).playlistRequest")
+    assert row.evaluate('row => originalCells.every((cell, i) => row.cells[i] === cell)')
+    api.tracks[0].update(duration=182, year=2007)
+    api.playlist = template.render(session=api.ready, tracks=api.tracks)
+    api.state = {**api.ready, 'metadata_revision': 2}
+    expect(row).to_contain_text('3:02')
+    expect(row).to_contain_text('2007')
+    assert row.evaluate("""row => originalCells.every((cell, i) => [6, 8].includes(i) || row.cells[i] === cell)
+        && JSON.parse(row.querySelector('.song-menu-trigger').dataset.song).duration === 182
+        && originalOptions.isConnected && originalOptions.open""")
+    page.locator('.radio-menu summary').click()
+    play = row.locator('.pl-play')
+    play.focus()
+    api.tracks[0].update(title='Corrected title', radio_position=2)
+    api.playlist = template.render(session=api.ready, tracks=api.tracks)
+    api.state = {**api.ready, 'metadata_revision': 3}
+    expect(row.locator('.ptitle')).to_have_text('Corrected title')
+    expect(play).to_have_attribute('data-radio-position', '2')
+    expect(play).to_have_attribute('aria-label', 'Play Corrected title')
+    expect(play).to_be_focused()
+    assert row.evaluate('row => originalCells[1] === row.cells[1]')
 
 
 def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(page, radio_ui):

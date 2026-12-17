@@ -63,42 +63,10 @@ def lookup_read(method):
     return snapshot_read(method)
 
 
-def _include_table_reads(reads, tables):
-    tokens = set()
-    record_keys = getattr(reads, '_record_keys', {})
-    for table in tables:
-        scope = record_keys.get(table)
-        if scope is not None:
-            keys, _ = scope
-            for key in keys:
-                tokens.add((table, key))
-        else:
-            tokens.add((table, ''))
-    reads.include(tokens)
-
-
 class Repo:
     """Base for domain DAOs: bind the Store's connection + lock (constructor injection)."""
     def __init__(self, db):
         self._store = db
-
-    def _epoch_cached(self, attr_name, tables, compute):
-        if not getattr(self.conn, '_is_reader', False):
-            return compute()
-        source = getattr(self._store, '_evidence_source', self._store)
-        db_epoch = getattr(source, 'db_epoch', None)
-        stamp = db_epoch(self.conn) if db_epoch is not None else None
-        reads = getattr(self._store, '_snapshot_reads', None)
-        if stamp is not None:
-            entry = getattr(source, attr_name, None)
-            if entry is not None and entry[0] == stamp:
-                if reads is not None:
-                    _include_table_reads(reads, tables)
-                return entry[1]
-        value = compute()
-        if stamp is not None and db_epoch(self.conn) == stamp:
-            setattr(source, attr_name, (stamp, value))
-        return value
 
     @property
     def _lock(self):

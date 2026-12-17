@@ -70,6 +70,36 @@ def test_new_artists_uses_a_starter_anchor_without_lastfm_or_vectors(store, monk
     assert (result[0]['artist'], result[0]['browse_id'], result[0]['because'], result[0]['fits']) == (
         'Peer', 'UCpeer0000', ['Seed'], [])
     assert list(result[0]['sources'].values()) == [{'youtube': 1.}]
+    from yt_playlist.rec import rec_params
+    rec_params.set_param(store, 'artist_youtube_weight', 0)
+    assert discover.new_artists(ctx) == []
+
+
+def test_related_artist_discography_cannot_supply_personal_affinity(file_backed_store):
+    import random
+
+    from tests.rec.test_permanent_taste import _complete
+    from yt_playlist.composition.discovery_composition import preparation
+    from yt_playlist.rec import album_choices, artist_model, listener_affinity
+
+    store = file_backed_store
+    owner = store.accounts.upsert_account('main', None, True)
+    seed = store.artists.ensure_artist('Seed', provider='youtube', provider_id='UCseed0000')
+    peer = store.artists.ensure_artist('Peer', provider='youtube', provider_id='UCpeer0000')
+    store.artist_similarity.cache_similar(seed, [('Peer', 1.)], 100)
+    hit, = artist_model.ranked_artist_neighbors(store, [store.artists.key(seed)])
+    assert hit.score == 1. and hit.key == store.artists.key(peer)
+    store.discovery.upsert_discovered_artist('Peer', hit.score, ['Seed'], [], None, 101, artist_id=peer)
+    info = {'albums': [dict(browse_id='peer-record', title='Peer Record')]}
+    preparation(store).scan('Peer', info, set(), set(), 102, 1, random.Random(1), artist_id=peer)
+    candidates = discover.pick_discovered_albums(store, 10, 103)
+    release, = album_choices.prepare(store, 103, candidates)
+    assert release['browse_id'] == 'peer-record'
+    assert release['score'] is None and release['affinity'] is None
+    assert release['prediction_status'] == 'unscored'
+    _complete(store, 104)
+    estimates = listener_affinity.for_listener(store, owner, 104)
+    assert not estimates['artist'] and not estimates['release']
 
 
 @pytest.mark.parametrize('cached', [False, True], ids=['fresh', 'legacy-cache'])

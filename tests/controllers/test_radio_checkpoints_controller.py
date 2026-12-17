@@ -63,7 +63,7 @@ def test_app_queue_keeps_recording_ids_when_metadata_keys_change(checkpoints):
                           {'key': 'old title|artist', 'recording_id': 7}], position=1)
     checkpoints.save(json.dumps(value), expected=None)
     assert checkpoints.repository.publish.call_args.args[4] == [
-        (0, 7, None, None, 'played'), (1, 7, None, None, 'current')]
+        (0, 7, None, None, 'pending'), (1, 7, None, None, 'current')]
     checkpoints.tracks.observe_track_entry.assert_not_called()
 
 

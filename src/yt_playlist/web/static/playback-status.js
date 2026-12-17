@@ -3,7 +3,7 @@
 (function () {
   if (window.playbackStatus) return;
   let active = false, socket = null, reconnectTimer = null, reconnectDelay = 250;
-  let radioSubscribed = false, maintenanceSubscribed = false, syncSubscribed = false, progressTimer = null, sample = null;
+  let radioSubscribed = false, maintenanceSubscribed = false, progressTimer = null, sample = null;
   const clock = () => window.performance?.now() ?? Date.now();
 
   function progress() {
@@ -90,20 +90,14 @@
     }
   }
 
-  function subscribeSync(enabled) {
-    if (syncSubscribed === enabled) return;
-    syncSubscribed = enabled;
-    if (socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({type: 'subscribe', sync: syncSubscribed}));
-    }
-  }
-
   function isConnected() {
     return socket?.readyState === WebSocket.OPEN;
   }
 
-  function sendLocalLevels(localId, playId, levels) {
-    if (isConnected()) socket.send(JSON.stringify({type: 'playback-levels', localId, playId, levels}));
+  function sendLocalLevels(localId, playId, bucketCount, levels) {
+    if (!isConnected()) return false;
+    socket.send(JSON.stringify({type: 'playback-levels', localId, playId, bucketCount, levels}));
+    return true;
   }
 
   function sendHeartbeat(page) {
@@ -137,9 +131,6 @@
       if (socket === current && maintenanceSubscribed) {
         socket.send(JSON.stringify({type: 'subscribe', maintenance: true}));
       }
-      if (socket === current && syncSubscribed) {
-        socket.send(JSON.stringify({type: 'subscribe', sync: true}));
-      }
     });
     current.addEventListener('message', event => {
       if (socket !== current) return;
@@ -160,8 +151,6 @@
         window.dispatchEvent(new CustomEvent('radio-live-update', {detail: data}));
       } else if (message.type === 'maintenance' && maintenanceSubscribed) {
         window.dispatchEvent(new CustomEvent('maintenance-status', {detail: data}));
-      } else if (message.type === 'sync' && syncSubscribed) {
-        window.dispatchEvent(new CustomEvent('sync-status', {detail: data}));
       }
     });
     current.addEventListener('close', () => {
@@ -215,7 +204,7 @@
   }
 
   const status = window.playbackStatus = {snapshot: null, audioSnapshot: null, currentAudio,
-    start, stop, progress, subscribeRadio, subscribeMaintenance, subscribeSync, isConnected, sendHeartbeat, sendLocalLevels};
+    start, stop, progress, subscribeRadio, subscribeMaintenance, isConnected, sendHeartbeat, sendLocalLevels};
   window.addEventListener('tv-playback-state', render);
   window.addEventListener('tv-playback-progress', refreshTvSample);
   window.addEventListener('pagehide', stop);

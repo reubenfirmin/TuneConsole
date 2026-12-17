@@ -147,7 +147,7 @@ def test_restored_tab_cannot_start_a_second_local_successor(navigating_queue, pa
         other.close()
 
 
-def test_explicit_play_moves_ownership_from_another_tab(navigating_queue, page):
+def test_explicit_play_cannot_take_ownership_from_another_tab(navigating_queue, page):
     remote, starts, _, _ = navigating_queue
     second = page.context.new_page()
     try:
@@ -156,16 +156,9 @@ def test_explicit_play_moves_ownership_from_another_tab(navigating_queue, page):
         assert second.evaluate('window.playbackController.state().restored')
         selected = {'source': 'youtube', 'videoId': 'song-2', 'playlistId': 1,
                     'occurrenceId': 3, 'recordingId': 3, 'radio': {'episode_id': 'current-radio'}}
-        second.evaluate('entry => window.playbackController.play([entry])', selected)
-        second.evaluate('''playing => window.playbackController.observeYouTube({connected: true,
-            now_playing: {snapshot_age: 0, ...playing}}, performance.now())''', remote['playing'])
-        second.wait_for_function('''() => {
-          const state = window.playbackController.state();
-          return state?.entry.videoId === 'song-2' && !state.paused && !state.starting;
-        }''')
-        assert starts == ['song-0', 'song-2']
-        assert remote['events'][-2:] == ['play:song-0', 'play:song-2']
-        assert remote['playing']['video_id'] == 'song-2' and not remote['playing']['paused']
+        assert second.evaluate('entry => window.playbackController.play([entry], 0, () => false)', selected) is False
+        assert starts == ['song-0']
+        assert remote['playing']['video_id'] == 'song-0' and not remote['playing']['paused']
     finally:
         second.close()
 

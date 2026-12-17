@@ -8,8 +8,40 @@ from .intent_inputs import digest, load
 from .intent_lists import Batch, summarize
 from .intent_models import current, evaluate, graph_scores, neighbors, retrieval, split
 from .intent_home import compare
+from . import artist_retrieval, track_retrieval
+from yt_playlist.controllers.recommendation_evidence import RelationshipBaskets
+from yt_playlist.rec.embedding_vectors import VectorSpace
 from .intent_replay import (affinities, break_ties, collaborative, exposure_pools, hit, intent, measure,
                             graph_support, paired, percentile, position)
+
+
+def test_relationship_queries_hold_out_lists_and_match_coverage():
+    music = [list('abcd'), list('efgh'), list('ijkl')]
+    groups = RelationshipBaskets([list('abcdef'), list('fedcba'), list('abcdxy')],
+                                 music, [], [list('xyab')], [])
+    empty = VectorSpace([], None, {})
+    result = track_retrieval.compare(groups, 3, empty, .3, .5)
+    assert result['queries'] == 1
+    assert result['common'] == result['without_days']['vectors'] == 12
+    assert result['with_days']['vectors'] == 14
+    for name in ('with_days', 'without_days'):
+        assert result[name]['svd'] == result[name]['cluster'] == 3
+    ranked = [(key, 1.) for key in range(19)] + [('a', .5), ('b', .5)]
+    assert track_retrieval.hits_at_20(ranked, {0, 'b'}) == 1.5
+
+
+def test_artist_comparison_excludes_seeds_and_artists_missing_from_one_fit():
+    artists = [f'artist-{i}' for i in range(60)]
+    music = [[key, artists[(i + 1) % len(artists)]] for i, key in enumerate(artists)]
+    days = [['extra', artists[0], artists[1]]]
+    keys = [*artists[:12], 'extra']
+    content = VectorSpace(keys, np.eye(len(keys)), {key: i for i, key in enumerate(keys)})
+    playlists = [artists[:6], artists[5::-1], [*artists[:4], 'extra'], artists[12:20]]
+    result = artist_retrieval.compare(playlists, music, days, content, .3)
+    assert result['queries'] == 1 and result['common'] == 12
+    assert result['with_days'] == 61 and result['without_days'] == 60
+    for key in ('content', 'svd_without_days', 'svd_with_days', 'blend_without_days', 'blend_with_days'):
+        assert result[key] == 3
 
 
 def test_cutoff_uses_dated_actions_and_resolves_changes_in_each_period():
@@ -107,7 +139,7 @@ def test_group_assignment_stays_musical_when_signed_support_changes():
 def test_pagerank_restarts_from_group_members_even_when_playlist_weights_change():
     keys = list('abcdefgh')
     facts = dict(catalog=[dict(key=k,group='first' if k<'e' else 'last') for k in keys],
-                 setup=dict(method='svd',dim=2),params=dict(alpha=.85,iters=50,tol=1e-6,rank_depth=8))
+                 dim=2,params=dict(alpha=.85,iters=50,tol=1e-6,rank_depth=8))
     fold = dict(playlists=[keys[:4],keys[4:]],days={'a':20},
                 baskets=[keys[:4],keys[4:],['d','f'],['a','d'],['e','h']])
     groups = {'first':keys[:4],'last':keys[4:]}

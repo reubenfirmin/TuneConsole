@@ -40,14 +40,13 @@ class WorkflowSettings:
                 raise ValueError('Unsupported Spotify workflow receipt family')
         return self._publish(plans)
 
-    def _receipt(self, kind, account, fingerprint, value, next_ids, *, legacy=False, expected=None,
-                 confirmed_missing=None):
+    def _receipt(self, kind, account, fingerprint, value, next_ids, *, legacy=False, expected=None):
         facts = self.repository.workflow_write_facts(kind, account, fingerprint)
         facts = {**facts, 'next_id': max(facts['next_id'], next_ids.get('receipt', 1))}
         if facts['prior'] is None:
             next_ids['receipt'] = facts['next_id']+1
         prepared = workflows.prepare_receipt(kind, account, fingerprint, value, facts, legacy=legacy,
-                                             expected_revision=expected, confirmed_missing=confirmed_missing)
+                                             expected_revision=expected)
         return 'receipt', prepared, None
 
     def _publish(self, plans):
@@ -63,9 +62,8 @@ class WorkflowSettings:
             result.append((record, prepared, reference))
         return result
 
-    def save_transfer(self, account, fingerprint, value, *, confirmed_missing=None):
+    def save_transfer(self, account, fingerprint, value):
         with self.files.retained():
-            prepared = self._receipt('playlist', account, fingerprint, value, {}, expected=value.get(workflows.TOKEN, ''),
-                                     confirmed_missing=confirmed_missing)
+            prepared = self._receipt('playlist', account, fingerprint, value, {}, expected=value.get(workflows.TOKEN, ''))
             plans = self._publish([prepared])
             return self.repository.save_workflows(plans)

@@ -49,7 +49,7 @@ class Collection:
 
     @finalizer
     def cache_album_tracklist(self, browse_id, title, artist, thumbnail, keys, *, video_ids=None,
-                              entries=None, credits=None, year=None, album_type=None):
+                              entries=None, credits=None, year=None, album_type=None, audio_playlist_id=None):
         keys, entries = list(keys), list(entries) if entries is not None else None
         now = clock(None)
         album_id = self.albums.observe(browse_id, title=title, artist=artist, thumbnail=thumbnail,
@@ -58,7 +58,8 @@ class Collection:
             inputs = self.repository.tracklist_inputs(album_id, keys if entries is None else [])
             rows = policy.tracklist_rows(keys, entries, inputs)
             self.repository.store_album_tracklist(album_id, browse_id, rows,
-                ordered=entries is not None, complete=bool(rows), expected_count=len(rows), now=now)
+                ordered=entries is not None, complete=bool(rows), expected_count=len(rows), now=now,
+                audio_playlist_id=audio_playlist_id)
             if entries is None and video_ids:
                 self.repository.store_album_share(album_id, browse_id, title, video_ids)
             self._collect_tracklists(browse_id)

@@ -1,32 +1,10 @@
-"""Autotune reports, recommendation previews and baseline comparisons."""
+"""Recommendation previews and baseline comparisons."""
 import json
 import re
 
 import pytest
 
 from tests.taste_support import _client
-
-def test_autotune_done_status_refreshes_model_status(store):
-    c = _client(store)
-    # The completed (idle) status poll fires the event the Model status card listens for.
-    s = c.get("/taste/autotune-status")
-    assert s.headers.get("HX-Trigger") == "autotune-done"
-    # The Model status fragment renders and re-arms its own auto-refresh listener.
-    m = c.get("/taste/model-status")
-    assert m.status_code == 200
-    assert 'id="model-status"' in m.text
-    assert "Library recordings modeled" in m.text
-    # The page wires the card to listen for autotune-done.
-    page = c.get("/taste/panels/health").text
-    assert "autotune-done from:body" in page
-
-
-def test_taste_page_empty_autotune_state(store):
-    html = _client(store).get("/taste/panels/health").text
-    assert "First comparison hasn’t run yet" in html
-    assert 'value="0" max="44"' in html  # Fourteen training days before the 30-day holdout.
-    assert "Compare model setups</button>" not in html
-
 
 def test_taste_preview_renders_without_recs(store):
     c = _client(store)
@@ -95,7 +73,7 @@ def test_experiment_comparison_explains_cap_and_score_at_same_rank(store, monkey
     plain = ' '.join(re.sub(r'<[^>]+>', ' ', html).split())
     assert 'It stayed ahead of Endless Sacrifice in Taste matches (1.1969 vs 1.1268).' in plain
     assert 'Taste matches was due before Deep cuts, based on their weights and how many songs each had already supplied.' in plain
-    assert 'This song matches your playlists, listening history and preferences.' in plain
+    assert 'This song was ranked using listener evidence and your controls.' in plain
     assert 'Its priority was 1 divided by 2 (earlier picks plus one), giving 0.5.' in plain
     assert 'Deep cuts had priority 0.4 for this turn.' in plain
     assert 'Changed results' in plain and 'Changed picks' not in plain
@@ -160,22 +138,20 @@ def test_experiment_summary_counts_each_profile_against_the_baseline():
 
 
 @pytest.mark.parametrize(
-    ("now_delta", "session_delta"),
-    [(-0.01, 0.0), (0.0, -0.02), (-0.01, -0.02)],
-    ids=["now-only", "today-only", "now-and-today"],
+    ("fatigue", "freshness", "predicted"),
+    [(-0.01, 0.0, 0.02), (0.0, -0.02, -0.03), (-0.01, -0.02, 0.0)],
+    ids=["repeat-and-positive-forecast", "exposure-and-negative-forecast", "neutral-forecast"],
 )
 def test_taste_preview_explains_production_score_trace_in_plain_language(
-    store, monkeypatch, now_delta, session_delta,
+    store, monkeypatch, fatigue, freshness, predicted,
 ):
     from yt_playlist.rec import surfaces
     trace = {"durable": 0.4, "transient_delta": 0.1,
-             "now_delta": now_delta, "session_delta": session_delta,
-             "audio_delta": 0.03, "negative_delta": -0.05,
-             "combined": 0.48 + now_delta + session_delta, "rank_base": 0.8,
+             "fatigue": fatigue, "freshness": freshness, "predicted": predicted,
              "axes": {"genre": 1.2, "era": 1.0},
              "axis_labels": {"genre": "electronic", "era": "2010s"},
              "axis_product": 1.2, "axis_applied": 1.2, "axis_cap": 1.4,
-             "final": 0.96, "contexts": [{"name": "Night drive", "contribution": 0.3}]}
+             "contexts": []}
     item = surfaces.ForYouItem("Track", "Artist", "", "v", None, 0, "reason",
                                 key="track|artist", lane="neighbourhood", trace=trace)
     monkeypatch.setattr(surfaces, "taste_sample", lambda *a, **kw: [item])
@@ -183,9 +159,11 @@ def test_taste_preview_explains_production_score_trace_in_plain_language(
     html = _client(store).get("/taste/preview").text
 
     assert "Why this pick" in html
-    assert "Night drive" in html and "recent listening favors it" in html
-    assert ("Your current session makes it a weaker match." in html) == (now_delta < 0)
-    assert ("Today's listening makes it a weaker match." in html) == (session_delta < 0)
+    assert "lasting interest" in html and "recent listening favors it" in html
+    assert ("Recent repeats lower its rank." in html) == (fatigue < 0)
+    assert ("already heard or seen this pick" in html) == (freshness < 0)
+    assert ("Predicted responses favor it." in html) == (predicted > 0)
+    assert ("Predicted responses lower its rank." in html) == (predicted < 0)
     assert "It resembles music you disliked" not in html
     assert "genre preference favors it (electronic)" in html
     assert "<details" not in html

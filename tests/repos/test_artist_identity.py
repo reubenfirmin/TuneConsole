@@ -159,7 +159,6 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     saved_home = {'discovery_artists': [{'artist_id': old, 'artist': 'Artist', 'genre': 'Techno'}],
                   'discovery_albums': [], 'discovery_tracks': []}
     store.rec_proposals.publish_prepared_home(json.dumps(saved_home),100, surface='home_discovery')
-    store.model_selection.start_selection(1, {})
     if via=='track':
         refresh(store)
     else:
@@ -177,7 +176,6 @@ def test_artist_reconciliation_excludes_retired_candidates_and_rebuilds_artist_s
     assert store.rec_model.content_generation()==track_space
     assert store.rec_refresh.has_pending_changes()
     assert store.rec_model.artist_state().fit_fingerprint is None
-    assert store.conn.execute('SELECT identity_version FROM rec_model_selection_runs').fetchone()[0]==0
     prepared = model_composition.preparation(store).rebuild(101)
     assert prepared is not None and 'rec_artist_content_vectors' in prepared['vectors']
     rebuilt = dict(store.rec_model.get_rec_artist_content_vectors())

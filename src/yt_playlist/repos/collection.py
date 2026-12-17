@@ -94,7 +94,12 @@ class CollectionRepo(Repo):
         return inputs
 
     @synchronized
-    def store_album_tracklist(self, album_id, browse_id, rows, *, ordered, complete, expected_count, now):
+    def store_album_tracklist(self, album_id, browse_id, rows, *, ordered, complete, expected_count, now,
+                              audio_playlist_id=None):
+        if complete and isinstance(audio_playlist_id, str) and audio_playlist_id.strip():
+            self.conn.execute("UPDATE album_provider_ids SET audio_playlist_id=? "
+                              "WHERE provider='youtube' AND provider_id=? AND album_id=?",
+                              (audio_playlist_id.removeprefix('RDAMPL'), browse_id, album_id))
         identity = album_tracklists.begin(self.conn, album_id, browse_id,
             capture_kind='provider' if ordered else 'legacy_full', order_status='known' if ordered else 'unknown',
             expected_count=expected_count, fetched_at=now)

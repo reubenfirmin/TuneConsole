@@ -61,27 +61,45 @@ def test_taste_horizons_show_direct_evidence_and_consumers():
     for name in ('prepared-mix-listening', 'mix-tape-preparation', 'mixtapes'):
         assert nodes[name]['layers'] == ('now', 'session', 'recent')
     edges = {(edge['source'], edge['target']) for edge in inventory['edges']}
-    for layer in horizons:
-        assert ('listening-evidence', layer) in edges
+    assert {(a, b) for a, b in edges if a == "listening-evidence" and b in horizons} == {("listening-evidence", "now")}
+    assert {("now", "session"), ("session", "recent"), ("recent", "durable")} <= edges
+    assert {a for a, b in edges if b == 'listener-calibration'} == set(horizons)
+    assert nodes['listener-confidence']['layers'] == horizons
+    assert nodes['response-forecasts']['layers'] == horizons
+    assert {a for a, b in edges if b == 'response-forecasts'} == {
+        'listener-calibration', 'listener-affinity', 'listener-appetite', 'listener-fatigue',
+        'listener-familiarity', 'listener-confidence'}
+    assert {a for a, b in edges if b == 'listener-confidence'} == {*horizons, 'listener-calibration'}
+    assert nodes['listener-familiarity']['layers'] == horizons
+    assert {a for a, b in edges if b == 'listener-familiarity'} == {*horizons, 'choice-response', 'listener-confidence'}
+    assert {a for a, b in edges if b == 'listener-affinity'} == {*horizons, 'listener-calibration', 'listener-confidence'}
+    for model in ('listener-appetite', 'listener-fatigue'):
+        assert nodes[model]['layers'] == horizons[:3]
+        assert {a for a, b in edges if b == model} == {*horizons[:3], 'listener-calibration', 'listener-confidence'}
     assert {target for source, target in edges if source == 'choices'} == {
-        'contexts', 'recent', 'durable', 'taste-page'}
+        "contexts", "now", "taste-page"}
     for layer in ('now', 'session'):
-        assert ('content', layer) in edges
+        assert ('content', layer) not in edges
         assert ('groups', layer) in edges
-    for layer in ('now', 'session', 'recent'):
-        assert ('track-cooccurrence', layer) in edges
+        assert ("track-svd", layer) not in edges
+    assert ("track-svd", "recent") in edges
     assert ('listening-evidence', 'stories') in edges
     assert ('listening-evidence', 'mix-tape-preparation') in edges
-    assert {target for source, target in edges if source == 'session'} == {'now', 'taste-page'}
+    assert {target for source, target in edges if source == "session"} == {
+        "recent", "group-choice", "prepared-mix-listening", "taste-page", "listener-calibration", "listener-affinity",
+        "listener-appetite", "listener-fatigue", "listener-familiarity", "listener-confidence"}
     assert {target for source, target in edges if source == 'recent'} == {
-        'now', 'durable', 'stories', 'prepared-artist-selections', 'prepared-mix-listening', 'taste-page'}
+        "group-choice", "personalized-track-scoring", 'durable', 'stories', 'prepared-artist-selections',
+        'prepared-mix-listening', 'taste-page', 'listener-calibration', 'listener-affinity', 'listener-appetite',
+        'listener-fatigue', 'listener-familiarity', 'listener-confidence'}
     assert {target for source, target in edges if source == 'durable'} == {
-        'now', 'contexts', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion'}
+        "group-choice", 'contexts', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion',
+        'listener-calibration', 'listener-affinity', 'listener-familiarity', 'listener-confidence'}
     assert {'album-ranker', 'on-air-ranker', 'personalized-track-scoring',
             'prepared-artist-selections', 'taste-page',
             'group-choice'} <= {target for source, target in edges if source == 'now'}
     assert {target for source, target in edges if source == 'prepared-mix-listening'} == {
-        'mix-tape-preparation', 'personalized-track-scoring'}
+        'mix-tape-preparation'}
 
 
 def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypatch):
@@ -96,7 +114,7 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
     assert {'musicnn', 'vibe-intensity', 'joint-vibe', 'acousticbrainz-vibes', 'audio-descriptors',
             'deepseek', 'metadata', 'taxonomy', 'lastfm', 'provider-radio',
             'ytm-related-artists',
-            'daily-selection', 'video-motion'} <= nodes.keys()
+            'track-svd', 'video-motion'} <= nodes.keys()
     assert len(SPECIALISTS) == 6
     assert 'audio-research' not in nodes
     assert all(not key.startswith('mood-') for key in nodes)
@@ -123,7 +141,7 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
             if target == 'choice-response' and edge['feedback']} == {'mixtapes', 'albums', 'on-air'}
     assert ('choice-response', 'choices') in edges
     assert {'legacy-comparison', 'saved-trial-evaluation'}.isdisjoint(nodes)
-    assert 'daily-selection' in nodes
+    assert {'daily-selection', 'item2vec', 'track-cooccurrence'}.isdisjoint(nodes)
     assert {source for source, target in edges if target == 'vibe-feedback'} == {
         'musicnn', 'audio-descriptors', *('vibe-' + key for key, *_ in SPECIALISTS)}
     for key, _ in ACOUSTIC_HEADS:
@@ -170,25 +188,20 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
     assert {target for source, target in edges if source == 'related-artists'} == {
         'artist-discovery-ranker', 'completion', 'road-trip-ranker', 'onboarding', 'cold-projection'}
     assert {source for source, target in edges if target == 'cold-projection'} == {
-        'track-cooccurrence', 'metadata', 'taxonomy', 'musical-profile', 'related-artists'}
+        'track-svd', 'metadata', 'taxonomy', 'musical-profile', 'related-artists'}
     assert {target for source, target in edges if source == 'ytm-related-artists'} == {'related-artists'}
     assert all('ytm-artist-catalog' not in edge for edge in edges)
     assert ('groups', 'ppr') in edges
     assert {'modes', 'mode-choice'}.isdisjoint(nodes)
 
 
-def test_track_cooccurrence_serving_consumers_share_one_selector():
+def test_track_cooccurrence_serving_consumers_share_one_fit():
     edges = {(edge['source'], edge['target']): edge for edge in graph()['edges']}
-    selector = 'track-cooccurrence'
-    for method, condition in (('track-svd', 'SVD selected'), ('item2vec', 'Item2Vec selected')):
-        assert {target for source, target in edges if source == method} == {selector, 'daily-selection'}
-        assert edges[method, selector]['condition'] == condition
-    assert {source for source, target in edges if target == selector} == {'track-svd', 'item2vec', 'daily-selection'}
     assert {target for source, target in edges if source == 'relationship-baskets'} == {
-        'track-svd', 'item2vec', 'artist-svd', 'ppr', 'daily-selection', 'model-maintenance'}
-    assert {target for source, target in edges if source == selector} == {
-        'contexts', 'cold-projection', 'now', 'session', 'recent', 'track-neighbor-ranker',
-        'cluster-expansion', 'cluster-connections', 'personalized-track-scoring', 'album-ranker', 'prepared-mix-listening',
+        'track-svd', 'artist-svd', 'ppr', 'model-maintenance'}
+    assert {target for source, target in edges if source == 'track-svd'} == {
+        'taste-page', 'model-maintenance', 'contexts', 'cold-projection', 'recent', 'track-neighbor-ranker',
+        'cluster-expansion', 'cluster-connections', 'personalized-track-scoring', 'album-ranker',
         'artist-discovery-ranker', 'guest-taste-snapshot',
     }
 
@@ -204,7 +217,7 @@ def test_seeded_exploration_map_traces_ranks_before_their_consumers():
         'cluster-expansion', 'cluster-connections', 'taxonomy', 'playlist-sequencing',
         'metadata', 'discovered-track-pool', 'version-groups'}
     for target in ('track-neighbor-ranker', 'cluster-expansion', 'cluster-connections'):
-        assert ('track-cooccurrence', target) in edges
+        assert ('track-svd', target) in edges
     assert ('metadata', 'track-neighbor-ranker') in edges
     assert ('content', 'track-neighbor-ranker') in edges
     assert ('content', 'cluster-expansion') in edges
@@ -274,12 +287,13 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     assert ('musical-profile', 'vibe-intensity') in edges
     assert ('vibe-intensity', 'musical-profile') not in edges
     intensity = edges['vibe-intensity', 'on-air-ranker']['detail']
-    assert 'high Relax or confidently low Energize/Release' in intensity
+    assert 'Balance Relax against Energize and Release for Chill' in intensity
     assert 'separate raw-intensity veto' in intensity
     assert 'initial choices, Apply, fill, continuation, exploration and fallbacks' in intensity
     assert 'search bands' in edges['vibe-intensity', 'prepared-radio-pools']['detail']
     assert {target for source, target in edges if source == 'personalized-track-scoring'} == {
-        'ranked-library-pools', 'fresh-ranker', 'road-trip-ranker'}
+        'fresh-ranker', 'road-trip-ranker'}
+    assert ('listener-affinity', 'ranked-library-pools') in edges
     assert 'negative' not in nodes
     assert not {'ranked-library-pools', 'ppr'} & {
         source for source, target in edges if target == 'on-air-ranker'}
@@ -430,14 +444,13 @@ def test_model_catalog_documentation_and_connections():
         'On Air ranker': (
             'Automatic starter suggestions exclude recordings heard at least twice during the past seven days',
             'including generated playback and exact local or YouTube listens',
-            'Recheck saved offers against current listening; an explicitly requested song remains playable',
-            'Energy controls the mix balance',
-            'The middle means Both: calm and energetic songs',
-            'it is never a minimum song score or a target score',
+            'Recheck saved offers against current listening. An explicitly requested song remains playable',
+            'Energy sets the share of Full On picks',
+            'widens linearly from 0–35 at Chill to 0–100 at Both, then narrows to 65–100 at Full On',
             'allocate familiar, unplayed Library and unheard unowned opportunities before drawing an intensity band',
             'Choose a band with a smooth preference',
-            'one rested alternative preserves its ordinary chance',
-            'compare bounded alternatives from nearby groups',
+            'One rested alternative preserves its ordinary chance',
+            'Compare bounded alternatives from nearby groups',
             "Having more songs does not increase a band's chance",
             'Keep the chosen song and its skipped-prefix exclusions through queue recovery',
         ),
@@ -446,7 +459,7 @@ def test_model_catalog_documentation_and_connections():
             'Relax alone can supply positive evidence for Chill',
             'missing activation scores never count as measured zeroes',
             'Apply, background fill, automatic continuation, exploration and fallback selection',
-            'confidence*(1-score)',
+            'average confidence*Relax with the weakest confidence*(1-score)',
             'without a confidence cutoff',
             'A strong Energize or Release score still rules out a song beyond the session range, even with high Relax',
         ),
@@ -462,18 +475,13 @@ def test_model_catalog_documentation_and_connections():
         ),
         'Listening patterns': (
             'More than one sound can fit the same situation',
+            'Skip patterns that cannot change the odds',
+            'visible positions and both ranks',
         ),
         'Listening evidence': (
             'check the displayed playlist occurrence when available',
             'verify playback progress and audio from the selected native media',
             'a new native start of the same video can earn credit after the same checks',
-        ),
-        'Daily embedding selection': (
-            '30-day',
-            'Date-only observations qualify when their entire local day fits within the window',
-            'Generated-only playback does not count',
-            'Use first-time plays in the 30-day holdout as evaluation targets.',
-            'New configuration promoted',
         ),
         'Co-membership evidence': (
             'the same account and local calendar day',
@@ -481,11 +489,7 @@ def test_model_catalog_documentation_and_connections():
         ),
         'Track co-occurrence · SVD': (
             'listening-day baskets',
-            'co-membership baskets',
-        ),
-        'Track co-occurrence · Item2Vec': (
-            'eligible exact plays and date-only observations',
-            'local calendar day',
+            'Shared listening',
         ),
         'Into recently & discovery stories': (
             'Home reads the prepared story groups.',
@@ -521,7 +525,6 @@ def test_model_catalog_documentation_and_connections():
         'listening-evidence', 'model-maintenance']['detail']
     assert 'playlist and listening baskets reconstructed before each cutoff' in edges[
         'relationship-baskets', 'model-maintenance']['detail']
-    assert 'comparison and promotion policy' in edges['daily-selection', 'model-maintenance']['detail']
     for identity, required_inputs in (
         ('groups', ('listening-evidence', 'curated-collections')),
         ('enrichment', ('listening-evidence', 'curated-collections', 'discovered-track-pool')),
@@ -531,11 +534,9 @@ def test_model_catalog_documentation_and_connections():
         ('recurring-now', ('choice-response', 'listening-evidence', 'metadata', 'taxonomy', 'musical-profile', 'groups')),
         ('stories', ('listening-evidence', 'recent', 'taxonomy', 'wikipedia-summaries', 'story-impressions')),
         ('wikipedia-summaries', ('metadata',)),
-        ('daily-selection', ('listening-evidence', 'relationship-baskets', 'track-svd', 'item2vec')),
     ):
         actual_inputs = {link['id'] for link in nodes[identity]['incoming']}
         assert set(required_inputs) <= actual_inputs, (identity, required_inputs, actual_inputs)
     assert 'using the current queue' in edges['version-groups', 'on-air-ranker']['detail']
     assert nodes['on-air']['ui_location'] == 'Open Home and select On air.'
-    assert 'track-cooccurrence' in {link['id'] for link in nodes['daily-selection']['outgoing']}
     assert 'artist-svd' not in {link['id'] for link in nodes['cold-projection']['incoming']}

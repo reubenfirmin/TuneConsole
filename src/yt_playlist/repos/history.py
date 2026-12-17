@@ -1,5 +1,6 @@
 """Listening days, exact plays, and retained source evidence."""
 from contextlib import contextmanager
+from hashlib import sha256
 
 from yt_playlist.repos import listening_writes as listening
 from yt_playlist.repos import rating_actions
@@ -12,31 +13,55 @@ from yt_playlist.core.sql import in_placeholders
 
 # A queue may have a local membership, an app scope or a YouTube mirror.
 # Keep one row per occurrence even when several sources confirm the same event.
-_LISTENING_PLAYS = """
+_RADIO_SCOPES = """
     WITH radio AS (
         SELECT id,provider_playlist_id FROM playlist_scopes
         WHERE radio_origin=1 OR id IN (SELECT playlist_scope_id FROM radio_sessions WHERE playlist_scope_id IS NOT NULL)
     )
+"""
+_QUEUE = "CASE WHEN substr(playlist_ytm_id,1,6)='RDAMPL' THEN substr(playlist_ytm_id,7) ELSE playlist_ytm_id END"
+_LISTENING_PLAYS = _RADIO_SCOPES + f"""
     SELECT e.id,e.account_id,e.identity_key,e.video_id,e.played_at,e.playlist_ytm_id,
-           e.membership_ref_id,c.day,c.timezone,e.local_entry_id,e.local_completed_at,e.audible_s,
+           e.membership_ref_id,c.day,c.timezone,e.local_entry_id,e.local_recording_reference,
+           e.local_completed_at,e.audible_s,
+           -- A video can occur on many releases. Prefer the actual queue.
+           -- For legacy sources with no queue mapping, require one uncontradicted release.
+           CASE WHEN e.local_entry_id IS NOT NULL THEN coalesce(l.effective_album_browse_id,l.album_browse_id)
+                WHEN e.album_start OR e.queue GLOB 'OLAK5uy_*' THEN (
+                    SELECT CASE WHEN count(*)=0 THEN (
+                        SELECT min(p.provider_id) FROM album_tracks t
+                        JOIN album_provider_ids p ON p.album_id=t.album_id AND p.provider='youtube'
+                        WHERE t.entry_id=y.id
+                        HAVING min(t.album_id)=max(t.album_id) AND count(p.audio_playlist_id)=0)
+                    WHEN min(q.album_id)=max(q.album_id) THEN min(q.provider_id) END
+                    FROM album_provider_ids q WHERE q.audio_playlist_id=e.queue)
+           END release_id,
            coalesce(nullif(y.effective_duration_s,0),nullif(y.duration_s,0),l.duration_s) track_duration,
-           EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=e.id AND s.source='live') live,
-           EXISTS (SELECT 1 FROM player_events a WHERE a.kind='listen_start' AND a.is_album=1
-                   AND a.account_id=e.account_id AND a.video_id=e.video_id AND a.at=e.played_at
-                   AND a.playlist_ytm_id IS e.playlist_ytm_id) album_start,
+           e.live, EXISTS (SELECT 1 FROM ({recording_library.ENRICHMENT_SQL}) scope
+                           WHERE scope.recording_id=e.recording_id) AS in_scope,
+           e.album_start,
            (e.is_generated IS 1 OR EXISTS (
                SELECT 1 FROM playlist_scopes p WHERE p.provider_playlist_id=e.queue
                AND (p.account_id IS NULL OR p.account_id=e.account_id)
                AND p.origin='tuneconsole' AND p.adopted=0)) generated,
            (m.playlist_scope_id IN (SELECT id FROM radio) OR e.queue IN (SELECT id FROM radio)
             OR e.queue IN (SELECT provider_playlist_id FROM radio)) on_air
-    FROM (SELECT pe.*,CASE WHEN substr(playlist_ytm_id,1,6)='RDAMPL' THEN substr(playlist_ytm_id,7)
-                           ELSE playlist_ytm_id END queue FROM play_event_subjects pe) e
+    FROM (SELECT pe.*,EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=pe.id AND s.source='live') live,
+                 EXISTS (SELECT 1 FROM player_events a WHERE a.kind='listen_start' AND a.is_album=1
+                         AND a.account_id=pe.account_id AND a.video_id=pe.video_id AND a.at=pe.played_at
+                         AND a.playlist_ytm_id IS pe.playlist_ytm_id) album_start,
+                 {_QUEUE} queue FROM play_event_subjects pe) e
     JOIN play_event_calendar c ON c.event_id=e.id
     LEFT JOIN playlists m ON m.id=e.membership_ref_id
     LEFT JOIN track_sources y ON y.video_id=e.video_id
     LEFT JOIN track_sources l ON l.id=e.local_entry_id
     WHERE EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=e.id)
+    -- A history export can name the requested upload while the browser played a verified alternate.
+    -- Match only a resolved recording at the exact same instant. Independent live starts survive.
+    AND (e.live OR e.recording_id IS NULL OR e.video_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM play_events other JOIN play_event_sources s ON s.event_id=other.id AND s.source='live'
+        WHERE other.account_id=e.account_id AND other.recording_id=e.recording_id
+          AND other.played_at=e.played_at AND other.video_id<>e.video_id))
 """
 _SPOTIFY_RECONCILE_DEPENDENCIES = frozenset({
     ('recordings', 'group:catalog'),
@@ -534,27 +559,41 @@ class HistoryRepo(Repo):
             'ORDER BY e.played_at,e.id LIMIT ?', (*after, until, limit))]
 
     @snapshot_read
-    def taste_rating_page(self, after, until, *, limit, active=False):
+    def taste_rating_page(self, after, until, *, limit, active=False, before=None, timeline=False):
         # The action history remains available to attribution. Only the learning
         # projection replaces a withdrawn vote, scoped to its account and video.
         condition = "a.status='LIKE'"
-        if active:
-            condition = """a.status IN ('LIKE','DISLIKE') AND NOT EXISTS (
-                SELECT 1 FROM player_events later WHERE later.kind='confirmed_rating'
+        extra = ''
+        if active or timeline:
+            condition = "a.status IN ('LIKE','DISLIKE')"
+            later = """SELECT later.at FROM player_events later WHERE later.kind='confirmed_rating'
                 AND later.account_id=a.account_id AND later.video_id=a.video_id
                 AND later.rating_source IN ('api','action') AND later.at<=?
-                AND (later.at,later.rating_action_id)>(a.at,a.id))"""
+                AND (later.at,later.rating_action_id)>(a.at,a.id)"""
+            if timeline:
+                # The next action may be a clear, or lie beyond this page's time range.
+                extra = f',({later} ORDER BY later.at,later.rating_action_id LIMIT 1) AS superseded_at '
+            else:
+                condition += f' AND NOT EXISTS ({later})'
         return [dict(row) for row in self.conn.execute(
             'SELECT a.id,a.account_id,r.identity_key,a.at played_at,a.status,cal.listening_timezone AS timezone '
+            f'{extra}'
             f'FROM {rating_actions.VIEW} a JOIN track_sources y USING(video_id) JOIN recordings r ON r.id=y.recording_id '
             'LEFT JOIN accounts cal ON cal.id=a.account_id '
             f"WHERE {condition} AND a.source IN ('api','action') AND (a.at,a.id)>(?,?) "
-            'AND a.at<=? ORDER BY a.at,a.id LIMIT ?', (*([until] if active else []), *after, until, limit))]
+            'AND a.at<=? ' + ('AND a.at<? ' if before is not None else '') + 'ORDER BY a.at,a.id LIMIT ?',
+            (*([until] if active or timeline else []), *after, until, *([before] if before is not None else []), limit))]
 
     @snapshot_read
     def taste_rating_revision(self, through):
         return self.conn.execute(f'SELECT MAX(id) FROM {rating_actions.VIEW} WHERE at<=?',
                                  (through,)).fetchone()[0]
+
+    @snapshot_read
+    def local_completion_added(self, cutoff, now):
+        return self.conn.execute(
+            'SELECT 1 FROM play_events WHERE local_capture_id IS NOT NULL AND played_at<=? '
+            'AND local_completed_at>? AND local_completed_at<=? LIMIT 1', (cutoff, cutoff, now)).fetchone() is not None
 
     @snapshot_read
     def taste_play_extent(self, through):
@@ -570,14 +609,34 @@ class HistoryRepo(Repo):
 
     @snapshot_read
     def taste_play_signature(self, through):
-        """Include corrected recording assignments and completions on existing plays."""
+        """Keep the advancing audio counter last so only the live window needs to refresh it."""
         row = self.conn.execute(
             'SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id),0),'
             'COALESCE(SUM(CAST(played_at AS INTEGER)),0),COALESCE(SUM(recording_id),0),'
-            'COUNT(CASE WHEN local_completed_at<=? THEN 1 END),COALESCE(SUM(is_generated),0) '
-            'FROM play_events WHERE played_at<=?',
-            (through, through)).fetchone()
-        return tuple(row)
+            'COUNT(CASE WHEN local_completed_at<=? THEN 1 END),COALESCE(SUM(is_generated),0),'
+            'COUNT(playlist_ytm_id),COUNT(membership_ref_id),COUNT(video_id),'
+            # A saved source or Discovery entry can bring an existing
+            # generated exposure into calibration without a new play.
+            f"SUM(CASE WHEN p.is_generated=1 AND EXISTS (SELECT 1 FROM ({recording_library.ENRICHMENT_SQL}) scope "
+            "WHERE scope.recording_id=p.recording_id) THEN p.recording_id END),"
+            "(SELECT MAX(id) FROM player_events WHERE kind='listen_start' AND is_album=1 AND at<=?),"
+            "(SELECT COUNT(*) FROM play_event_sources s JOIN play_events p ON p.id=s.event_id "
+            "WHERE s.source='live' AND p.played_at<=?),"
+            # A late correction after an ending can change historical completion.
+            # An advancing counter during playback must leave replay cursors alone.
+            "SUM(CASE WHEN p.audible_s IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM player_events x WHERE x.account_id=p.account_id "
+            "AND x.playlist_ytm_id IS p.playlist_ytm_id AND x.video_id=p.video_id "
+            "AND x.at BETWEEN p.played_at AND ? AND x.kind IN ('ended','track_exit','bye','next')) "
+            "THEN p.audible_s END),"
+            # Only a mapping for a played queue can correct earlier release credit.
+            f"SUM((SELECT sum(q.album_id) FROM album_provider_ids q WHERE q.audio_playlist_id=({_QUEUE}))),"
+            "SUM(audible_s) "
+            'FROM play_events p WHERE played_at<=?',
+            (through, through, through, through, through)).fetchone()
+        radio = self.conn.execute(_RADIO_SCOPES + 'SELECT id,provider_playlist_id FROM radio ORDER BY id')
+        scopes = sha256(repr([tuple(scope) for scope in radio]).encode()).hexdigest()
+        return (*tuple(row)[:-1], scopes, row[-1])
 
     @snapshot_read
     def next_taste_rating(self, after):

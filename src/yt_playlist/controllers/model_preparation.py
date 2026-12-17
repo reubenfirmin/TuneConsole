@@ -4,9 +4,7 @@ from yt_playlist.core.db_revisions import column_group_reads
 
 def _destination_mismatch(expected, current):
     reasons = set()
-    if current.get('restore_pending'):
-        reasons.add('model-restore-pending')
-    if any(expected.get(key) != current.get(key) for key in ('method', 'dim', 'cooc_weighting')):
+    if any(expected.get(key) != current.get(key) for key in ('dim', 'cooc_weighting')):
         reasons.add('model-config-changed')
     if (expected.get('heads') != current.get('heads')
             or expected.get('recording_generation') != current.get('recording_generation')

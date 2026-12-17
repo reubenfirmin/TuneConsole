@@ -1,16 +1,14 @@
-"""Experiment decisions and prospective measurements over detached facts."""
+"""Experiment decisions over detached facts."""
 from contextlib import nullcontext
 from copy import deepcopy
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
-import numpy as np
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.model_followup import ModelFollowup
-from yt_playlist.rec import experiments, model_selection, rec_params, scorecard
+from yt_playlist.rec import experiments, rec_params, scorecard
 from yt_playlist.rec.scorecard_attribution import Attribution
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -116,62 +114,3 @@ def test_decision_command_guards_report_history_and_allocation_together(current)
             experiments.decide(owner, 'retire', 'cohort', 'Stop', 100000)
         settings.publish_values.assert_not_called()
     assert call(rec_params.SETTING_PREFIX + 'ppr_ab_share') in settings.get_setting.call_args_list
-
-
-def test_forecast_ranks_real_detached_vectors_on_one_unseen_intersection():
-    keys = ['context', *(f'key{i:02}' for i in range(24))]
-    previous = np.array([[1., 0.], *[(float(i), 1.) for i in range(24)]])
-    selected = np.array([[1., 0.], *[(float(24 - i), 1.) for i in range(24)]])
-    result = model_selection.forecast_vectors((keys, previous), (keys[:-1], selected[:-1]), {'context'})
-    assert result['eligible'] == keys[1:-1]
-    assert result['previous'] == keys[4:-1]
-    assert result['selected'] == keys[1:21]
-    assert model_selection.forecast_vectors((keys, previous), (keys, selected), {'unknown'}) is None
-    assert model_selection.forecast_vectors((keys[:21], previous[:21]), (keys[:21], selected[:21]), {'context'}) is None
-
-
-def test_followup_recomputes_late_imports_generated_exclusions_and_once_only_hits():
-    forecasts = [dict(made_at=10, eligible=['a', 'b', 'repeat', 'generated'], previous=['a'], selected=['b']),
-                 dict(made_at=20, eligible=['a', 'c', 'late'], previous=['a'], selected=['c']),
-                 dict(made_at=30, eligible=['future'], previous=[], selected=['future'])]
-    assert model_selection.followup_intervals(forecasts, 25) == [(0, 10, 20), (1, 20, 25)]
-    intervals = [(0, 20, {'a', 'b', 'repeat', 'generated'}, {'repeat'}, {'generated'}),
-                 (1, 25, {'a', 'c', 'late'}, {'late'}, set())]
-    original = deepcopy((forecasts, intervals))
-    result = model_selection.followup_facts(forecasts, intervals, 25)
-    assert result['trials'] == 3 and result['previous_hits'] == 1 and result['selected_hits'] == 2
-    assert result['generated_excluded'] == 1 and [row['trials'] for row in result['points']] == [2, 3]
-    assert (forecasts, intervals) == original
-    revised = model_selection.followup_facts(forecasts, [
-        (0, 20, intervals[0][2], {'repeat', 'b'}, {'generated'}), intervals[1]], 25)
-    assert revised['trials'] == 2 and revised['previous_hits'] == revised['selected_hits'] == 1
-
-
-@pytest.mark.parametrize('blocked', [{'kind': 'daily'}, {'followup': {'frozen_at': 100}}])
-def test_followup_controller_does_not_restart_owned_or_frozen_runs(blocked):
-    repository = Mock(spec_set=['selection_runs', 'model_forecasts', 'save_selection'])
-    repository.selection_runs.return_value = [dict(id=1, status='retained', diagnostic_challenger={'dim': 2}, **blocked)]
-    forecast = Mock()
-    ModelFollowup(repository, Mock(), Mock(), Mock(), forecast=forecast).update(200)
-    repository.model_forecasts.assert_not_called()
-    repository.save_selection.assert_not_called()
-    forecast.assert_not_called()
-
-
-def test_followup_controller_records_forecast_after_calculation_with_its_actual_clock():
-    repository = Mock(spec_set=['selection_runs', 'model_forecasts', 'save_selection', 'save_model_forecast'])
-    run = dict(id=1, status='retained', previous={'dim': 2}, selected={'dim': 4}, diagnostic_challenger={'dim': 4})
-    repository.selection_runs.return_value = [run]
-    repository.model_forecasts.return_value = []
-    settings = Mock(spec_set=['get_setting'])
-    settings.get_setting.return_value = None
-    forecast = Mock(return_value={'eligible': ['unseen'], 'previous': [], 'selected': ['unseen']})
-    order = Mock()
-    order.attach_mock(repository.save_selection, 'save')
-    order.attach_mock(repository.save_model_forecast, 'forecast')
-    command = ModelFollowup(repository, settings, Mock(), Mock(), forecast=forecast)
-    command.update(200, now_fn=lambda: 250)
-    forecast.assert_called_once_with({'dim': 2}, {'dim': 4}, 200)
-    assert [event[0] for event in order.mock_calls] == ['save', 'forecast', 'save']
-    repository.save_model_forecast.assert_called_once_with(1, 250, forecast.return_value)
-    assert run['followup']['forecasts'] == 1

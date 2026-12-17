@@ -1,0 +1,35 @@
+<button class="other-tab" type="button" disabled>
+  <svg class="other-tab-art" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <defs>
+      <linearGradient id="sleeve" x1="0" y1="0" x2="0.8" y2="1">
+        <stop stop-color="var(--amber)"/><stop offset="1" stop-color="var(--danger)"/>
+      </linearGradient>
+      <path id="glint" d="M0-52Q4-4 43 0Q4 4 0 52Q-4 4-43 0Q-4-4 0-52"/>
+      <g id="grooves" fill="none" stroke="var(--accent-pale-2)" stroke-width="1.4" opacity=".38">
+        {% for i in range(12) %}<circle r="{{ 180 + 21*i }}"/>{% endfor %}
+      </g>
+    </defs>
+    <path fill="url(#sleeve)" d="M0 0H1200V800H0z"/>
+    <g fill="none" stroke="var(--canvas)" stroke-width="7">
+      {% for i in range(8) %}<path transform="translate(0 {{ i*18 }})" d="M-80 483Q120 695 428 558T905 570"/>{% endfor %}
+    </g>
+    <g transform="translate(1020 386) rotate(-22)">
+      <circle r="470" fill="var(--canvas)"/>
+      <use href="#grooves"/><use href="#grooves" transform="scale(1.02)"/>
+      <path fill="var(--accent-pale-2)" opacity=".15" d="M0 0L-192-411A454 454 0 0 1 76-448ZM0 0L192 411A454 454 0 0 1-76 448Z"/>
+      <circle r="158" fill="var(--teal-bright)"/>
+      <path d="M-158 0A158 158 0 0 1 158 0Z" fill="url(#sleeve)"/>
+      <circle r="17" fill="var(--canvas)"/>
+      <use href="#glint" y="-82" fill="var(--canvas)"/>
+    </g>
+    <use href="#glint" x="630" y="178" fill="var(--text)"/>
+    <use href="#glint" transform="translate(684 129) scale(.48)" fill="var(--text)"/>
+    <use href="#glint" x="732" y="584" fill="var(--teal-bright)"/>
+  </svg>
+  <span>Use the<br>other tab
+    <svg viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M49 42V27Q49 19 41 19H15M27 7 15 19l12 12" fill="none"
+            stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 6)"/>
+    </svg>
+  </span>
+</button>

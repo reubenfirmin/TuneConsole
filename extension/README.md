@@ -69,7 +69,14 @@ of native control reconciliation.
 Play, pause/resume, seek, Next, ratings and queue changes dispatch without waiting for a
 playback acknowledgement. The extension retains the latest intent, retries as
 the tab becomes ready and cancels superseded requests. Seek and Next use a
-document-owned one-shot identity so a lost reply cannot repeat a jump or click.
+document-owned one-shot identity so a lost reply cannot repeat a jump or skip.
+Next navigates directly to a video and playlist position. TuneConsole supplies
+the order for its queues. For playback managed by Music, the selected queue row
+must match the playing video before the extension can use the following row.
+If Music's navigation controller is unavailable, a retry keeps the same target.
+TuneConsole Pause cancels outstanding navigation in the worker and the Music
+tab. Pausing in Music retires the skip in the tab, including later deliveries
+of the same command. Play resumes the current song.
 Account and occurrence guards prevent a stale command affecting newer playback.
 Independent observations update Now Playing and applicable queue presentation.
 They never confirm a command, trigger preparation or authorize its retry. A loose song
@@ -188,17 +195,27 @@ the desired saved queue without seeking or replacing the sounding song. Its seed
 token belongs to the original document navigation, surviving Music's URL rewrites.
 Stream changes replace only the unplayed suffix; reopening reattaches to the session.
 
-The companion checks native upcoming tracks and retries execution privately;
-it sends no adoption or completion state to TuneConsole. Inspect those tracks
+The companion checks native upcoming tracks and retries execution privately.
+It sends no adoption or completion receipt to TuneConsole. Inspect those tracks
 in Music when validating the loaded queue, independently of the browse page.
 The shared app queue publishes its playing-occurrence changes. A separate On Air
 adapter schedules saved/YouTube queue growth, refills the supplying stream and
 replaces alternatives at their existing song-count deadlines. Now Playing only
 updates presentation; it does not call these domain operations directly.
-When a stream change has not reached the loaded queue, the companion
-selects its saved successor through Music's normal watch endpoint at the current
-media's end. It retains the same player and playlist; local successors remain
-with the shared app player.
+Music identifies the playing video. TuneConsole's saved order determines what
+comes next. If Up Next is stale at a natural end, the companion requests the
+saved successor as soon as Music can navigate. Regular player samples also
+catch Music jumping over that song before the end event arrives. During
+automatic correction, samples still identify the actual output for Now Playing
+and listening history. The open app and background monitor defer queue rotation
+until correction ends. The companion retries the saved recording for up to
+15 seconds and accepts its known alternate videos. A deliberate Next cancels
+the earlier transition. Moving the selected row alone doesn't count as a skip.
+A bridge disconnect releases the queue and suspends a manual skip in that tab for up
+to two minutes. Retries can resume only when TuneConsole restores the same
+session, account and successor and Music is still on the original song.
+Replacing the destination or stopping the session cancels the retry.
+The shared app player handles local successors.
 
 In the YouTube Music page's DevTools console:
 

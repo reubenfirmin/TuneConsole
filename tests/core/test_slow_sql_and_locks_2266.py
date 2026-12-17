@@ -52,10 +52,13 @@ def test_2266_measured_scores_uses_partial_index_and_memoizes_boundaries(file_ba
         calls[0] += 1
         return {'calls': calls[0], 'rows': len(reader.measured_scores())}
 
-    first = store.vibe_predictions.repository.memoized_report('vibe-category-boundaries', compute)
-    second = store.vibe_predictions.repository.memoized_report('vibe-category-boundaries', compute)
+    with store.read_view(pinned=True) as view:
+        first = view.vibe_predictions.repository.memoized_report('vibe-category-boundaries', compute)
+        second = view.vibe_predictions.repository.memoized_report('vibe-category-boundaries', compute)
     assert first == second
     assert calls[0] == 1
+    fresh = store.vibe_predictions.repository.memoized_report('vibe-category-boundaries', compute)
+    assert fresh['calls'] == 2
 
 
 def test_2266_all_genres_uses_reader_and_skips_listening_event_scans(file_backed_store):

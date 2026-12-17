@@ -276,7 +276,7 @@ function syncDiscoveryExposure() {
     }
   });
 }
-document.addEventListener('DOMContentLoaded', syncDiscoveryExposure, {signal: homeDiscoveryEvents.signal});
+document.addEventListener('alpine:initialized', syncDiscoveryExposure, {signal: homeDiscoveryEvents.signal});
 document.addEventListener('htmx:afterSettle', syncDiscoveryExposure, {signal: homeDiscoveryEvents.signal});
 window.addEventListener('app-page-changed', syncDiscoveryExposure, {signal: homeDiscoveryEvents.signal});
 document.addEventListener('htmx:beforeCleanupElement', event => {

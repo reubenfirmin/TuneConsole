@@ -74,7 +74,7 @@ def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch,
     result = consumer(store, now)
     expected = set() if quiet else {'now1|artist', 'now2|artist', 'today|artist'}
     start, count = (midnight, 0) if quiet else (midnight - 600, 5)
-    assert history['listening_window_plays'] == [((start, now), {}, count)]
+    assert history["listening_window_plays"] == [((now - 30 * 86400, now), {}, count + 2)]
     if observed:
         # The display also reports heard tracks alongside recommendation evidence.
         assert history['play_events_since'] == [((start,), {'include_live': True}, count)]

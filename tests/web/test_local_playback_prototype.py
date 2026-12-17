@@ -174,10 +174,6 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
     (tmp_path / 'dual.mp3').write_bytes(b'dual')
     (tmp_path / 'local.mp3').write_bytes(b'local')
     monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
-    # These fixture bytes are not an MP3. Supply their decoded-audio identity so
-    # renaming the file exercises source recovery without depending on ffmpeg
-    # accepting invalid audio.
-    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, _: (root / row['file']).read_bytes().hex())
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda ref, **_: {
         'id': ref, 'title': 'Dual' if ref == RECORDING else 'Local only',
         'length': 180000, 'artist-credit': [{'name': 'Artist'}],
@@ -282,6 +278,7 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
         (tmp_path / 'offline.mp3').rename(tmp_path / 'dual.mp3')
         assert client.post('/setup/local-music', data={'folder': str(tmp_path)}).status_code == 200
         wait_for_scan(app)
+        wait_for_identification(app)
         assert any(row['available'] and row['recordingReference'] == RECORDING
                    for row in app.state.local_music.catalog['tracks'].values())
         store.tracks.upsert_track('remote-exact', 'Dual video', 'Artist', '', 180, available=0)
@@ -432,7 +429,6 @@ def test_folder_check_scans_new_browser_audio_in_every_folder_and_queues_matchin
         return {'title': Path(row['file']).stem, 'artist': 'Local artist', 'duration': 180}
 
     monkeypatch.setattr(local_audio_files, 'read_audio_tags', read_tags)
-    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, decoder: row['file'])
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         for folder in folders:
@@ -491,7 +487,6 @@ def test_new_file_scan_keeps_unchanged_audio_verification(store, tmp_path, monke
     monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda root, row, probe: {
         'title': row['file'], 'duration': 180,
     })
-    monkeypatch.setattr(local_audio_files, 'audio_digest', lambda root, row, decoder: row['file'])
     (tmp_path / 'existing.mp3').write_bytes(b'existing')
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
@@ -575,7 +570,7 @@ def test_new_audio_extensions_are_probed_and_served(store, tmp_path, extension, 
         wait_for_scan(app)
         media_id, = app.state.local_music.snapshot['files']
         row = app.state.local_music.snapshot['files'][media_id]
-        assert row['duration'] == 1 and row['audio_digest']
+        assert row['duration'] == 1 and 'audio_digest' not in row
         response = client.get(f'/local-audio/{media_id}')
         assert response.status_code == 200 and response.content == path.read_bytes()
         assert response.headers['content-type'] == local_music.AUDIO_FORMATS[extension][0]
@@ -2106,8 +2101,7 @@ def test_restart_preserves_manual_matches_and_negative_decisions(store, tmp_path
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg audio tools')
-@pytest.mark.parametrize('tool', ['ffprobe', 'ffmpeg'])
-def test_rescan_keeps_confirmed_recording_when_audio_inspection_times_out(store, tmp_path, monkeypatch, tool):
+def test_rescan_keeps_confirmed_recording_when_audio_inspection_times_out(store, tmp_path, monkeypatch):
     from yt_playlist.repos.local_sources import registered_sources
 
     track = tmp_path / 'track.wav'
@@ -2135,14 +2129,13 @@ def test_rescan_keeps_confirmed_recording_when_audio_inspection_times_out(store,
         assert source[-2:] == ('local_music', 1)
         assert client.get(media_url).status_code == 200
 
-        revision = track.stat()
-        os.utime(track, ns=(revision.st_atime_ns, revision.st_mtime_ns + 1_000_000_000))
+        track = track.rename(tmp_path / 'renamed.wav')
         shutil.copyfile(track, tmp_path / 'another.wav')
         run = subprocess.run
 
         def probe_timeout(command, **options):
             input_file = command[command.index('-i') + 1] if '-i' in command else command[-1]
-            if Path(command[0]).name == tool and os.path.samefile(input_file, track):
+            if Path(command[0]).name == 'ffprobe' and os.path.samefile(input_file, track):
                 raise subprocess.TimeoutExpired(command, options['timeout'])
             return run(command, **options)
 
@@ -2173,7 +2166,7 @@ def test_rescan_keeps_confirmed_recording_when_audio_inspection_times_out(store,
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg audio tools')
-def test_folder_monitor_recovers_a_revision_change_during_audio_hashing(store, tmp_path, monkeypatch):
+def test_folder_monitor_recovers_a_revision_change_during_tag_read(store, tmp_path, monkeypatch):
     folder = tmp_path / 'music'
     folder.mkdir()
     path = folder / 'Gary Moore - The Prophet.wav'
@@ -2204,23 +2197,20 @@ def test_folder_monitor_recovers_a_revision_change_during_audio_hashing(store, t
         store.settings.set_setting(acoustid.KEY, None)
         added = folder / 'A new.wav'
         shutil.copyfile(path, added)
+        path = path.rename(folder / 'The Prophet.wav')
         info = path.stat()
-        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
-        run, interrupted, hashed = subprocess.run, [], []
+        run, interrupted, probed = subprocess.run, [], []
 
-        def finish_hash_then_change_revision(command, *args, **kwargs):
+        def finish_probe_then_change_revision(command, *args, **kwargs):
             result = run(command, *args, **kwargs)
-            if '-hash' in command:
-                hashed.append(os.fstat(kwargs['pass_fds'][0]).st_ino)
-                if hashed[-1] == info.st_ino and not interrupted:
-                    current = path.stat()
-                    os.utime(path, ns=(current.st_atime_ns, current.st_mtime_ns + 1_000_000))
+            if '-show_entries' in command:
+                probed.append(os.fstat(kwargs['pass_fds'][0]).st_ino)
+                if probed[-1] == info.st_ino and not interrupted:
+                    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
                     interrupted.append(True)
             return result
 
-        monkeypatch.setattr(subprocess, 'run', finish_hash_then_change_revision)
-        # Use the ordinary automatic poll, with the real decoder and the real
-        # post-decode revision check that raised in the installed incident.
+        monkeypatch.setattr(subprocess, 'run', finish_probe_then_change_revision)
         music.check_folders()
         wait_for_scan(app)
         assert interrupted and music.last_failure == 'scan'
@@ -2238,16 +2228,16 @@ def test_folder_monitor_recovers_a_revision_change_during_audio_hashing(store, t
         assert recovered['identification'] == identification
         assert recovered['revision'] == local_music.file_revision(path.stat())
         assert recovered['source_association'] == {**association, 'revision': recovered['revision']}
-        assert recovered['audio_digest'] == published['files'][media_id]['audio_digest']
+        assert 'audio_digest' not in recovered
         assert tuple(store.conn.execute('SELECT id,recording_id FROM track_sources WHERE local_id=?',
                                        (media_id,)).fetchone()) == source
         assert client.get(f'/local-audio/{media_id}').content == path.read_bytes()
         assert not store.settings.get_setting(local_music.SCAN_CHECKPOINT)
-        assert hashed.count(added.stat().st_ino) == 1  # Completed work resumed from its checkpoint.
+        assert probed.count(added.stat().st_ino) == 1  # Completed work resumed from its checkpoint.
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg audio tools')
-def test_rescan_preserves_identity_across_move_and_tag_rewrite(store, tmp_path, monkeypatch):
+def test_rescan_preserves_moved_file_without_identifying_copies(store, tmp_path, monkeypatch):
     def write_audio(path, samples):
         with wave.open(str(path), 'wb') as audio:
             audio.setparams((1, 2, 8000, 8000, 'NONE', 'not compressed'))
@@ -2271,7 +2261,7 @@ def test_rescan_preserves_identity_across_move_and_tag_rewrite(store, tmp_path, 
         scan()
         wait_for_identification(app)
         media_id, = local.snapshot['files']
-        assert local.snapshot['files'][media_id]['audio_digest']
+        assert 'audio_digest' not in local.snapshot['files'][media_id]
         match = local.snapshot['files'][media_id]['identification']
         metadata = {'title': 'My title', 'artist': 'Artist', 'album': 'Local album'}
         assert client.post('/songs/metadata', json={'song': {'local_id': media_id}, **metadata}).status_code == 200
@@ -2282,27 +2272,15 @@ def test_rescan_preserves_identity_across_move_and_tag_rewrite(store, tmp_path, 
         scan()
         assert local.snapshot['files'][media_id]['file'] == 'b.wav'
         copy_id, = set(local.snapshot['files']) - {media_id}
-        assert local.catalog['tracks'][copy_id]['recordingReference'] == RECORDING
-        assert len(local.catalog['entries']) == 1
-
-        rewritten = tmp_path / 'retagged.wav'
-        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(moved), '-c:a', 'copy',
-                        '-metadata', 'title=Retagged', str(rewritten)], check=True, capture_output=True, timeout=10)
-        rewritten.replace(moved)
-        scan()
-        renamed = local.snapshot['files'][media_id]
-        assert renamed['title'] == 'Retagged'
-        assert renamed['original_tags']['container']['title'] == 'Retagged'
-        assert renamed['identification'] == match
-        assert {field: local.metadata(media_id)[field] for field in metadata} == metadata
-        assert set(local.catalog['tracks']) == {media_id, copy_id}
-        assert len(local.catalog['entries']) == 1
+        copy_reference = local.catalog['tracks'][copy_id]['recordingReference']
+        assert copy_reference != RECORDING
+        assert len(local.catalog['entries']) == 2
 
         parked = moved.rename(tmp_path / 'parked.wav')
         scan()
         assert media_id not in local.snapshot['files']
         assert list(local.catalog['tracks']) == [copy_id]
-        assert local.catalog['tracks'][copy_id]['recordingReference'] == RECORDING
+        assert local.catalog['tracks'][copy_id]['recordingReference'] == copy_reference
         parked.rename(moved)
         scan()
         assert set(local.catalog['tracks']) == {media_id, copy_id}
@@ -2315,7 +2293,7 @@ def test_rescan_preserves_identity_across_move_and_tag_rewrite(store, tmp_path, 
         scan()
         assert media_id not in local.snapshot['files']
         assert copy_id in local.snapshot['files']
-        assert local.catalog['tracks'][copy_id]['recordingReference'] == RECORDING
+        assert local.catalog['tracks'][copy_id]['recordingReference'] == copy_reference
         replacement, = set(local.catalog['tracks']) - {copy_id}
         assert local.catalog['tracks'][replacement]['recordingReference'] != RECORDING
         assert client.get(f'/local-audio/{media_id}').status_code == 404

@@ -160,12 +160,15 @@ window.tcPlaylistRowControls = function tcPlaylistRowControls(pid, editRevision 
         results.innerHTML = alternate.html;
         const checked = new Set(alternate.checked);
         for (const input of results.querySelectorAll('input[name="track"]')) input.checked = checked.has(input.dataset.videoId);
-        // Alpine stamps the teleported dialog after the page's HTMX scan.
-        // Rebind its submit control as well as the restored result inputs.
-        this.$nextTick(() => htmx.process(results.closest('[role="dialog"]')));
-        this.altHasResults = !!results.querySelector('input[name="track"]');
-        this.fillAlternateDurations(results);
+        this.bindAlternateResults(results);
       }
+    },
+    bindAlternateResults(results) {
+      // Alpine mounts the dialog outside the page scanned during navigation.
+      // The Add button is a sibling of the results, so bind the whole dialog.
+      htmx.process(results.closest('[role="dialog"]'));
+      this.altHasResults = !!results.querySelector('input[name="track"]');
+      this.fillAlternateDurations(results);
     },
     // Only a successful read replaces results. Failed refreshes retain checked
     // versions, and an explicit retry owns a fresh bounded request.
@@ -211,9 +214,7 @@ window.tcPlaylistRowControls = function tcPlaylistRowControls(pid, editRevision 
         const selected = new Set(Array.from(results.querySelectorAll('input[name="track"]:checked'), input => input.dataset.videoId));
         for (const input of content.querySelectorAll('input[name="track"]')) input.checked = selected.has(input.dataset.videoId);
         results.replaceChildren(content);
-        htmx.process(results);
-        this.altHasResults = !!results.querySelector('input[name="track"]');
-        this.fillAlternateDurations(results);
+        this.bindAlternateResults(results);
       } catch (error) {
         if (current()) {
           console.debug('[Alternate versions] read unavailable', error);
@@ -243,6 +244,7 @@ window.tcPlaylistRowControls = function tcPlaylistRowControls(pid, editRevision 
           results,
           videoId => `/playlist/${this.pid}/alternates/duration?video_id=${encodeURIComponent(videoId)}`,
           () => alternateDurationRequest === controller && this.altOpen && this.altVid === vid,
+          controller,
         );
       } finally {
         if (alternateDurationRequest === controller) alternateDurationRequest = null;

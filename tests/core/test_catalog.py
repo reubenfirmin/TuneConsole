@@ -204,15 +204,6 @@ def test_enrichment_priority_counts_confirmed_recording_once_per_artist(store):
     assert store.enrichment_queue.next_enrich_batch(1)[0]['id'] == preferred
 
 
-def test_identity_changes_preserve_but_refuse_incompatible_model_rollback(store):
-    run = store.model_selection.start_selection(1,{'status':'applied'})
-    store.tracks.upsert_track('a','Song','Artist',None,200)
-    store.tracks.upsert_track('b','Song','Artist',None,200)
-    assert store.model_selection.selection_run(run)['status'] == 'applied'
-    with pytest.raises(ValueError,match='catalog identity change'):
-        store.model_selection.restore_model_selection(run,3)
-
-
 def test_unavailable_last_video_keeps_its_recording_and_history(store):
     account = store.accounts.upsert_account('main', None, True)
     video = 'only-video'

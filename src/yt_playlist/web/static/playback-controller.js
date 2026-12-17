@@ -15,7 +15,7 @@
     youtubeSource,
     createOwnershipLock,
   } = window.playbackSources;
-  const {QUEUE_KEY, createListenLedger, restoreQueueState, checkpointQueueState} = window.playbackStorage;
+  const {createListenLedger, restoreQueueState, checkpointQueueState} = window.playbackStorage;
   const {createRadioCoordinator} = window.playbackRadio;
 
   class PlaybackController {
@@ -46,7 +46,6 @@
         onCheckpoint: () => this.#checkpoint(),
       });
       this.#ownership = createOwnershipLock({
-        onRelease: () => this.stop(),
         isIdle: () => !(this.#current && !this.#current.restored),
       });
       this.#radio = createRadioCoordinator({
@@ -70,11 +69,6 @@
           this.#listens.clearTimers();
           if (this.#current && !this.#current.restored) this.#checkpoint();
           this.#commandEvent(this.#current, 'playback_ended');
-        });
-        window.addEventListener('storage', event => {
-          if (event.key !== QUEUE_KEY || this.#ownership.hasLock() || (this.#current && !this.#current.restored)) return;
-          this.#restore();
-          this.#report(this.state());
         });
       }
       window.addEventListener('radio-state', ({detail}) => {
@@ -521,7 +515,7 @@
           window.tvPlaybackControls?.release();
           return this.#move(index, [...items]);
         });
-      }, onBusy, true);
+      }, onBusy);
     }
 
     newIntentId() { return newCaptureId().replaceAll('-', ''); }
@@ -845,6 +839,9 @@
           Number.isFinite(retained.snapshot_age) && retained.snapshot_age < 300 ? retained : null));
       const age = playing?.snapshot_age;
       if (local?.entry.source === 'youtube') {
+        // The player card follows real output. Keep the queue on the previous
+        // occurrence until the automatic correction finishes or times out.
+        if (playing?.correcting_queue) return;
         // Music can keep the same playback token while replaying an earlier
         // queue row. Only explicit player commands can rewind an episode.
         const radio = local.entry.radio;

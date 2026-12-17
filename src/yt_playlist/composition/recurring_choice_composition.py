@@ -57,8 +57,9 @@ def prepare(store, now):
     rows = recurring_choice_fit.observations(offers, responses, now, attribution=horizon, since=since)
     vibe_rows = recurring_vibe_selections.observations(store, since, now)
     rows['home_vibe'] = vibe_rows
-    fits = {decision: recurring_choice_fit.fit(choices, now=now, half_life=half_life)
-            for decision, choices in rows.items()}
+    fits = {decision: dict(choices=len(choices), days=len({row.day for row in choices}), contexts={})
+            for decision, choices in rows.items() if decision in ('radio_seed', 'radio_switch')}
+    fits['mix_card'] = recurring_choice_fit.fit(rows['mix_card'], now=now, half_life=half_life)
     fits['home_vibe'] = recurring_vibe_selections.fit(vibe_rows, now=now, half_life=half_life)
     live_checks = {decision: recurring_choice_fit.live_check(choices)
                    for decision, choices in rows.items()}

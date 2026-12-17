@@ -3,34 +3,10 @@ import numpy as np
 import pytest
 
 from yt_playlist.library import listening_effect_inputs
-from yt_playlist.rec import embedding_vectors, group_viz, listening_effects, rec_params, scoring, score_weights, taste_context
+from yt_playlist.rec import embedding_vectors, group_viz, listening_effects, rec_params, scoring, taste_context
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from tests.taste_support import _client
-
-
-def test_counterfactual_reapplies_percentiles_and_keeps_the_population_fixed():
-    keys = ['a', 'b', 'c', 'outside']
-    components = {'combined': np.array([.9, .6, .7, 1.]),
-                  'now': np.array([.8, 0., 0., 0.]), 'session': np.zeros(4)}
-    result = listening_effects.rank_effects(keys, components, {'b': 1.4}, {'a', 'b', 'c'}, cap=1.4)
-    # With NOW: b (.25 * 1.4) follows c (.5) and a (.75). Without NOW:
-    # b (.5 * 1.4) follows c (.75). The outside recording has no position.
-    assert result['now'] == {'total': 3, 'moved': 3, 'adjusted': True,
-                              'up': [{'key': 'a', 'before': 3, 'after': 1, 'cause': 'score'}],
-                              'down': [{'key': 'c', 'before': 1, 'after': 2, 'cause': 'score'},
-                                       {'key': 'b', 'before': 2, 'after': 3, 'cause': 'score'}]}
-    assert result['session'] == {'total': 3, 'moved': 0, 'adjusted': False, 'up': [], 'down': []}
-
-
-def test_changed_scores_without_changed_order_are_not_claimed_as_ranking_movement():
-    result = listening_effects.rank_effects(['a', 'b'], {
-        'combined': np.array([.5, .5]), 'now': np.array([.2, .2]), 'session': np.zeros(2)},
-        None, {'a', 'b'}, cap=1.4)
-    assert result['now']['adjusted']
-    assert result['now']['moved'] == 0
-    assert result['now']['up'] == [] and result['now']['down'] == []
-    assert not result['session']['adjusted']
 
 
 def test_mix_weight_comparison_does_not_activate_the_today_fallback():
@@ -74,19 +50,12 @@ def test_song_effects_work_without_group_or_genre_coverage_and_match_the_product
     assert result['now']['heard'] == 3
     assert result['now']['mixes']['rows'] == []
     assert all('Not yet matched' not in row['note'] for row in result['now']['songs'])
-    ranking = result['now']['rankings'][0]
-    assert ranking['total'] == len(keys)
-    assert ranking['adjusted']
-    assert result['session']['rankings'][0]['deduplicated']
-    assert not result['session']['rankings'][0]['adjusted']
+    assert all("rankings" not in result[layer] for layer in ("now", "session"))
     model_keys, matrix, index = embedding_vectors.load_vectors(store)
     taste = taste_context.playlist_taste(store, now=now)
     components = scoring.personalized_track_components(store, taste, matrix, index, now)
-    scored = score_weights._apply_axis_weights(store, dict(zip(model_keys, components['combined'])), now)
-    without = score_weights._apply_axis_weights(store, dict(zip(model_keys, components['combined'] - components['now'])), now)
-    for row in ranking['up'] + ranking['down']:
-        assert row['after'] == 1 + sum(value > scored[row['key']] for value in scored.values())
-        assert row['before'] == 1 + sum(value > without[row['key']] for value in without.values())
+    np.testing.assert_array_equal(components["now"], np.zeros(len(keys)))
+    np.testing.assert_array_equal(components["session"], np.zeros(len(keys)))
 
 
 def test_group_effects_do_not_require_track_vectors_and_details_keep_unmatched_and_incomplete_songs(store):
@@ -103,7 +72,7 @@ def test_group_effects_do_not_require_track_vectors_and_details_keep_unmatched_a
                                     playlist_ytm_id='generated', source_timezone='UTC')
     reading = listening_effect_inputs.read(store, now, group_viz.prepared(store))
     assert reading['now']['mixes']['rows']
-    assert not reading['now']['rankings']
+    assert "rankings" not in reading["now"]
     notes = {row['key']: row['note'] for row in reading['now']['songs']}
     assert notes['unmatched|artist'] == 'Not yet matched to similar music for choosing mixes.'
     assert notes[keys[4]] == 'This play has no confirmed completion yet.'
@@ -124,12 +93,12 @@ def test_rendered_cards_show_music_comparisons_and_plain_reasons(store):
     assert initial.text.count('Recommendation changes</h3>') == 1
     assert '<h4>Now</h4>' in html and '<h4>Today</h4>' in html
     assert '<h5>Music for mixes</h5>' not in html  # No published groups in this library.
-    assert html.count('<h5>Moving up</h5>') == 1
-    assert html.count('<h5>Moving down</h5>') == 1
-    assert 'Listening patterns raises this song' in html
+    assert html.count('<h5>Moving up</h5>') == 0
+    assert html.count('<h5>Moving down</h5>') == 0
+    assert 'Listening patterns raises this song' not in html
     assert 'Listening details' in initial.text
-    assert '/static/nag/intro.webp' in html
-    assert 'Song ' in html
+    assert '/static/nag/intro.webp' in initial.text
+    assert 'Song ' in initial.text
     assert 'eligible tracks' not in html and 'help choose music groups' not in html
 
 
@@ -140,4 +109,4 @@ def test_no_listening_does_not_load_vector_models(store, monkeypatch):
     monkeypatch.setattr(embedding_vectors, 'load_content_vectors', unexpected)
     result = listening_effect_inputs.read(store, 100_000., None)
     assert result['now']['songs'] == []
-    assert result['session']['rankings'] == []
+    assert result["session"]["songs"] == []

@@ -536,6 +536,51 @@ def test_report_ready_before_background_transfer_without_replaying_writes(
     assert len(remote.created) == 1
 
 
+def test_spotify_restart_after_playlist_save_before_report_checkpoint(store):
+    from tests.test_spotify_library_import import SongClient, _playlists_zip
+    from yt_playlist.library.spotify_library import (
+        import_spotify_library, load_spotify_library, prepare_spotify_library,
+    )
+
+    account = store.accounts.upsert_account('Main', None, True)
+    client = SongClient()
+    mix = ('Two insertions', [f'Song {i}' for i in range(27)])
+    original = _playlists_zip(mix)
+    prepared = prepare_spotify_library(load_spotify_library(original), client)
+    for index in (7, 10):
+        prepared['playlists'][0]['resolution'][index].update(status='unmatched', match=None)
+    assert import_spotify_library(store, original, client, account, 100, prepared=prepared)['tracks_imported'] == 25
+    raw = _playlists_zip(mix, mix)
+
+    def app():
+        return create_app(store, lambda: {account: client}, now_fn=lambda: 101, background_work=False)
+
+    with _managed_clients() as open_client:
+        first = _import_library(open_client(app()), store, account, payload=raw, indices=(0, 1), albums=False)
+        assert first['report']['tracks_imported'] == 2
+    playlist, = store.playlists.get_playlists()
+    entries = store.playlists.device_playlist(playlist.id)['entries']
+    assert len(entries) == 27
+
+    for _ in range(2):
+        # An abrupt exit can leave the job at its initial checkpoint even
+        # though both the playlist and its receipt have reached disk.
+        job = store.settings.spotify_import_job()
+        job.pop('report')
+        job.pop('finished_at')
+        store.settings.save_spotify_import_job(dict(job, status='running'))
+        with _managed_clients() as open_client:
+            web = open_client(app())
+            web.app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
+            report = _wait_for_library_job(web)['report']
+            assert [row['tracks_added'] for row in report['details']['playlists']] == [2, 0]
+            assert report['tracks_imported'] == 2 and report['playlists_imported'] == 1
+    with _managed_clients() as open_client:
+        fresh = _import_library(open_client(app()), store, account, payload=raw, indices=(0, 1), albums=False)
+        assert fresh['report']['tracks_imported'] == 0
+    assert store.playlists.device_playlist(playlist.id)['entries'] == entries
+
+
 def test_queued_spotify_import_finishes_with_27_local_songs_and_an_interrupted_mirror(
         store, spotify_clients, monkeypatch):
     from tests.test_playlist_mirroring import settle_mirror

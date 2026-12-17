@@ -180,14 +180,12 @@ class PendingDispatch:
         if Job.CHOICES in batch:
             state = self.retry[Job.CHOICES]
             state.started(self.clock())
-            ok, changed = self._call(
+            ok, _ = self._call(
                 Job.CHOICES, self.commands.choices,
                 message='Daily listening evaluation failed; retaining previous report',
                 on_error=self._fail(state, 'Daily listening evaluation failed; retaining previous report'),
             )
             if ok:
-                if changed:
-                    self.schedule(full=False, bundles=True, home=True)
                 state.succeeded()
             yield
         if Job.ARTWORK in batch:

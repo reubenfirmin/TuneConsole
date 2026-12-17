@@ -151,7 +151,8 @@ def test_schedule_uses_supplied_state_and_preserves_failed_attempt_backoff():
 def transfer_owner():
     work, lock = Work(), threading.Lock()
     stored = [None]
-    reports = Mock(spec_set=['lock', 'running', 'message', 'save', 'current', 'delete'])
+    reports = Mock(spec_set=['lock', 'running', 'message', 'save', 'current', 'delete', 'settings'])
+    reports.settings.spotify_import_id.return_value = 42
     reports.lock = lock
     reports.running = False
     reports.save.side_effect = lambda value: stored.__setitem__(0, deepcopy(value))
@@ -182,6 +183,7 @@ def test_import_consumes_selection_once_and_keeps_exact_destination():
     assert stored[0]['status'] == 'done' and not owner.reports.running
     assert not owner.reports.lock.locked()
     assert owner.execute.call_args.args[2] == 7
+    assert owner.execute.call_args.kwargs['progress'].import_id == 42
     owner.imported.assert_called_once_with(100)
     owner.reconcile_history.assert_called_once()
     assert owner.destination.call_args.args == (7,)

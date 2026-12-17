@@ -147,6 +147,9 @@ class Settings:
     def spotify_import_job(self):
         return self._load_job(token=True)
 
+    def spotify_import_id(self):
+        return self.repository.import_job_document()['id']
+
     def spotify_import_status(self):
         return self.repository.import_job_status()
 
@@ -188,5 +191,5 @@ class Settings:
         return self.workflows.receipts(account_id, token=True)
 
     @finalizer
-    def save_spotify_transfer(self, account_id, fingerprint, value, *, confirmed_missing=None):
-        return self.workflows.save_transfer(account_id, fingerprint, value, confirmed_missing=confirmed_missing)
+    def save_spotify_transfer(self, account_id, fingerprint, value):
+        return self.workflows.save_transfer(account_id, fingerprint, value)

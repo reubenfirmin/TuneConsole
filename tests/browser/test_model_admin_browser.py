@@ -1,5 +1,4 @@
 """Inspect the force canvas, model chains, popup navigation and wheel zoom."""
-import json
 from pathlib import Path
 from statistics import median
 
@@ -116,6 +115,9 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
 
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
+    page.on('console', lambda message: errors.append(message.text) if message.type == 'error' else None)
+    page.on('response', lambda response: errors.append(f'{response.status} {response.url}')
+            if response.status >= 400 else None)
     destination = Path(request.config.getoption('output'))
     page.set_viewport_size({'width': 1920, 'height': 1050})
     page.goto(live_app + '/playlists')
@@ -149,10 +151,11 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     wait_for(page, 'stableView')
     first = canvas_node(page, 'now')
     page.mouse.click(first['x'], first['y'])
-    popup = page.get_by_role('dialog', name='NOW effective taste', exact=True)
+    popup = page.get_by_role('dialog', name='NOW session evidence', exact=True)
     expect(popup).to_be_visible()
-    for layer in ('session', 'recent', 'durable'):
+    for layer in ('listening-evidence', 'choices', 'session'):
         expect(popup.locator(f'[data-inspect="{layer}"]')).to_be_visible()
+    expect(popup.locator('[data-inspect="durable"], [data-inspect="recent"]')).to_have_count(0)
     page.keyboard.press('Escape')
     empty = inspect(page, 'background')
     page.mouse.click(empty['x'], empty['y'])
@@ -278,15 +281,15 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     page.mouse.move(point['x'], point['y'])
     expect(root).to_have_attribute('data-selected', 'choice-response')
     assert inspect(page, 'linkPaint', id='choice-response', expected='choices')['alpha'] >= .8
-    for source, target in [('choices', 'contexts'), ('choices', 'recent'), ('choices', 'durable'),
-                           ('recent', 'now'), ('durable', 'now')]:
+    for source, target in [('choices', 'contexts'), ('choices', 'now'), ('now', 'session'),
+                           ('session', 'recent'), ('recent', 'durable')]:
         assert inspect(page, 'linkPaint', id=source, expected=target)['alpha'] > .3
     page.screenshot(path=str(destination / f'model-force-choice-attribution-{width}.png'))
 
     point = canvas_node(page, 'recent')
     page.mouse.move(point['x'], point['y'])
     expect(root).to_have_attribute('data-selected', 'recent')
-    for feature in ('now', 'prepared-artist-selections', 'stories'):
+    for feature in ('durable', 'prepared-artist-selections', 'stories'):
         assert inspect(page, 'linkPaint', id='recent', expected=feature)['alpha'] >= .8
     page.screenshot(path=str(destination / f'model-force-recent-{width}.png'))
 
@@ -315,10 +318,9 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     page.mouse.move(tv['x'], tv['y'])
     expect(root).to_have_attribute('data-selected', 'tv')
     for source, target in [('contexts', 'personalized-track-scoring'),
-                           ('personalized-track-scoring', 'ranked-library-pools'),
+                           ('listener-affinity', 'ranked-library-pools'),
                            ('personalized-track-scoring', 'fresh-ranker'),
                            ('fresh-ranker', 'prepared-fresh-pool'),
-                           ('ranked-library-pools', 'tv-video-preparation'),
                            ('ranked-library-pools', 'tv-video-preparation'),
                            ('prepared-fresh-pool', 'tv-video-preparation'),
                            ('prepared-vibe-fresh-pool', 'tv-video-preparation'),
@@ -408,22 +410,19 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     expect(popup.locator('dt')).to_have_text([
         'Predicts or represents', 'Data & evidence', 'Maintenance & grooming', 'Time horizon'])
     page.screenshot(path=str(destination / f'model-force-popup-{width}.png'))
-    popup.locator('[data-inspect="track-cooccurrence"]').click()
-    popup = page.get_by_role('dialog', name='Track co-occurrence selector', exact=True)
-    expect(popup.locator('[data-inspect="item2vec"]')).to_be_visible()
     popup.locator('[data-inspect="contexts"]').click()
     expect(page.get_by_role('dialog', name='Separate taste contexts', exact=True)).to_be_visible()
     page.keyboard.press('Escape')
     expect(root.locator('#mm-dialog')).not_to_be_visible()
     expect(root.locator('#mm-canvas')).to_be_focused()
 
-    click_node(page, 'track-cooccurrence')
+    click_node(page, 'track-svd')
     page.get_by_role('button', name='Focus this flow', exact=True).click()
     settled(page)
     filtered_areas = inspect(page, 'featureAreas')
     assert all(area['hidden'] == (not area['members']) for area in filtered_areas)
     before = visible_ids(page)
-    assert {'track-svd', 'item2vec', 'contexts'} <= set(before) and 'deepseek' not in before
+    assert {'track-svd', 'relationship-baskets', 'contexts'} <= set(before) and 'deepseek' not in before
     point = canvas_node(page, 'contexts')
     page.mouse.move(point['x'], point['y'])
     assert visible_ids(page) == before  # Hover does not rearrange the focused graph.
@@ -454,6 +453,7 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     assert all(area['hidden'] for area in inspect(page, 'featureAreas'))
     root.get_by_role('button', name='Reset', exact=True).click()
     expect(root.locator('.mm-empty')).to_be_hidden()
+    assert page.locator('img').evaluate_all('images => images.every(image => image.complete && image.naturalWidth > 0)')
     assert errors == []
 
 

@@ -231,14 +231,13 @@ def test_2684_rank_recordings_skips_bundles_batch_without_sweep_or_first_pass(fi
         assert activity.coordinator.submit(worker._rank_recordings, key='rec: recording rankings').result(5) == Again(60)
         assert len(batch_calls) == 1
 
-        # Simulate unrelated table write bumping db_epoch without touching rank/group/readiness deps.
+        # An unrelated receipt must leave all three ranking passes idle.
         account_id = store.accounts.upsert_account('Main', None, True)
         with store.conn:
             store.conn.execute(
                 "INSERT INTO playback_feedback_receipts VALUES ('unrelated', ?, 'player', 1.0, 1)",
                 (account_id,),
             )
-        worker._rank_db_epoch = None
         assert activity.coordinator.submit(worker._rank_recordings, key='rec: recording rankings').result(5) == Again(300)
         assert len(batch_calls) == 1
     finally:

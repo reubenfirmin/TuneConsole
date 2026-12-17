@@ -7,10 +7,9 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize('view', ['home', 'onboarding'])
 @pytest.mark.parametrize('network', ['deferred', 'active'])
 @pytest.mark.parametrize('leaving', ['destroy', 'app-page-leaving', 'pagehide'])
-def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
+def test_onboarding_has_one_read_and_cancels_it_when_disposed(network, leaving):
     node = shutil.which('node')
     if node is None:
         pytest.skip('node is required for JavaScript state contracts')
@@ -40,7 +39,7 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
         vm.runInContext(fs.readFileSync(input.root + '/read-recovery.js', 'utf8'), context);
         context.fetch = window.fetch;
         vm.runInContext(fs.readFileSync(input.root + '/home.js', 'utf8'), context);
-        const state = vm.runInContext(input.view === 'home' ? 'homeStatus()' : 'onboardingArrival()', context);
+        const state = vm.runInContext('onboardingArrival()', context);
         state.$el = Object.assign(new EventTarget(), {querySelector: () => null, closest: () => null});
         state.frameIntro = () => {};
         document.documentElement = {dataset: {}};
@@ -49,8 +48,7 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
             state.init();
             await settle();
             for (let tick = 0; tick < 4; tick++) {
-                if (input.view === 'home') [...polls.values()][0]();
-                else state.refreshArrival();
+                state.refreshArrival();
                 await settle();
             }
             const before = {requests: requests.length, retries: pending.size};
@@ -64,8 +62,7 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
                     window.dispatchEvent(Object.assign(new Event('pageshow'), {persisted: true}));
                     await settle();
                     for (let tick = 0; tick < 4; tick++) {
-                        if (input.view === 'home') [...polls.values()][0]();
-                        else state.refreshArrival();
+                        state.refreshArrival();
                         await settle();
                     }
                     restored.push({hidden, requests: requests.length, retries: pending.size,
@@ -83,10 +80,10 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
     """
     result = subprocess.run([node, '-e', runner], input=json.dumps({
         'root': str(Path(__file__).parents[1] / 'src/yt_playlist/web/static'),
-        'view': view, 'network': network, 'leaving': leaving}),
+        'network': network, 'leaving': leaving}),
         text=True, capture_output=True, check=True, timeout=10)
     state = json.loads(result.stdout)
-    assert state['before'] == {'requests': 1, 'retries': int(network == 'deferred') + int(view == 'home')}
+    assert state['before'] == {'requests': 1, 'retries': int(network == 'deferred')}
     requests = 3 if leaving == 'pagehide' else 1
     assert state['requests'] == requests and state['retries'] == 0 and state['polls'] == 0
     assert state['disposed']
@@ -94,7 +91,7 @@ def test_home_has_one_read_and_cancels_it_when_disposed(view, network, leaving):
     assert state['restored'] == ([{
         'hidden': {'retries': 0, 'polls': 0, 'disposed': False, 'suspended': True},
         'requests': cycle + 2, 'retries': int(network == 'deferred'),
-        'polls': int(view == 'home'), 'suspended': False,
+        'polls': 0, 'suspended': False,
     } for cycle in range(2)] if leaving == 'pagehide' else [])
 
 

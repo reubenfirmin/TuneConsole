@@ -42,7 +42,7 @@ def test_reports_preserve_captured_attribution_after_diagnostic_expiry(store, mo
     first = offer(store, 'first')
     offer(store, 'shadow', shadow=True)
     store.history.record_play_event(iid, 'song|artist', 'video', 160)
-    store.player_events.record_player_event(iid, 'ended', 'video', 190, 200, None, None, 170)
+    store.player_events.record_player_event(iid, 'ended', 'video', 190, 200, None, None, 350)
     baseline = reports(store)
     assert baseline[0]['played'] == baseline[0]['completion'] == 1
     assert scorecard.served_recommendation(store, 1)['provenance'] == first

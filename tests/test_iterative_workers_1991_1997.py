@@ -9,7 +9,6 @@ from tests.conftest import _track
 from yt_playlist.controllers.story_preparation import StoryPreparation
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE, PERMANENT_WORK
 from yt_playlist.rec import (
-    daily_model_selection as daily,
     listening_analytics,
     maintenance,
     model_health,
@@ -187,59 +186,6 @@ def test_model_health_publishes_on_concurrent_listen_and_keeps_newer_evidence_pe
     viewed = model_health.view(store, 1_750_000_120.0)
     assert viewed['health_ready'] is True
     assert viewed['health_pending'] is True
-
-
-# --- #1991: Daily model selection preserves completed fits across evidence changes ---
-
-def test_daily_selection_survives_evidence_and_metadata_during_final_fit_1991(
-        store, monkeypatch):
-    from tests.rec.test_daily_model_selection import _seed_catalog, _seed_library, configured_library
-
-    library = configured_library(store, monkeypatch, _seed_library(store, _seed_catalog(store)))
-    now = library['now']
-    daily.maintain(store, now)
-    daily.maintain(store, now + 5)
-
-    # Inject a new listen and metadata update during final fit: completed selection MUST publish.
-    original_fit = daily.training.build_vectors_from_baskets
-    injected = []
-
-    def fit_with_evidence(*args, **kwargs):
-        result = original_fit(*args, **kwargs)
-        if not injected:
-            injected.append(True)
-            store.history.record_play_event(library['account'], library['keys'][0], 'v0', now + 10)
-            store.tracks.upsert_track('meta-new', 'Fresh Meta', 'Artist', 'Alb', 200, 1)
-        return result
-
-    monkeypatch.setattr(daily.training, 'build_vectors_from_baskets', fit_with_evidence)
-    result = daily.maintain(store, now + 10)
-    assert injected == [True]
-    assert result['status'] == 'applied'
-    assert result['selected']['dim'] == 3
-    assert store.settings.get_setting('rec_dim') == '3'
-
-
-def test_daily_selection_pause_during_final_fit_preserves_serving_model_1991(store, monkeypatch):
-    from tests.rec.test_daily_model_selection import _seed_catalog, _seed_library, configured_library
-
-    library = configured_library(store, monkeypatch, _seed_library(store, _seed_catalog(store)))
-    now = library['now']
-    daily.maintain(store, now)
-    daily.maintain(store, now + 5)
-
-    original_fit = daily.training.build_vectors_from_baskets
-
-    def fit_with_pause(*args, **kwargs):
-        result = original_fit(*args, **kwargs)
-        store.settings.set_setting('rec_selection_paused', '1')
-        return result
-
-    monkeypatch.setattr(daily.training, 'build_vectors_from_baskets', fit_with_pause)
-    result = daily.maintain(store, now + 10)
-    assert result['status'] == 'failed'
-    assert store.settings.get_setting('rec_dim') == '2'
-    assert dict(store.rec_model.get_rec_vectors()) == dict(library['original'])
 
 
 # --- #1992: TV pool retains completed searches and seed progress during input changes ---

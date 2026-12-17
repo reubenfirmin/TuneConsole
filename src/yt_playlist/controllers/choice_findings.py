@@ -20,8 +20,9 @@ class ChoiceFindings:
             self.proposals.put_proposals('group_choice_bandit', group_bandit, now)
         if listener_support is not None:
             surface = CHOICE_SUPPORT_SURFACE
-            previous = self.proposals.proposal_fields(surface, ('version',)) or {}
-            if listener_support['version'] != previous.get('version'):
+            previous = self.proposals.proposal_fields(surface, ('version', 'visible_offers')) or {}
+            if (listener_support['version'] != previous.get('version')
+                    or listener_support.get('visible_offers') != previous.get('visible_offers')):
                 self.proposals.put_proposals(surface, listener_support, now)
         if self.published is not None:
             self.published(now)

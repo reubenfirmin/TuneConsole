@@ -133,7 +133,7 @@ def apply_playlist_permutation(client, playlist_id, tracks, target, *, movable=N
 
 
 def restore_playlist_sequence(client, playlist_id, desired_video_ids, *, saved_membership=False,
-                              movable_video_ids=None, restore_missing=True, validate_target=lambda: None):
+                              restore_missing=True, validate_target=lambda: None):
     """Restore exact playback IDs, order and repeated occurrences from an Undo snapshot.
 
     Unlike the radio queue's unique-song contract, recovery preserves occurrences. Positional
@@ -169,9 +169,9 @@ def restore_playlist_sequence(client, playlist_id, desired_video_ids, *, saved_m
         tracks = _read(client, playlist_id, saved_membership=saved_membership)
         validate_target()
         target = occurrence_order(tracks, desired)
-        movable = (None if movable_video_ids is None else
-                   {index for index, track in enumerate(tracks)
-                    if track['videoId'] in movable_video_ids})
+        # Keep occurrences already in their target slots anchored, including
+        # user additions between imported songs and repeated copies of a song.
+        movable = {item for index, item in enumerate(target) if index != item}
         apply_playlist_permutation(client, playlist_id, tracks, target, movable=movable,
                                    saved_membership=saved_membership, validate_target=validate_target)
     except Exception as exc:

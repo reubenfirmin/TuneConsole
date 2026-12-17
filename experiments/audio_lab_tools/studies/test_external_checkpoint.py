@@ -1,8 +1,8 @@
 """Focused checks for frozen inputs and original-vote ranking diagnostics."""
+from contextlib import closing
 import csv
 import json
 import shutil
-import sqlite3
 
 import numpy as np
 import pytest
@@ -14,6 +14,7 @@ from experiments.audio_lab_tools.support.external_experiment import digest, save
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
 from yt_playlist.composition import vibe_models, vibe_provenance
+from yt_playlist.core import sqlite
 
 
 def test_freeze_preserves_source_database_and_detects_changed_inputs(
@@ -24,7 +25,7 @@ def test_freeze_preserves_source_database_and_detects_changed_inputs(
     capture(store, 'original')
     drain(store).close()
     database = tmp_path / 'source.db'
-    with sqlite3.connect(database) as destination:
+    with closing(sqlite.connect(database)) as destination:
         store.conn.backup(destination)
         for owner in (vibe_provenance, vibe_models):
             shutil.copytree(owner.directory(store.conn), owner.directory(destination))

@@ -330,7 +330,7 @@ Their exact weights remain open.
 | Retire | Reason and scope |
 | --- | --- |
 | Item2Vec | It competes with track SVD for the same job. It recovered fewer related recordings in [both checks](#relationship-retrieval-check) and has no separate consumer. |
-| Track co-occurrence selector and daily embedding selection | Keep one track SVD fit and its publication path. The [daily comparison](../src/yt_playlist/rec/daily_model_selection.py) rewards predicting first plays over 30 days. That objective cannot tell us which model gives better neighbors or Cluster explanations. |
+| Track co-occurrence selector and daily embedding selection | Retired in #2784. Predicting first plays over 30 days could not tell us which model gave better neighbors or Cluster explanations. |
 | Group-restart personalized PageRank | The [group ranks](../src/yt_playlist/rec/group_ranking.py) feed On Air through a co-occurrence graph. On Air must walk the likeness graph. Ordinary Home uses group assembly. The separate seed test below found little added value from repeated walks. |
 | PageRank versus centroid experiment | Retire the allocation controls and comparison job with the two preference approaches. [Historical assignments](RECOMMENDATION_RESULTS.md#ranking-1853-and-57) were uncontrolled. Preserve past observations, general evaluation tools and paired previews. |
 | Cold-track collaborative projection for Fresh | The [ridge projection](../src/yt_playlist/rec/content_projection.py) maps discoveries into the old track preference space. Use shared content, artist relationships and qualified listener evidence directly. Preserve the separate [placement of Library recordings without baskets](../src/yt_playlist/rec/model_calculations.py) for similarity. |
@@ -402,6 +402,40 @@ The local snapshot had 4,221 artists with SVD vectors, 4,748 with content
 vectors and 4,180 with both. Coverage establishes reach. The preference
 replays did not isolate artist SVD's contribution to discovery quality.
 
+The Related artists settings control the local blend and both provider
+weights. For locally scored artists, add the Last.fm match multiplied
+by 0.10 and the inverse square root of YouTube Music position multiplied
+by 0.20 at default settings. For artists found only through providers,
+average the available signals using those weights. Keep 65% of that
+average when an eligible local alternative exists and the full average
+otherwise. Zero provider weight removes that source. These controls
+affect the next relationship query without refitting either SVD.
+
+The [December 17 retrieval check](investigations/artist_retrieval.py)
+held out 136 playlists, reduced each basket to distinct artist credits
+and dropped singletons. Compare 111 unique playlists with at least five
+of the 3,060 artists covered by both refits and published content. Draw
+three seeds per list with NumPy seed 20261216, exclude those seeds and
+share credit for tied results at rank 20. All runs used the same
+candidate artists and omitted provider and preference signals.
+
+| Local artist signals | Mean other playlist artists in top 20 |
+| --- | ---: |
+| Genre, era and sound | 1.28 |
+| SVD without listening days | 1.15 |
+| SVD with listening days | 5.34 |
+| 70/30 blend without listening days | 1.49 |
+| 70/30 blend with listening days | 3.91 |
+
+The 1,282 multi-artist listening days can reflect playback of the same
+lists. SVD recovered more of those collections. This does not establish
+which blend produces better discoveries. Keep the existing defaults.
+Published coverage was 4,271 SVD artists, 4,765 content artists and
+4,233 in both. Reproduce with
+`python -m experiments.investigations.artist_retrieval PATH_TO_STATE_DB`.
+The canonical artist baskets had SHA-256
+`fd7cb2f3387fb71b6c0f3dc7dc4ce20ffa87c756dce6dec723cf58304dbf8ea0`.
+
 Keep these relationships available to artist discovery, onboarding,
 playlist completion and Road Trip. [Discovery](../src/yt_playlist/controllers/discovery_preparation.py)
 also supplies artists whose discographies can enter the album pool.
@@ -467,7 +501,7 @@ each of 132 eligible playlists, then repeat without the 1,386 daily
 baskets. Deduplicate sorted playlists with at least five eligible
 recordings, leaving 125 lists. In sorted order, shuffle each with one
 NumPy generator seeded with `20261216` and take the first three songs.
-Exclude those seeds from results. Refit [SVD and Item2Vec](../src/yt_playlist/rec/embedding_training.py)
+Exclude those seeds from results. The original experiment refit [SVD](../src/yt_playlist/rec/embedding_training.py) and Item2Vec
 at 128 and 64 dimensions respectively. Keep the published content vectors.
 Average similarity to the closest seed and the seed centroid, then blend
 percentiles at 70% SVD and 30% content for the combined column. Compare
@@ -479,6 +513,24 @@ before live list filters.
 The SHA-256 of the compact JSON array containing the sorted test lists,
 canonical baskets after playlist removal and sorted eligible recording
 keys was `8465903c1fa1cbb0945bc7ea1390ddec6094e70f006bc578a245ea23d820623a`.
+
+**Matched SVD check (#2781).** The [December 17 rerun](investigations/track_retrieval.py)
+held out all 136 playlist baskets. With 1,386 listening-day baskets the
+128-dimensional fit covered 9,232 recordings. Without days it covered
+8,558. Restricting both seeds and results to the same 8,558 recordings
+left 114 distinct playlists with at least five songs. Using the shuffle
+and tie policy above and equal weight for the nearest seed and centroid,
+SVD recovered **7.07** other members per 20 results with days and **1.28**
+without. Cluster expansion with 30% content recovered **2.49** and **0.96**
+respectively. Keep daily associations for retrieval. Playing a list
+can explain this advantage without establishing a preference for its songs.
+
+Published coverage was 9,697 track vectors and 9,645 content vectors
+across 9,712 eligible recordings, with 9,643 in both spaces. These counts
+measure availability independently of listener evidence. Reproduce with
+`python -m experiments.investigations.track_retrieval PATH_TO_STATE_DB`.
+The canonical source baskets had SHA-256
+`f6f6c31476cecd0991afacd0f3f9ebdeb0409603c4ad2f6af45fc4d2d6ae12bd`.
 
 ### E. Dependencies and serving
 
@@ -545,6 +597,30 @@ preference score.
 | [Road Trip](../src/yt_playlist/composition/road_trip_composition.py) reads cached driver scores. [Revisit](../src/yt_playlist/rec/home_prepared.py) prepares playlist, album and track pools separately. | Preserve passenger and artist constraints, recency, exclusions and page rotation. Do not introduce a personal score where selection only needs recency. | #2797 and #2798 |
 | [TV](../src/yt_playlist/rec/tv.py) interleaves ranked Home lanes and draws Fresh seeds. [Guest export](../src/yt_playlist/library/taste_share.py) serializes contexts and vectors. | Rebuild the video pool with playable video filters. Replace portable preference inputs while retaining seeded musical connections and guest isolation. | #2800 and #2799 |
 | Taste readings, choice snapshots, [listening comparisons](../src/yt_playlist/library/listening_effect_inputs.py) and [Experiment](../src/yt_playlist/library/taste_experiment_preview.py) | Replace centroid readiness, influence charts, old score deltas and reconstruction on request. Compare saved reasons and effective settings with production output. | #2801 through #2819 |
+
+#### Final callers to check before deletion
+
+- **Track and artist relationships (#2781, #2782, #2784).** The [worker](../src/yt_playlist/rec/rec_worker.py)
+  publishes [independent track and artist fits](../src/yt_playlist/rec/model_calculations.py).
+  The upgrade removes daily comparisons, forecasts and restore points.
+  Libraries serving Item2Vec need a new track fit. Existing SVD and artist
+  vectors survive the upgrade. [Held-out checks](../src/yt_playlist/rec/eval_recs.py) remain available.
+- **Radio (#2733, #2783).** [Stored positions](../src/yt_playlist/rec/stored_radio.py)
+  reach [candidate priors](../src/yt_playlist/rec/radio_candidates.py) on
+  initial selection and refresh. Once both stop reading them, remove
+  `GroupPass.run`, its transition matrix, saved ranks and the alpha, iteration,
+  tolerance and depth settings. The [Taste routes](../src/yt_playlist/web/routes/taste.py)
+  expose a separate [experiment](../src/yt_playlist/rec/experiments.py).
+  Retire card allocation and decision writes while retaining past results.
+- **Personal scores (#2785, #2795, #2797, #2799, #2820).** The scheduled pool
+  job prepares mix listening and personal scores before
+  [recording ranking](../src/yt_playlist/rec/recording_ranking.py). Check
+  explicit pool builds and live fallback reads separately. Move Road Trip
+  off `driver_scores`, including its collaborative fallback, and change guest
+  export before deleting the two cached score arrays and their refresh job.
+- **Fresh (#2789, #2794, #2814).** Follow `cold_candidates` into
+  `project_discoveries`. Remove the cached fit after Fresh, evaluation and
+  health stop using it. Retain `_place_orphans` for Library similarity.
 
 After these callers move, #2820 removes the remaining preference-only
 readers and caches. #2821 owns upgrade and rebuild, #2822 checks Audit and

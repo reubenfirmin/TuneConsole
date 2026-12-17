@@ -45,6 +45,8 @@ def player_snapshot(msg, previous=None):
             snapshot[key] = bool(msg[field])
     if 'outputReady' in msg:
         snapshot['output_ready'] = msg['outputReady'] is True and msg.get('videoVerified') is True
+    if msg.get('correctingQueue') is True:
+        snapshot['correcting_queue'] = True
     if (msg.get('videoVerified') is True and not msg.get('bindingConflict')
             and msg.get('playbackFailure') in ('media_decode', 'media_unsupported', 'youtube_unplayable')):
         snapshot['playback_failure'] = msg['playbackFailure']

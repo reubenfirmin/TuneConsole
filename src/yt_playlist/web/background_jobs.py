@@ -13,6 +13,7 @@ from yt_playlist.controllers.youtube.playback import QueueDelivery
 from yt_playlist.web.native_queue import playback_for
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.youtube_music import YouTubeMusicUnavailable
+from yt_playlist.integrations.youtube_music_errors import PlaylistBrowseShell
 from yt_playlist.library.local_music import FOLDER_CHECK_SECONDS
 from yt_playlist.controllers.youtube.playlist_deletion import (queued_playlist_deletions,
     unconfirmed_playlist_deletions, run_playlist_delete, reconcile_deletion)
@@ -25,7 +26,7 @@ MIRROR_RETRY_COOLDOWN_S = 120.0
 MAX_MIRROR_CHANGED_RETRIES = 5
 _NON_PROGRESSING_MIRROR_OUTCOMES = frozenset({
     'local_only', 'conflict', 'waiting_for_account', 'pending_recovery',
-    'pending_update', 'pending_create', 'pending_handles', 'pending_transfer',
+    'pending_update', 'pending_create', 'pending_handles', 'pending_transfer', 'unreadable_playlist',
 })
 
 
@@ -182,6 +183,16 @@ class BackgroundJobs:
                 if outcome[0] in {
                         'confirmed', 'local_only', 'waiting_for_account', 'missing', 'conflict'}:
                     worker_phases.skip_current_record()
+            except PlaylistBrowseShell:
+                # YouTube returned page metadata without the tracks. Cool down
+                # this playlist and let the scan advance to the next one.
+                outcome[0] = 'unreadable_playlist'
+                playlist = ctx.store.playlists.get_playlist(playlist_id)
+                logger.warning(
+                    'Playlist mirror received only page metadata for playlist=%s title=%r account=%s remote=%s',
+                    playlist_id, playlist.title if playlist else None,
+                    playlist.account_id if playlist else None, playlist.provider_playlist_id if playlist else None)
+                return {'deferred': True}
             except (YouTubeMusicUnavailable, IntegrationUnavailable, BridgeError) as exc:
                 deferred[0] = exc
                 return {'deferred': True}

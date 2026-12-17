@@ -59,8 +59,9 @@ configured, TuneConsole checks recordings in the background after startup and
 folder scans. The Local table shows the identification result. Ambiguous files
 remain unidentified; **Track Info** lets you review a specific recording match,
 reject it, unlink it, or undo a decision. Temporary provider outages retry in
-the background. Rescans preserve verified matches and rejected candidates when
-a file is renamed or its tags change.
+the background. Rescans follow renamed files. Copies have their own recording
+identities until independently matched. Rewriting or replacing a file can
+require identification again.
 
 Confirmed recordings appear in **Artists**, **Albums**, and **My library**
 search. Use the **Song source** filter to show local files or YouTube videos.
@@ -76,8 +77,11 @@ playlist or start from a specific row. If a recording has more than one source,
 its song menu lets you choose one. YouTube playback needs the extension from
 this checkout. WAV (PCM), MP3, and FLAC playback have been checked in Chromium.
 Local playback uses the browser's codecs without server-side transcoding.
-Playback requires Web Locks for ownership across tabs, available on localhost
-or HTTPS. Chromium is the tested browser; other engines have not been verified.
+TuneConsole runs in one tab. With the extension installed, select **Use the other
+tab** to return to the player and close the duplicate. Without the extension,
+close the original tab to use the remaining one.
+Playback requires Web Locks, available on localhost or HTTPS. Chromium is the
+tested browser.
 If tab coordination is unavailable, playback stays stopped and its controls
 offer the supported browser setup.
 In-app navigation keeps the current track and queue. After reloading the

@@ -84,7 +84,7 @@ def test_listening_cards_keep_the_music_visible_while_comparing_and_retry_quietl
     expect(details).to_have_attribute('open', '')
     assert len(panel_requests) == 1
     expect(page.locator('#listening-comparison-status')).to_be_empty()
-    expect(changes.locator('.listening-song-moves li').first).to_be_visible()
+    expect(changes.locator('.listening-song-moves li')).to_have_count(0)
     expect(current).not_to_contain_text('eligible')
     expect(current).not_to_contain_text('music groups')
     expect(page.locator('.listening-heard img')).to_have_count(3)

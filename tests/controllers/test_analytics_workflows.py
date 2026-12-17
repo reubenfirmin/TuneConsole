@@ -301,11 +301,11 @@ def test_story_acquisition_limits_calls_and_retains_cached_summaries_on_unavaila
     wiki.put.assert_not_called()
 
 
-def test_engine_query_needs_only_three_scalar_inputs():
-    owner = TasteReadings(queries=NS(model=NS(rec_vectors_count=lambda: 7),
+def test_engine_query_only_reads_vector_width():
+    owner = TasteReadings(queries=NS(
         settings=NS(get_setting=lambda _: None)), analysis=NS(), parameter=None,
         configuration=NS(training_dim=32))
-    assert owner.engine_panel() == {'vectors': 7, 'dim': 32, 'method': 'auto'}
+    assert owner.engine_panel() == {'dim': 32}
 
 
 def test_personality_and_lane_models_accept_detached_facts():

@@ -1,5 +1,6 @@
 """Bind listening-learning capture to explicit descriptor and taxonomy owners."""
 from contextlib import contextmanager
+from functools import partial
 from yt_playlist.controllers.choice_learning import ChoiceLearning
 from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.controllers.feedback_publication import FeedbackPublication
@@ -101,24 +102,26 @@ def responses(store):
 
 def reports(store):
     from yt_playlist.controllers.choice_reports import ChoiceReports
-    from yt_playlist.rec import rec_params
+    from yt_playlist.rec import listener_familiarity, permanent_taste, rec_params
     from yt_playlist.library.listening_window import choice_playback_episodes, choice_timezone
 
     @contextmanager
     def learners():
         with store.read_view() as reader:
             from yt_playlist.rec import group_viz
-            yield learning(reader), group_viz.prepared(reader)
+            yield learning(reader), group_viz.prepared(reader), partial(listener_familiarity.prepare_views, reader)
 
     return ChoiceReports(store.rec_ledger.evidence(),
         parameters=lambda: (rec_params.get_param(store, 'choice_halflife_d'),
                             rec_params.get_param(store, 'choice_attribution_h') * 3600,
-                            rec_params.get_param(store, 'recent_horizon_days')),
+                            rec_params.get_param(store, 'recent_horizon_days'), permanent_taste.choice_rules(store)),
         album_ids=store.collection.preferred_album_ids, learners=learners, publish=store.choice_findings.publish,
         timezone=lambda: choice_timezone(store), calendars=store.history.listening_calendars,
         playback_episodes=lambda moments: choice_playback_episodes(store, moments),
         mix_descriptor=store.rec_ledger.mix_descriptor,
         recording_for_source=store.tracks.recording_for_source,
+        choice_recordings=store.tracks.choice_recordings,
+        measured_choices=store.player_events.measured_choices,
         resolve_recording=store.tracks.resolve_recording)
 
 
@@ -140,7 +143,7 @@ def storage(store):
     @contextmanager
     def capture():
         with store.read_view() as reader:
-            yield EvidenceProtection(reader.rec_proposals, reader.radio_checkpoints, reader.model_selection,
+            yield EvidenceProtection(reader.rec_proposals, reader.radio_checkpoints,
                 home=reader.rec_proposals.get_proposals)
 
     return ChoiceStorage(store.rec_ledger.evidence(), store.evidence_files,

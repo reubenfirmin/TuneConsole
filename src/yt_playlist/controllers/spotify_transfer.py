@@ -138,6 +138,7 @@ class SpotifyTransfer:
                 checkpoint = time.monotonic()
 
         progress = policy.ImportProgress(job['source'], job.get('report') or {}, publish,
+                                         import_id=self.reports.settings.spotify_import_id(),
                                          reassess=job.pop('finished_at', None) is not None)
         try:
             report = self.execute(progress.selected, client, job['account_id'], self.now(), progress=progress)

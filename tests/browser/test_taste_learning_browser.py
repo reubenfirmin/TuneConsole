@@ -246,6 +246,7 @@ def test_learning_drills_into_recent_events_and_published_support(live_app, stor
     key = "a track|a band"
     seed_catalog_track(store, key, "A track", "A band", video_id="video-a")
     account = store.accounts.get_accounts()[0].id
+    store.history.record_play_event(account, key, "video-a", -86400., source_timezone="UTC")
     store.history.record_play_event(account, key, "video-a", .5, source_timezone="UTC")
     store.history.record_history_plays(account, .75, [("day only|another band", "yesterday")],
                                        source_timezone="UTC")
@@ -281,8 +282,9 @@ def test_learning_drills_into_recent_events_and_published_support(live_app, stor
     expect(log.locator("details[open] .learning-event-detail")).to_contain_text("% of this one's original effect remains")
     expect(log.locator("details[open] .learning-event-detail")).not_to_contain_text("original influence")
     log.get_by_text("Play · day only", exact=True).click()
-    expect(log.locator("details[open]").last).to_contain_text("YouTube Music history · Only the day was recorded.")
-    expect(log.locator("details[open]").last).to_contain_text("50% as much as a play with an exact time")
+    imported = log.locator("details[open]").filter(has_text="Play · day only")
+    expect(imported).to_contain_text("YouTube Music history · Only the day was recorded.")
+    expect(imported).to_contain_text("50% as much as a play with an exact time")
 
     artists = page.locator(".learning-card--artist")
     learned = artists.locator(".learning-entry").first
@@ -294,14 +296,14 @@ def test_learning_drills_into_recent_events_and_published_support(live_app, stor
     expect(learned).to_have_attribute("aria-label", re.compile("Recommendations currently favor more of this music at ×1.22"))
     expect(learned.locator("time")).to_have_attribute("datetime", "1970-01-01")
     unconfirmed = artists.locator(".learning-entry").nth(1)
-    expect(unconfirmed).to_have_attribute("aria-label", re.compile("a day with a like, confirmed choice, or repeated More/Less request"))
+    expect(unconfirmed).to_have_attribute("aria-label", re.compile("listening or choices on 1 more separate day"))
     expect(unconfirmed).to_contain_text("0.5 retained votes · More")
     expect(unconfirmed).not_to_contain_text("No saved adjustment yet")
-    expect(artists.locator(".learning-dial-value")).to_contain_text(re.compile(r"9%\s*1.5 of 16 daily votes"))
+    expect(artists.locator(".learning-dial-value")).to_contain_text(re.compile(r"2%\s*1.5 of 90 daily votes"))
     expect(artists.locator(".learning-dial-tick")).to_have_count(49)
     expect(artists.locator(".learning-meter-copy")).to_contain_text("Last activity 1970-01-01")
     unconfirmed.click()
-    expect(artists.locator(".learning-dial-value")).to_contain_text(re.compile(r"3%\s*0.5 of 16 daily votes"))
+    expect(artists.locator(".learning-dial-value")).to_contain_text(re.compile(r"1%\s*0.5 of 90 daily votes"))
     expect(artists.locator(".learning-meter-copy")).to_contain_text("Last activity 1969-12-31")
     learned.hover()
     expect(learned.locator(".learning-entry-tooltip")).to_be_visible()
@@ -412,11 +414,18 @@ def test_learning_settings_share_compact_layout_and_preserve_edits(live_app, sto
     expect(settings.get_by_text('Time for More/Less choices to fade halfway (days)', exact=True)).to_be_visible()
     expect(settings.get_by_text('Choose how quickly older plays, likes, skips, and More/Less requests matter less.', exact=False)).to_be_visible()
     memory_controls = settings.get_by_role("slider")
-    expect(memory_controls).to_have_count(5)
+    expect(memory_controls).to_have_count(6)
     assert {control.get_attribute("id") for control in memory_controls.all()} == {
         "param-play_halflife_d", "param-mood_halflife_d", "param-like_halflife_d",
-        "param-skip_halflife_d", "param-recent_horizon_days",
+        "param-skip_halflife_d", "param-recent_horizon_days", "param-fatigue_half_plays",
     }
+    fatigue = settings.locator("#param-fatigue_half_plays")
+    with page.expect_response(lambda r: r.url.endswith('/taste/param') and r.request.method == 'POST'):
+        fatigue.press('ArrowRight')
+    assert rec_params.get_param(store, "fatigue_half_plays") == 7
+    with page.expect_response(lambda r: r.url.endswith('/taste/reset-param') and r.request.method == 'POST'):
+        settings.get_by_role("button", name="Reset Other plays to halve repeat fatigue to default").click()
+    expect(fatigue).to_have_value("6")
     slider = settings.locator("#param-play_halflife_d")
     expect(slider).to_be_visible()
     slider.focus()
@@ -438,9 +447,25 @@ def test_learning_settings_share_compact_layout_and_preserve_edits(live_app, sto
     memory.focus()
     page.keyboard.press("End")
     expect(navigation.get_by_role("tab", name="Lasting preferences", exact=True)).to_be_focused()
+    navigation.get_by_role("tab", name="Lasting preferences", exact=True).click()
+    for parameter in ("permanent_days", "permanent_support", "permanent_fade_days"):
+        expect(settings.locator(f"#param-{parameter}")).to_be_visible()
+    for parameter in ("calibration_smoothing", "calibration_confidence_days", "confidence_days", "confidence_conflict",
+                      "forecast_penalty", "forecast_scale_floor", "track_rank_return", "track_rank_explore"):
+        control = settings.locator(f"#param-{parameter}")
+        expect(control).to_be_visible()
+        default_value = rec_params.get_param(store, parameter)
+        with page.expect_response(lambda r: r.url.endswith('/taste/param') and r.request.method == 'POST'):
+            control.press('ArrowRight')
+        assert rec_params.get_param(store, parameter) > default_value
+        label = rec_params.PARAMS_BY_NAME[parameter].label
+        with page.expect_response(lambda r: r.url.endswith('/taste/reset-param')):
+            settings.get_by_role("button", name=f"Reset {label} to default", exact=True).click()
+        assert rec_params.get_param(store, parameter) == default_value
     navigation.get_by_role("tab", name="Current session", exact=True).click()
     expect(navigation.get_by_role("tab", name="Current session", exact=True)).to_be_focused()
-    expect(settings.get_by_role("slider")).to_have_count(4)
+    expect(settings.get_by_role("slider")).to_have_count(5)
+    expect(settings.locator("#param-now_window_h")).to_be_visible()
     expect(settings.get_by_text("Songs needed before this session changes picks", exact=True)).to_be_visible()
     settings.screenshot(path=str(reports / f"current-session-controls-{width}.png"))
     page.get_by_role("tab", name="Recent & learning", exact=True).click()
@@ -464,6 +489,12 @@ def test_learning_settings_share_compact_layout_and_preserve_edits(live_app, sto
     expect(slider).to_have_value("3")
     assert rec_params.get_param(store, "play_halflife_d") == 3
     expect(settings.get_by_role("checkbox", name="Learning enabled", exact=True)).to_have_count(0)
+    navigation.get_by_role("tab", name="Lasting preferences", exact=True).click()
+    for name, *_ in rec_params.TRACK_WEIGHTS:
+        expect(settings.locator(f"#param-track_rank_{name}")).to_be_visible()
+    settings.locator("#param-track_rank_return").scroll_into_view_if_needed()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(reports / f"listener-ranking-controls-{width}.png"))
     assert errors == []
 
 

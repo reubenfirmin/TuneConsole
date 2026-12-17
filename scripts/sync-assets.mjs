@@ -24,6 +24,10 @@ const ASSETS = [
   // surface and renders on demand (idle = no repaint). Bundles its own d3-force; we still load the
   // standalone d3-* above for `window.d3.quadtree`, used by the custom cross-branch separation force.
   ["force-graph/dist/force-graph.min.js", "force-graph.min.js"],
+  // On Air imports the WebGL renderer only while a session is visible.
+  ["three/build/three.module.js", "three.module.js"],
+  ["three/build/three.core.js", "three.core.js"],
+  ["three/LICENSE", "three-LICENSE.txt"],
 ];
 
 // self-hosted variable fonts (latin, weight axis) -> static/vendor/fonts/<dest>

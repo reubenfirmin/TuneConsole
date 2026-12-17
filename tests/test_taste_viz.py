@@ -150,9 +150,9 @@ def test_retained_support_dial_continues_after_a_saved_weight_qualifies():
     reading = taste_display.learning_progress(threshold=1.2, entries=entries, choices=[],
         weight_sources={"lanes": []}, changes=[], dated=True)
     rows = reading["groups"][0]["rows"]
-    assert reading["support_capacity"] == 16
+    assert reading["support_capacity"] == 90
     assert {row["name"]: row["support_percent"] for row in rows} == {
-        "Early": pytest.approx(9.375), "More evidence": pytest.approx(37.5)}
+        "Early": pytest.approx(1.5 * 100 / 90), "More evidence": pytest.approx(6 * 100 / 90)}
 
 
 def test_lasting_preference_explains_listening_choices_and_saved_direction():
@@ -174,7 +174,7 @@ def test_lasting_preference_explains_listening_choices_and_saved_direction():
     assert "2 separate days" in rows["Pending"]["reason"]
     assert "0 included a like" in rows["Pending"]["reason"]
     assert "these days add up to 0.5 toward more of this music" in rows["Pending"]["reason"]
-    assert "a play adds 0.25, a first choice adds 0.5" in rows["Pending"]["reason"]
+    assert "Only one contribution counts per day" in rows["Pending"]["reason"]
     assert "another 1 from listening or choices" in rows["Pending"]["reason"]
     assert "To change recommendations, this activity still needs" in rows["Pending"]["reason"]
     assert "1 included a like" in rows["More"]["reason"]
@@ -648,7 +648,7 @@ def test_centroid_tilt_quiet_on_cold_store(transparency_store):
     assert panel["horizon_days"] == rec_params.get_param(store, "recent_horizon_days")
 
 
-def _install_tilt_space(store, monkeypatch, session, transient_dir):
+def _install_tilt_space(store, monkeypatch, transient_dir):
     """A 2-D collaborative space with two single-track genre families on the axes, so a family's
     centroid IS the axis and a projection reads off directly."""
     keys = ["t|techno", "j|jazz"]
@@ -659,60 +659,54 @@ def _install_tilt_space(store, monkeypatch, session, transient_dir):
     store.genres.feature_axes.return_value = {'Techno': ('techno', None), 'Jazz': ('jazz', None)}
     monkeypatch.setattr(layers, "layer_plays", lambda *a: LayerPlays({}, {keys[0]: 1000.0}))
     monkeypatch.setattr(transient, "recent_sources", lambda *a: ([], [(keys[1], 1000.0)], [], []))
-    monkeypatch.setattr(layers, "session_tilt", lambda *a: session)
     monkeypatch.setattr(transient, "centroid_tilt", lambda *a, **kw: transient_dir)
 
 
-def test_centroid_tilt_projects_both_layers_onto_the_same_centroids(transparency_store, monkeypatch):
-    # Session leans hard toward techno; transient leans toward jazz. Both are cosines against the same
-    # family centroids, so the two bars sit on one comparable scale and can visibly disagree.
+def test_centroid_tilt_shows_recent_scores_and_today_activity(transparency_store, monkeypatch):
     store = transparency_store
-    _install_tilt_space(store, monkeypatch,
-                        session=np.array([1.0, 0.0]), transient_dir=np.array([0.0, 1.0]))
+    _install_tilt_space(store, monkeypatch, transient_dir=np.array([0.0, 1.0]))
     panel = taste_viz.centroid_tilt_panel(store, now=1000.0)
-    assert panel["has_session"] and panel["has_transient"]
+    assert not panel["has_session"] and panel["has_transient"]
     fams = {f["name"]: f for f in panel["families"]}
     assert fams['techno']['session_activity'] == {'played': 1}
     assert fams['techno']['transient_activity'] == {}
     assert fams['jazz']['session_activity'] == {}
     assert fams['jazz']['transient_activity'] == {'played': 1}
-    assert fams["techno"]["session"] == pytest.approx(1.0, abs=1e-6)
+    assert fams["techno"]["session"] is None
     assert fams["techno"]["transient"] == pytest.approx(0.0, abs=1e-6)
-    assert fams["jazz"]["session"] == pytest.approx(0.0, abs=1e-6)
+    assert fams["jazz"]["session"] is None
     assert fams["jazz"]["transient"] == pytest.approx(1.0, abs=1e-6)
 
 
-def test_centroid_tilt_reports_transient_alone_when_session_is_gated(transparency_store, monkeypatch):
-    # A quiet session (below now_min_events) must leave the transient row intact and mark itself
-    # absent, rather than suppressing the whole panel.
+def test_centroid_tilt_reports_transient_alone_when_session_is_quiet(transparency_store, monkeypatch):
     store = transparency_store
-    _install_tilt_space(store, monkeypatch, session=None, transient_dir=np.array([0.0, 1.0]))
+    _install_tilt_space(store, monkeypatch, transient_dir=np.array([0.0, 1.0]))
+    monkeypatch.setattr(layers, "layer_plays", lambda *a: LayerPlays({}, {}))
     panel = taste_viz.centroid_tilt_panel(store, now=1000.0)
     assert panel["has_session"] is False and panel["has_transient"] is True
     assert all(f["session"] is None for f in panel["families"])
-    assert {f["name"] for f in panel["families"]} == {"techno", "jazz"}
+    assert [f["name"] for f in panel["families"]] == ["jazz"]
+    assert panel["families"][0]["transient_activity"] == {"played": 1}
 
 
 def test_centroid_tilt_display_preserves_fading_magnitude(transparency_store, monkeypatch):
     store = transparency_store
-    _install_tilt_space(store, monkeypatch,
-                        session=np.array([0.5, 0.0]), transient_dir=np.array([0.0, 0.125]))
+    _install_tilt_space(store, monkeypatch, transient_dir=np.array([0.0, 0.125]))
     panel = taste_viz.centroid_tilt_panel(store, now=1000)
     fams = {f["name"]: f for f in panel["families"]}
-    assert fams["techno"]["session"] == pytest.approx(0.5)
+    assert fams["techno"]["session"] is None
     assert fams["jazz"]["transient"] == pytest.approx(0.125)
 
 
 @pytest.mark.parametrize('session,recent,extent,positions', [
-    ([-.015, .003], [.003, 0.], .02, [(12.5, 57.5), (57.5, 50.)]),
-    ([0., 0.], [0., 0.], 1., [(50., 50.), (50., 50.)]),
+    (None, [-.015, .003], .02, [(None, 12.5), (None, 57.5)]),
+    (None, [0., 0.], 1., [(None, 50.), (None, 50.)]),
     (None, [-.000015, .000003], .00002, [(None, 12.5), (None, 57.5)]),
-    ([-1., 1.], None, 1., [(0., None), (100., None)]),
+    (None, [-1., 1.], 1., [(None, 0.), (None, 100.)]),
 ])
 def test_recent_sound_uses_one_labelled_scale_without_changing_scores(
         transparency_store, monkeypatch, session, recent, extent, positions):
     _install_tilt_space(transparency_store, monkeypatch,
-                        session=None if session is None else np.array(session),
                         transient_dir=None if recent is None else np.array(recent))
     panel = taste_viz.centroid_tilt_panel(transparency_store, now=1000.)
     assert panel['scale'] == pytest.approx(extent)
@@ -729,8 +723,7 @@ def test_now_layer_has_no_embedding_direction(transparency_store, monkeypatch):
     """NOW is categorical over modes by design (layers.py: an hour of plays cannot place a direction
     without whiplash). Pin that the embedding panel never grows a `now` row."""
     store = transparency_store
-    _install_tilt_space(store, monkeypatch,
-                        session=np.array([1.0, 0.0]), transient_dir=np.array([0.0, 1.0]))
+    _install_tilt_space(store, monkeypatch, transient_dir=np.array([0.0, 1.0]))
     panel = taste_viz.centroid_tilt_panel(store, now=1000.0)
     assert "now" not in panel
     assert all("now" not in f for f in panel["families"])
@@ -745,7 +738,6 @@ def test_centroid_tilt_uses_tagged_activity_and_keeps_small_comparisons_in_scale
     store.rec_query.track_genres.return_value = dict(zip(keys, ['Hi-Nrg', 'Comedy', 'Comedy', 'Turkish']))
     store.genres.feature_axes.return_value = {'Hi-Nrg': ('other:hi nrg', None), 'Comedy': ('other:comedy', None),
                                               'Turkish': ('other:turkish', None)}
-    monkeypatch.setattr(layers, 'session_tilt', lambda *args: None)
     monkeypatch.setattr(transient, 'centroid_tilt', lambda *args, **kwargs: np.array([.001, .016]))
     monkeypatch.setattr(transient, 'recent_sources', lambda *args: ([], [(keys[0], 900)], [], []))
 
@@ -858,13 +850,12 @@ def test_playlist_influence_identifies_behavior_fallback_as_listening(store):
     assert panel["contexts"] == []
 
 
-def test_engine_panel_reports_counts_without_loading_playlist_model(no_database, monkeypatch):
+def test_engine_panel_reports_dimensions_without_loading_playlist_model(no_database, monkeypatch):
     store = repository_store(settings={'get_setting': None}, rec_model={'rec_vectors_count': 0})
     def unexpected(*args, **kwargs):
         raise AssertionError("Technical setup must not load playlist taste")
 
     monkeypatch.setattr(taste_context, "playlist_taste", unexpected)
     panel = taste_viz.engine_panel(store)
-    assert panel["vectors"] == 0
-    store.rec_model.rec_vectors_count.assert_called_once_with()
+    store.rec_model.rec_vectors_count.assert_not_called()
     assert panel["dim"] >= 1

@@ -1,12 +1,13 @@
 """Describe the options at offer time and apply one validated NOW correction."""
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 import re
 
 from yt_playlist.core.listening_calendar import zone
 from yt_playlist.core.recurring_choice_contract import CONTEXT_POLICY, SURFACE
 from yt_playlist.library.listening_window import choice_timezone
-from yt_playlist.rec import musical_character, musical_profiles
+from yt_playlist.rec import musical_character, musical_profiles, rec_params
 from yt_playlist.util import genre_catalog
 from yt_playlist.util.years import decade
 
@@ -29,7 +30,11 @@ def publication(store):
 
 
 def listening_inputs(store, now):
-    return [*store.history.taste_play_signature(now), store.player_events.latest_id(),
+    # Keep the seven integer playback fields in existing saved reports readable.
+    # The expanded signature includes queue provenance, audio and calendar corrections.
+    signature = store.history.taste_play_signature(now)
+    revision = sha256(repr(('pattern-dates-v1', signature[6:], rec_params.exit_rules(store))).encode()).digest()
+    return [*signature[:6], int.from_bytes(revision[:8]), store.player_events.latest_id(),
             store.player_events.steering_revision(now) or 0]
 
 
@@ -146,6 +151,8 @@ class Correction:
     support: float
     mix_facets: dict
     aliases: dict = field(default_factory=dict)
+    source: str = 'mix_card'
+    evidence_dates: tuple = ()
 
     def score(self, cues, *, genre_only=None):
         total = sum(abs(weight) for weight in self.effects.values())
@@ -158,7 +165,8 @@ class Correction:
         return .20 * self.support * delta / max(1., total)
 
     def capture(self):
-        return {'publication_id': self.publication_id, 'context': self.context}
+        return {'publication_id': self.publication_id, 'context': self.context,
+                'source': self.source, 'evidence_dates': self.evidence_dates}
 
 
 def can_serve(value, now, generation, timezone):
@@ -169,29 +177,28 @@ def can_serve(value, now, generation, timezone):
 
 
 def correction(store, now, decision, generation, captured, *, steered=False, live=False):
-    if steered or live:
-        return None
+    return next(matching_corrections(store, now, decision, generation, captured,
+                                     steered=steered, live=live), None)
+
+
+def matching_corrections(store, now, decision, generation, captured, *, steered=False, live=False):
+    """Offer confirmed patterns in priority order. The draw stops at the first usable one."""
+    if steered or live or decision != 'mix_card':
+        return
     fit = publication(store)
     if fit is None:
-        return None
+        return
     value = fit['document']
     if not can_serve(value, now, generation, captured['timezone']):
-        return None
-    if decision in value['decisions']:
-        # Select one source for this decision. A linked start can support a
-        # comparison and qualify as a play without adding two rank adjustments.
-        reports = [value['decisions'][decision]]
-        if decision == 'mix_card':
-            reports.append(value['decisions'].get('home_vibe', {}))
-        reports.append(value.get('listening', {}))
-        for report in reports:
-            contexts = report.get('contexts', {})
-            for name, state in captured['contexts'].items():
-                key = f'{name}={state}'
-                if estimate := contexts.get(key):
-                    return Correction(fit['id'], key, estimate['effects'], min(1., estimate['days'] / 14),
-                                      value['mix_facets'] if decision == 'mix_card' else {}, estimate['aliases'])
-    return None
+        return
+    for source in ('mix_card', 'home_vibe', 'listening'):
+        report = (value if source == 'listening' else value['decisions']).get(source, {})
+        for name, state in captured['contexts'].items():
+            key = f'{name}={state}'
+            if estimate := report.get('contexts', {}).get(key):
+                yield Correction(fit['id'], key, estimate['effects'], min(1., estimate['days'] / 14),
+                                 value['mix_facets'], estimate['aliases'], source,
+                                 tuple(estimate.get('evidence_dates', ())))
 
 
 def snapshot(decision, captured, options, applied=None):

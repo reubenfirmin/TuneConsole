@@ -182,15 +182,10 @@ function saveHomePanel(panel) {
     .catch(() => {});
 }
 
-function homeRefreshUrl() {
-  const area = location.hash.slice(1);
-  return area ? '/?' + new URLSearchParams({panel: area.startsWith('gen-') ? 'directions' : area}) : '/';
-}
-
 function onboardingArrival(artistsRequired = false) {
   return {
     songs: 0, playlists: 0, albums: 0, covers: [], outcome: null, statusError: '',
-    // Import progress belongs to this view, separate from Home's SSE attachment.
+    // Only initial setup opens Home when its first offers are ready.
     running: false,
     imported: false, analyzed: 0, total: 0, genres: 0, model_tracks: 0, modes: 0, discoveries: 0,
     listening_format: 'mixes', activity: '', current: null, target: null, starterReady: false, starterPlayed: false,
@@ -369,8 +364,7 @@ function onboardingArrival(artistsRequired = false) {
 }
 
 function homeStatus() {
-  // Home shares playback status and refreshes its offers after a successful background sync.
-  // Retryable sync failures stay in diagnostics; account actions live in Needs attention.
+  // Home follows playback. Background library sync leaves the open dashboard alone.
   return {
     connected: false,
     nowPlaying: null,
@@ -390,27 +384,7 @@ function homeStatus() {
       return song.paused ? 'paused' : 'playing';
     },
     sensorHealth: null,
-    running: false,
-    failed: false,
-    _job: null, _completedJob: null, _checkingJob: false, _refreshPending: false,
-    _scan: null, _bootScan: null, _scanDelay: 0, _stream: null, _disposed: false, _suspended: false, _initialized: false,
-    _requests: new AbortController(), _scanning: false,
-    destroy() {
-      this._disposed = true;
-      this._requests.abort();
-      clearTimeout(this._bootScan); this._bootScan = null;
-      clearInterval(this._scan); this._scan = null; this._scanDelay = 0;
-      this._stream?.close();
-      window.playbackStatus?.subscribeSync?.(false);
-      window.removeEventListener('app-page-leaving', this._onLeave);
-      window.removeEventListener('pagehide', this._onHide);
-      window.removeEventListener('pageshow', this._onShow);
-      window.removeEventListener('sync-status', this._onSyncStatus);
-      window.removeEventListener('bridge-status', this._onSocketSync);
-      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
-    },
     applyBridgeStatus(data) {
-      if (this._disposed) return;
       this.connected = !!data.connected;
       this.nowPlaying = data.now_playing ? {...data.now_playing} : null;
       this.radioActive = !!data.radio;
@@ -418,182 +392,9 @@ function homeStatus() {
       this.sensorHealth = data.sensor_health || null;
     },
     init() {
-      if (this._initialized) return;
-      this._initialized = true;
-      this._onLeave = () => this.destroy();
-      window.addEventListener('app-page-leaving', this._onLeave);
       this.$el.closest('main.page-home')?.classList.toggle('page-setup', !!this.$el.querySelector('#onboarding-feed'));
       window.playbackStatus.start();
-      window.playbackStatus.subscribeSync?.(true);
       if (window.playbackStatus.snapshot) this.applyBridgeStatus(window.playbackStatus.snapshot);
-      const syncSchedule = () => {
-        if (this._disposed || this._suspended || document.hidden) {
-          if (this._scan) { clearInterval(this._scan); this._scan = null; this._scanDelay = 0; }
-          return;
-        }
-        const needFast = Boolean(this._refreshPending || (this.running && !this._stream));
-        const connected = Boolean(window.playbackStatus?.isConnected?.());
-        if (connected && !needFast && this._bootScan) {
-          clearTimeout(this._bootScan);
-          this._bootScan = null;
-        }
-        const wanted = needFast ? 3000 : (connected ? 0 : 15000);
-        if (wanted === this._scanDelay) return;
-        if (this._scan) { clearInterval(this._scan); this._scan = null; this._scanDelay = 0; }
-        if (wanted > 0) {
-          this._scanDelay = wanted;
-          this._scan = setInterval(scan, wanted);
-        }
-      };
-      this._syncSchedule = syncSchedule;
-      // Watch completion without surfacing routine background retries as user actions.
-      const scan = () => {
-        if (this._disposed || this._suspended || document.hidden) return;
-        if (this._refreshPending) this.refreshOffers();
-        if (this.running) {
-          if (!this._stream) this.checkJob(this._job);
-          syncSchedule();
-          return;
-        }
-        if (this._scanning || window.playbackStatus?.isConnected?.()) { syncSchedule(); return; }
-        this._scanning = true;
-        const requests = this._requests;
-        fetch('/sync/active', {signal: requests.signal}).then(r => r.json())
-        .then(d => {
-          if (!this._suspended && requests === this._requests && d?.job_id) this.attach(d.job_id);
-        }).catch(() => {})
-        .finally(() => { if (requests === this._requests) { this._scanning = false; syncSchedule(); } });
-      };
-      this._onSyncStatus = event => {
-        if (this._disposed || this._suspended) return;
-        if (event.detail?.job_id) this.attach(event.detail.job_id);
-      };
-      this._onSocketSync = () => syncSchedule();
-      window.addEventListener('sync-status', this._onSyncStatus);
-      window.addEventListener('bridge-status', this._onSocketSync);
-      if (!window.playbackStatus?.isConnected?.()) {
-        this._bootScan = setTimeout(() => {
-          this._bootScan = null;
-          if (!this._disposed && !this._suspended && !document.hidden && !window.playbackStatus?.isConnected?.()) scan();
-        }, 1500);
-      }
-      syncSchedule();
-      this._onHide = event => {
-        if (!event.persisted) { this.destroy(); return; }
-        this._suspended = true;
-        this._requests.abort();
-        clearTimeout(this._bootScan); this._bootScan = null;
-        clearInterval(this._scan); this._scan = null; this._scanDelay = 0;
-        window.playbackStatus?.subscribeSync?.(false);
-        this._stream?.close(); this._stream = null;
-      };
-      this._onShow = event => {
-        if (!event.persisted) return;
-        this._suspended = false;
-        this._requests = new AbortController();
-        this._scanning = this._checkingJob = false;
-        window.playbackStatus?.subscribeSync?.(true);
-        scan();
-        syncSchedule();
-      };
-      this._onVisibility = () => {
-        if (!document.hidden) scan();
-        syncSchedule();
-      };
-      document.addEventListener('visibilitychange', this._onVisibility);
-      window.addEventListener('pagehide', this._onHide);
-      window.addEventListener('pageshow', this._onShow);
-    },
-    attach(jobId) {
-      if (this._disposed || this._suspended || this.running || this._completedJob === jobId) return;
-      this._job = jobId; this.running = true; this.failed = false;
-      this._syncSchedule?.();
-      this._stream?.close();
-      const es = this._stream = new EventSource(`/sync/events/${jobId}`);
-      let errors = 0;
-      es.onmessage = (m) => {
-        if (this._disposed || this._stream !== es) return;
-        errors = 0;
-        const ev = JSON.parse(m.data);
-        if (ev.type === 'err' || ev.type === 'auth_expired') this.failed = true;
-        if (ev.type === 'end') {
-          this.finishJob(jobId, ev);
-          return;
-        }
-      };
-      es.onerror = () => {
-        if (this._disposed || this._stream !== es) return;
-        // Native reconnect retains Last-Event-ID and can replay completion while
-        // /sync/active is already empty. Transport loss is not a failed sync.
-        if (es.readyState === EventSource.CLOSED || ++errors >= 5) {
-          es.close(); this._stream = null;
-          // Keep the known job until its terminal status or expiry is observed.
-          // The existing scan polls status after the bounded stream retries.
-          this.checkJob(jobId);
-          this._syncSchedule?.();
-        }
-      };
-    },
-    async checkJob(jobId) {
-      if (this._disposed || this._suspended || this._checkingJob || this._job !== jobId) return;
-      this._checkingJob = true;
-      const requests = this._requests;
-      try {
-        const response = await fetch(`/sync/status/${jobId}`, {signal: requests.signal});
-        if (this._disposed || this._suspended || requests !== this._requests || this._job !== jobId) return;
-        if (response.status === 404) {
-          this.running = false; this._completedJob = jobId;
-        } else if (response.ok) {
-          const state = await response.json();
-          if (!this._disposed && !this._suspended && requests === this._requests
-              && this._job === jobId && state.done) this.finishJob(jobId, state);
-        }
-      } catch (_) { /* The next scan retries this same known job. */ }
-      finally { if (requests === this._requests) this._checkingJob = false; }
-    },
-    finishJob(jobId, ev) {
-      if (this._disposed || this._job !== jobId || this._completedJob === jobId) return;
-      this._stream?.close(); this._stream = null;
-      this.running = false; this._completedJob = jobId;
-      if (ev.outcome === 'complete' && !ev.error && !this.failed) {
-        if (!this.$el.querySelector('#onboarding-feed')) {
-          this._refreshPending = true;
-          this.refreshOffers();
-        }
-      } else {
-        this.failed = true;
-      }
-      this._syncSchedule?.();
-    },
-    async refreshOffers() {
-      if (this._disposed || this._suspended || this._refreshing) return;
-      const root = this.$el;
-      const boardIdle = window.homeBoardRefreshGuard?.(root);
-      if (boardIdle && !boardIdle()) return;
-      const url = homeRefreshUrl();
-      const signal = AbortSignal.any([this._requests.signal, AbortSignal.timeout(10000)]);
-      const active = () => !signal.aborted && root.isConnected && url === homeRefreshUrl();
-      this._refreshing = true;
-      try {
-        const response = await fetch(url, {signal, headers: {'X-Home-Refresh': 'sync'}});
-        if (!response.ok) return;
-        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-        const next = page.getElementById('home');
-        if (!next || next.querySelector('#onboarding-feed') || !active()) return;
-        const panel = next.dataset.homePanel;
-        const assets = JSON.parse(page.getElementById('home-area-assets').textContent);
-        await loadHomeScripts(assets.scripts[panel] || [], assets.version, active);
-        if (!active() || (boardIdle && !boardIdle())) return;
-        Alpine.destroyTree(root);
-        htmx.swap(root, next.outerHTML, {swapStyle: 'outerHTML', settleDelay: 0});
-        const tv = page.querySelector('body > .tv-session');
-        if (tv && !document.querySelector('body > .tv-session')) document.body.append(tv);
-      } catch (error) {
-        if (!signal.aborted) console.debug('[Home sync] refresh unavailable', error);
-      } finally {
-        this._refreshing = false;
-        if (this._refreshPending) this._syncSchedule?.();
-      }
     },
   };
 }

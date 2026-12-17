@@ -19,7 +19,6 @@ const landmarks = new Map([
   ['vibe_definitions', [-650, 2200]],
   ['taste_groups', [-3550, 2000]],
   ['recommendation_pools', [-4400, 200]],
-  ['rec_model_selection_runs', [-3900, -1700]],
   ['metadata_conflicts', [850, -1250]],
   ['measurements', [-1600, 1950]],
   ['audio_annotations', [-1620, 3050]],

@@ -270,7 +270,7 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
     vectors = {name: embeddings.rows(store.conn, name) for name in embeddings.SPACES}
     assert all(rows for name, rows in vectors.items() if name != 'rec_discovered_content_vectors')
     settings = {key: store.settings.get_setting(key) for key in (
-        'rec_mode_fit_inputs', 'rec_embed_method', 'rec_dim')}
+        'rec_mode_fit_inputs', 'rec_dim')}
     fit_version = store.rec_refresh.version()
     store.tracks.set_track_genre(tids[0], 'Classical')
     revision = store.rec_refresh.revision()
@@ -417,7 +417,7 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
     store.settings.set_setting('rec_dim', '4')
     # Numerical equivalence belongs to the two real fitting owners above. Keep
     # capture, invalidation, worker dispatch and SQL/file model publication real.
-    def completed_fit(baskets, *, dim, method, weights):
+    def completed_fit(baskets, *, dim, weights):
         keys = sorted({key for basket in baskets for key in basket})
         matrix = np.zeros((len(keys), dim), dtype=np.float32)
         matrix[:, 0] = 1.

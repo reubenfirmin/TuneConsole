@@ -656,14 +656,21 @@ def test_prior_destination_requires_confirmed_absence_before_replacement(store, 
 
     client.get_playlist = read
     first = import_spotify_library(store, raw, client, account, 100)
-    assert first['playlists_failed'] == 1 and len(client.created) == 1
+    assert first['playlists_imported'] == 1 and first['tracks_imported'] == 2
+    playlist, = store.playlists.get_playlists()
+    assert playlist_videos(store, playlist.id) == ['yt-One', 'yt-Two']
     if missing:
+        assert settle_mirror(store.youtube, playlist.id, {account: client}) == 'pending_remote'
         client.deleted.append(previous)
+        assert settle_mirror(store.youtube, playlist.id, {account: client}) == 'remote_removed'
     else:
+        with pytest.raises(ValueError, match='complete playlist'):
+            settle_mirror(store.youtube, playlist.id, {account: client})
         client.get_playlist = original
+    assert len(client.created) == 1
     second = import_spotify_library(store, raw, client, account, 101)
-    assert second['playlists_imported'] == 1
-    assert second['tracks_imported'] == 2
+    assert second['playlists_skipped'] == 1
+    assert second['tracks_imported'] == 0
     playlist, = store.playlists.get_playlists()
     assert settle_mirror(store.youtube, playlist.id, {account: client}) == 'confirmed'
     assert len(client.created) == 1 + int(missing)
@@ -672,8 +679,8 @@ def test_prior_destination_requires_confirmed_absence_before_replacement(store, 
     assert saved['source_video_ids'] == ['yt-One', 'yt-Two']
 
 
-@pytest.mark.parametrize('published_prefix', [False, True])
-def test_prior_provider_first_import_keeps_remote_and_local_identity(store, published_prefix):
+@pytest.mark.parametrize('published_prefix,known_id', [(False, True), (True, True), (False, False)])
+def test_prior_provider_first_import_keeps_remote_and_local_identity(store, published_prefix, known_id):
     from yt_playlist.controllers.spotify_library_parse import _fingerprint, _song_key
     from yt_playlist.util.matching import normalize
 
@@ -694,18 +701,20 @@ def test_prior_provider_first_import_keeps_remote_and_local_identity(store, publ
     fingerprint = _fingerprint('playlist', normalize('Road songs'),
                                *(str(_song_key(title, 'Artist')) for title in ('One', 'Two')))
     store.settings.save_spotify_transfer(identity, fingerprint, {
-        'source_video_ids': ['yt-One', 'yt-Two'], 'ytm_playlist_id': remote,
+        'source_video_ids': ['yt-One', 'unavailable-upload'], 'ytm_playlist_id': remote if known_id else None,
         'marker': 'old import marker', 'complete': False, 'order_verified': False,
         'last_run_added': 1, 'updated_at': 90})
 
     report = import_spotify_library(store, raw, client, identity, 100)
 
     assert report['playlists_imported'] == 1
-    assert report['tracks_imported'] == 1
+    assert report['tracks_imported'] == (1 if published_prefix else 2)
     playlist, = store.playlists.get_playlists()
     assert previous is None or playlist.id == previous
-    assert playlist.provider_playlist_id == remote
+    assert client.added == [(remote, ['yt-One'])]
+    assert store.settings.spotify_transfer_receipts(identity)[fingerprint]['source_video_ids'] == ['yt-One', 'yt-Two']
     assert settle_mirror(store.youtube, playlist.id, {identity: client}) == 'confirmed'
+    assert store.youtube.mirror_state(playlist.id)['provider_playlist_id'] == remote
     assert [item['primary_video_id'] for item in store.playlists.device_playlist(playlist.id)['entries']] == [
         'yt-One', 'yt-Two']
     assert [item['videoId'] for item in client._tracks[remote]] == ['yt-One', 'yt-Two']

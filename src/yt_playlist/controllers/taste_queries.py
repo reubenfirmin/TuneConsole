@@ -164,9 +164,6 @@ class TasteQueries:
         )
         return data
 
-    def selection(self, now, *, limit=6, offset=0):
-        return {'selection': self.readings.selection(now, limit=limit, offset=offset)}
-
     def vibe_fit(self):
         return self.readings.vibe_training()
 
@@ -205,7 +202,7 @@ class TasteQueries:
         if panel == 'patterns':
             return {'listening_patterns': self.readings.listening_patterns(now)}
         if panel == 'health':
-            return {**self.model_status(), **self.selection(now), 'spotify_history': self.history.spotify_history_stats()}
+            return {**self.model_status(), 'spotify_history': self.history.spotify_history_stats()}
         if panel == 'feedback':
             return self.feedback(page=page)
         raise KeyError(panel)

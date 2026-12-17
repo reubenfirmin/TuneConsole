@@ -10,10 +10,9 @@ Lane and genre *weights* are NOT here - those are multiplicative weights stored 
 module owns the scalar params (windows, ratios, counts, penalties), stored in the `settings`
 table as `rec_param:<name>` keys.
 
-Embedding internals (dim, method, item2vec hyperparams, seeds) are deliberately NOT exposed:
-hand-setting them only degrades quality, so they stay managed by Auto-tune.
 """
 from dataclasses import dataclass
+from yt_playlist.library.listen_derive import ExitRules
 from yt_playlist.core.recommendation_settings import LANES, LANE_NAMES, MAX_TRACK_MINUTES
 from yt_playlist.core.taste_settings import CHECKPOINT as CHECKPOINT_SETTING
 from yt_playlist.rec.vector_math import clamp
@@ -37,7 +36,26 @@ class ParamSpec:
     percentage: bool = False
 
 
+TRACK_WEIGHTS = (
+    ('affinity', 'Lasting interest', 'Favor recordings with established support or direct feedback.', 1.),
+    ('appetite', 'Current interest', 'Give temporary requests and recent responses more influence.', .75),
+    ('fatigue', 'Repeat pressure', 'Give recently repeated music more time to rest.', .75),
+    ('artist', 'Artist evidence', 'Carry some of an artist’s interest and repeat pressure to their songs.', .3),
+    ('release', 'Album evidence', 'Carry some of a known release’s interest and repeat pressure to its songs.', .2),
+    ('wheelhouse', 'Wheelhouse freshness', 'Give less exposed songs an advantage among familiar interests.', .15),
+    ('explore', 'Explore freshness', 'Give less exposed Library recordings more room in Explore.', 1.),
+    ('complete', 'Predicted completion', 'Favor a higher than usual chance of finishing a song.', .5),
+    ('early', 'Predicted early exit', 'Reduce the rank when an early exit is unusually likely.', 1.),
+    ('late', 'Predicted late Next', 'Reduce the rank when skipping near the end is unusually likely.', .25),
+    ('like', 'Predicted Like', 'Favor songs more likely than usual to earn a Like.', 1.),
+    ('skull', 'Predicted skull', 'Reduce the rank when a skull is unusually likely.', 1.),
+    ('pause', 'Predicted pause', 'Reduce the rank for likely pauses. Off by default because pauses can be interruptions.', 0.),
+    ('return', 'Predicted return', 'Favor songs more likely to be played again within seven days.', 1.),
+)
+
 PARAMS = [
+    *(ParamSpec('track_rank_' + name, label, 'graduation', help_text, 0., 3., .05, default)
+      for name, label, help_text, default in TRACK_WEIGHTS),
     ParamSpec('album_collab_weight', 'Album fit: playlist patterns', 'discovery',
               'Share of album affinity supplied by the track embedding when both playlist patterns '
               'and content features are available. Releases without one source use the available source.',
@@ -58,8 +76,8 @@ PARAMS = [
               "Additional support after exact-context playback is confirmed. Successful creation alone "
               "does not supply this support. Shared response mass is capped per group and UTC day.", 0, 1, .05, .25),
     ParamSpec("bandit_reward_completion", "Mix response: observed track completion", "discovery",
-              "Additional support when an attributed playhead reaches the existing completion rule. "
-              "One or many completions share a group-day cap; completion does not prove enjoyment.", 0, 1, .05, .5),
+              "Additional support when listening reaches the completion threshold. "
+              "Completions share one daily limit for each group.", 0, 1, .05, .5),
     ParamSpec("bandit_reward_promotion", "Mix response: explicit adoption", "discovery",
               "Support for explicitly adopting a generated playlist into the collection. Saving a generated "
               "copy alone is not adoption. Shared response mass is capped per group and UTC day.", 0, 1, .05, 1),
@@ -69,8 +87,20 @@ PARAMS = [
     ParamSpec("bandit_window_d", "Mix choice evidence window (days)", "discovery",
               "Mix choice evidence uses offers and successful creations within this wall-clock window. "
               "Older evidence expires; this does not remove saved musical interests.", 1, 365, 1, 90, integer=True),
+    ParamSpec("choice_completion_ratio", "Completion fraction", "discovery",
+              "Share of a song heard before a verified ending counts as complete.",
+              .55, 1, .05, ExitRules().completion_ratio),
+    ParamSpec("choice_bounce_s", "Accidental start (seconds)", "discovery",
+              "Leaving before this much listening counts as a bounce and carries no rejection.",
+              0, 15, 1, ExitRules().bounce_s),
+    ParamSpec("choice_skip_ratio", "Early exit fraction", "discovery",
+              "An early skip must fall within both this share of the song and the time limit.",
+              .05, .5, .05, ExitRules().skip_ratio),
+    ParamSpec("choice_skip_max_s", "Early exit limit (seconds)", "discovery",
+              "Maximum listening time for an early skip. Later Next presses are separate.",
+              15, 300, 5, ExitRules().skip_max_s),
     ParamSpec("choice_recent_w", "Recent listening choices", "discovery",
-              "Shared interest support from deliberate album, mix and On air choices. "
+              "Shared interest support from deliberate album, mix and song choices. "
               "Episode influence is capped; passive generated tracks add no separate support.",
               0, 2, .05, .3),
     ParamSpec("choice_retention_d", "Unanswered choice retention (days)", "discovery",
@@ -83,7 +113,7 @@ PARAMS = [
               1, 90, 1, 7, integer=True),
     ParamSpec("choice_saved_days", "Choice days for saved support", "discovery",
               "Distinct local listening days before a confirmed interest earns lasting support across formats. "
-              "Radio branches within one episode are correlated and capped.",
+              "Repeated choices within a listening episode share support.",
               2, 30, 1, 3, integer=True),
     ParamSpec("choice_saved_w", "Saved choice support", "discovery",
               "Standing support after repeated choice days clear the threshold. Removing source "
@@ -166,13 +196,21 @@ PARAMS = [
     # is the §B (genre/era/audio) fraction vs the §A co-curation block (collab = 1 - content, the
     # cluster_content_weight convention); edge_weight adds the §C Last.fm-edge bonus on top. ---
     ParamSpec("artist_content_weight", "Related artists: musical similarity", "discovery",
-              "Balance genre, era, and audio similarity against shared playlist membership. "
-              "0 uses only playlists; higher can also connect artists you have not put together.",
+              "Balance genre, era and sound against how often artists appear together in collections "
+              "and listening days. Set to zero to turn off musical similarity.",
               0.0, 1.0, 0.05, 0.30),
     ParamSpec("artist_edge_weight", "Related artists: Last.fm influence", "discovery",
-              "How much Last.fm's similar-artist links contribute alongside playlist and musical similarity. "
-              "This can connect artists outside your library.",
+              "Add weight to Last.fm matches and balance them against YouTube Music when both services "
+              "suggest an artist. Set to zero to ignore Last.fm.",
               0.0, 1.0, 0.05, 0.10),
+    ParamSpec("artist_youtube_weight", "Related artists: YouTube Music influence", "discovery",
+              "Give more weight to artists near the top of YouTube Music’s related lists. "
+              "Set to zero to ignore those lists.",
+              0.0, 1.0, 0.05, 0.20),
+    ParamSpec("artist_provider_scale", "Related artists: matches from services alone", "discovery",
+              "When local matches exist, keep this share of the score for artists suggested only by "
+              "Last.fm or YouTube Music. Zero hides those suggestions. Without local matches, keep the full score.",
+              0.0, 1.0, 0.05, 0.65, percentage=True),
     # --- Breadth steering (#7). The interactive Breadth bar on the Home fingerprint binds to
     # breadth_bias; breadth_gain is its sensitivity. Default 0 == today's behaviour. ---
     ParamSpec("breadth_bias", "Genre variety", "discovery",
@@ -242,6 +280,9 @@ PARAMS = [
               0.0, 1.0, 0.05, 0.25),
     ParamSpec("recent_horizon_days", "How far back recent listening reaches (days)", "transient",
               "Only activity within this many days can shape recent picks. Move right to include older activity; move left to focus on the newest activity.", 7, 90, 1, 30, integer=True),
+    ParamSpec("fatigue_half_plays", "Other plays to halve repeat fatigue", "transient",
+              "Hearing other songs, artists or albums gives each one a rest. Higher values keep repeat fatigue longer.",
+              1, 100, 1, 6, integer=True),
     # --- Skips (#84 read-time classification of track_exit/bye rows). Defaults mirror the
     # play and like transient channels: a moderate push with a two-week memory. ---
     ParamSpec("skip_transient_w", "Recent skips: influence", "transient",
@@ -250,6 +291,44 @@ PARAMS = [
               "After this many days, a skip affects your picks half as much. Move right to keep older skips relevant longer.",
               1, 60, 1, 14, integer=True),
     # --- Learning (graduation: recent signals become permanent preferences). ---
+    ParamSpec("calibration_smoothing", "Response rate smoothing", "graduation",
+              "Equivalent observations shared equally between both outcomes. Higher values temper estimates from a few plays.",
+              .25, 12, .25, 1.),
+    ParamSpec("calibration_confidence_days", "Days for half confidence", "graduation",
+              "Independent listening days needed for half confidence when responses agree. Mixed responses reduce confidence in a direction.",
+              1, 90, 1, 12, integer=True),
+    ParamSpec("confidence_days", "Days for half confidence in one song, artist or album", "graduation",
+              "Raise this to rely longer on your usual listening habits while learning about each song, artist or album.",
+              1, 90, 1, 2, integer=True),
+    ParamSpec("confidence_conflict", "Confidence lost when responses disagree", "graduation",
+              "An even split reduces confidence by this fraction. Set to 0 to give mixed responses the same weight as consistent ones.",
+              0., 1., .05, .5),
+    ParamSpec("forecast_penalty", "Response forecast regularization", "graduation",
+              "Raise this to keep forecasts closer to your usual response rates.",
+              1, 200, 1, 30, integer=True),
+    ParamSpec("forecast_scale_floor", "Minimum variation for forecast inputs", "graduation",
+              "Raise this to reduce the influence of small differences in your listening history.",
+              .01, 1., .01, .1),
+    ParamSpec("permanent_days", "Independent listening days", "graduation",
+              "Minimum separate days supporting the same preference within recent memory.",
+              2, 14, 1, 3, integer=True),
+    ParamSpec("permanent_support", "Net support needed", "graduation",
+              "Opposing days subtract from support. Repeating songs in one session adds no extra days.",
+              .25, 5, .125, 1.5),
+    ParamSpec("permanent_play", "Support per listening day", "graduation",
+              "Strength of a day of listening toward a lasting preference.", 0, 1, .025, .25),
+    ParamSpec("permanent_generated", "Completed generated play strength", "graduation",
+              "Share of ordinary listening support earned by completing a generated selection.",
+              0, 1, .05, .5, percentage=True),
+    ParamSpec("permanent_fade_days", "Lasting preference half-life (days)", "graduation",
+              "After recent memory ends, continued listening to other music halves old support in this many days.",
+              7, 730, 1, 180, integer=True),
+    ParamSpec("permanent_gain", "Maximum lasting adjustment", "graduation",
+              "Limit how much sustained listening can raise or lower a preference.",
+              .05, 1, .05, .8, percentage=True),
+    ParamSpec("permanent_scale", "Support for half the adjustment", "graduation",
+              "Higher values require more independent support for the same change.",
+              .25, 20, .25, 4.),
     ParamSpec("theme_threshold", "Learning threshold", "graduation",
               "Amount of repeated activity needed to change a saved genre, era, or artist preference. "
               "Higher requires more evidence and learns more slowly.", 0.2, 5.0, 0.1, 1.2),

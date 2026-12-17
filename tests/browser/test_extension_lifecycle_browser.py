@@ -239,6 +239,14 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
 
         harness.restart_backend = restart_backend
         eventually(lambda: bridge.connected, "installed extension did not connect")
+        if bootstrap == 'full_app':
+            # First install opens Home. Let it finish before each test opens
+            # its own starting URL in the one available app tab.
+            origin = worker.evaluate('TC_CONFIG.appOrigin')
+            eventually(lambda: any(tab.url.startswith(origin + '/') for tab in context.pages))
+            for tab in context.pages:
+                if tab.url.startswith(origin + '/'):
+                    tab.close()
         yield harness
     finally:
         if context is not None:
@@ -524,7 +532,9 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     # This case verifies audible resume. The default fixture contains silence,
     # which correctly cannot confirm output even when its media clock advances.
     h.music_content['render'] = lambda: HTML.read_text().replace("params.get('audible') === 'true'", "true")
-    page = h.context.new_page()
+    # Relaunching Chromium reloads the unpacked extension, which opens Home.
+    h.eventually(lambda: any(tab.url.startswith(origin + '/') for tab in h.context.pages))
+    page = next(tab for tab in h.context.pages if tab.url.startswith(origin + '/'))
     page.set_viewport_size({"width": 1440, "height": 1000})
     page.goto(origin + "/#radio")
     history_play = page.locator('[data-radio-position="0"]').first
@@ -929,9 +939,97 @@ def test_playlist_continuation_recovers_a_paused_track_without_switching_tabs(in
     assert len(observed.today) == 3
 
 
+@pytest.mark.parametrize("control", ["app", "native"])
+def test_next_recovers_when_only_the_selected_row_changes(installed_bridge, control):
+    h = installed_bridge
+    music = _music(h, "?playing=true&v=Voyance&list=PL_radio")
+    music.evaluate("""() => {
+        fixture.prepareNext('FirstSleep');
+        const state = document.querySelector('ytmusic-player-queue').queue.store.store.getState().queue;
+        const row = id => ({playlistPanelVideoRenderer: {videoId: id}});
+        state.items.unshift(row('previous'));
+        state.items.push(row('UniversalTraveler'));
+        state.items[2].playlistPanelVideoRenderer.navigationEndpoint.watchEndpoint.index = 2;
+        fixture.selection = () => state.selectedItemIndex;
+        fixture.presses = 0;
+        window.addEventListener('tc-next-result', e => {
+            if (e.detail.status === 'accepted') fixture.presses++;
+        });
+        const selectOnly = () => { state.selectedItemIndex = 2; fixture.sample(); };
+        document.querySelector('.next-button button').onclick = () => { fixture.presses++; selectOnly(); };
+        document.querySelector('ytmusic-app').addEventListener('yt-navigate', event => {
+            event.stopImmediatePropagation();
+            const watch = event.detail.endpoint.watchEndpoint;
+            fixture.watchCommands.push(watch);
+            selectOnly();
+            if (fixture.allowPlayback) {
+                fixture.videoId = watch.videoId;
+                fixture.setBar(); fixture.setMedia(); fixture.sample();
+            }
+        }, true);
+    }""")
+    _sample(h, music)
+    frame = {"type": "radio-session", "playlist": "PL_radio",
+             "videoIds": ["previous", "Voyance", "FirstSleep", "UniversalTraveler"],
+             "advanceFrom": {"indices": [0, 1, 2], "brandId": "brand-A"}}
+    h.bridge.send_control(frame)
+    music.wait_for_function("window.__tcRadioSession.inspect().expected?.videoIds[1] === 'Voyance'")
+    for count in (1, 2):
+        if control == "app":
+            h.bridge.send_control({"type": "next", "videoId": "Voyance", "brandId": "brand-A"})
+        else:
+            music.locator(".next-button button").click()
+        music.wait_for_function("n => fixture.presses >= n && fixture.selection() === 2", arg=count, timeout=5000)
+        # An ordinary publication can arrive between the two accepted requests.
+        h.bridge.send_control(frame)
+    music.wait_for_function("fixture.videoId === 'Voyance' && !document.querySelector('video').paused")
+    music.evaluate('fixture.allowPlayback = true')
+    music.wait_for_function("fixture.videoId === 'FirstSleep'", timeout=8000)
+    h.eventually(lambda: (h.bridge.now_playing or {}).get('video_id') == 'FirstSleep')
+    commands = music.evaluate('fixture.watchCommands')
+    assert commands and all(w == {'videoId': 'FirstSleep', 'playlistId': 'PL_radio', 'index': 2}
+                            for w in commands)
+    music.evaluate("fixture.sample()")
+    music.wait_for_timeout(2300)
+    assert music.evaluate('fixture.watchCommands') == commands
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "replacement"])
+def test_pending_next_cannot_cross_a_queue_change(installed_bridge, stop):
+    h = installed_bridge
+    music = _music(h, "?playing=true&v=first&list=PL_radio")
+    music.evaluate("""() => {
+        fixture.prepareNext('stale');
+        document.querySelector('ytmusic-app').polymerController = null;
+        fixture.nextRequests = [];
+        window.addEventListener('tc-next', e => fixture.nextRequests.push(e.detail), {capture: true});
+    }""")
+    _sample(h, music)
+    frame = {"type": "radio-session", "playlist": "PL_radio", "videoIds": ["first", "chosen"],
+             "advanceFrom": {"indices": [0], "brandId": "brand-A"}}
+    h.bridge.send_control(frame)
+    music.wait_for_function("window.__tcRadioSession.inspect().expected?.videoIds[1] === 'chosen'")
+    h.bridge.send_control({"type": "next", "videoId": "first", "brandId": "brand-A"})
+    music.wait_for_function("fixture.nextRequests.length")
+    if stop:
+        h.bridge.send_control({"type": "radio-session", "stop": True})
+        music.wait_for_function("!window.__tcRadioSession.inspect().expected")
+    else:
+        h.bridge.send_control({**frame, "videoIds": ["first", "replacement"]})
+        music.wait_for_function("window.__tcRadioSession.inspect().expected?.videoIds[1] === 'replacement'")
+    music.evaluate("document.querySelector('ytmusic-app').polymerController = {}")
+    h.eventually(lambda: h.worker.evaluate(
+        "async () => !(await chrome.storage.local.get('next-intent'))['next-intent']"),
+        lambda: music.evaluate("({requests:fixture.nextRequests, commands:fixture.watchCommands})"))
+    assert music.evaluate('fixture.videoId') == 'first'
+    assert music.evaluate('fixture.watchCommands') == []
+    assert music.evaluate('fixture.clicks') == []
+
+
 def test_dislike_rates_via_api_and_skips_the_radio_queue(installed_bridge):
     h = installed_bridge
     owner = _music(h, "?playing=true&v=radio-song&list=PL_radio")
+    owner.evaluate("fixture.prepareNext('radio-song-next')")
     h.eventually(lambda: len(_plays(h)) == 1)
     _sample(h, owner)
     h.bridge.send_control({
@@ -946,11 +1044,14 @@ def test_dislike_rates_via_api_and_skips_the_radio_queue(installed_bridge):
         req["url"].endswith("/youtubei/v1/like/dislike") and req["body"].get("target", {}).get("videoId") == "radio-song"
         for req in h.requests
     ))
-    assert owner.evaluate("fixture.clicks") == ["next"]
+    assert owner.evaluate("fixture.clicks") == []
+    assert owner.evaluate("fixture.watchCommands") == [
+        {"videoId": "radio-song-next", "playlistId": "PL_radio", "index": 1}]
     assert owner.evaluate("fixture.playlist") == "PL_radio"
     h.bridge.send_control({"type": "next", "videoId": "radio-song"})
     _sample(h, owner)
-    assert owner.evaluate("fixture.clicks") == ["next"]
+    assert owner.evaluate("fixture.clicks") == []
+    assert owner.evaluate("fixture.watchCommands.length") == 1
 
 
 @pytest.mark.parametrize("first,hold_document", [

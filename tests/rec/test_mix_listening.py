@@ -7,8 +7,9 @@ from yt_playlist.library import mix_listening
 from yt_playlist.composition import listening_composition
 from yt_playlist.rec import embedding_vectors, rec_params
 from yt_playlist.composition import taste_reading_composition
-from yt_playlist.rec import scoring, surfaces, transient
+from yt_playlist.rec import scoring, transient
 from tests.conftest import seed_catalog_track
+from tests.group_support import publish_keyed
 
 
 def test_flat_group_prior_uses_current_stable_identities(monkeypatch):
@@ -28,22 +29,22 @@ def test_prepared_reading_reuses_plays_and_updates_at_window_boundaries(store, m
     keys = ['today-a', 'today-b', 'now-a', 'now-b']
     for key in keys:
         seed_catalog_track(store, key, key, 'Artist', video_id='v-' + key)
-    store.rec_model.replace_rec_vectors([(key, np.array(direction, dtype=np.float32).tobytes())
-        for key, direction in zip(keys, ([1, 0], [1, 0], [0, 1], [0, 1]), strict=True)])
+    groups = publish_keyed(store, [('Jazz', keys[:2], .1), ('House', keys[2:], .9)])
+    head = {'groups': [{'group_id': group} for group in set(groups.values())]}
+    monkeypatch.setattr(embedding_vectors, 'load_vectors', lambda *a, **kw: pytest.fail('unexpected vector read'))
     rec_params.set_param(store, 'now_min_events', 2)
     earlier = [(key, 'v-' + key, midnight - 7200 + i * 60) for i, key in enumerate(keys[:2])]
     store.history.import_listening_events(account, earlier, source_timezone='UTC')
     start = midnight - 60
     store.history.record_play_event(account, keys[2], 'v-now-a', start, source_timezone='UTC')
     assert mix_listening.prepare(store, start)
-    _, matrix, index = embedding_vectors.load_vectors(store)
-    assert matrix is not None
     half = rec_params.get_param(store, 'session_halflife_h')
     today_gain = rec_params.get_param(store, 'session_alpha')
     now_gain = rec_params.get_param(store, 'now_gain')
-    current, today = listening_composition.track_tilts(store, start, matrix, index)
-    assert current is None
-    assert mix_listening.read(store, start).direction('collaborative', start, 2) == pytest.approx(today * today_gain)
+    shares, gain = mix_listening.group_prior(store, head, start)
+    assert gain == today_gain
+    expected = sum(2 ** ((ts - start) / (3600 * half)) for _, _, ts in earlier) / 2
+    assert shares == pytest.approx({groups[keys[0]]: expected})
 
     def forbidden(*args, **kwargs):
         pytest.fail('a compatible reading must be reused without reacquiring play history')
@@ -52,24 +53,16 @@ def test_prepared_reading_reuses_plays_and_updates_at_window_boundaries(store, m
         patch.setattr(mix_listening, '_capture', forbidden)
         at = start + 10
         assert not mix_listening.prepare(store, at)
-        reading = mix_listening.read(store, at)
-        expected = today * today_gain * 2 ** (-10 / (3600 * half))
-        assert reading.direction('collaborative', at, 2) == pytest.approx(expected)
+        assert mix_listening.group_prior(store, head, at)[1] == pytest.approx(today_gain * 2 ** (-10 / (3600 * half)))
 
     at = start + 30
     store.history.record_play_event(account, keys[3], 'v-now-b', at, source_timezone='UTC')
-    assert mix_listening.prepare(store, at)
-    assert mix_listening.read(store, at).direction('collaborative', at, 2)[1] == pytest.approx(now_gain)
-
-    assert mix_listening.prepare(store, midnight)
-    assert mix_listening.read(store, midnight).direction('collaborative', midnight, 2) == pytest.approx([0., now_gain])
-    store.rec_model.replace_rec_vectors([(key, np.array([1, 0], dtype=np.float32).tobytes()) for key in keys])
-    assert mix_listening.read(store, midnight).direction('collaborative', midnight, 2) is None
-    assert mix_listening.prepare(store, midnight)
-    assert mix_listening.read(store, midnight).direction('collaborative', midnight, 2) == pytest.approx([now_gain, 0.])
+    for moment in (at, midnight):
+        assert mix_listening.prepare(store, moment)
+        assert mix_listening.group_prior(store, head, moment) == ({groups[keys[2]]: 1.}, now_gain)
     expired = midnight + 1800
     assert mix_listening.prepare(store, expired)
-    assert mix_listening.read(store, expired).direction('collaborative', expired, 2) is None
+    assert mix_listening.group_prior(store, head, expired)[0] == {}
 
 
 @pytest.mark.parametrize('stream_position', [0, 950])
@@ -98,9 +91,9 @@ def test_generated_completion_carries_from_today_to_recent(file_backed_store, mo
     store.player_events.record_player_event(account, 'ended', 'v-autoplay', 200, 200, mix, None, now - 46)
 
     assert listening_composition.today_coverage(store, now)['eligible_tracks'] == 1
-    assert dict(transient.recent_sources(store, now)[1]) == {'selected': now - 40}
+    assert transient.recent_sources(store, now)[1] == []
     assert mix_listening.prepare(store, now)
-    assert mix_listening.read(store, now).spaces == {}
+    assert mix_listening.observed_context(store, now)["session_plays"] == 1
 
     # A delayed completion and its duplicate both refer to the same live play.
     if stream_position:
@@ -119,11 +112,9 @@ def test_generated_completion_carries_from_today_to_recent(file_backed_store, mo
     coverage = listening_composition.today_coverage(store, now)
     assert (coverage['tracks'], coverage['eligible_tracks']) == (4, 2)
     plays = listening_composition.layer_plays(store, now)
-    assert plays.today == {'selected': now - 40, 'finished': now - 300}
-    assert plays.today_weights == {'finished': .5}
-    half = rec_params.get_param(store, 'session_halflife_h') * 3600
-    expected = [.25 * 2 ** (-300 / half), 0., 0., .5 * 2 ** (-40 / half)]
-    assert mix_listening.read(store, now).spaces['collaborative'][1] == pytest.approx(expected)
+    assert plays.current == {"selected": now - 40, "finished": now - 300}
+    assert plays.current_weights == {"finished": .5}
+    assert plays.today == {}
 
     store.history.record_history_plays(account, now, [('finished', 'Today')], source_timezone='UTC')
     tomorrow = now + 86400
@@ -135,7 +126,7 @@ def test_generated_completion_carries_from_today_to_recent(file_backed_store, mo
     today_scores = scoring.personalized_track_components(store, None, directions, index, now, content_vecs=content)
     recent_scores = scoring.personalized_track_components(store, None, directions, index, tomorrow, content_vecs=content)
     finished, chosen = index['finished'], index['selected']
-    assert today_scores['session'][finished] == pytest.approx(expected[finished] * rec_params.get_param(store, 'session_alpha'))
+    assert today_scores["session"][finished] == today_scores["now"][finished] == 0.
     for component in ('transient', 'audio'):
         assert today_scores[component][finished] == today_scores[component][chosen] == 0.
         assert 0. < recent_scores[component][finished] < recent_scores[component][chosen]
@@ -171,24 +162,6 @@ def test_generated_play_after_rewind_counts_distinct_progress(store, monkeypatch
     assert coverage['eligible_tracks'] == int(finishes)
 
 
-def test_shared_ranks_work_without_playlists_or_recent_scoring(store, monkeypatch):
-    for key in ('a', 'b'):
-        seed_catalog_track(store, key, 'Track ' + key, 'Artist ' + key, video_id='v-' + key)
-    store.rec_model.replace_rec_vectors([(key, np.array(direction, dtype=np.float32).tobytes())
-        for key, direction in (('a', [1, 0]), ('b', [0, 1]))])
-    now = 100_000.
-    mix_listening.prepare(store, now)
-    prepared = mix_listening.read(store, now)
-    assert prepared.spaces == {}
-
-    def forbidden(*args, **kwargs):
-        pytest.fail('prepared Mix Tape ranks must omit RECENT')
-
-    monkeypatch.setattr(scoring.transient, 'centroid_tilt', forbidden)
-    monkeypatch.setattr(scoring.transient, 'facet_leans', forbidden)
-    assert {row.key for row in surfaces.explore_for_you(store, now, mix_listening=prepared)} == {'a', 'b'}
-
-
 def test_publication_clears_wait_and_the_next_conflict_starts_a_new_one(file_backed_store, monkeypatch):
     store = file_backed_store
     now = 1795104000.
@@ -202,7 +175,7 @@ def test_publication_clears_wait_and_the_next_conflict_starts_a_new_one(file_bac
     for offset, key in enumerate(('first', 'second')):
         assert store.history.record_play_event(account, key, 'v-' + key, now - 30 + 10 * offset)
     assert mix_listening.prepare(store, now)
-    previous = mix_listening.rank_input(store, now)
+    previous = mix_listening.observed_context(store, now)
     assert previous
 
     capture = mix_listening._capture
@@ -223,54 +196,20 @@ def test_publication_clears_wait_and_the_next_conflict_starts_a_new_one(file_bac
 
     assert store.history.record_play_event(account, 'third', 'v-third', now + 10)
     defer(now + 10)
-    assert mix_listening.rank_input(store, now + 10) == previous
+    assert mix_listening.observed_context(store, now + 10) == previous
     assert diagnostics.waiting[phase] == clock[0]
     assert diagnostics.reasons[phase, 'source:recordings'] == 1
 
     clock[0] += 1
     assert mix_listening.prepare(store, now + 11)
-    applied = mix_listening.rank_input(store, now + 11)
+    applied = mix_listening.observed_context(store, now + 11)
     assert applied != previous
-    assert mix_listening.read(store, now + 11).direction('collaborative', now + 11, 2)[1] > 0
+    assert applied["session_plays"] == 3
     assert phase not in diagnostics.waiting
 
     clock[0] += 1
     assert store.history.record_play_event(account, 'fourth', 'v-fourth', now + 20)
     defer(now + 20)
-    assert mix_listening.rank_input(store, now + 20) == applied
+    assert mix_listening.observed_context(store, now + 20) == applied
     assert diagnostics.waiting[phase] == clock[0]
     assert diagnostics.reasons[phase, 'source:recordings'] == 2
-
-
-def test_prepared_listening_identity_tracks_applied_directions(store):
-    account = store.accounts.upsert_account('main', None, True)
-    now = 100_000.
-    rec_params.set_param(store, 'now_min_events', 2)
-    rows = []
-    for key, direction in (('a', [1, 0]), ('b', [1, 0]), ('c', [0, 1])):
-        seed_catalog_track(store, key, key, 'Artist', video_id='v-' + key)
-        rows.append((key, np.array(direction, dtype=np.float32).tobytes()))
-    store.rec_model.replace_rec_vectors(rows)
-    for index, key in enumerate(('a', 'b')):
-        store.history.record_play_event(account, key, 'v-' + key, now - 30 + index * 10, source_timezone='UTC')
-
-    def capture():
-        with store.read_snapshot() as snapshot:
-            return mix_listening.ranking_policy(mix_listening.read(snapshot.store, now), now)
-
-    neutral = capture()
-    assert mix_listening.prepare(store, now)
-    active = capture()
-    assert active != neutral
-    assert neutral['directions'] == {}
-    assert active['horizons'] == ['NOW', 'TODAY']
-    assert set(active['directions']) == {'collaborative'}
-    assert capture() == active
-
-    store.rec_model.replace_rec_vectors([(key, np.frombuffer(blob, dtype=np.float32)[::-1].tobytes())
-                                         for key, blob in rows])
-    assert mix_listening.rank_input(store, now) == ()
-    assert mix_listening.prepare(store, now)
-    replacement = capture()
-    assert replacement['directions'] != active['directions']
-    assert not mix_listening.prepare(store, now)

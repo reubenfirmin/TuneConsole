@@ -123,15 +123,19 @@ def _learning_sections(controls):
         ("memory", "Recent memory", "teal",
          "Choose how quickly older plays, likes, skips, and More/Less requests matter less. A fade time is how long an event takes to have half as much effect on your picks. The lookback sets the oldest activity that can count at all.", [
              ("", ("play_halflife_d", "mood_halflife_d", "like_halflife_d", "skip_halflife_d",
-                   "recent_horizon_days")),
+                   "recent_horizon_days", "fatigue_half_plays")),
          ]),
         ("session", "Current session", "violet",
          "Choose when the songs you are playing now start changing your picks, and how much earlier listening today still matters.", [
-             ("", ("now_min_events", "now_gain", "session_")),
+             ("", ("now_window_h", "now_min_events", "now_gain", "session_")),
          ]),
         ("lasting", "Lasting preferences", "amber",
          "Set how repeated evidence contributes to lasting genre, artist, and era preferences.", [
-             ("", ("theme_threshold", "graduate_", "source_w_")),
+             ("Listener calibration", ("calibration_",)),
+             ("Estimate confidence", ("confidence_",)),
+             ("Response forecasts", ("forecast_",)),
+             ("Personal track ranking", ("track_rank_",)),
+             ("", ("permanent_", "theme_threshold", "graduate_", "source_w_")),
          ]),
     ], ("transient", "graduation"), controls)
 
@@ -156,30 +160,6 @@ def settings_context(data):
                             for name in rec_params.SEMANTIC_PARAMS],
         "discovery_sections": _feature_sections(controls),
         "learning_sections": _learning_sections(learning_controls),
-    }
-
-
-def selection_context(data):
-    selection = data.get('selection')
-    if not selection:
-        return data
-    enriched, runs = {}, []
-    for run in selection.get('runs', []):
-        followup = dict(run.get('followup', {}))
-        start = run['ran_at']
-        followup.update(chart_series.comparison_paths(
-            followup.get('points', []), start, followup.get('updated_at', start)))
-        item = {**run, 'followup': followup}
-        enriched[id(run)] = item
-        runs.append(item)
-    return {
-        **data,
-        'selection': {
-            **selection,
-            'runs': runs,
-            'last': enriched.get(id(selection.get('last')), selection.get('last')),
-            'latest': enriched.get(id(selection.get('latest')), selection.get('latest')),
-        },
     }
 
 

@@ -13,7 +13,7 @@ from scipy.stats import rankdata
 from threadpoolctl import threadpool_limits
 
 from yt_playlist.rec import (choice_attribution, content_model, embedding_training, embedding_vectors,
-                             evidence_baskets, model_setup, ppr, rec_params, taste_context)
+                             evidence_baskets, ppr, rec_params, taste_context)
 from yt_playlist.repos import live_group_queries
 from .intent_inputs import digest, rating_inputs
 from .intent_models import auc, neighbors, predict, split
@@ -96,7 +96,7 @@ def capture(reader, obs):
         r['group'] = group.get(r['key'])
     data = embedding_vectors.content_inputs(reader)
     axes = reader.genres.feature_axes({g for g,_ in data.content.values() if g})
-    facts.update(setup=model_setup.current_setup(reader), content=data, axes=axes,
+    facts.update(dim=int(reader.settings.get_setting('rec_dim') or embedding_training.DIM), content=data, axes=axes,
                  params={k:rec_params.get_param(reader,'ppr_'+k) for k in ('alpha','iters','tol','rank_depth')})
     facts['edges'] = [tuple(t) for t in reader.conn.execute(
         'SELECT recording_a_id,recording_b_id,likeness*evidence_support,scored_at '
@@ -117,7 +117,7 @@ def freeze(database, observations, directory):
     path.write_text(json.dumps(facts))
     receipt = dict(observations=digest(observations), data=digest(path))
     (directory/'receipt.json').write_text(json.dumps(receipt))
-    print(receipt, facts['mix_counts'], facts['setup'], len(facts['edges']))
+    print(receipt, facts['mix_counts'], facts['dim'], len(facts['edges']))
 
 
 def load(directory):
@@ -149,7 +149,7 @@ def percentile(values):
 
 
 def svd_scores(facts, fold, baskets):
-    keys, matrix = embedding_training.build_vectors_from_baskets(baskets, **facts['setup'])
+    keys, matrix = embedding_training.build_vectors_from_baskets(baskets, dim=facts['dim'])
     idx = {k:i for i,k in enumerate(keys)}
     lists = [(str(j),j,[idx[k] for k in group if k in idx])
              for j,group in enumerate(fold['playlists'])]
@@ -248,8 +248,8 @@ def break_ties(local, music):
     return percentile(rankdata(local, method='dense') + .5*music)
 
 
-def musical_neighbors(rows, baskets, setup, labels):
-    keys,music = embedding_training.build_vectors_from_baskets(baskets,**setup)
+def musical_neighbors(rows, baskets, dim, labels):
+    keys,music = embedding_training.build_vectors_from_baskets(baskets, dim=dim)
     vectors = np.zeros((len(rows),music.shape[1]),dtype='f4')
     mapping = {r['key']:i for i,r in enumerate(rows)}
     if keys:
@@ -332,7 +332,7 @@ def assess_fold(facts,fold,plays):
     for rich in (False,True):
         prefix = 'rich_' if rich else ''
         scores[prefix+'svd'],scores[prefix+'ppr'] = collaborative(facts,fold,members,rich)
-    scores['music_svd'] = musical_neighbors(rows,fold['extra'],facts['setup'],earlier)
+    scores['music_svd'] = musical_neighbors(rows,fold['extra'],facts['dim'],earlier)
     models,_ = predict(matrix,earlier)
     for key in ['logistic','trees','signed']:
         scores[key] = models.get(key,np.full(len(rows),np.nan))

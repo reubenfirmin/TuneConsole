@@ -1,5 +1,5 @@
 """#28 artist-relationship model: §A collaborative embedding (Task 1)."""
-from yt_playlist.rec import artist_model
+from yt_playlist.rec import artist_model, rec_params
 from tests import model_support
 
 
@@ -79,7 +79,7 @@ def test_ensemble_preserves_local_coverage_and_deduplicates_provider_evidence(st
     related = artist_model.youtube_neighbors(page)
     hits = artist_model.ranked_artist_neighbors(store, [seed], youtube=related)
     assert {hit.key for hit in hits} == {shared, local, *twins}
-    assert hits[0].key == shared and hits[0].score == pytest.approx(base[0].score + artist_model.YOUTUBE_WEIGHT)
+    assert hits[0].key == shared and hits[0].score == pytest.approx(base[0].score + .20)
     assert hits[0].sources == {'co-occurrence': 2/3, 'lastfm': .8, 'youtube': 1.}
     assert [hit.key for hit in hits if hit.key in twins] == twins
     assert next(hit.score for hit in hits if hit.key == local) == base[1].score
@@ -87,6 +87,54 @@ def test_ensemble_preserves_local_coverage_and_deduplicates_provider_evidence(st
     provider_only = artist_model.ranked_artist_neighbors(store, ['youtube:UCother000'], youtube=related)
     assert [hit.key for hit in provider_only] == [shared, *twins]
     assert [hit.sources['youtube'] for hit in provider_only] == pytest.approx([1., 3 ** -.5, .5])
+
+
+def test_artist_settings_change_only_enabled_sources_and_preserve_cold_start(store):
+    import numpy as np
+    import pytest
+
+    seed, a, b, external = [
+        store.artists.key(store.artists.ensure_artist(name, provider='youtube', provider_id=channel))
+        for name, channel in [('Seed', 'UCseed0000'), ('First', 'UCfirst000'),
+                              ('Second', 'UCsecond00'), ('Outside', 'UCoutside0')]]
+    rows = [v.tobytes() for v in np.array([[1, 0], [.8, .6], [0, 1]], np.float32)]
+    store.rec_model.replace_rec_artist_vectors(list(zip([seed, a, b], rows)))
+    store.rec_model.replace_rec_artist_content_vectors(list(zip([seed, b, a], rows)))
+    store.artist_similarity.cache_similar(seed, [('First', .5), ('Outside', .25)], 1)
+    youtube = [(1, dict(name='First', browse_id='UCfirst000')),
+               (4, dict(name='Outside', browse_id='UCoutside0'))]
+
+    def neighbors(**options):
+        return {row.key: row for row in artist_model.ranked_artist_neighbors(store, [seed],
+                youtube=youtube, **options)}
+
+    original = neighbors()
+    assert original[a].score == pytest.approx(.7 * 2/3 + .3 * 1/3 + .1 * .5 + .2)
+    assert original[external].score == pytest.approx(.65 * (.1 * .25 + .2 * .5) / .3)
+    rec_params.set_param(store, 'artist_content_weight', .9)
+    assert neighbors()[b].score == pytest.approx(.1 * 1/3 + .9 * 2/3)
+    rec_params.set_param(store, 'artist_content_weight', 0)
+    rec_params.set_param(store, 'artist_youtube_weight', .4)
+    rec_params.set_param(store, 'artist_edge_weight', .3)
+    hit = neighbors()[a]
+    assert hit.score == pytest.approx(2/3 + .4 + .3 * .5)
+    assert hit.sources == {'co-occurrence': 2/3, 'youtube': 1., 'lastfm': .5}
+    rec_params.set_param(store, 'artist_youtube_weight', 0)
+    assert neighbors()[external].sources == {'lastfm': .25}
+    assert neighbors()[a].provider is None
+    rec_params.set_param(store, 'artist_provider_scale', .4)
+    assert neighbors()[external].score == pytest.approx(.4 * .25)
+    rec_params.set_param(store, 'artist_provider_scale', 0)
+    assert external not in neighbors()
+    assert neighbors(exclude=[a, b])[external].score == pytest.approx(.25)
+    rec_params.set_param(store, 'artist_edge_weight', 0)
+    assert set(neighbors()) == {a, b}
+    rec_params.reset_param(store, 'artist_youtube_weight')
+    assert neighbors(exclude=[a, b])[external].score == pytest.approx(.5)
+    assert neighbors()[a].sources == {'co-occurrence': 2/3, 'youtube': 1.}
+    for name in ('artist_content_weight', 'artist_provider_scale', 'artist_edge_weight'):
+        rec_params.reset_param(store, name)
+    assert neighbors() == original
 
 
 def test_content_places_out_of_corpus_artist(store):

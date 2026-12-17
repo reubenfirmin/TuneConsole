@@ -1,54 +1,19 @@
-"""Prepare the listening adjustment shared by Mix Tape ranks and group selection."""
-from dataclasses import dataclass, field
-import hashlib
-import json
-
-import numpy as np
-
-from yt_playlist.controllers.listening_layers import ListeningLayers
+"""Prepare the listening evidence used for Mix Tape group selection."""
 from yt_playlist.core.work_diagnostics import maintenance_job
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.composition.listening_composition import layer_plays
 from yt_playlist.library.listening_window import listening_window
-from yt_playlist.rec import embedding_vectors, group_viz, rec_params, transient
+from yt_playlist.rec import group_viz, rec_params, transient
 from yt_playlist.repos import live_group_queries
 
 
 SURFACE = 'mix_listening'
 PHASE = 'prepare Mix Tape listening'
-PARAMETERS = ('now_min_events', 'now_gain', 'session_halflife_h', 'session_alpha')
+PARAMETERS = ('now_min_events', 'now_gain', 'session_halflife_h', 'session_alpha', 'now_window_h')
 
 
 def _parameters(store):
     return [rec_params.get_param(store, name) for name in PARAMETERS]
-
-
-def _basis(store):
-    state = store.rec_model.recording_state()
-    return {
-        'collaborative': [state.fit_fingerprint, *(store.rec_model.collaborative_basis() or ())],
-        'content': [state.generation, *(store.embeddings.head('rec_content_vectors') or ()),
-                    *(store.embeddings.head('rec_discovered_content_vectors') or ())],
-    }
-
-
-@dataclass(frozen=True)
-class MixListening:
-    """A bounded, detached reading in each space used by the current ranks."""
-
-    at: float = 0.
-    now_gain: float = 0.
-    today_gain: float = 0.
-    half_life: float = 1.
-    spaces: dict = field(default_factory=dict)
-
-    def direction(self, space, now, dimension):
-        current, today = self.spaces.get(space, (None, None))
-        current = np.asarray(current) * self.now_gain if current is not None and len(current) == dimension else None
-        if today is None or len(today) != dimension:
-            return current
-        decayed = np.asarray(today) * self.today_gain * 2 ** ((self.at - now) / (3600 * self.half_life))
-        return decayed if current is None else current + decayed
 
 
 def _capture(store, now, checkpoint):
@@ -56,20 +21,8 @@ def _capture(store, now, checkpoint):
     plays = layer_plays(store, now)
     keys = plays.current.keys() | plays.today.keys()
     params = _parameters(store)
-    minimum, now_gain, half_life, today_gain = params
-    parameters = dict(zip(PARAMETERS, params, strict=True))
-    reading = ListeningLayers(parameter=parameters.__getitem__, evidence=None, plays=lambda _: plays)
+    minimum, now_gain, half_life, today_gain, _ = params
     head = group_viz.prepared(store, shared=True)
-    spaces = {}
-    for space, rows in (
-        ('collaborative', store.rec_model.vectors_by_keys(keys)),
-        ('content', store.rec_model.content_vectors_by_keys(keys)),
-    ):
-        _, matrix, index = embedding_vectors.load_vector_rows(list(rows.items()))
-        if matrix is not None:
-            tilts = reading.track_tilts(now, matrix, index)
-            if any(tilt is not None for tilt in tilts):
-                spaces[space] = [tilt.tolist() if tilt is not None else None for tilt in tilts]
     members = live_group_queries.member_keys(store.conn, keys) if head and keys else {}
     current, _, _ = group_viz.reading(now, plays.current, members, minimum, play_weights=plays.current_weights)
     today, _, _ = group_viz.reading(now, plays.today, members, minimum, half=half_life,
@@ -80,13 +33,10 @@ def _capture(store, now, checkpoint):
     genres = store.rec_query.track_genres(recent_keys)
     axes = store.genres.feature_axes(genres.values()) if genres else {}
     trajectory = [axes.get(genres.get(key), (None, None))[0] for key in recent_keys]
-    direction_inputs = {space: hashlib.sha256(json.dumps([current, today, now if today is not None else None])
-                                             .encode()).hexdigest()
-                        for space, (current, today) in spaces.items()}
-    return {'checkpoint': checkpoint, 'at': now, 'expires_at': window.expires_at, 'direction_inputs': direction_inputs,
-            'basis': _basis(store), 'parameters': params, 'spaces': spaces,
+    return {'checkpoint': checkpoint, 'at': now, 'expires_at': window.refresh_at(plays.current.values()),
+            'parameters': params, 'current': bool(current and now_gain),
             'group_weights': group_weights, 'group_gain': group_gain,
-            'supported_now': bool(current) or any(directions[0] is not None for directions in spaces.values()),
+            'supported_now': len(plays.current) >= minimum,
             'session_started_at': window.active.started_at if window.active else None,
             'session_plays': len(plays.current), 'last_play_at': last[recent_keys[-1]] if recent_keys else None,
             'trajectory': trajectory}
@@ -94,6 +44,21 @@ def _capture(store, now, checkpoint):
 
 def _valid(value, now):
     return value is not None and value['at'] <= now < value['expires_at']
+
+
+def refresh_group_shares(store, now):
+    """Retire the old partition's shares before the worker prepares their replacement."""
+    with store._lock:
+        previous = store._prepared_mix_listening
+        if previous is None:
+            return
+        # Keep session context and non-group preferences available even if
+        # the new read is interrupted or needs another maintenance turn.
+        leans = {axis: weight for axis, weight in previous.get('recent_group_leans', {}).items()
+                 if not axis.startswith('group:')}
+        store._prepared_mix_listening = {**previous, 'group_weights': {}, 'group_gain': 0.,
+                                         'recent_group_leans': leans}
+    prepare(store, now)
 
 
 def prepare(store, now):
@@ -128,43 +93,14 @@ def _read(store, now):
     return value
 
 
-def read(store, now):
-    value = _read(store, now)
-    if not value or not value['spaces']:
-        return MixListening()
-    _, now_gain, half_life, today_gain = value['parameters']
-    spaces = {name: value['spaces'][name] for name in _compatible_spaces(store, value)}
-    return MixListening(value['at'], now_gain, today_gain, half_life, spaces)
-
-
-def _compatible_spaces(store, value):
-    basis = _basis(store)
-    return [name for name in value['spaces'] if value['basis'].get(name) == basis[name]]
-
-
-def rank_input(store, now):
-    """Identify the currently usable directions without reloading plays or vectors."""
-    value = _read(store, now)
-    if not value or not value['spaces']:
-        return ()
-    return tuple((name, value['direction_inputs'][name]) for name in _compatible_spaces(store, value))
-
-
-def ranking_policy(reading, now):
-    """Identify the compatible directions as applied at ranking time."""
-    directions = {}
-    for space, (current, today) in reading.spaces.items():
-        size = len(current if current is not None else today)
-        direction = reading.direction(space, now, size)
-        directions[space] = hashlib.sha256(np.asarray(direction, dtype='<f8').tobytes()).hexdigest()
-    return {'horizons': ['NOW', 'TODAY'], 'directions': directions}
-
-
 def group_prior(store, head, now):
     value = _read(store, now)
     weights = value.get('group_weights', {})
+    gain = value.get('group_gain', 0.)
+    if value.get('current') is False:
+        gain *= 2 ** ((value['at'] - now) / (3600 * value['parameters'][2]))
     return {group['group_id']: weights[group['group_id']] for group in head['groups']
-            if group['group_id'] in weights}, value.get('group_gain', 0.)
+            if group['group_id'] in weights}, gain
 
 
 def recent_group_leans(store, now):

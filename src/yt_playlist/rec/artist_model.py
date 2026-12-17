@@ -19,7 +19,6 @@ from yt_playlist.rec import (content_character, embedding_training as training,
 from yt_playlist.util.music_catalog import artist as catalog_artist
 from yt_playlist.util.matching import normalize
 
-YOUTUBE_WEIGHT = .20
 PROJECTION_ANCHORS = 32
 PROJECTION_NEIGHBORS = 64
 
@@ -39,17 +38,23 @@ class _EnsembleEvidence:
     lastfm: dict
     content_weight: float
     edge_weight: float
+    youtube_weight: float
+    provider_scale: float
 
     @classmethod
     def load(cls, store, seeds):
-        content_weight = float(rec_params.get_param(store, 'artist_content_weight'))
-        edge_weight = float(rec_params.get_param(store, 'artist_edge_weight'))
+        settings = rec_params.get_params(store, ('artist_content_weight', 'artist_edge_weight',
+                                                  'artist_youtube_weight', 'artist_provider_scale'))
+        content_weight = settings['artist_content_weight']
+        edge_weight = settings['artist_edge_weight']
         return cls(
             load_artist_vectors(store),
             load_artist_content_vectors(store) if content_weight > 0 else ([], None, {}),
             store.artist_similarity.similar_edges_by_artist(seeds) if edge_weight > 0 else {},
             content_weight,
             edge_weight,
+            settings['artist_youtube_weight'],
+            settings['artist_provider_scale'],
         )
 
 
@@ -243,10 +248,10 @@ def _cosines(seeds, space):
 
 
 def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_weight, edge_weight,
-                   excluded=(), topn=None):
+                   youtube_weight, provider_scale, excluded=(), topn=None):
     """Rank cosine percentiles, bounded Last.fm matches and inverse-root provider ranks."""
     collab = _cosines(seeds, collaborative)
-    musical = _cosines(seeds, content)
+    musical = _cosines(seeds, content) if content_weight else {}
     co_rank, music_rank = vector_math.percentile_scores(collab), vector_math.percentile_scores(musical)
     local = co_rank | music_rank
     for key in co_rank.keys() & music_rank.keys():
@@ -255,23 +260,26 @@ def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_we
     for key, match in lastfm:
         if key and edge_weight > 0 and isfinite(match) and match > 0:
             matches[key] = max(matches.get(key, 0.), min(match, 1.))
-    for key, rank, reference in youtube:
+    for key, rank, reference in (youtube if youtube_weight else ()):
         score = 1 / sqrt(rank)
         if score > positions.get(key, 0.):
             positions[key], references[key] = score, reference
 
     result = []
-    provider_scale = .65 if local.keys() - seeds else 1.
     skip = seeds | excluded if excluded else seeds
+    if not local.keys() - skip:
+        provider_scale = 1.
     for key in (local.keys() | matches.keys() | positions.keys()) - skip:
         match, position = matches.get(key, 0.), positions.get(key, 0.)
-        bonus = edge_weight * match + YOUTUBE_WEIGHT * position
+        bonus = edge_weight * match + youtube_weight * position
         if key in local:
             score = local[key] + bonus
         else:
             # A candidate from one provider remains useful without either local vector.
             # When local ranks exist, discount uncorroborated provider-only strength.
-            available = edge_weight * bool(match) + YOUTUBE_WEIGHT * bool(position)
+            if not provider_scale:
+                continue
+            available = edge_weight * bool(match) + youtube_weight * bool(position)
             score = bonus / available * provider_scale
         sources = {name: values[key] for name, values in (
             ('co-occurrence', co_rank), ('content', music_rank), ('lastfm', matches), ('youtube', positions))
@@ -296,6 +304,7 @@ def ranked_artist_neighbors(store, seed_artists, *, youtube=(), exclude=(), excl
     return rank_neighbors(seeds, evidence.collaborative, evidence.content, lastfm,
         _provider_neighbors(store.artists, youtube),
         content_weight=evidence.content_weight, edge_weight=evidence.edge_weight,
+        youtube_weight=evidence.youtube_weight, provider_scale=evidence.provider_scale,
         excluded=excluded, topn=topn)
 
 

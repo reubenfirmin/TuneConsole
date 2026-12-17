@@ -27,6 +27,8 @@ vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/track-detail.js', 'u
   assert.equal(reads, 0, 'startup reconciliation must wait for components to mount');
   const heart = vm.runInContext("trackDetails('song', 'LIKE', 42)", context);
   heart.init();
+  await heart.refreshRating();
+  assert.equal(reads, 0, 'a restored choice already has its own reconciliation');
   assert.equal(heart.status, 'INDIFFERENT', 'restored intent overrides stale server HTML');
   window.dispatchEvent(new Event('pageshow'));
   await new Promise(resolve => setImmediate(resolve));
@@ -38,6 +40,40 @@ vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/track-detail.js', 'u
     result = subprocess.run([node, '-e', script, str(acknowledged).lower()], cwd=Path(__file__).parents[1],
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_track_rating_refresh_cannot_undo_a_new_click_or_follow_navigation():
+    from tests.test_track_playback_controls import run_node
+
+    run_node(r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), reads = [];
+const context = vm.createContext({window, CustomEvent, AbortController, AbortSignal, URLSearchParams,
+  crypto:require('node:crypto').webcrypto, console,
+  fetch:(url, options) => options.method === 'POST'
+    ? Promise.resolve({ok:true, json:async () => ({ok:true, status:options.body.get('status')})})
+    : new Promise(resolve => reads.push({signal:options.signal,
+        reply:status => resolve({ok:true, json:async () => ({status})})}))});
+for (const file of ['rating-actions', 'track-detail'])
+  vm.runInContext(fs.readFileSync(`src/yt_playlist/web/static/${file}.js`, 'utf8'), context);
+(async () => {
+  const heart = context.trackDetails('song', 'INDIFFERENT', 42);
+  window.addEventListener('track-like-changed', event => heart.ratingChanged(event.detail));
+  const refresh = heart.refreshRating();
+  await heart.rate('LIKE');
+  reads[0].reply('INDIFFERENT');
+  await refresh;
+  assert.equal(heart.status, 'LIKE');
+  assert.equal(window.tcRatings.current(heart), 'LIKE');
+  const other = context.trackDetails('other', 'INDIFFERENT', 43);
+  const leaving = other.refreshRating();
+  other.destroy();
+  assert.ok(reads[1].signal.aborted);
+  reads[1].reply('LIKE');
+  await leaving;
+  assert.equal(window.tcRatings.current(other), undefined);
+})().catch(error => {console.error(error);process.exitCode=1;});
+""")
 
 
 def test_player_serializes_rapid_choices_without_stale_rollback():

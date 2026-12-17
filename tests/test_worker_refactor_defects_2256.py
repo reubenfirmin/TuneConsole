@@ -30,13 +30,11 @@ def test_diagnostic_cursor_preserves_iter_identity_and_prefetched_rows(store):
     assert cur.fetchall() == []
 
 
-def test_pooled_reader_detects_external_write_without_prior_db_epoch(file_backed_store):
+def test_pooled_reader_sees_external_write_on_reuse(file_backed_store):
     store = file_backed_store
-    # Checkout and return a pooled reader WITHOUT calling db_epoch().
     with store.read_view() as reader:
         first_conn = reader.conn
-        reader.conn.execute('SELECT 1').fetchone()
-    before_epoch = store.db_epoch()
+        assert reader.settings.get_setting('external_probe') is None
 
     # Perform an external write via a separate SQLite connection.
     ext = sqlite3.connect(str(store._db_path))
@@ -46,11 +44,9 @@ def test_pooled_reader_detects_external_write_without_prior_db_epoch(file_backed
     finally:
         ext.close()
 
-    # Reusing the pooled reader must advance db_epoch().
     with store.read_view() as reader:
         assert reader.conn is first_conn
-        after_epoch = store.db_epoch(reader.conn)
-    assert after_epoch[0] > before_epoch[0]
+        assert reader.settings.get_setting('external_probe') == '1'
 
 
 def test_sync_commands_start_raises_work_closing_when_continuation_rejected():

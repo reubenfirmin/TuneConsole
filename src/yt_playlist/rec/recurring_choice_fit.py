@@ -32,14 +32,29 @@ class Choice:
     projection_id: int | None = None
     projection_context: str | None = None
     projected: tuple = ()
+    pattern_source: str | None = None
+    offer_id: str | None = None
+    option_ids: tuple = ()
 
 
 def observations(offers, responses, now, *, attribution, since):
     """Use each offer's local day and context, with pre-choice visibility, once per menu."""
     offers = {offer['id']: offer for offer in offers
               if since <= offer['at'] <= now and offer['observed_at'] <= now and offer.get('recurring')}
-    responses = choice_attribution.observed_responses(responses, now)
-    grouped = choice_attribution.by_offer(responses)
+    responses = [row for row in choice_attribution.observed_responses(responses, now)
+                 if not (row.get('details') or {}).get('panel_only')
+                 and not (row.get('details') or {}).get('continuation')]
+    # Use the shared action matcher so duplicate callbacks on overlapping
+    # menus never create additional votes. Automatic starts supply no choice.
+    decisions = defaultdict(list)
+    for decision in choice_attribution.actions(offers, responses, attribution):
+        decisions[decision['offer']['id']].append(decision)
+    first_seen = {}
+    for row in responses:
+        identity = row['opportunity_id']
+        if row['kind'] == 'visible' and identity in offers and row['at'] >= offers[identity]['at']:
+            for option in row['visible']:
+                first_seen.setdefault((identity, option), row['observed_at'])
     result = {decision: [] for decision in DECISIONS}
     for offer in sorted(offers.values(), key=lambda row: (row['at'], row['id']), reverse=True):
         check_cancellable_work()
@@ -49,9 +64,7 @@ def observations(offers, responses, now, *, attribution, since):
         rows = result[captured['decision']]
         if len(rows) >= MAX_CHOICES:
             continue
-        events = grouped.get(offer['id'], ())
-        _, _, decisions = choice_attribution.trace(offer, events, attribution)
-        for decision in decisions:
+        for decision in decisions[offer['id']]:
             event = decision['choice']
             if event['kind'] != 'choice' or not decision['shown']:
                 continue
@@ -59,27 +72,27 @@ def observations(offers, responses, now, *, attribution, since):
             # An explicit song click has a different comparison set.
             if captured['decision'] == 'radio_switch' and (event.get('details') or {}).get('video_id') is not None:
                 continue
-            order = choice_attribution.response_order(event)
-            visible_before_choice = [row for row in events if row['kind'] == 'visible'
-                                     and not (row.get('details') or {}).get('panel_only')
-                                     and offer['at'] <= row['at'] and choice_attribution.response_order(row) < order]
-            visible = {identity for row in visible_before_choice for identity in row['visible']}
-            if any(str(option['id']) in visible and not option.get('active')
-                   and str(option['id']) not in captured['options'] for option in offer['options']):
+            shown = [option for _, option in decision['alternatives'] if not option.get('active')]
+            if any(str(option['id']) not in captured['options'] or type(option.get('position')) is not int
+                   or option['position'] < 1 for option in shown):
+                continue
+            if len({option['position'] for option in shown}) != len(shown):
                 continue
             options = [(str(option['id']), option['position'], captured['options'][str(option['id'])]['cues'])
-                       for option in offer['options'] if str(option['id']) in visible
-                       and str(option['id']) in captured['options'] and not option.get('active')]
+                       for option in shown]
             choices = [identity for identity, _, _ in options]
             if len(choices) < 2 or event['option_id'] not in choices:
                 continue
             if not any(cues != options[0][2] for _, _, cues in options[1:]):
                 continue
-            first_seen = {identity: min(row['observed_at'] for row in visible_before_choice if identity in row['visible'])
-                          for identity in choices}
             corroborated = min((row['observed_at'] for row in decision['outcomes'] if row['kind'] == 'start'),
                                default=None)
             projection = captured.get('projection') or {}
+            if captured['decision'] == 'mix_card' and projection:
+                context = projection.get('context')
+                if (projection.get('source') not in ('mix_card', 'home_vibe', 'listening')
+                        or not any(context == f'{key}={value}' for key, value in captured['contexts'].items())):
+                    projection = {}
             scores = [captured['options'][identity] for identity in choices]
             if captured['decision'] == 'radio_switch' and any(
                     score.get('score_offer') != offer['id'] for score in scores):
@@ -92,10 +105,13 @@ def observations(offers, responses, now, *, attribution, since):
                 session or choice_episode or offer['episode_id'],
                 captured['contexts'], tuple((position, cues) for _, position, cues in options),
                 choices.index(event['option_id']), .5,
-                max(offer['observed_at'], event['observed_at'], *first_seen.values()), corroborated,
+                max(offer['observed_at'], event['observed_at'],
+                    *(first_seen[offer['id'], identity] for identity in choices)), corroborated,
                 tuple(score.get('baseline') for score in scores),
                 projection_id=projection.get('publication_id'), projection_context=projection.get('context'),
-                projected=tuple(score.get('projected') for score in scores)))
+                projected=tuple(score.get('projected') for score in scores),
+                pattern_source=projection.get('source') if captured['decision'] == 'mix_card' else None,
+                offer_id=offer['id'], option_ids=tuple(choices)))
             break
     return {decision: sorted(rows, key=lambda row: (row.day, row.at)) for decision, rows in result.items()}
 
@@ -119,10 +135,17 @@ def date_splits(rows):
 def live_check(rows):
     """Summarize later choices whose shown options have both offer-time scores."""
     by_day = defaultdict(list)
+    comparisons = []
     for row in rows:
         if pair := live_pair(row):
             by_day[row.day].append((*pair, len(row.options)))
+            if row.pattern_source and row.offer_id:
+                comparisons.append(dict(day=row.day, offer_id=row.offer_id, selected=row.option_ids[row.selected],
+                    positions={key: option[0] for key, option in zip(row.option_ids, row.options, strict=True)},
+                    source=row.pattern_source, context=row.projection_context, publication_id=row.projection_id,
+                    ordinary_rank=pair[0], pattern_rank=pair[1]))
     return {'choices': sum(map(len, by_day.values())), 'days': len(by_day),
+            **({'comparisons': comparisons} if comparisons else {}),
             'ordinary_rank': (mean(mean(pair[0] for pair in pairs) for pairs in by_day.values())
                               if by_day else None),
             'pattern_rank': (mean(mean(pair[1] for pair in pairs) for pairs in by_day.values())
@@ -143,6 +166,11 @@ def live_pair(row):
 def _chosen_rank(scores, selected):
     chosen = scores[selected]
     return 1 + sum(score > chosen for score in scores) + (scores.count(chosen) - 1) / 2
+
+
+def pattern_dates(rows):
+    dates = sorted({row.day for row in rows})
+    return {'days': len(dates), 'evidence_dates': dates}
 
 
 def fit(rows, *, now, half_life):
@@ -184,7 +212,6 @@ def fit(rows, *, now, half_life):
     base = _estimate(rows, directions, options, now, half_life)
     for value, (gain, identifiable) in confirmed.items():
         matching = [row for row in rows if row.contexts.get(name) == value]
-        dates = len({row.day for row in matching})
         if now - max(row.at for row in matching) >= 4 * half_life * DAY:
             continue
         estimates = _estimate(matching, directions, options, now, half_life, prior=base, identifiable=identifiable)
@@ -196,7 +223,7 @@ def fit(rows, *, now, half_life):
                                 np.clip(logits - base[BASE_FEATURES:], -1., 1.).tolist(), strict=True)),
             'shares': dict(zip((cues[0] for cues in directions), shares.tolist(), strict=True)),
             'aliases': {cues[0]: list(cues[1:]) for cues in directions if len(cues) > 1},
-            'days': dates, 'choices': len(matching), 'gain': min(1., gain),
+            **pattern_dates(matching), 'choices': len(matching), 'gain': min(1., gain),
         }
     for key in report['contexts']:
         report.get('candidates', {}).pop(key, None)
@@ -240,7 +267,7 @@ def _candidates(rows, now):
             effects = {cue: observed[cue] - baseline[cue] for cue in observed
                        if abs(observed[cue] - baseline[cue]) > .01}
             if effects:
-                result[f'{name}={value}'] = {'choices': len(matching), 'days': len(days),
+                result[f'{name}={value}'] = {'choices': len(matching), **pattern_dates(matching),
                     'episodes': len({row.episode for row in matching}),
                     'started': sum(row.corroborated_at is not None and row.corroborated_at <= now
                                    for row in matching),

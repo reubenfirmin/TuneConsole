@@ -12,42 +12,20 @@ from yt_playlist.repos import track_detail_queries, track_rating_queries, track_
 from yt_playlist.repos.album_queries import TRACK_LINKS
 from yt_playlist.repos.catalog_keys import resolve_recording
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
-from yt_playlist.core.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, fetch_in_chunks, in_placeholders
 
 
 YOUTUBE_RECORDING_ACTIONS = ('confirm_musicbrainz_recording', 'unlink_musicbrainz_recording', 'undo_musicbrainz_recording')
 DUPLICATE_DEDUPE_STATE = 'catalog_duplicate_dedupe_sweep'
-_DEFAULT_VERSION_POLICY = recording_versions.policy
 
 
 class TrackRepo(Repo):
-    def _load_version_policy(self):
-        loaded = recording_versions.policy(self.conn)
-        memberships = tuple((key, tuple(groups)) for key, groups in loaded['confirmed_memberships'].items())
-        return memberships, loaded['membership_revision']
-
     @lookup_read
     def version_revision(self):
         return recording_versions.revision(self.conn)
 
     @snapshot_read
     def version_policy(self, *, destination=()):
-        source = getattr(self._store, '_evidence_source', self._store)
-        db_epoch = getattr(source, 'db_epoch', None)
-        if (recording_versions.policy is _DEFAULT_VERSION_POLICY
-                and getattr(self.conn, '_is_reader', False)
-                and db_epoch is not None
-                and db_epoch(self.conn) is not None):
-            memberships, revision = self._epoch_cached(
-                '_recording_version_policy_cache',
-                ('recording_relationships', 'recordings', 'state_documents'),
-                self._load_version_policy,
-            )
-            return {
-                'confirmed_memberships': {key: list(groups) for key, groups in memberships},
-                'destination_recordings': list(destination),
-                'membership_revision': revision,
-            }
         policy = self._store.memoized_read('recording-version-policy',
             lambda: recording_versions.policy(self.conn))
         return {**policy, 'destination_recordings': list(destination)}
@@ -155,6 +133,20 @@ class TrackRepo(Repo):
     @lookup_read
     def resolve_recording(self, recording_id):
         return resolve_recording(self.conn, recording_id)
+
+    @snapshot_read
+    def choice_recordings(self, ids):
+        """Keep captured IDs stable while grouping choices under their current owner."""
+        rows = fetch_in_chunks(self.conn, """
+            WITH RECURSIVE owners(original, id, target, identity_key) AS (
+                SELECT id, id, redirect_recording_id, identity_key FROM recordings WHERE id IN ({})
+                UNION
+                SELECT o.original, r.id, r.redirect_recording_id, r.identity_key
+                FROM owners o JOIN recordings r ON r.id=o.target
+            )
+            SELECT original, id, identity_key FROM owners WHERE target IS NULL
+        """, list(ids))
+        return {original: (current, key) for original, current, key in rows if key}
 
     @lookup_read
     def recording_for_source(self, identity):

@@ -349,6 +349,18 @@ class MusicAPIRepo(Repo):
         return by_key, by_video
 
     @snapshot_read
+    def recording_curve_origins(self, recordings):
+        """Redirects are flattened on merge. Only earlier IDs of this same recording qualify."""
+        origins = {}
+        if recordings:
+            for target, previous in self.conn.execute(
+                'SELECT redirect_recording_id,id FROM recordings WHERE redirect_recording_id IN ('
+                + in_placeholders(recordings) + ') ORDER BY redirect_recording_id,id', tuple(recordings)
+            ):
+                origins.setdefault(target, []).append(previous)
+        return origins
+
+    @snapshot_read
     def album_browse(self, identity):
         row = self.conn.execute("SELECT provider_id FROM album_provider_ids WHERE album_id=? AND provider='youtube' ORDER BY is_primary DESC,provider_id LIMIT 1",
                                 (identity,)).fetchone()

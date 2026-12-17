@@ -1,7 +1,5 @@
 {% from "charts/meters.html" import coverage_meter %}
-{# Re-fetch the data summary and lazy prediction checks when Auto-tune finishes. #}
-<div id="model-status"
-     hx-get="/taste/model-status" hx-trigger="autotune-done from:body" hx-swap="outerHTML">
+<div id="model-status">
   {% include "_partials/content_maintenance.html" %}
   <section class="model-health-section model-health-foundation" aria-labelledby="model-data-title">
     <div class="model-health-section-head">
@@ -20,8 +18,8 @@
           <circle cx="14" cy="55" r="5"/><circle cx="61" cy="25" r="8"/><circle cx="108" cy="62" r="6"/><circle cx="161" cy="18" r="5"/><circle cx="222" cy="49" r="8"/>
         </svg>
       </dd></div>
-      <div class="model-health-fact model-health-fact--method"><dt>How songs are compared</dt><dd><strong>{{ {'svd': 'Shared song patterns', 'item2vec': 'Listening order', 'auto': 'Automatic'}.get(method, method) }}</strong>
-        <p>{{ {'svd': 'Finds connections across playlists, albums, artists, listening days, and shared music details.', 'item2vec': 'Finds connections in the order you listen to songs.', 'auto': 'Chooses how to find connections between songs.'}.get(method, 'Finds connections between songs.') }}</p></dd></div>
+      <div class="model-health-fact model-health-fact--method"><dt>How songs are compared</dt><dd><strong>Shared song patterns</strong>
+        <p>SVD finds connections across playlists, albums, artists, listening days and shared music details.</p></dd></div>
       <div class="model-health-fact model-health-fact--size"><dt>Comparison detail</dt><dd><strong>{{ dim }}<small> numbers per song</small></strong>
         <p>These numbers help compare modeled songs; they do not decide which songs qualify.</p></dd></div>
       <div class="model-health-fact model-health-fact--groups"><dt>Song sets compared</dt><dd><strong>{{ '{:,}'.format(baskets) }}</strong>

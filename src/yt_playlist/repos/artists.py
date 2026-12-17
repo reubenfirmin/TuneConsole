@@ -147,9 +147,8 @@ class ArtistRepo(Repo):
 
     @snapshot_read
     def alias_rows(self):
-        return self._epoch_cached(
-            '_artist_alias_index_cache',
-            ('artist_aliases', 'artists'),
+        return self._store.memoized_read(
+            'artist-alias-index',
             lambda: artist_policy.AliasIndex(
                 self.conn.execute(
                     'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '

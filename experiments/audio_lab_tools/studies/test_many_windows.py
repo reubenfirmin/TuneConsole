@@ -43,6 +43,8 @@ def test_independent_replay_matches_installed_specialist(vibe):
     runtime = importlib.import_module('yt_playlist.rec.audio_vibe_' + vibe)
     root = Path(__file__).resolve().parents[2] / 'audio_lab/local/individual-20261030/remaining-1/inputs'
     x = arrays(root / 'memo2496-pilot.npz')['embedding'][:18].reshape(3, 6, 200)
-    expected = [runtime.score(runtime.load(runtime.DEFAULT_PATH), values.tolist())['score'] for values in x]
-    actual, _ = quality_baselines.predict(load(runtime.DEFAULT_PATH), x, np.full(3, 6))
+    counts = np.array([1, 3, 6])
+    model = runtime.load(runtime.DEFAULT_PATH)
+    expected = [runtime.score(model, values[:n].tolist())['score'] for values, n in zip(x, counts, strict=True)]
+    actual, _ = quality_baselines.predict(load(runtime.DEFAULT_PATH), x, counts)
     np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)

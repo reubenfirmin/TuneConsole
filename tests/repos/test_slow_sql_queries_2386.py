@@ -1,4 +1,4 @@
-"""Regression and parity tests for #2386 slow SQL fixes, epoch caches, and worker input gates."""
+"""Regression and parity tests for #2386 slow SQL fixes, snapshot reads, and worker inputs."""
 import json
 import wave
 
@@ -150,7 +150,6 @@ def test_local_publish_albums_skips_rebuild_when_youtube_source_also_linked(stor
                 'artist': 'Shared Artist',
                 'album': 'Shared Local Album',
                 'tagged': True,
-                'audio_digest': 'digest-2386',
                 'artwork_stream': None,
             }
         },
@@ -192,7 +191,7 @@ def test_local_youtube_metadata_sources_scoped_video_matches_unscoped(store):
     assert scoped[0] == all_rows['vid_meta_1']
 
 
-def test_genre_and_artist_epoch_caches_preserve_parity_invalidation_and_snapshot_reads(store):
+def test_genre_and_artist_reads_preserve_parity_and_snapshot_dependencies(store):
     store.genres.configure_catalog()
     store.genres.add_genre('Électro Custom')
     store.tracks.upsert_track('vid_genre_lib', 'Genre Song', 'Genre Artist')
@@ -209,7 +208,7 @@ def test_genre_and_artist_epoch_caches_preserve_parity_invalidation_and_snapshot
     pairs = [(label, genre_identity.normalize(label)) for label in labels]
     assert store.genres.repository.axis_matches(pairs) == genre_identity.axis_match_rows(store.conn, pairs)
 
-    # Warm epoch caches and verify shallow-copy isolation.
+    # Mutating the result cannot change subsequent reads.
     wl_first = store.genres.get_genre_whitelist()
     wl_first.append('MUTATED_COPY')
     assert 'MUTATED_COPY' not in store.genres.get_genre_whitelist()
@@ -232,10 +231,13 @@ def test_genre_and_artist_epoch_caches_preserve_parity_invalidation_and_snapshot
     expected_whitelist = store.genres.get_genre_whitelist()
     expected_artist_id = store.artists.resolve('Genre Artist')
 
-    # Verify repeat calls on a pinned reader execute 0 SQL statements on cache hit,
-    # while still registering _snapshot_reads dependencies inside read_snapshot()!
+    # Repeat reads reuse only the snapshot's inputs and retain their dependencies.
     with store.read_snapshot() as snapshot:
         with column_group_reads(snapshot.store, 'recordings', 'catalog'):
+            assert snapshot.store.genres.feature_axes(labels) == expected_genres_axes
+            assert snapshot.store.genres.get_genre_whitelist() == expected_whitelist
+            assert snapshot.store.genres.all_genres() == collected
+            assert snapshot.store.artists.name_matches(['GENRE ARTIST']) == {'GENRE ARTIST': {expected_artist_id}}
             statements = []
             snapshot.store.conn.set_trace_callback(statements.append)
             try:

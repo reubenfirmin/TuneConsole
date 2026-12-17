@@ -84,7 +84,6 @@ const snapshot = vid => ({connected: true, radio: true, radio_ready: true,
 function fetch(url, options) {
   calls.push({url, options});
   if (url.endsWith('/cells')) return Promise.resolve({ok: true, json: async () => ({cells: [], pending: 1})});
-  if (url === '/sync/active' || url === '/sync/recent') return Promise.resolve({json: async () => ({})});
   throw Error('Unexpected request ' + url);
 }
 const context = vm.createContext({window, document, location, URL, CustomEvent, AbortController,
@@ -204,7 +203,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(sockets.length, 2);
   sockets[1].open(); await flush();
   assert(sockets[1].sent.some(msg => msg.type === 'subscribe' && msg.radio === true));
-  if (home) assert(sockets[1].sent.some(msg => msg.type === 'subscribe' && msg.sync === true));
+  assert(!sockets[1].sent.some(msg => msg.type === 'subscribe' && msg.sync));
   sockets[1].push({type:'radio', state:{menu_id:4}});
   assert.deepEqual(radios, [1, 3, 4]);
 
@@ -242,7 +241,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const stoppedCount = count('/bridge/status');
   document.dispatchEvent(new Event('visibilitychange')); await flush();
   assert.equal(count('/bridge/status'), stoppedCount, 'a suspended document stays stopped');
-  home?.destroy();
+  assert(!sockets.some(s => s.sent.some(msg => msg.sync)));
+  assert(!calls.some(request => request.url.startsWith('/sync/')));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, "-e", script, path], cwd=Path(__file__).resolve().parents[1],

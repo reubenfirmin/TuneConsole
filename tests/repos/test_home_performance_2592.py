@@ -573,8 +573,8 @@ def test_mix_candidates_local_sources_uses_partial_local_index(store):
     assert not any('SCAN s USING INDEX ix_entries_recording' in line for line in plans), plans
 
 
-def test_version_policy_epoch_cache_reuses_and_invalidates(file_backed_store, monkeypatch):
-    from yt_playlist.repos.tracks import TrackRepo
+def test_version_policy_reused_within_snapshot_and_refreshed_after_split(file_backed_store, monkeypatch):
+    from yt_playlist.repos import recording_versions
     from yt_playlist.util.version_policy import VersionSelection
 
     store = file_backed_store
@@ -586,19 +586,18 @@ def test_version_policy_epoch_cache_reuses_and_invalidates(file_backed_store, mo
                                               other_video='orig-cache', now=20)
 
     loads = []
-    orig_load = TrackRepo._load_version_policy
+    orig_load = recording_versions.policy
 
-    def counted_load(self):
+    def counted_load(conn):
         loads.append(True)
-        return orig_load(self)
+        return orig_load(conn)
 
-    monkeypatch.setattr(TrackRepo, '_load_version_policy', counted_load)
+    monkeypatch.setattr(recording_versions, 'policy', counted_load)
 
     with store.read_view(pinned=True) as reader:
         first = reader.tracks.version_policy(destination=[keys[0]])
-    assert not VersionSelection(first).permits(keys[1])
-    first['confirmed_memberships'].clear()
-    with store.read_view(pinned=True) as reader:
+        assert not VersionSelection(first).permits(keys[1])
+        first['confirmed_memberships'].clear()
         second = reader.tracks.version_policy(destination=[keys[0]])
     assert not VersionSelection(second).permits(keys[1])
     assert len(loads) == 1
@@ -614,11 +613,6 @@ def test_version_policy_epoch_cache_reuses_and_invalidates(file_backed_store, mo
 
 
 def test_complete_rank_rows_per_pool_limit_and_chunked_additional_artists(file_backed_store):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-    from yt_playlist.rec import home_cards
-    from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-
     store = file_backed_store
     account = store.accounts.upsert_account('Main', None, True)
     pid = store.playlists.upsert_playlist(account, 'PL-2660', 'Owned', 0, 'h', 0)
@@ -663,41 +657,48 @@ def test_complete_rank_rows_per_pool_limit_and_chunked_additional_artists(file_b
     assert 'WHERE recording_id IN (?)' in queries[0][0]
     assert queries[0][1] == (r1,)
 
-    # Verify Mix Tapes batch cache shares across ephemeral HomeCards.live instances and invalidates on write.
-    loads = []
-    orig_mix = RecommendationPublications.mix_candidates
 
-    def counted_mix(self, *args, **kwargs):
-        loads.append(True)
-        return orig_mix(self, *args, **kwargs)
+def test_group_mix_uses_published_order_across_writes_and_reads_current_membership(file_backed_store):
+    from tests.group_support import library
+    from yt_playlist.repos import live_group_queries
 
-    class NullJobs:
-        def latest(self, kind, parameters):
-            return None
+    store = file_backed_store
+    library(store)
+    slot = ('home', 'all', 'wheelhouse')
+    membership = live_group_queries.member_keys(store.conn)
+    group = next(iter(membership.values()))
+    pool = store.recommendations.pool(*slot)
+    with store.conn:
+        store.conn.execute('UPDATE recommendation_candidates SET order_key=1.5 WHERE pool_id=?', (pool['id'],))
+        store.conn.executemany('INSERT INTO recommendation_candidates(pool_id,raw_key,order_key) VALUES(?,?,?)',
+                               [(pool['id'], 'before', .5), (pool['id'], 'tied', 1.5)])
 
-    home_cards._MIX_BATCH_CACHE.clear()
-    summary = {'breadth': {'families': {}}, 'eras': {}, 'genre_options': []}
-    orig_attr = RecommendationPublications.mix_candidates
-    RecommendationPublications.mix_candidates = counted_mix
-    try:
-        for _ in range(2):
-            with store.read_view(pinned=True) as reader:
-                cards = home_cards.HomeCards.live(reader, NullJobs(), SimpleNamespace(warning=lambda *a, **k: None), summary)
-                batch_key = (reader.recommendations.catalog_read_version(), reader.db_epoch())
-                if (cached := home_cards._get_cached_mix_batch(store, batch_key)) is None:
-                    loaded_batch = cards._load_mix_batch(100.0, None)
-                    home_cards._set_cached_mix_batch(store, batch_key, loaded_batch, ())
-                else:
-                    rebound = cached[0].candidates.rebind(reader.recommendations.repository)
-                    assert rebound.repository is reader.recommendations.repository
-        assert len(loads) == 1
-        store.settings.set_setting('cache_bump_2660', '1')
+    def read():
         with store.read_view(pinned=True) as reader:
-            cards = home_cards.HomeCards.live(reader, NullJobs(), SimpleNamespace(warning=lambda *a, **k: None), summary)
-            next_key = (reader.recommendations.catalog_read_version(), reader.db_epoch())
-            if home_cards._get_cached_mix_batch(store, next_key) is None:
-                cards._load_mix_batch(101.0, None)
-        assert len(loads) == 2
-    finally:
-        RecommendationPublications.mix_candidates = orig_attr
-        home_cards._MIX_BATCH_CACHE.clear()
+            recs = reader.recommendations
+            rows = recs.group_mix_facts([slot], group)[slot]
+            assert rows and len(rows) < len(membership)
+            return recs.selected_group_tracks(slot, rows)
+
+    expected = store.recommendations.mix_candidates([slot], ()).candidates([slot])[slot]
+    before = read()
+    assert before == [row for row in expected if membership[row['key']] == group]
+    store.settings.set_setting('last_sync_at', '1100')
+    assert read() == before
+    with store.conn:
+        store.conn.execute('UPDATE group_members SET group_id=NULL WHERE recording_id=?',
+                           (before[0]['recording_id'],))
+    assert read() == before[1:]
+    assert store.recommendations.pool(*slot) == pool
+    with store.conn:
+        store.conn.execute('UPDATE recordings SET has_saved_source=0,is_discovery=1 WHERE id=?',
+                           (before[1]['recording_id'],))
+        store.conn.execute('UPDATE recordings SET has_playable_source=0 WHERE id=?',
+                           (before[2]['recording_id'],))
+    assert read() == before[3:]
+    with store.conn:
+        store.conn.execute('UPDATE recommendation_candidates SET order_key=-1 WHERE pool_id=? AND recording_id=?',
+                           (pool['id'], before[-1]['recording_id']))
+    reordered = read()
+    assert reordered[0]['key'] == before[-1]['key']
+    assert reordered[0]['pool_rank'] == 0

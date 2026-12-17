@@ -21,11 +21,6 @@ var homeBoardUpdates = homeBoardUpdates || new Set();
 var homeRefreshRevisions = homeRefreshRevisions || new WeakMap();
 var homeBoardRevision = homeBoardRevision || 0;
 
-function homeBoardRefreshGuard(root) {
-  const revision = homeBoardRevision;
-  return () => revision === homeBoardRevision && !homeBoardUpdates.size && !genHomeBusy(root);
-}
-
 document.addEventListener('htmx:beforeRequest', event => {
   const detail = event.detail;
   if (detail.elt?.id === 'home-vibe-form' && detail.target?.id === 'home-mode-cards') {

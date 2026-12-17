@@ -152,13 +152,13 @@ def _behavior_centroid(store, M, idx, days=None):
     return _centroid_from_rows(M, rows)
 
 
-def _confirmed_days(dates, through, horizon):
+def _confirmed_days(dates, through, horizon, rules=None):
     from yt_playlist.rec import permanent_taste
     confirmed = {}
     for browse, tracks in dates.items():
         for key, days in tracks.items():
             votes = {day: [day, 1.] for day in days if day <= through}
-            kept = permanent_taste.graduate(votes, horizon, through=through)
+            kept = permanent_taste.graduate(votes, horizon, through=through, rules=rules or permanent_taste.DEFAULTS)
             if kept:
                 confirmed.setdefault(browse, {})[key] = len(kept)
     return confirmed
@@ -172,8 +172,9 @@ def _with_albums(store, taste, matrix, index, days, now):
     choices = store.rec_proposals.get_proposals('choice_interests') or {}
     confirmed = choices.get('album_track_days', {})
     if days is not None:
+        from yt_playlist.rec import permanent_taste
         confirmed = _confirmed_days(choices.get('album_dates', {}), day_at(now, choice_timezone(store)),
-                                    rec_params.get_param(store, 'recent_horizon_days'))
+                                    rec_params.get_param(store, 'recent_horizon_days'), permanent_taste.choice_rules(store))
     include_browse = set(confirmed) | {browse for browse, item in feedback.items() if item['kind'] == 'more'}
     albums = store.memoized_read(('taste-album-inputs', frozenset(include_browse), now),
         lambda: store.collection.taste_album_contexts(include_browse=include_browse, track_days=days))
@@ -273,7 +274,7 @@ def choice_contexts_from_inputs(taste, matrix, index, interests, preferred, feed
     saved_albums = {source.get("browse") for source in sources if source["kind"] == "album"}
     saved_albums = {preferred[browse] for browse in saved_albums}
     for interest in interests:
-        if interest['format'] == 'mixes':
+        if interest['format'] not in ('albums', 'search'):
             continue  # A displayed theme/genre choice cannot define a track-vector centroid.
         # Saved releases already supply a deliberate collecting context. Do not count that
         # same album again merely because the listener launched it from our surface.
@@ -287,7 +288,7 @@ def choice_contexts_from_inputs(taste, matrix, index, interests, preferred, feed
                 center = np.asarray(interest["feature"])
         if center is None or len(center) != matrix.shape[1] or np.linalg.norm(center) == 0:
             continue
-        titles.append({"albums": "Album choice", "mixes": "Mix choice", "radio": "On air choice"}[interest["format"]])
+        titles.append({"albums": "Album choice", "search": "Song choice"}[interest["format"]])
         cents.append(center / np.linalg.norm(center))
         weights.append(interest["weight"])
         pids.append(None)

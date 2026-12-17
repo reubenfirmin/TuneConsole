@@ -1,12 +1,7 @@
 """The saved Radio offer has a dedicated file owner."""
-import json
 
 from yt_playlist.repos import recommendation_output_records, recommendation_outputs as files
 from yt_playlist.core.file_collection import retained_reader
-
-
-def _selection_run_exists(conn, run):
-    return conn.execute('SELECT 1 FROM rec_model_selection_runs WHERE id=?', (run,)).fetchone() is not None
 
 
 def _seed_source_id(conn, video):
@@ -38,12 +33,8 @@ def prepare(key, raw):
     menu = value.get('menu_id')
     if menu is not None and (not isinstance(menu, str) or not 0 < len(menu.encode()) <= 4096):
         raise ValueError('Invalid saved seed menu identity')
-    assignment = value.get('comparison') or {}
-    if not isinstance(assignment, dict):
-        raise ValueError('Invalid saved seed comparison')
-    run = assignment.get('run_id')
-    if run is not None and (type(run) is not int or not 0 < run < 2 ** 63):
-        raise ValueError('Invalid saved seed comparison run')
+    if 'comparison' in value:
+        raise ValueError('A Radio seed offer cannot contain a model comparison')
     return value, None, files.encode(key, '', raw)
 
 
@@ -75,8 +66,6 @@ def register(conn, prepared, durable):
         filename, digest, size = durable[key]
         document = dict(filename=filename, content_digest=digest, byte_size=size)
         menu = value.get('menu_id')
-        run = (value.get('comparison') or {}).get('run_id')
-        known = run is not None and _selection_run_exists(conn, run)
         subjects = []
         for position, track in enumerate(value.get('tracks', [])):
             video = track.get('video_id')
@@ -84,9 +73,7 @@ def register(conn, prepared, durable):
             subjects.append(dict(position=position, video_id=video, entry_id=source_id,
                                  recording_id=track.get('recording_id'),
                                  resolution_reason=None if source_id is not None else 'missing_entry'))
-        document.update(menu_id=menu, comparison_run_id=run, run_ref=run if known else None,
-                        run_resolution=None if run is None or known else 'missing_run',
-                        seed_subjects=subjects)
+        document.update(menu_id=menu, seed_subjects=subjects)
         recommendation_output_records.save_reference(conn, owner, document)
 
 

@@ -28,7 +28,10 @@ def predict(artifact, chunks, counts):
         attributes = {k: averaged[:, i] for i, k in enumerate(expert['target_names'])}
         native[source] = attributes
         if vibe == 'cruise':
-            scores[source] = (1 - 2 * np.abs(attributes['arousal'] - .5) + attributes['valence']) / 2
+            excerpts = {k: values[:, :, i] for i, k in enumerate(expert['target_names'])}
+            arousal = excerpts['arousal']
+            movement = 1.5 * np.minimum(2 * arousal, 1 - arousal)
+            scores[source] = (movement + excerpts['valence']) / 2
         elif vibe == 'relax' and source == 'emotify-artist':
             scores[source] = (attributes['calmness'] + 1 - attributes['tension']) / 2
         elif vibe == 'relax' and source == 'soundtracks-all':
@@ -38,4 +41,8 @@ def predict(artifact, chunks, counts):
         else:
             scores[source] = np.mean(list(attributes.values()), axis=0)
     weights = artifact.get('weights', {s: 1 / len(scores) for s in scores})
-    return sum(scores[s] * weights[s] for s in scores), native
+    combined = sum(scores[s] * weights[s] for s in scores)
+    if vibe == 'cruise':
+        # Combine the sources for each excerpt before taking the track median.
+        combined = np.asarray([np.median(row[:n]) for row, n in zip(combined, counts, strict=True)])
+    return combined, native

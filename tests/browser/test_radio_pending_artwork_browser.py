@@ -36,7 +36,7 @@ def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, he
     tuning = page.locator('.radio-direction-tuning:visible')
     expect(tuning).to_have_count(4)
     expect(tuning.locator('path')).to_have_count(24)
-    expect(page.locator('.radio-wave-landscape path')).to_have_count(14)
+    expect(page.locator('canvas.radio-wave-landscape')).to_be_visible()
     expect(page.get_by_text('Tuning', exact=True)).to_have_count(0)
     expect(page.locator('.radio-proposed-placeholder')).to_have_count(0)
     # Inspect rendered movement, rather than only the declared animation name.

@@ -123,7 +123,7 @@ def build(ctx) -> APIRouter:
                                'show_acoustid_nudge': local_music.acoustid_reminder_due(reader.settings, now)}
                     template = '_partials/home_panel.html' if fragment else 'home.html'
                     with timing.measure('template'):
-                        request.state.home_shell = reader, defer
+                        request.state.home_shell = reader
                         try:
                             response = ctx.templates.TemplateResponse(request, template, context, background=background)
                             if fragment:

@@ -2,13 +2,56 @@
 import json
 
 from yt_playlist.library.listen_derive import (
-    BOUNCE_MAX_S, SKIP_HISTORY_DAYS, SKIP_MAX_S, SKIP_RATIO, classify_exit, skip_blackouts, skip_events,
+    ExitRules, SKIP_HISTORY_DAYS, classify_exit, skip_blackouts, skip_events,
 )
 
 
 class PlayerEvents:
-    def __init__(self, repository):
+    def __init__(self, repository, *, rules=ExitRules, responses=None):
         self.repository = repository
+        self.exit_rules = rules
+        self.responses = responses
+
+    def _measure(self, rows, rules, until=None):
+        if not rows or self.responses is None:
+            return rows
+        start = min(row['at'] for row in rows)
+        end = max(row['at'] for row in rows) if until is None else until
+        index = self.responses(start, end, rules)
+        return [dict(row, response=index[row['id']]['response']) if row['id'] in index else row
+                for row in rows]
+
+    def measured_exits(self, rows, until):
+        rules = self.exit_rules()
+        advances = self.rating_advance_exit_ids({row['id'] for row in rows})
+        return [dict(row, response=row.get('response') or classify_exit(row['position'], row['duration'], rules))
+                for row in self._measure(rows, rules, until)
+                if row['id'] not in advances and not row.get('rating_advance')]
+
+    def measured_choices(self, responses, now):
+        """Annotate detached copies only. The original receipts remain replayable."""
+        rules = self.exit_rules()
+        endings = [row for row in responses if row['kind'] == 'experience'
+                   and row['at'] <= now and row['observed_at'] <= now
+                   and (row.get('details') or {}).get('kind') in ('ended', 'track_exit', 'bye')]
+        if not endings:
+            return responses
+        ids = {row['details']['player_event_id'] for row in endings if row['details'].get('player_event_id')}
+        index = self.responses(min(row['at'] for row in endings), now, rules) if ids and self.responses else {}
+        advances = self.rating_advance_exit_ids(ids)
+        updates = {}
+        for row in endings:
+            details = row['details']
+            event = details.get('player_event_id')
+            if event in advances:
+                response = 'rating_advance'
+            elif event in index:
+                response = index[event]['response']
+            else:
+                response = classify_exit(details.get('position'), details.get('duration'), rules)
+            updates[row['id']] = dict(row, details=dict(details, response=response,
+                response_id=index.get(event, {}).get('event_id') or event or row['id']))
+        return [updates.get(row['id'], row) for row in responses]
 
     def record_sound_feedback(self, keys, source, direction, at, account, started_at):
         self.repository.record_sound_feedback(keys, source, direction, at, account, started_at)
@@ -79,20 +122,22 @@ class PlayerEvents:
 
     def recent_skips_with_ts(self, since_ts):
         latest = {}
-        for row in self.repository.library_exits(since_ts):
-            if row['key'] is not None and classify_exit(row['position'], row['duration']) == 'skip':
+        rules = self.exit_rules()
+        for row in self._measure(self.repository.library_exits(since_ts), rules):
+            result = row.get('response') or classify_exit(row['position'], row['duration'], rules)
+            if row['key'] is not None and result == 'skip':
                 latest.setdefault(row['key'], float(row['at']))
         return sorted(latest.items(), key=lambda item: item[1], reverse=True)
 
     def skips(self, since, until):
-        rows = self.repository.recording_skip_candidates(since, until,
-            minimum_position=BOUNCE_MAX_S, maximum_position=SKIP_MAX_S, maximum_ratio=SKIP_RATIO)
-        return list(skip_events(rows))
+        rules = self.exit_rules()
+        rows = self.repository.recording_skip_candidates(since, until)
+        return list(skip_events(self._measure(rows, rules, until), rules))
 
     def skip_blackouts(self, now, *, keys=None):
         keys = list(dict.fromkeys(keys)) if keys is not None else None
         if keys == []:
             return {}
-        rows = self.repository.recording_skip_candidates(now - SKIP_HISTORY_DAYS * 86400, now,
-            minimum_position=BOUNCE_MAX_S, maximum_position=SKIP_MAX_S, maximum_ratio=SKIP_RATIO, keys=keys)
-        return skip_blackouts(rows, now)
+        rules = self.exit_rules()
+        rows = self.repository.recording_skip_candidates(now - SKIP_HISTORY_DAYS * 86400, now, keys=keys)
+        return skip_blackouts(self._measure(rows, rules, now), now, rules)

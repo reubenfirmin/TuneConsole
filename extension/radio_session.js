@@ -5,10 +5,13 @@
 // Next only to check what Music has loaded and repair drift independently.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 37;
+  const VERSION = 41;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
+  let pendingSkip = null;
+  let pendingAdvance = null;
+  let lastPlayingVideo = null;
   let observedAliases = new Map();
   let lastRefresh = "";
   let lastRefreshAt = 0;
@@ -46,11 +49,16 @@
     return ids;
   }
 
-  function nativePlayback() {
-    // This is the order Music has loaded, which can lag the saved queue.
+  function loadedQueue() {
     const queue = queueElement()?.queue || queueElement()?.polymerController?.queue;
     let state;
     try { state = queue?.store?.store?.getState?.()?.queue; } catch (_) {}
+    return {queue, state};
+  }
+
+  function nativePlayback() {
+    // This is the order Music has loaded, which can lag the saved queue.
+    const {queue, state} = loadedQueue();
     if (!Array.isArray(state?.items)) return {available: false};
     const items = state.items.map(renderer);
     const itemVideoIds = state.items.map(itemIds);
@@ -82,11 +90,15 @@
     return app?.getState?.()?.playerPage?.playerPageWatchNextResponse?.currentVideoEndpoint;
   }
 
+  function playerVideo() {
+    return document.querySelector("#movie_player video") ||
+      document.querySelector("ytmusic-player video") || document.querySelector("video");
+  }
+
   function player() {
     let api = document.querySelector("#movie_player");
     if (typeof api?.getVideoData !== "function") api = document.querySelector("ytmusic-player")?.playerApi;
-    const video = document.querySelector("#movie_player video") ||
-      document.querySelector("ytmusic-player video") || document.querySelector("video");
+    const video = playerVideo();
     let videoId = api?.getVideoData?.()?.video_id || "";
     let playlist = api?.getPlaylistId?.() || "";
     let ended = !!video?.ended, error = video?.error ? `media error ${video.error.code}` : null;
@@ -446,33 +458,168 @@
     return "";
   }
 
-  function advanceSaved(event, manual = false) {
-    const video = document.querySelector('#movie_player video') ||
-      document.querySelector('ytmusic-player video') || document.querySelector('video');
-    if (!expected || !advanceFrom || !video || (!manual && (!video.ended || event.target !== video)) ||
+  // Only Music-owned playback takes its destination from the loaded queue.
+  // Require the selected row to describe the song actually playing.
+  function loadedSuccessor(current) {
+    const {state} = loadedQueue();
+    const i = state?.selectedItemIndex;
+    if (!Number.isSafeInteger(i) || i < 0 || !Array.isArray(state.items) ||
+        !itemIds(state.items[i]).includes(current.video_id)) return;
+    const selected = renderer(state.items[i])?.navigationEndpoint?.watchEndpoint;
+    const next = renderer(state.items[i + 1])?.navigationEndpoint?.watchEndpoint;
+    if (!next?.videoId || !next.playlistId || next.playlistId !== selected?.playlistId ||
+        (current.playlist_ytm_id && current.playlist_ytm_id !== next.playlistId) ||
+        !Number.isSafeInteger(next.index) || next.index < 0) return;
+    return next;
+  }
+
+  function savedSuccessor(current, slot) {
+    const from = playingIndex(current, slot);
+    if (from === null) return {};
+    if (advanceFrom.localAfter?.includes(from)) return {local: true};
+    const index = from + 1, videoId = expected.videoIds[index];
+    if (!advanceFrom.indices.includes(from) || !videoId) return {};
+    return {from, target: {index, videoId, endedVideoId: current.video_id}};
+  }
+
+  // Music can select a row without changing the playing video. Keep the
+  // backend's exact successor across routine queue publications and check it
+  // on the existing player samples. Never retry by pressing a relative Next.
+  function rememberAdvance(target, ended, sent = true) {
+    if (!expected || !target) return;
+    lastPlayingVideo = null;
+    const now = Date.now();
+    // A blocked natural end has issued no request yet. Start the retry
+    // window only when Music can actually receive the first watch command.
+    pendingAdvance = {target, ended, retryAt: sent ? now + 2000 : 0, expires: sent ? now + 15000 : null,
+      playlist: expected.playlist, playbackId: expected.seedPlayback?.playbackId, brandId: advanceFrom.brandId};
+  }
+
+  // Music sometimes changes videos before delivering ended. Compare consecutive
+  // player samples against the backend order, never the selected Up Next row.
+  // A new Play, Next, account or session supersedes the previous transition.
+  function checkAdvance(sample) {
+    if (!pendingAdvance && sample && expected && advanceFrom && sample.outputReady &&
+        !sample.paused && sample.brandKnown && sample.brandId === advanceFrom.brandId) {
+      const previous = lastPlayingVideo;
+      lastPlayingVideo = sample.videoId;
+      if (previous && previous !== sample.videoId) {
+        const {target} = savedSuccessor({video_id: previous, brand_known: true, brand_id: sample.brandId});
+        if (target && !expectedMatchesId(target.index, sample.videoId) &&
+            expectedIndicesFor([sample.videoId]).some(index => index > target.index)) {
+          rememberAdvance(target, true, false);
+        }
+      }
+    }
+    if (!pendingAdvance) return false;
+    const {target, ended, retryAt, expires} = pendingAdvance;
+    const now = Date.now();
+    const current = player();
+    const moved = current.video_id && current.video_id !== target.endedVideoId;
+    const onTarget = expected && expectedMatchesId(target.index, current.video_id);
+    const reached = onTarget && (!sample || (sample.outputReady && !sample.paused));
+    // Adjacent occurrences of the same recording cannot be distinguished
+    // by an unchanged video ID. Retrying could restart a successful repeat.
+    if ((expires && now >= expires) || reached || (current.brand_known && current.brand_id !== pendingAdvance.brandId) ||
+        (!ended && moved) || (ended && !moved && !current.ended && current.video_id && !current.paused) ||
+        (!ended && current.paused && !current.ended)) {
+      if (expected) retiredEnforce.add(transitionKey(target));
+      lastPlayingVideo = reached && !current.ended ? current.video_id : null;
+      pendingAdvance = null;
+      return false;
+    }
+    if (onTarget) return false; // Loading or unplayable. Leave failure handling to the shared player.
+    // Report actual output throughout recovery. Neither the open app nor its
+    // background monitor should commit a later occurrence during this window.
+    const correcting = !!(ended && moved && expected);
+    if (correcting) pendingAdvance.expires ??= now + 15000;
+    if (!expected || now < retryAt || !current.video_id || !current.brand_known ||
+        document.querySelector('.ad-showing, .ad-interrupting')) return correcting;
+    if (!moved) {
+      const next = savedSuccessor(current, playbackSlot(current, nativePlayback())).target;
+      if (!next || transitionKey(next) !== transitionKey(target)) {
+        pendingAdvance = null;
+        return false;
+      }
+    }
+    // A stale playlist index can point straight back at the wrong video.
+    // Request the recording by ID alone within this list when unambiguous.
+    navigateNext(target, true, correcting && expectedIndicesFor([target.videoId]).length === 1);
+    return correcting;
+  }
+
+  function nativeNext() {
+    if (!expected || !advanceFrom || document.querySelector('.ad-showing, .ad-interrupting')) return;
+    lastPlayingVideo = null;
+    pendingAdvance = null;
+    const current = player();
+    rememberAdvance(savedSuccessor(current, playbackSlot(current, nativePlayback())).target, false);
+  }
+
+  function manualNext(event) {
+    const detail = event.detail || {};
+    const reply = status => window.dispatchEvent(new CustomEvent('tc-next-result', {
+      detail: {intentId: detail.intentId, status},
+    }));
+    const current = player();
+    if (!current.video_id || document.querySelector('.ad-showing, .ad-interrupting')) return;
+    const retry = detail.intentId && pendingSkip?.id === detail.intentId ? pendingSkip : null;
+    // A worker retry that started with a backend queue must wait for that
+    // queue to return. It must never fall back to Music's loaded successor.
+    if (!expected && (pendingAdvance || (retry?.owned && retry.scope))) return;
+    const {target, local} = expected
+      ? savedSuccessor(current, playbackSlot(current, nativePlayback()))
+      : {target: loadedSuccessor(current)};
+    // The worker retries a temporarily unavailable controller with the same
+    // intent ID. Never let that request select a replacement queue or song.
+    const scope = JSON.stringify([expected?.playlist, expected?.seedPlayback?.playbackId,
+      current.brand_id, current.video_id]);
+    const destination = target && JSON.stringify([target.playlistId, target.index, target.videoId]);
+    if ((detail.videoId && current.video_id !== detail.videoId) ||
+        (retry && retry.scope !== scope) || (retry?.destination && retry.destination !== destination)) {
+      reply('stale');
+      return;
+    }
+    if (!local) {
+      lastPlayingVideo = null;
+      if (pendingAdvance?.ended) pendingAdvance = null;
+      pendingSkip = {id: detail.intentId, scope, destination, owned: !!expected};
+      if (!target) return;
+      if (!pendingAdvance || (pendingAdvance.expires && Date.now() >= pendingAdvance.expires) ||
+          transitionKey(target) !== transitionKey(pendingAdvance.target)) {
+        if (navigateNext(target, true).status !== 'navigated') return;
+        rememberAdvance(target, false);
+      }
+    }
+    pendingSkip = null;
+    reply('accepted');
+  }
+
+  function pauseManualAdvance(event) {
+    const video = event.target;
+    if (!video.paused || video.ended || video !== playerVideo()) return;
+    // Music's own Pause never passes through the app command handler. Retire
+    // both a delivered skip and a worker retry still waiting for navigation.
+    // Keep its ID so even a quick Play cannot revive that old request.
+    if (pendingSkip) pendingSkip.scope = '';
+    if (!pendingAdvance?.ended || (video.readyState >= 2 &&
+        player().video_id !== pendingAdvance.target.endedVideoId)) pendingAdvance = null;
+  }
+
+  function advanceSaved(event) {
+    const video = playerVideo();
+    if (!expected || !advanceFrom || !video || !video.ended || event.target !== video ||
         document.querySelector('.ad-showing, .ad-interrupting')) return;
     const current = player(), native = nativePlayback();
     const slot = playbackSlot(current, native);
-    const from = playingIndex(current, slot);
-    if (from === null) return;
-    const local = advanceFrom.localAfter?.includes(from);
-    const index = from + 1, videoId = expected.videoIds[index];
-    if (!local) {
-      if (!advanceFrom.indices.includes(from) || !videoId) return;
-      // Leave Music's normal transition alone when it already leads to this song.
-      if (slot?.savedIndex === from && slotMatches(native, slot.loadedIndex + 1, index)) return;
-    }
-    if (!manual) {
-      try { window.__tcNowPoller?.onEnded?.(event); } catch (_) {}
-    }
+    const {from, target, local} = savedSuccessor(current, slot);
+    if (!target && !local) return;
+    // Leave Music's normal transition alone when it already leads to this song.
+    if (target && slot?.savedIndex === from && slotMatches(native, slot.loadedIndex + 1, target.index)) return;
+    try { window.__tcNowPoller?.onEnded?.(event); } catch (_) {}
     // The app handles transitions to local files after pausing all Music tabs.
-    if (!local) {
-      const result = navigateNext({videoId, index, endedVideoId: current.video_id}, true);
-      if (manual) {
-        // Leave the native Next control available if Music cannot navigate.
-        if (result.status !== 'navigated') return;
-        advanceFrom = {...advanceFrom, indices: advanceFrom.indices.filter(i => i !== from)};
-      }
+    if (target) {
+      rememberAdvance(target, true, navigateNext(target, true).status === 'navigated');
     }
     event.preventDefault?.();
     event.stopImmediatePropagation();
@@ -483,7 +630,7 @@
   }
 
   // The backend can send a recovery request after Music or the extension
-  // already advanced. Only these delayed requests need playback checks.
+  // already advanced. Retire late requests without restarting the song.
   function enforceNextPlayback(target, current, native) {
     if (!target || !expected || !target.videoId) return {status: 'not requested', needed: false};
     const enforceKey = transitionKey(target);
@@ -495,15 +642,23 @@
       return {status: 'different playlist playing', needed: false};
     const onPlaylist = active || playlistMatches(current, native);
     const onTarget = allowed.includes(current.video_id) && !current.ended && onPlaylist;
-    // If playback has already moved past target.index on this playlist, retire without yanking back.
+    // A late backend request must not rewind a completed transition. During
+    // an active natural advance only the intended recording confirms success.
     const pastTarget = onPlaylist && current.video_id &&
       expectedIndicesFor([current.video_id]).some(i => i > target.index);
-    if (onTarget || pastTarget) {
+    const recovering = pendingAdvance?.ended && transitionKey(pendingAdvance.target) === enforceKey;
+    if (recovering && onTarget && current.paused) return {status: 'waiting', needed: false};
+    if (onTarget || (pastTarget && !recovering)) {
+      if (recovering) {
+        pendingAdvance = null;
+        lastPlayingVideo = current.video_id;
+      }
       retiredEnforce.add(enforceKey);
       if (lastEnforced === enforceKey) lastEnforced = '';
       return {status: 'confirmed', needed: false};
     }
     if (document.querySelector('.ad-showing, .ad-interrupting')) return {status: 'ad playing', needed: false};
+    if (recovering && pendingAdvance.expires) return {status: 'navigated', needed: true};
     const stuckOnEnded = (current.ended || current.paused) &&
       (target.endedVideoId ? current.video_id === target.endedVideoId : current.playlist_ytm_id === expected.playlist);
     const wrongNextOnPlaylist = current.playlist_ytm_id === expected.playlist &&
@@ -512,25 +667,33 @@
     return navigateNext(target, false);
   }
 
-  function navigateNext(target, direct) {
-    const enforceKey = transitionKey(target);
+  function navigateNext(target, direct, omitIndex = false) {
+    const enforceKey = expected ? transitionKey(target) : '';
     // A deliberate replay creates a fresh transition. A delayed request
     // for the same end must never send a second watch command.
     if (direct) retiredEnforce.delete(enforceKey);
     else if (lastEnforced === enforceKey) return {status: 'navigated', needed: true};
     const app = document.querySelector('ytmusic-app');
     if (!app?.polymerController) return {status: 'unavailable', needed: true};
-    const url = '/watch?' + new URLSearchParams({v: target.videoId, list: expected.playlist, index: target.index});
+    const {videoId, index} = target;
+    const playlistId = expected?.playlist ?? target.playlistId;
+    const position = omitIndex ? {} : {index};
+    const url = '/watch?' + new URLSearchParams({v: videoId, list: playlistId, ...position});
     lastEnforced = enforceKey;
+    if (pendingAdvance && transitionKey(pendingAdvance.target) === enforceKey) {
+      pendingAdvance.retryAt = Date.now() + 2000;
+      pendingAdvance.expires ??= Date.now() + 15000;
+    }
     app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
-      watchEndpoint: {videoId: target.videoId, playlistId: expected.playlist, index: target.index},
+      watchEndpoint: {videoId, playlistId, ...position},
       commandMetadata: {webCommandMetadata: {url}},
     }}}));
     return {status: 'navigated', needed: true};
   }
 
   document.addEventListener('ended', advanceSaved, {capture: true, signal: lifetime.signal});
-  window.addEventListener('tc-next', event => advanceSaved(event, true), {signal: lifetime.signal});
+  document.addEventListener('pause', pauseManualAdvance, {capture: true, signal: lifetime.signal});
+  window.addEventListener('tc-next', manualNext, {signal: lifetime.signal});
 
   function playlistRows() {
     return [...document.querySelectorAll("ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer")];
@@ -611,10 +774,22 @@
 
   window.__tcRadioSession = {
     version: VERSION,
+    checkAdvance,
+    nativeNext,
     dispose: () => lifetime.abort(),
-    cancel() {
-      // Stop releases control even after the worker has completed its refresh.
+    cancel({disconnected = false} = {}) {
+      // Both Stop and disconnect release the queue. Only a temporary outage
+      // can leave a manual skip waiting in this document. Never drive Music
+      // offline or use its selected row as evidence that the skip worked.
+      if (pendingSkip && !disconnected) pendingSkip.scope = '';
+      if (!disconnected || pendingAdvance?.ended || pendingAdvance?.expires <= Date.now()) {
+        pendingAdvance = null;
+      } else if (expected && pendingAdvance) {
+        // Match the worker's two-minute Next lifetime across a backend restart.
+        pendingAdvance.expires = Date.now() + 120000;
+      }
       expected = advanceFrom = null;
+      lastPlayingVideo = null;
       lastRefresh = lastViewRefresh = '';
       lastEnforced = "";
       retiredEnforce.clear();
@@ -629,16 +804,31 @@
     },
     refresh,
     update(frame) {
-      if (expected?.playlist && expected.playlist !== frame.playlist) {
+      if (expected?.playlist && (expected.playlist !== frame.playlist ||
+          expected.seedPlayback?.playbackId !== frame.seedPlayback?.playbackId)) {
+        lastPlayingVideo = null;
         observedAliases.clear();
         lastEnforced = "";
         retiredEnforce.clear();
       }
+      if (pendingAdvance && (pendingAdvance.playlist !== frame.playlist ||
+          pendingAdvance.playbackId !== frame.seedPlayback?.playbackId ||
+          pendingAdvance.brandId !== frame.advanceFrom?.brandId ||
+          (pendingAdvance.ended && !frame.advanceFrom?.indices.includes(pendingAdvance.target.index - 1)) ||
+          frame.videoIds[pendingAdvance.target.index] !== pendingAdvance.target.videoId)) pendingAdvance = null;
+      if (advanceFrom?.brandId !== frame.advanceFrom?.brandId) lastPlayingVideo = null;
+      const rejoin = !expected && pendingAdvance;
       expected = {playlist: frame.playlist, videoIds: frame.videoIds,
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
       advanceFrom = frame.advanceFrom ?? null;
+      if (rejoin) {
+        rejoin.expires = Math.min(rejoin.expires, Date.now() + 15000);
+        checkAdvance();
+      }
       const current = player();
       const native = nativePlayback();
+      if (!pendingAdvance && !lastPlayingVideo && !current.paused && current.brand_known &&
+          advanceFrom && current.brand_id === advanceFrom.brandId) lastPlayingVideo = current.video_id;
       const enforce = frame.enforceNext ? enforceNextPlayback(frame.enforceNext, current, native) : {status: 'not requested', needed: false};
       const matching = current.playlist_ytm_id === frame.playlist || !!playbackSlot(current, native);
       const autoplay = matching ? autoplayOff() : "waiting for session playlist";

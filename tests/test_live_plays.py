@@ -109,6 +109,11 @@ def test_active_on_air_mirror_admits_native_start_without_a_regular_report(store
     assert live_plays.handle_play_event(_ctx(store), _msg(videoId=video, title=video, playlist=provider), 1001)
     playback_feedback.drain(store)
     assert [e['video_id'] for e in store.history.play_events_since(0)] == [video]
+    from yt_playlist.library.listening_evidence import eligible_plays
+    store.player_events.record_player_event(account, 'ended', video, 180, 180, provider, None, 1180)
+    occurrence, = store.history.listening_window_plays(0, 1180)
+    assert occurrence['on_air']
+    assert eligible_plays(store, 0, 1180, radio=set(), quarantined=set()) == []
 
 
 def test_generated_mixed_play_requires_native_audio_and_stays_with_its_account(store):
@@ -252,7 +257,7 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
         store, already_in_history, browse_only):
     from yt_playlist.repos import album_playback_context
     from tests import player_event_support as player_events
-    from yt_playlist.composition import listening_composition as layers
+    from yt_playlist.library import listening_evidence
     from yt_playlist.rec import choice_evidence, choice_learning, transient
 
     s = _configure_accounts(store, with_brand=True)
@@ -276,7 +281,7 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
     ledger, _ = s.tracks.track_play_ledger(s.tracks.track_detail('v1')['recording_id'])
     recorded, = [row for row in ledger if row['kind'] == 'play']
     assert recorded['is_generated'] == 1
-    assert layers.eligible_plays(s, 0, 1001) == []
+    assert listening_evidence.eligible_plays(s, 0, 1001) == []
     assert dict(transient.recent_sources(s, 1001)[1]) == {}
     assert choice_evidence.compile_report(s, 1001)['formats']['albums']['starts'] == 1
     interest, = choice_learning.contexts(s, 1001)
@@ -308,12 +313,14 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
     # Album continuation stays quarantined even though it contains multiple tracks.
     assert live_plays.handle_play_event(_ctx(s), _msg(**queue, title='Next', videoId='v2'), 1200)
     playback_feedback.drain(s)
-    recent = {'song|artist': transient.CompletedPlay(1000, .5)} if browse_only else {}
-    assert dict(transient.recent_sources(s, 1200)[1]) == recent
+    current = [play for play in listening_evidence.eligible_plays(s, 0, 1200) if play["identity_key"] == "song|artist"]
+    assert [(play["played_at"], play["weight"]) for play in current] == ([(1000, .5)] if browse_only else [])
+    assert transient.recent_sources(s, 1200)[1] == []
     # A later independent direct choice has its own organic evidence.
     assert live_plays.handle_play_event(_ctx(s), _msg(), 5000)
     playback_feedback.drain(s)
-    assert dict(transient.recent_sources(s, 5000)[1]) == {'song|artist': 5000}
+    assert listening_evidence.eligible_plays(s, 0, 5000)[-1]["played_at"] == 5000
+    assert dict(transient.recent_sources(s, 5000 + 86400)[1]) == {"song|artist": 5000}
     if browse_only:
         assert player_events.handle_player_event(_ctx(s), {**ending, 'kind': 'track_exit', 'position': 2}, 5002)
         playback_feedback.drain(s)

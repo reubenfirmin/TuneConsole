@@ -15,7 +15,6 @@ from yt_playlist.controllers.wikipedia_cards import WikipediaCards
 from yt_playlist.controllers.artist_similarity import ArtistSimilarity
 from yt_playlist.controllers.player_events import PlayerEvents
 from yt_playlist.controllers.rec_model import RecommendationModel
-from yt_playlist.controllers.model_selection import ModelSelection
 from yt_playlist.controllers.playlist_recipes import PlaylistRecipes
 from yt_playlist.controllers.embeddings import Embeddings
 from yt_playlist.repos.embeddings import EmbeddingRepo
@@ -69,7 +68,6 @@ from yt_playlist.repos.history import HistoryRepo
 from yt_playlist.repos.accounts import AccountRepo
 from yt_playlist.controllers.accounts import Accounts
 from yt_playlist.repos.group_preparation import GroupPreparationRepo
-from yt_playlist.repos.model_selection import ModelSelectionRepo
 from yt_playlist.repos.overlaps import OverlapRepo
 from yt_playlist.repos.playlists import PlaylistRepo
 from yt_playlist.repos.playlist_mirrors import PlaylistMirrorRepo
@@ -264,7 +262,10 @@ def bind(self):
             first_sounds=lambda now: onboarding_evidence.first_sounds(self, now))
         self.album_feedback = AlbumFeedback(AlbumFeedbackRepo(self), partial(album_feedback_outbox.fence, self))
         self.cluster_evidence = ClusterEvidenceRepo(self)
-        self.player_events = PlayerEvents(PlayerEventsRepo(self))
+        from yt_playlist.library.listening_evidence import response_index
+        from yt_playlist.rec.rec_params import exit_rules
+        self.player_events = PlayerEvents(PlayerEventsRepo(self), rules=partial(exit_rules, self),
+                                          responses=partial(response_index, self))
         self.embeddings = Embeddings(EmbeddingRepo(self), EmbeddingFiles(
             file_paths.root_for_database(self._db_path, self._evidence_key, 'embeddings')))
         from yt_playlist.library.listening_window import active_session, first_steering_session
@@ -293,13 +294,12 @@ def bind(self):
         self.evidence_files = EvidenceFileRepo(getattr(self, '_evidence_source', self))
         ledger_repository = RecLedgerRepo(self)
         self.rec_ledger = RecommendationLedger(ledger_repository, lambda: self._lock,
+            measured_exits=self.player_events.measured_exits,
             playback=PlaybackContexts(ledger_repository, self.tracks, self.collection, lambda: self._lock),
             impressions=RecommendationImpressions(ledger_repository, ServedFiles(
                 served_facts.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock),
             ledger_factory=partial(EvidenceLedger, self.evidence_files,
                 evidence_ledger.root_for_database(self._db_path, self._evidence_key)))
-        self.model_selection = ModelSelection(ModelSelectionRepo(self), self.settings,
-            self.embeddings, self.rec_model, lambda: self._lock)
         self.album_descriptions = AlbumDescriptions(AlbumDescriptionsRepo(self))
         self.rec_signals = RecSignalsRepo(self)
         self.artist_similarity = ArtistSimilarity(ArtistSimilarityRepo(self), self.artists)

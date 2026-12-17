@@ -102,7 +102,7 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
     expect(back).to_have_attribute('href', f'/playlist/{saved["playlist_id"]}')
     entries = harness.store.playlists.device_playlist(saved['playlist_id'])['entries']
     assert [row['recording_id'] for row in entries] == [row['recording_id'] for row in selected]
-    remote.evaluate('id => { fixture.nextVideoIds = [id]; }', selected[1]['video_id'])
+    remote.evaluate('id => fixture.prepareNext(id)', selected[1]['video_id'])
     page.evaluate("window.playbackController.command('next')")
     harness.eventually(lambda: page.evaluate('''id => {
         const state = window.playbackController.state();
@@ -216,7 +216,7 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
     harness.eventually(lambda: len(harness.store.playlists.device_playlist(result['playlist_id'])['entries']) >= 2,
                        timeout=15)
     next_video = harness.store.playlists.device_playlist(result['playlist_id'])['entries'][1]['primary_video_id']
-    remote.evaluate('id => { fixture.nextVideoIds = [id]; }', next_video)
+    remote.evaluate('id => fixture.prepareNext(id)', next_video)
     page.evaluate("window.playbackController.command('next')")
     harness.eventually(lambda: page.evaluate('''previous => {
         const state = window.playbackController.state();

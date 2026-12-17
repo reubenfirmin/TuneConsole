@@ -151,7 +151,7 @@ function tcSongBookmark(initial) {
 }
 
 let activeAlternateDurationRequest = null;
-function tcFillAlternateDurations(results, durationUrlFor, isActive = () => true) {
+function tcFillAlternateDurations(results, durationUrlFor, isActive = () => true, controller = new AbortController()) {
   activeAlternateDurationRequest?.abort();
   const checkboxRows = Array.from(results.querySelectorAll('input[name="track"]'))
     .filter(input => !JSON.parse(input.value).duration)
@@ -163,7 +163,6 @@ function tcFillAlternateDurations(results, durationUrlFor, isActive = () => true
     : Array.from(results.querySelectorAll('.alt-row[data-missing-duration="true"][data-video-id]'))
       .map(row => ({node: row, row, videoId: row.dataset.videoId, track: null, input: null}));
   if (!missingRows.length) return Promise.resolve();
-  const controller = new AbortController();
   activeAlternateDurationRequest = controller;
   const current = () => activeAlternateDurationRequest === controller &&
     results.isConnected && !controller.signal.aborted && isActive();

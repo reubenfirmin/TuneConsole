@@ -120,12 +120,7 @@ class Connection(sqlite3.Connection):
                     locks.enter_context(connection._sqlite_lock)
             if self._handle_closed or getattr(target, '_handle_closed', False):
                 raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
-            result = super().backup(target, **kwargs)
-            if hasattr(target, 'bump_write_epoch'):
-                target.bump_write_epoch()
-            elif hasattr(target, '_write_epoch'):
-                target._write_epoch += 1
-            return result
+            return super().backup(target, **kwargs)
 
     @_serialized
     def close(self):

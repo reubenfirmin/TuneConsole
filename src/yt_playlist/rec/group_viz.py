@@ -37,7 +37,8 @@ def reading(now, recent, assignments, minimum, *, half=None, play_weights=None):
     weights, _, matched, total = _reading_weights(now, recent, assignments, minimum, half, play_weights)
     if total <= 0:
         return {}, matched, len(recent)
-    return {group: weight / total for group, weight in weights.items()}, matched, len(recent)
+    # Keep the original denominator so decay and partial confidence survive normalization.
+    return {group: weight / matched for group, weight in weights.items()}, matched, len(recent)
 
 
 def _reading_weights(now, recent, assignments, minimum, half, play_weights):

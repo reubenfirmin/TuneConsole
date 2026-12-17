@@ -66,7 +66,7 @@ def test_owner_entries_single_query_and_write_reserved_no_readback(store, monkey
 
 def test_direct_worker_documents_without_double_roundtrip(store, monkeypatch):
     with store.conn.atomic():
-        WORKERS.write(store.conn, 'daily_model_schedule', {'next_at': 500.0, 'saved_at': 100.0})
+        WORKERS.write(store.conn, 'tv_preparation', {'failed': False, 'saved_at': 100.0})
         WORKERS.write(store.conn, 'metadata_expiry_checkpoint', {'gc_cursor': 3, 'gc_after': 10.0})
         WORKERS.write(store.conn, 'catalog_relationship_groom_v1', {'version_cursor': 7, 'song_versions_done': False})
         WORKERS.write(store.conn, 'catalog_duplicate_dedupe_sweep', {'cursor': 9})
@@ -91,12 +91,12 @@ def test_direct_worker_documents_without_double_roundtrip(store, monkeypatch):
     monkeypatch.setattr(json, 'loads', counting_loads)
     monkeypatch.setattr(json, 'dumps', counting_dumps)
 
-    assert recommendation_work.read(store.conn, 'daily_model_schedule') == {'next_at': 500.0}
+    assert recommendation_work.read(store.conn, 'tv_preparation') == {'failed': False}
     assert loads_calls == 1 and dumps_calls == 0
     with store.conn.atomic():
-        recommendation_work.write(store.conn, 'daily_model_schedule', {'next_at': 600.0}, 200.0)
+        recommendation_work.write(store.conn, 'tv_preparation', {'failed': True}, 200.0)
     assert loads_calls == 1 and dumps_calls == 1
-    assert recommendation_work.read(store.conn, 'daily_model_schedule') == {'next_at': 600.0}
+    assert recommendation_work.read(store.conn, 'tv_preparation') == {'failed': True}
 
     enrich_repo = enrichment_state.EnrichmentStateRepo(store)
     assert enrich_repo.expiry_state()['gc_cursor'] == 3

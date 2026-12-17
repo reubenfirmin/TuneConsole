@@ -137,7 +137,7 @@ if (typeof document !== 'undefined') (() => {
     catch (error) { window.tcPlaybackError(error); }
     finally { render(button); }
   });
-  document.addEventListener('DOMContentLoaded', refresh);
+  document.addEventListener('alpine:initialized', refresh);
   document.addEventListener('htmx:load', refresh);
   window.addEventListener('bridge-status', refresh);
   window.addEventListener('playback-state', refresh);

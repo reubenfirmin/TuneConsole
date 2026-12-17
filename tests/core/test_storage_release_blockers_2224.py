@@ -52,8 +52,8 @@ def test_device_generated_playlist_edits_do_not_bump_evidence_and_ordinary_appen
 
 
 def test_artist_invalidation_respects_cooldown_and_embedding_pack_reuse(tmp_path, monkeypatch):
-    previous = {'rows': 20000, 'at': 1000.0, 'config': ('svd', 128, '0', '0')}
-    config = ('svd', 128, '0', '0')
+    previous = {'rows': 20000, 'at': 1000.0, 'config': ['128', '0']}
+    config = ['128', '0']
     # Cleared artist_fitted does not force immediate rebuild before cooldown elapses
     assert not progressive.full_due_values(
         previous, config, 'fit-1', None, 0, 0, 1000.0 + progressive.ARTIST_REBUILD_COOLDOWN_SECONDS - 1

@@ -186,7 +186,7 @@ def assert_release(store, now, days, latest, *, corroborated_track=None):
     standing = rec_params.get_param(store, 'choice_saved_w') / 2 if corroborated_track else 0.
     assert context['layer_weights']['saved'] == pytest.approx(standing)
     assert context['layer_weights']['now'] == context['layer_weights']['session'] == 0
-    recent = rec_params.get_param(store, 'choice_recent_w') / 2 * 2 ** (
+    recent = 0. if standing else rec_params.get_param(store, "choice_recent_w") / 2 * 2 ** (
         -(now - latest) / (DAY * rec_params.get_param(store, 'choice_halflife_d')))
     assert context['layer_weights']['recent'] == pytest.approx(recent)
     for taste in tastes:

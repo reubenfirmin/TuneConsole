@@ -17,7 +17,6 @@ def build_track_model(store, dim=None):
         dim = int(store.settings.get_setting("rec_dim") or training.DIM)
     keys, vectors = training.build_vectors_from_baskets(
         store.rec_evidence.rec_baskets(), dim=dim,
-        method=store.settings.get_setting("rec_embed_method") or "svd",
         weights=(training.cooc_weights(store.rec_query.play_counts())
                  if store.settings.get_setting("rec_cooc_weighting") == "1" else None))
     check_stopping()

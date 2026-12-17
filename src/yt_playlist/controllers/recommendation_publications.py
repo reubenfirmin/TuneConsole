@@ -121,6 +121,27 @@ class RecommendationPublications:
         ranks, facts = self.complete_ranks(
             slots, include_metadata=True, fresh_start=len(library_slots) if fresh_slots else None, vibe=vibe,
             scored_only=scored_only)
+        self._prepare_mix_facts(facts)
+        return MixCandidates(self.repository, dict(zip(slots, ranks, strict=True)), facts)
+
+    def group_mix_facts(self, slots, group_key):
+        ranks, facts = self.repository.group_mix_rows(slots, group_key)
+        self._prepare_mix_facts(facts)
+        return {slot: [facts[row[-1]] for row in rows] for slot, rows in zip(slots, ranks, strict=True)}
+
+    def selected_group_tracks(self, slot, tracks):
+        """Attach full pool positions after artist caps, borrowing and rotation."""
+        rows = self.repository.selected_group_rows(slot, [track['recording_id'] for track in tracks])
+        selected = []
+        for track in tracks:
+            row = rows[track['recording_id']]
+            item = _track_at_rank(track, track['key'], row['recording_id'], row['rank'], row['score'],
+                                  row['pool_id'], slot[2], {})
+            item['_mix_selection'] = slot[0]
+            selected.append(item)
+        return selected
+
+    def _prepare_mix_facts(self, facts):
         artist_tokens = {}
 
         def token(identity):
@@ -138,10 +159,6 @@ class RecommendationPublications:
                 artists.sort()
             track.update(_radio_fresh=bool(track['_radio_fresh']), year=self._candidate_year(track['year']),
                          artist_ids=artists)
-        return MixCandidates(self.repository, dict(zip(slots, ranks, strict=True)), facts)
-
-    def catalog_read_version(self):
-        return self.repository.catalog_read_version()
 
     def mix_playback_details(self, recordings):
         return self.repository.mix_playback_details(recordings)
@@ -272,15 +289,17 @@ class RecommendationPublications:
         if not rows:
             return []
         keys = list(dict.fromkeys(row['key'] for row in rows))
+        display = self.repository.radio_display_details(row['source_id'] for row in rows)
         details = self.repository.candidate_details([row['video_id'] for row in rows])
         plays = self.repository.candidate_play_counts(keys)
         artists = self.query.artist_memberships(keys)
         result = []
         for row in rows:
             key, video = row['key'], row['video_id']
-            current = {field: row[field] for field in ('title', 'artist', 'album', 'video_id', 'local_id',
-                                                       'thumbnail', 'genre', '_radio_fresh')}
-            current.update(details.get(video, {}), duration=row['duration'], year=self._candidate_year(row['year']),
+            source = display[row['source_id']]
+            current = {field: row[field] for field in ('artist', 'video_id', 'local_id', 'genre', '_radio_fresh')}
+            current.update(title=source['title'], album=source['album'], thumbnail=source['thumbnail'])
+            current.update(details.get(video, {}), duration=row['duration'], year=self._candidate_year(source['year']),
                            plays=plays.get(key, 0), artist_ids=sorted(artists.get(key, ())))
             if row['purpose'] == 'catalog':
                 result.append(dict(current, key=key, recording_id=row['recording_id']))
@@ -324,32 +343,17 @@ class MixCandidates:
         self.facts = facts
         self.details = {}
 
-    def rebind(self, repository):
-        """Return a view of the immutable ranked snapshot bound to the active request's repository."""
-        return MixCandidates(repository, self.rows_by_slot, self.facts)
-
-    def candidates(self, slots, *, facts_only=False, recording_ids=None):
+    def candidates(self, slots):
         tracks = defaultdict(list)
         for slot in slots:
             surface, _, purpose = slot
             for mode, pool_id, rank, score, recording_id in self.rows_by_slot.get(slot, ()):
-                if recording_ids is not None and recording_id not in recording_ids:
-                    continue
                 facts = self.facts[recording_id]
-                track = facts
-                if not facts_only:
-                    track = _track_at_rank(
-                        facts, facts['key'], recording_id, rank, score, pool_id, purpose, {})
-                    track['_mix_selection'] = surface
+                track = _track_at_rank(
+                    facts, facts['key'], recording_id, rank, score, pool_id, purpose, {})
+                track['_mix_selection'] = surface
                 tracks[surface, mode, purpose].append(track)
         return tracks
-
-    def selected_tracks(self, slot, tracks):
-        """Attach rank and serving context only to the chosen recording facts."""
-        recordings = [track['recording_id'] for track in tracks]
-        ranked = self.candidates((slot,), recording_ids=set(recordings)).get(slot, ())
-        details = {track['recording_id']: track for track in ranked}
-        return [details[recording] for recording in recordings]
 
     def load_display(self, tracks):
         """Hydrate chosen YouTube sources and report any removed since selection."""

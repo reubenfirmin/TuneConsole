@@ -16,7 +16,7 @@ from yt_playlist.repos import playlist_cleanup_state
 from yt_playlist.repos import playlist_undo
 from yt_playlist.repos import recording_library, recommendation_invalidation
 from yt_playlist.repos import playlist_scope_state as scope_state, track_sources
-from yt_playlist.repos.playlist_entry_rules import resolved_recording_id_sql
+from yt_playlist.repos.playlist_entry_rules import PLAYLIST_RECORDINGS_SQL, resolved_recording_id_sql
 from yt_playlist.core.action_errors import ActionInputError
 
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
@@ -25,15 +25,6 @@ from yt_playlist.core.sql import chunked, in_placeholders
 
 
 _FIRST_TRACK_THUMBNAIL = device_playlists.FIRST_TRACK_THUMBNAIL
-
-# Cleanup, Keep this one and the merge editor must see the same saved recording
-# as the device playlist, even if its source has since been reassigned.
-_PLAYLIST_RECORDINGS_SQL = f'''
-    FROM playlist_items i JOIN track_sources s ON s.id=i.track_source_id
-    JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
-    JOIN recordings current ON current.id=s.recording_id
-    JOIN recordings saved ON saved.id={resolved_recording_id_sql()}
-'''
 
 
 class PlaylistRepo(Repo):
@@ -646,7 +637,7 @@ class PlaylistRepo(Repo):
         for page in chunked(requested):
             marks = in_placeholders(page)
             for row in self.conn.execute(
-                f"SELECT i.playlist_id, saved.identity_key {_PLAYLIST_RECORDINGS_SQL} "
+                f"SELECT i.playlist_id, saved.identity_key {PLAYLIST_RECORDINGS_SQL} "
                 f"WHERE i.playlist_id IN ({marks})", page):
                 result[row["playlist_id"]].add(row["identity_key"])
         return result
@@ -662,7 +653,7 @@ class PlaylistRepo(Repo):
         types = {p.id: set() for p in playlists}
         for row in self.conn.execute(
                 f'SELECT i.playlist_id,saved.identity_key,s.effective_video_type AS video_type '
-                f'{_PLAYLIST_RECORDINGS_SQL} ORDER BY i.playlist_id, i.position'):
+                f'{PLAYLIST_RECORDINGS_SQL} ORDER BY i.playlist_id, i.position'):
             keys[row['playlist_id']].append(row['identity_key'])
             if row['video_type'] is not None:
                 types[row['playlist_id']].add(row['video_type'])
@@ -697,10 +688,9 @@ class PlaylistRepo(Repo):
         rows = self.conn.execute(
             "SELECT saved.identity_key, s.video_id, saved.effective_title AS title, "
             "saved.effective_artist AS artist, s.effective_duration_s AS duration_s, "
-            f"s.effective_available AS available {_PLAYLIST_RECORDINGS_SQL} "
+            f"s.effective_available AS available, saved.id AS recording_id {PLAYLIST_RECORDINGS_SQL} "
             "WHERE i.playlist_id=? ORDER BY i.position", (playlist_id,)).fetchall()
-        return [(r["identity_key"], r["video_id"], r["title"], r["artist"], r["duration_s"], r["available"])
-                for r in rows]
+        return [tuple(row) for row in rows]
 
     @snapshot_read
     def version_groups_for_keys(self, identity_keys) -> dict[str, set[str]]:

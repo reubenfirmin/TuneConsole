@@ -13,7 +13,7 @@ fades the same way whether or not anything newer arrived.
 """
 import json
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 import numpy as np
 
@@ -21,7 +21,7 @@ from yt_playlist.rec import embedding_vectors as vectors, rec_params
 from yt_playlist.rec.suggestion_policy import mood_window
 from yt_playlist.rec.transient_math import decay_weight, facet_multiplier
 from yt_playlist.core.listening_calendar import day_at
-from yt_playlist.library.listening_evidence import eligible_plays, radio_list_ids
+from yt_playlist.library.listening_evidence import directed_inputs, recent_inputs, radio_list_ids
 
 # Historical generated radio playlist IDs remain provenance after the deck controller's removal.
 _RADIO_SETTING_KEYS = ("radio_playlist_ytm", "radio_playlist_a_ytm", "radio_playlist_b_ytm")
@@ -63,41 +63,37 @@ def source_confidence(observed):
 
 
 def recent_play_evidence(store, now, *, cutoff):
-    excluded = set(radio_list_ids(store))
-    quarantined = store.rec_eligibility.generated_only_keys()
+    recent, calendar = recent_inputs(store, now, cutoff)
     plays = {}
-    for row in eligible_plays(store, cutoff, now, quarantined=quarantined, radio=excluded):
+    for row in recent:
         at = row['played_at']
-        plays[row['identity_key']] = CompletedPlay(at, row['weight']) if 'weight' in row else at
+        plays[row['identity_key'], row['day']] = CompletedPlay(at, row['weight']) if 'weight' in row else at
     # Coarse observations have a local day, without a defensible time of day.
-    first = date.fromisoformat(day_at(cutoff, None)) - timedelta(days=1)
-    last = date.fromisoformat(day_at(now, None)) + timedelta(days=1)
-    for row in store.history.recent_calendar_evidence(first.isoformat(), last.isoformat(), now, excluded):
+    for row in calendar:
         key = row['identity_key']
-        if key in quarantined:
-            continue
         observed = DatedPlay(row['day'], row['timezone'], row['source'])
         age = observed.age(now)
-        exact = plays.get(key)
-        if isinstance(exact, CompletedPlay) and day_at(exact.at, observed.timezone) == observed.day:
-            continue
-        if 0 <= age <= now - cutoff and (key not in plays or age < source_age(now, plays[key])):
-            plays[key] = observed
-    return sorted(plays.items(), key=lambda item: (source_age(now, item[1]), item[0]))
+        if 0 <= age <= now - cutoff:
+            plays[key, observed.day] = observed
+    return plays
 
 
-def recent_sources(store, now):
+def recent_sources(store, now, *, by_day=False):
     cutoff = recent_cutoff(store, now)
-    events = [(at, direction, keys) for at, direction, keys in store.rec_signals.recent_mood_events()
-              if cutoff <= at <= now]
+    events, likes, skips = directed_inputs(store, now, cutoff)
     if events:
         sound_cutoff = mood_window(events[0][0], rec_params.get_param(store, 'mood_halflife_d'))
         events = [event for event in events if event[0] >= sound_cutoff]
     plays = store.memoized_read(('recent-listener-plays', now, cutoff),
                                 lambda: recent_play_evidence(store, now, cutoff=cutoff))
-    likes = store.rec_model.recent_liked_with_ts(since=cutoff, until=now)
-    skips = [(key, at) for key, at in store.player_events.recent_skips_with_ts(cutoff) if at <= now]
-    return events, plays, likes, skips
+    if by_day:
+        return events, plays, likes, skips
+    # Recording-level displays and similarity use the most recent occurrence.
+    latest = {}
+    for (key, _), observed in plays.items():
+        if key not in latest or source_age(now, observed) < source_age(now, latest[key]):
+            latest[key] = observed
+    return events, sorted(latest.items(), key=lambda item: (source_age(now, item[1]), item[0])), likes, skips
 
 
 def recent_feedback(store, now):
@@ -196,14 +192,18 @@ def facet_leans(store, now, *, include_groups=False) -> dict:
     play_hl, mood_hl = gp(store, "play_halflife_d"), gp(store, "mood_halflife_d")
     like_hl = gp(store, "like_halflife_d")
     skip_w, skip_hl = gp(store, "skip_transient_w"), gp(store, "skip_halflife_d")
-    events, plays, likes, skips = recent_sources(store, now)
-    contributions = signed_contributions(now, events, plays, likes, skips,
+    events, days, likes, skips = recent_sources(store, now, by_day=True)
+    contributions = signed_contributions(now, events, (), likes, skips,
         play_w=play_w, like_w=like_w, skip_w=skip_w,
         play_hl=play_hl, mood_hl=mood_hl, like_hl=like_hl, skip_hl=skip_hl)
     contributions.extend(([row['item_key']], .5 * decay_weight(now - row['created_at'], like_hl), False)
                          for row in recent_feedback(store, now) if row['kind'] == 'more')
-    facets = facets_for(store, [key for keys, _, _ in contributions for key in keys],
-                       include_groups=include_groups)
+    plays = {}
+    for (key, day), observed in days.items():
+        plays.setdefault(key, {})[day] = play_w * source_confidence(observed) * decay_weight(
+            source_age(now, observed), play_hl)
+    keys = [key for keys, _, _ in contributions for key in keys]
+    facets = facets_for(store, [*keys, *plays], include_groups=include_groups)
     from yt_playlist.rec import choice_learning
     choices = []
     cutoff = recent_cutoff(store, now)
@@ -219,6 +219,15 @@ def facet_leans(store, now, *, include_groups=False) -> dict:
         families = {value[0] for value in store.genres.feature_axes(descriptor['genres']).values()}
         choices.append((families, weight))
     leans = facet_leans_from_inputs(contributions, facets, choices)
+    # A long album or a guest's afternoon can support many recordings but
+    # supplies just one contribution per shared interest on that local day.
+    for axis, members in facets.items():
+        daily = {}
+        for key in members:
+            for day, amount in plays.get(key, {}).items():
+                daily[day] = max(daily.get(day, 0.), amount)
+        if any(daily.values()):
+            leans[axis] = leans.get(axis, 0.) + sum(daily.values())
     for event in recent_steering(store, now):
         axis = event['axis']
         leans[axis] = leans.get(axis, 0.) + event['direction'] * decay_weight(now - event['at'], mood_hl)
@@ -320,7 +329,7 @@ def play_leans_from_inputs(plays, facets, now, *, weight, half_life_d):
     return leans
 
 
-def centroid_tilt(store, now, V, idx, *, consumed_plays=None, sources=None, feedback=None):
+def centroid_tilt(store, now, V, idx, *, sources=None, feedback=None):
     """Bounded embedding tilt from the unified transient stream: mood events, recent plays,
     recent likes (action provenance only, see recent_liked_with_ts), and recent skips (#84,
     negative), each wall-clock decayed by its own half-life (#85). None if quiet.
@@ -334,11 +343,6 @@ def centroid_tilt(store, now, V, idx, *, consumed_plays=None, sources=None, feed
     gp = rec_params.get_param
     skip_hl, skip_w = gp(store, "skip_halflife_d"), gp(store, "skip_transient_w")
     events, plays, likes, skips = recent_sources(store, now) if sources is None else sources
-    if consumed_plays:
-        # The short windows keep the start timestamp. Recent also carries
-        # the completion's confidence, so compare their shared event identity.
-        plays = [(key, stamp) for key, stamp in plays
-                 if (key, stamp.at if isinstance(stamp, CompletedPlay) else stamp) not in consumed_plays]
     feedback = recent_feedback(store, now) if feedback is None else feedback
     events = list(events) + [(row['created_at'], .5 if row['kind'] == 'more' else -.5, [row['item_key']])
                              for row in feedback]
@@ -391,7 +395,7 @@ def tilt_from_inputs(now, V, idx, events, plays, likes, skips, *,
     return tilt / weight if weight > 0 and np.any(tilt) else None
 
 
-def audio_centroid_tilt(store, now, *, content_vecs=None, consumed_plays=None):
+def audio_centroid_tilt(store, now, *, content_vecs=None):
     """Bounded tilt in the audio-aware CONTENT vector space toward recent listening, so ranking can
     lean to the SOUND of what you have been playing (tempo / energy / mood), not just its genre/era/
     artist facets or its co-occurrence neighbours. The content-space sibling of `centroid_tilt`: same
@@ -412,6 +416,4 @@ def audio_centroid_tilt(store, now, *, content_vecs=None, consumed_plays=None):
     _ckeys, CV, cidx = vectors.load_content_vectors(store) if content_vecs is None else content_vecs
     if CV is None:
         return None
-    if consumed_plays:
-        return centroid_tilt(store, now, CV, cidx, consumed_plays=consumed_plays)
     return centroid_tilt(store, now, CV, cidx)

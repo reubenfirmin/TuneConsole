@@ -222,29 +222,34 @@ def resource_key(owner):
     return ('account:' if table == 'accounts' else 'scope:') + str(identity)
 
 
-def save_resources(conn, owner, rows):
-    load_resources(conn, owner)  # Keep the owning account/scope admission check.
-    SYNC.write(conn, resource_key(owner), rows)
-
-
 def _write_cursors(conn, result):
     if not isinstance(result,dict) or result.get('status') not in STATUSES:
         raise ValueError('Unsupported sync result; original retained')
-    updated = {}
+    loaded = {}
+    changed = {}
     for account_id,collection,provider_id,item in _resources(result):
         if not isinstance(item,dict) or item.get('status') not in STATUSES or (item.get('cursor') is not None and not isinstance(item['cursor'],str)):
             raise ValueError('Unsupported sync cursor; original retained')
         scope = playlist_scopes.ensure(conn,provider_id,account_id) if provider_id is not None else None
         owner, key = cursor_owner(account_id, scope, collection)
-        if owner not in updated:
-            updated[owner] = load_resources(conn, owner)
-        row = updated[owner].get(key, {})
-        updated[owner][key] = {**row, 'account_id': account_id, 'collection': collection, 'playlist_scope_id': scope,
-            'provider': 'youtube', 'revision': row.get('revision', 0) + 1, 'cursor': item.get('cursor'), 'phase': item['status'],
+        if owner not in loaded:
+            loaded[owner] = load_resources(conn, owner)
+        rows = loaded[owner]
+        row = rows.get(key, {})
+        current = {
+            **row, 'account_id': account_id, 'collection': collection, 'playlist_scope_id': scope,
+            'provider': 'youtube', 'cursor': item.get('cursor'), 'phase': item['status'],
             'updated_at': item.get('last_attempt_at'), 'last_success_at': item.get('last_success_at'),
-            'failures': item.get('failures'), 'retry_at': item.get('retry_at')}
-    for owner, rows in updated.items():
-        save_resources(conn, owner, rows)
+            'failures': item.get('failures'), 'retry_at': item.get('retry_at'),
+        }
+        # Checkpoints include reused playlists. A new revision would force a new file.
+        if current == row:
+            continue
+        current['revision'] = row.get('revision', 0) + 1
+        rows[key] = current
+        changed[owner] = rows
+    for owner, rows in changed.items():
+        SYNC.write(conn, resource_key(owner), rows)
 
 
 def _write_attempt(conn, result, now, reference, last_success):

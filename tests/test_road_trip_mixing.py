@@ -97,7 +97,7 @@ def test_canonical_passenger_seeds_use_credited_tracks_before_and_after_acquisit
 
 
 @pytest.mark.parametrize('age', [180, 4200], ids=['active-session', 'earlier-today'])
-def test_content_only_driver_fit_uses_supported_listening_without_a_taste_context(store, age):
+def test_content_only_driver_fit_has_no_separate_session_vector_without_a_taste_context(store, age):
     from tests.conftest import seed_catalog_track
     from yt_playlist.composition.road_trip_composition import _rank
 
@@ -130,7 +130,7 @@ def test_content_only_driver_fit_uses_supported_listening_without_a_taste_contex
             assert rank().driver_fit == initial.driver_fit
 
     ranked = rank()
-    assert ranked.driver_fit['match'] > 0. > ranked.driver_fit['different']
+    assert ranked.driver_fit == initial.driver_fit
     assert 'unmodeled' not in ranked.driver_fit
     assert ranked.passenger_fit == initial.passenger_fit
 

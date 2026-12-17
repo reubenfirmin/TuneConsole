@@ -641,6 +641,27 @@
 }
 
 /* Section: app */
+html[data-app-tab="pending"] body { visibility: hidden; }
+.other-tab, .other-tab:disabled {
+  position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden;
+  display: flex; align-items: center; text-align: left; padding: 0 0 10vh 6vw;
+  border: 0; border-radius: 0; opacity: 1; background: var(--amber);
+  color: var(--canvas); cursor: default;
+}
+.other-tab-art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.other-tab span {
+  position: relative; font: 900 min(10vw, 16vh)/.86 var(--font-sans);
+  letter-spacing: -.07em; white-space: nowrap;
+}
+.other-tab span svg {
+  position: absolute; left: 0; top: 119%; width: .85em; height: .85em;
+  color: var(--teal-bright); background: var(--canvas); border-radius: 50%;
+  box-shadow: 0 0 0 .035em var(--teal-bright); transition: transform .2s;
+}
+.other-tab:disabled span svg { display: none; }
+.other-tab:enabled { cursor: pointer; }
+.other-tab:is(:enabled:hover, :focus-visible) span svg { transform: scale(1.13) rotate(-8deg); }
+.other-tab:focus-visible span svg { outline: 5px solid var(--text); outline-offset: 5px; }
 /* Application shell: reset, navigation, search, page frame and responsive rail.
    Reusable controls follow in the components section. */
 * { box-sizing: border-box; }
@@ -1508,9 +1529,18 @@ tbody tr:hover { background: var(--accent-soft); }
 /* Current track supplied by the shared playbackStatus owner in track-tables.js. */
 tr.now-playing > td { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 /* Row hover and selection colors still show through the transparent drawing. */
+tr.has-playback-curve { transition-property: background-color; }
 .has-playback-curve {
   background-image: var(--playback-curve) !important;
-  background-size: 100% 100% !important;
+  background-size: calc(100% - var(--curve-start, 0px)) 100% !important;
+  background-position: right center !important;
+  background-repeat: no-repeat !important;
+  /* A tight edge and a broader shadow keep the curve visible between labels. */
+  text-shadow: -1px 0 .5px var(--shadow-ink), 1px 0 .5px var(--shadow-ink),
+               0 -1px .5px var(--shadow-ink), 0 1px .5px var(--shadow-ink),
+               -2px 0 3px var(--surface-inset), 2px 0 3px var(--surface-inset),
+               0 -2px 3px var(--surface-inset), 0 2px 3px var(--surface-inset),
+               0 0 6px var(--surface-inset);
 }
 tr.now-playing > td:first-child { box-shadow: inset 3px 0 0 0 var(--accent-2); }
 td.mono, .mono { font-family: var(--font-mono); font-size: var(--type-sm); }
@@ -3563,7 +3593,7 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
 .listening-count span { color: var(--dim); font-size: var(--type-xs); }
 .listening-heard, .listening-mix-effects, .listening-use-details ul { list-style: none; padding: 0; margin: 0; }
 .listening-heard { display: grid; gap: .6rem; }
-.listening-heard li, .listening-detail-song, .listening-mix-examples > span, .listening-move-song { display: flex; align-items: center; gap: .65rem; min-width: 0; }
+.listening-heard li, .listening-detail-song, .listening-mix-examples > span { display: flex; align-items: center; gap: .65rem; min-width: 0; }
 .listening-song-art { display: block; width: 2.6rem; height: 2.6rem; flex: none; overflow: hidden; border-radius: var(--radius-sm); background: var(--border-subtle); }
 .listening-song-art img { width: 100%; height: 100%; object-fit: cover; }
 .listening-song-name { min-width: 0; display: grid; gap: .1rem; line-height: 1.35; }
@@ -3591,19 +3621,6 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
 .listening-bar > i { display: block; width: var(--bar-width); height: .45rem; background: var(--dim); border-radius: 2px; }
 .listening-bar--after > i { background: var(--teal); }
 .listening-bar > strong { text-align: right; font: 500 var(--type-xs) var(--font-mono); }
-.listening-move-sections { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 1rem; }
-.listening-effects-content:has(.listening-mix-comparison) .listening-move-sections { grid-template-columns: minmax(0, 1fr); }
-.listening-move-section { min-width: 0; }
-.listening-move-section h5 { margin: 0 0 .35rem; }
-.listening-move-section p { margin: .25rem 0 0; }
-.listening-song-moves { list-style: none; padding: 0; margin: 0; }
-.listening-song-moves li { display: grid; gap: .55rem;
-  padding: .55rem 0; border-top: 1px solid var(--border-subtle); }
-.listening-move-song { min-width: 0; }
-.listening-move-song .listening-song-name strong { font-size: var(--type-xs); }
-.listening-move-detail { display: grid; gap: .15rem; padding-left: 3.25rem; }
-.listening-move-detail span { font: 500 var(--type-xs) var(--font-mono); }
-.listening-move-detail small { color: var(--dim); font-size: var(--type-xs); line-height: 1.3; }
 .listening-use-details { border-top: 1px solid var(--border-subtle); padding-top: .85rem; margin-top: 1rem; font-size: var(--type-xs); }
 .listening-use-details summary { cursor: pointer; font-size: var(--type-ui); }
 .listening-use-details summary span, .listening-use-details p { color: var(--dim); line-height: 1.5; }
@@ -4396,7 +4413,7 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
 .taste-vibe-error-empty { padding: 1.5rem 0; color: var(--dim); font-size: var(--type-sm); }
 
 /* Section: taste-health */
-/* Model health: a model summary, then prediction checks, listening, and automatic selection. */
+/* Model health summary, prediction checks and listening outcomes. */
 .taste-health { padding: 1rem 0 2rem; }
 .taste-health p { line-height: 1.6; }
 .model-health-intro { padding-bottom: .5rem; }
@@ -4472,40 +4489,6 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
   gap: .3rem 1rem; padding-block: .5rem; border-top: 1px solid var(--border-subtle); }
 .model-health-breakdown-list dd { margin: 0; font-variant-numeric: tabular-nums; }
 .model-health-breakdown-list small { font-size: inherit; color: var(--dim); }
-.taste-health .model-health-tuning-card { padding: 1.5rem; border-color: var(--border-subtle); }
-.selection-header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem 2rem;
-  padding-bottom: 1.25rem; border-bottom: 1px solid var(--border-subtle); }
-.selection-header > div { min-width: 0; }
-.selection-header time { flex: none; color: var(--dim); font-size: var(--type-sm); }
-.selection-status { display: flex; align-items: baseline; gap: .65rem; }
-.selection-status h3 { margin: 0; font-size: var(--type-lg); line-height: 1.4; }
-.selection-dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--warn); flex: none; }
-.selection-dot.ready { background: var(--teal); }
-.selection-dot.running, .selection-dot.restoring { background: var(--accent); }
-.selection-summary { margin: .5rem 0 0; color: var(--dim); font-size: var(--type-ui); }
-.selection-overview { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(0, 2fr);
-  gap: 1.5rem 2.5rem; padding-block: 1.5rem; }
-.selection-overview--chart { grid-template-columns: minmax(12rem, .8fr) minmax(20rem, 1.2fr) minmax(18rem, 1.2fr); }
-.selection-overview--with-evidence { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.selection-overview > * { min-width: 0; }
-.selection-overview h4 { margin: 0 0 .85rem; font-size: var(--type-ui); font-weight: 600; }
-.selection-current > p { margin: 0; }
-.selection-current > p > strong { display: block; font-size: var(--type-lg); font-weight: 550; line-height: 1.4; }
-.selection-current > p > span { display: block; margin-top: .3rem; color: var(--dim); font-size: var(--type-ui); }
-.selection-current > .selection-note { margin-top: 1rem; }
-.selection-gate { margin-top: 1rem; }
-.selection-gate label { display: flex; flex-wrap: wrap; gap: .4rem 1rem; justify-content: space-between; font-size: var(--type-ui); }
-.selection-gate label span { color: var(--dim); font-variant-numeric: tabular-nums; }
-.selection-gate label strong { color: var(--text); font-size: var(--type-lg); font-weight: 550; }
-.selection-gate progress { display: block; width: 100%; height: .5rem; margin-top: .65rem;
-  appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--surface-interactive); }
-.selection-gate progress::-webkit-progress-bar { background: var(--surface-interactive); }
-.selection-gate progress::-webkit-progress-value { background: var(--accent); }
-.selection-gate progress::-moz-progress-bar { background: var(--accent); }
-.selection-passed { display: flex; align-items: center; gap: .5rem; margin: .85rem 0 0;
-  color: var(--dim); font-size: var(--type-sm); }
-.selection-passed svg { width: 1.1rem; height: 1.1rem; flex: none; fill: none; stroke: var(--teal);
-  stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
 .selection-comparison { width: 100%; border-collapse: collapse; table-layout: fixed;
   font-size: var(--type-ui); font-variant-numeric: tabular-nums; }
 .selection-comparison :is(th, td) { padding: .5rem .35rem; border-bottom: 1px solid var(--border-subtle); text-align: right; }
@@ -4515,54 +4498,7 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
 .selection-comparison tr > :last-child { padding-right: 0; }
 .selection-comparison tfoot :is(th, td) { border-bottom: 0; font-weight: 600; }
 .selection-comparison.listening-intent-table tr > :is(th, td) { padding: .85rem 1.1rem; }
-.selection-key { display: inline-block; width: .85rem; border-top: 3px solid var(--teal); margin: 0 .45rem .2rem 0; }
-.selection-key.previous { border-color: var(--dim); border-top-style: dashed; }
-.selection-note { margin: .85rem 0 0; color: var(--dim); font-size: var(--type-sm); }
-.selection-empty { font-size: var(--type-ui); font-weight: 500; margin: 1rem 0 .5rem; }
-.selection-chart { margin: 0; }
-.selection-chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem 1rem; font-size: var(--type-ui); }
-.selection-chart figcaption span { display: flex; gap: .5rem; align-items: center; color: var(--dim); }
-.selection-chart-plot { position: relative; padding-left: 3rem; margin-block: 1.25rem; }
-.selection-chart svg { display: block; width: 100%; height: 8rem; overflow: visible; }
-.selection-chart polyline { fill: none; stroke: var(--teal); stroke-width: 3; vector-effect: non-scaling-stroke; }
-.selection-chart polyline.previous { stroke: var(--dim); stroke-dasharray: 7 5; }
-.selection-grid { stroke: var(--border-strong); fill: none; }
-.selection-axis { position: absolute; inset: 0 auto 0 0; width: 2.5rem; color: var(--dim); font-size: var(--type-sm); }
-.selection-axis span { position: absolute; top: 0; right: 0; transform: translateY(-50%); }
-.selection-axis span:nth-child(2) { top: 50%; }
-.selection-axis span:last-child { top: 100%; }
-.selection-chart-dates { display: flex; justify-content: space-between; gap: 1rem; padding-left: 3rem; color: var(--dim); font-size: var(--type-sm); }
-.selection-explanation { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem 3rem; padding-top: .5rem; }
-.selection-explanation h3 { margin: 0; font-size: var(--type-ui); }
-.selection-explanation p { margin: .6rem 0 0; color: var(--dim); font-size: var(--type-sm); }
-.selection-schedule { border-top: 1px solid var(--border-subtle); padding-top: 1rem; }
-.selection-schedule p { margin: 0; color: var(--dim); font-size: var(--type-sm); }
-.selection-schedule strong { color: var(--text); font-weight: 500; }
-.selection-schedule .selection-note { margin-top: .65rem; }
-.selection-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem 2rem;
-  margin-top: 1.25rem; }
-.selection-footer p { margin: .4rem 0 0; color: var(--dim); font-size: var(--type-sm); }
-.selection-footer a { font-size: var(--type-ui); }
-.selection-footer button { flex: none; }
-.selection-report { margin-top: 2.5rem; padding-top: 2rem; border-top: 1px solid var(--border-strong); scroll-margin-top: 5rem; }
-.page-taste .selection-history .page-head { grid-template-columns: minmax(0, 1fr); }
-.page-taste .selection-history .page-head h1 { max-width: none; font-size: clamp(1.8rem, 3vw, 2.8rem); line-height: 1.15; }
-.selection-history .page-head > a { justify-self: start; }
-.selection-report > header p { color: var(--dim); font-size: var(--type-ui); }
-.selection-report h2 { font-size: var(--type-lg); }
-.selection-report h3 { font-size: var(--type-ui); margin-top: 1.5rem; }
-.taste-health .autotune-grid { min-width: 36rem; margin: 1rem 0 0; }
-.taste-health .autotune-grid :is(th, td) { padding: .75rem; }
-.taste-health .autotune-grid th { position: static; text-align: left; }
-.taste-health .autotune-grid tbody th { font: inherit; text-transform: none; letter-spacing: 0; }
-.model-health-setup { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; }
-.model-health-setup dt { font-size: var(--type-sm); color: var(--dim); }
-.model-health-setup dd { margin: .4rem 0 0; font-size: var(--type-ui); }
 .taste-health :is(a, button, summary):focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 3px; }
-@media (max-width: 1200px) {
-  .selection-overview--chart { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .selection-overview--chart .selection-current { grid-column: 1 / -1; }
-}
 @media (max-width: 1100px) {
   .model-health-facts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .model-health-fact--lead { grid-column: 1 / -1; grid-row: auto; position: relative; padding: 1.5rem; }
@@ -4573,9 +4509,6 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
   .model-health-tests { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .model-health-metric--primary { grid-column: 1 / -1; }
 }
-
-.autotune-grid { width: 100%; border-collapse: collapse;
-  font-size: var(--type-ui); font-variant-numeric: tabular-nums; }
 
 /* Section: enrichment-conflicts */
 /* ── Enrichment conflicts: header badge icon + resolver modal ──────────────────────── */
@@ -8777,7 +8710,13 @@ body main.page-home:has(.festival-intro), body:not(:has(.page-clusters)) main.pa
 .page-home .home-dashboard.is-radio > .dash-navigation { flex: none; margin-block-end: .4rem; }
 /* Allocate the viewport through the real header/navigation rows. Seed covers
    fill the remaining grid area on first layout, without a later JS measurement. */
-body:has(.home-dashboard.is-radio) { isolation: isolate; display: flex; flex-direction: column; height: 100dvh; min-height: 0; }
+body:has(.home-dashboard.is-radio) {
+  --radio-glass: color-mix(in srgb, var(--canvas) 54%, transparent);
+  isolation: isolate; display: flex; flex-direction: column; height: 100dvh; min-height: 0;
+}
+@media (min-width: 65rem) {
+  body:has(.home-dashboard.is-radio) .topbar { background: var(--radio-glass); }
+}
 body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .page-home:has(.home-dashboard.is-radio) { display: flex; flex-direction: column; flex: 1; min-height: 0; padding-block-end: 1.25rem; }
 .page-home:has(.home-dashboard.is-radio) #home,
@@ -8796,7 +8735,7 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
   --radio-session-height: max(0px, calc(100dvh - 18rem));
   --radio-history-height: 40vh;
   --radio-table-head: 2rem;
-  --radio-junction-height: calc(6rem - 10px);
+  --radio-junction-height: 7rem;
   --queue-color: var(--accent);
 }
 .radio-home > :is(.radio-launch, .radio-seeds, .radio-seed-wait, .radio-session) { grid-area: 1 / 1; min-width: 0; min-height: 0; }
@@ -8851,31 +8790,47 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .radio-launch .gen-sub { max-width: none; overflow-wrap: anywhere; }
 @keyframes radio-arrive { from { opacity: 0; transform: translateY(.4rem); } to { opacity: 1; transform: translateY(0); } }
 .radio-session { position: relative; display: grid; grid-template-rows: minmax(0, var(--radio-history-height, 40%)) var(--radio-junction-height) minmax(0, 1fr); height: var(--radio-session-height); }
-.radio-playlist { position: relative; isolation: isolate; display: flex; min-width: 0; min-height: 0; }
-.radio-home .radio-track-scroll { position: relative; z-index: 1; isolation: isolate; flex: 1; min-width: 0; min-height: 0; padding: 0; overflow: auto; border: 0; border-radius: 0; background: transparent; }
+.radio-playlist {
+  position: relative; isolation: isolate; display: flex; min-width: 0; min-height: 0;
+  border-radius: 10px; padding: 6px 9px;
+  background: var(--radio-glass);
+}
+.radio-playlist::after {
+  content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  border-radius: inherit; padding: 1px;
+  background: linear-gradient(115deg,
+    color-mix(in srgb, var(--radio-queue-0) 55%, transparent),
+    color-mix(in srgb, var(--radio-queue-1) 23%, transparent) 36%,
+    color-mix(in srgb, var(--radio-queue-2) 18%, transparent) 70%,
+    color-mix(in srgb, var(--radio-queue-1) 46%, transparent));
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.radio-home .radio-track-scroll { position: relative; z-index: 1; isolation: isolate; flex: 1; min-width: 0; min-height: 0; padding: 0; overflow: auto; border: 0; border-radius: 5px; background: transparent; }
 .radio-history-art { position: absolute; inset: var(--radio-table-head) 0 calc(-1 * var(--radio-junction-height)); z-index: 0; overflow: hidden; pointer-events: none; }
 .radio-engraving { display: block; width: 100%; height: 100%; overflow: hidden; }
 .radio-engraving :is(path, circle, ellipse) { vector-effect: non-scaling-stroke; }
-.radio-wave-landscape { fill: none; stroke: url(#radio-ink-fade); stroke-width: 1; opacity: .65; }
-.radio-wave-landscape path { transition: none; }
+.radio-wave-landscape {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+}
 .radio-orbit-lines { fill: none; stroke: var(--radio-queue-1); stroke-width: 1; opacity: .4; }
-.radio-record-ground { fill: var(--canvas); }
-.radio-record-groove { fill: none; stroke: var(--accent-2); stroke-width: .8; opacity: .32; }
-.radio-record-shine { fill: none; stroke: var(--accent-2); stroke-width: 3; opacity: .45; stroke-linecap: round; }
 .radio-record-cover { opacity: .85; }
 .radio-record-rim { fill: none; stroke: var(--accent-2); stroke-width: 1.5; }
 .radio-record-spindle { fill: var(--canvas); stroke: var(--accent-2); stroke-width: 1; }
-.radio-record-pin { fill: var(--accent-2); }
 .radio-dial-ticks { fill: none; stroke: var(--accent-2); stroke-width: 1; opacity: .25; }
 .radio-track-scroll .track-table { table-layout: fixed; width: 100%; min-width: 52rem; margin: 0;
   --track-row-height: 2.25rem; --track-row-padding: .4rem; }
-.radio-track-scroll thead th { position: sticky; top: 0; z-index: 1; background: color-mix(in srgb, var(--canvas) 85%, transparent); backdrop-filter: blur(3px); }
-.radio-history > tr { background: color-mix(in srgb, var(--canvas) 85%, transparent); }
+.radio-track-scroll thead th { position: sticky; top: 0; z-index: 1; background: color-mix(in srgb, var(--canvas) 96%, transparent); }
+.radio-track-scroll tbody > tr { background: color-mix(in srgb, var(--canvas) 85%, transparent); }
+.radio-history > .radio-added { transition: opacity .22s ease-out; }
+@starting-style {
+  .radio-history > .radio-added { opacity: 0; }
+}
 .radio-history > tr:hover { background: color-mix(in srgb, var(--accent-soft) 15%, color-mix(in srgb, var(--canvas) 85%, transparent)); }
 .radio-track-scroll :is(th, td) { padding: .4rem .5rem; }
 .radio-home .radio-track-scroll .track-table :is(th, td) { display: table-cell; }
 .radio-track-scroll .radio-empty-row { pointer-events: none; }
-.radio-track-scroll .radio-empty-row td { padding: 0; border-bottom: 1px dashed color-mix(in srgb, var(--border-subtle) 22%, transparent); }
+.radio-track-scroll .radio-history-space .radio-empty-row td { padding: 0; border-bottom: 1px solid var(--border-subtle); }
 .radio-track-scroll .radio-col-number { width: 2.5rem; }
 .radio-track-scroll .col-thumb { width: 3rem; }
 .radio-track-scroll .liked-col { width: 2.75rem; padding-inline: .35rem; }
@@ -8888,7 +8843,23 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .radio-track-scroll .track-table td.t-wrap { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .radio-track-scroll .track-cell--text { overflow: hidden; text-overflow: ellipsis; }
 .radio-track-scroll :is(.pl-cover, .pl-thumb) { width: var(--track-row-height); height: var(--track-row-height); }
-.radio-home :is(.radio-track-scroll, .radio-direction-tracks, .radio-directions) { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.radio-home :is(.radio-direction-tracks, .radio-directions) { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.radio-home .radio-track-scroll {
+  --radio-scroll-glass: color-mix(in srgb, var(--canvas) 78%, transparent);
+  scrollbar-width: thin; scrollbar-color: var(--border-strong) var(--radio-scroll-glass);
+}
+@supports selector(::-webkit-scrollbar) {
+  .radio-home .radio-track-scroll { scrollbar-width: auto; scrollbar-color: auto; }
+  .radio-home .radio-track-scroll::-webkit-scrollbar { width: 9px; height: 9px; }
+  .radio-home .radio-track-scroll::-webkit-scrollbar-track {
+    background: var(--radio-scroll-glass);
+    box-shadow: inset 1px 0 color-mix(in srgb, var(--radio-queue-1) 16%, transparent);
+  }
+  .radio-home .radio-track-scroll::-webkit-scrollbar-thumb {
+    border: 2px solid transparent; border-radius: 8px;
+    background: var(--border-strong) padding-box;
+  }
+}
 .radio-home ::-webkit-scrollbar { width: 6px; height: 6px; }
 .radio-home ::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--border-strong); }
 .radio-home ::-webkit-scrollbar-track { background: transparent; }
@@ -8897,25 +8868,17 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
   background: var(--radio-playing-wash), color-mix(in srgb, var(--canvas) 85%, transparent);
   box-shadow: inset 3px 0 var(--accent);
 }
-.radio-track-scroll .radio-playing.has-playback-curve { background-image: var(--playback-curve), var(--radio-playing-wash) !important; }
+.radio-track-scroll .radio-playing.has-playback-curve {
+  background-image: var(--playback-curve), var(--radio-playing-wash) !important;
+  background-size: calc(100% - var(--curve-start, 0px)) 100%, 100% 100% !important;
+}
 .radio-track-scroll .radio-playing .rownum { color: var(--accent-2); font-weight: 700; }
 .radio-junction-space { position: relative; isolation: isolate; display: grid; place-items: center; }
-.radio-junction { position: absolute; inset: 0; z-index: 1; display: block; width: 100%; height: 100%; overflow: hidden; color: var(--queue-color); transition: color .45s ease; pointer-events: none; }
 .radio-home .radio-tune { --mix-tune-hover: var(--queue-color); --mix-tune-hover-ink: color-mix(in srgb, var(--queue-color) 70%, var(--text)); position: relative; z-index: 0; display: grid; place-items: center; width: 3.5rem; height: 3.5rem; padding: .35rem; border: 2px solid currentColor; border-radius: 50%; color: var(--queue-color); background: transparent; box-shadow: 0 .5rem 2rem color-mix(in srgb, var(--shadow-ink) 35%, transparent); transition: color .25s ease, border-color .25s ease, box-shadow .3s ease; }
 .radio-home .radio-tune:is(:hover, :focus-visible) { z-index: 2; color: var(--mix-tune-hover-ink); background: transparent; border-color: var(--mix-tune-hover); box-shadow: 0 0 0 2px var(--mix-tune-hover-ink), 0 0 1.4rem color-mix(in srgb, var(--mix-tune-hover) 45%, transparent), 0 0 2.5rem color-mix(in srgb, var(--mix-tune-hover-ink) 35%, transparent); }
 .radio-tune svg { width: 1.75rem; height: 1.75rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; transition: transform .3s cubic-bezier(.2, .85, .2, 1); }
 .radio-tune:is(:hover, :focus-visible) svg { transform: rotate(-12deg) scale(1.12); }
 .radio-tune.is-applying::after { content: ''; position: absolute; inset: 3px; border: 2px solid transparent; border-block-start-color: currentColor; border-radius: 50%; animation: radio-song-wait .85s linear infinite; pointer-events: none; }
-.radio-junction path { fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
-.radio-junction .radio-junction-rest { opacity: .15; stroke-dasharray: 2 5; }
-.radio-junction .radio-junction-backing { fill: var(--canvas); stroke: none; }
-.radio-junction .radio-junction-fill { fill: url(#radio-junction-wash); stroke: none; }
-.radio-junction .radio-junction-texture { fill: url(#radio-junction-hatch); stroke: none; opacity: .18; }
-.radio-junction .radio-junction-line { opacity: .75; stroke-width: 1.3; }
-.radio-junction .radio-junction-flow { opacity: .5; stroke-width: 1; stroke-dasharray: 2 5; animation: radio-stream-drift 16s linear infinite; }
-.radio-home.is-artwork-paused .radio-junction-flow { animation-play-state: paused !important; }
-@keyframes radio-stream-drift { to { stroke-dashoffset: -28; } }
-.radio-junction-weave { fill: none; stroke: color-mix(in srgb, var(--queue-color) 65%, var(--text)); stroke-width: 1.2; opacity: .8; }
 /* Leave room inside the scroller for rounded glows instead of clipping them to its square edge. */
 .radio-directions { display: grid; grid-template-columns: repeat(4, minmax(14rem, 1fr)); gap: .65rem; min-height: 0; overflow-x: auto; margin: -1rem; padding: 1rem 1rem calc(1rem + 2px); }
 .radio-direction { --radio-pending-ink: color-mix(in srgb, var(--dim) 70%, var(--radio-queue-2)); --radio-song-size: clamp(1.75rem, calc((var(--radio-session-height) - var(--radio-history-height, 40vh) - var(--radio-junction-height) - 10rem) / 6), 2.75rem); position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid color-mix(in srgb, var(--queue-color) 35%, var(--border-subtle)); border-radius: 18px 5px 18px 5px; background: linear-gradient(155deg, color-mix(in srgb, var(--queue-color) 5%, var(--surface-card)), var(--surface-card) 65%); overflow: hidden; transition: border-color .35s ease, box-shadow .35s ease, background .35s ease; }
@@ -9552,6 +9515,7 @@ body:has(#app-page.page-model-admin) > .audio-vibe-banner { display: none; }
 .track-variants-table .track-variant-group--odd { background: color-mix(in srgb, var(--accent) 5%, var(--surface-card)); }
 .track-variants-table .track-variant-group-start:not(:first-child) > td { border-top: 2px solid var(--border-strong); }
 .track-variants-table .track-variant-row > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.track-variant-unavailable { filter: grayscale(1); }
 .track-variant-variation { min-width: 0; max-width: 14rem; overflow-wrap: anywhere; }
 .track-variant-variation strong { display: block; font-size: .82rem; font-weight: 600; }
 .track-variant-musicbrainz { max-width: 8rem; overflow-wrap: anywhere; font-size: .72rem; }
