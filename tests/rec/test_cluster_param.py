@@ -8,6 +8,7 @@ def test_cluster_expand_reads_beta_param(no_database, monkeypatch):
     # rank_candidates resolves beta from the tunable when the caller passes none. Assert the wiring by
     # capturing the beta that reaches _branch_scores for a stored override.
     s = repository_store(
+        values={'memoized_read': lambda name, prepare: prepare()},
         settings={'get_setting': None},
         rec_model={'get_rec_vectors': [
             ('x', np.array([1., 0.], dtype=np.float32).tobytes()),

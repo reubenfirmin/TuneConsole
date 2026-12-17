@@ -13,9 +13,8 @@ import pytest
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
 from yt_playlist.composition.store import Store
-from yt_playlist.core.metadata_contract import ACTIVE, EXPIRY
-from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition, schema_bootstrap
-from yt_playlist.core.migrations import retire_playlist_export, retire_settings_json_and_runtime_state
+from yt_playlist.core.metadata_contract import EXPIRY
+from yt_playlist.core.migrations import current, regular, schema_definition
 from yt_playlist.repos import recording_versions
 from yt_playlist.repos import worker_documents
 from yt_playlist.repos.state_document_files import CHOICES, LOCAL
@@ -25,8 +24,6 @@ def _forbid_historical_schema(patch):
     def forbidden(*args, **kwargs):
         raise AssertionError('historical schema used by current database')
 
-    patch.setattr(registry, 'MIGRATIONS', tuple(
-        Migration(m.version, m.name, forbidden) for m in registry.MIGRATIONS))
     patch.setattr(regular, 'CHANGES', tuple(
         regular.Change(c.version, c.name, forbidden, c.validate) for c in regular.CHANGES))
 
@@ -41,7 +38,7 @@ def _assert_fresh_settings(conn):
     assert json.loads(worker_documents.get(conn, EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0}
     assert not CHOICES.read(conn, 'sequence')
     assert LOCAL.read(conn, 'local_music') is None
-    for retired_key in retire_settings_json_and_runtime_state.RETIRED_SETTINGS:
+    for retired_key in schema_definition.RETIRED_SETTINGS:
         assert retired_key not in settings
     for retired_key in (
         'recording_association_serial',
@@ -157,21 +154,3 @@ def test_fresh_action_collection_schema():
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('action_backups','playlist_gc_attempts')").fetchone()
         assert store.playlists.cleanup_attempts() == {}
         assert not conn.execute('PRAGMA foreign_key_check').fetchone()
-
-
-def test_playlist_export_identity_setting_is_removed_on_upgrade(tmp_path, monkeypatch):
-    store = Store(tmp_path / 'library.db')
-    with closing(store.conn) as conn:
-        with conn:
-            conn.execute('BEGIN IMMEDIATE')
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as previous:
-            previous.setattr(regular, 'CHANGES', regular.CHANGES[:260])
-            store.init_schema()
-        store.settings.set_setting(retire_playlist_export.SETTING, '7')
-        store.settings.set_setting('unrelated-choice', 'keep')
-        store.init_schema()
-        assert store.settings.get_setting(retire_playlist_export.SETTING) is None
-        assert store.settings.get_setting('unrelated-choice') == 'keep'
-        assert conn.execute('SELECT name FROM schema_changes WHERE version=261').fetchone()[0] == (
-            retire_playlist_export.NAME)

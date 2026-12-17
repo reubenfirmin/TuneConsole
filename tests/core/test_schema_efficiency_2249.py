@@ -1,28 +1,11 @@
 """Focused verification for schema trigger consolidation, view optimization, and dead-column drops."""
-from contextlib import closing
 from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
 from tests.audio_model_support import save_measured_vibe
-from tests.genre_catalog_support import bound_catalog
-from yt_playlist.core.migrations import (
-    catalog_metadata_storage_cutover,
-    consolidate_schema_triggers,
-    drop_dead_schema_columns,
-    migrate,
-    optimize_schema_views,
-    regular,
-    schema_bootstrap,
-    remove_recovery_operation_triggers,
-    remove_recovery_reference_triggers,
-    remove_catalog_refresh_triggers,
-    remove_domain_integrity_guards,
-    remove_remaining_schema_triggers,
-)
-from yt_playlist.composition.store import Store
 from yt_playlist.repos import album_catalog as albums
-from yt_playlist.repos import catalog_keys, collection_file_writes, content_work, genre_classifications, metadata_runtime
+from yt_playlist.repos import catalog_keys, collection_file_writes, genre_classifications, metadata_runtime
 from yt_playlist.repos import collection_recovery_epoch as recovery_epoch
 from yt_playlist.repos import undo_retention
 from yt_playlist.repos import sync_state, track_sources
@@ -32,7 +15,6 @@ def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(st
     conn = store.conn
     present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
     assert present == set()
-    assert not (set(remove_remaining_schema_triggers.NAMES) & present)
 
     # 1. Source repository updates enqueue content work once per subject.
     entry = store.tracks.upsert_track('vid1', 'Song', 'Artist', None, 180)
@@ -104,7 +86,6 @@ def test_consolidated_triggers_preserve_revisions_recovery_and_abort_messages(st
 def test_optimized_views_and_query_plans_push_down_predicates(store):
     conn = store.conn
     indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
-    assert (set(optimize_schema_views.INDEXES) - set(catalog_metadata_storage_cutover.DROPPED_INDEXES)) <= indexes
 
     # album_tracks by entry_id uses ix_album_occurrence_entry instead of scanning album_track_occurrences
     plan = ' '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN SELECT * FROM album_tracks WHERE entry_id=1'))
@@ -145,7 +126,13 @@ def test_optimized_views_and_query_plans_push_down_predicates(store):
 
 def test_dead_columns_dropped_and_dependent_paths_work(store):
     conn = store.conn
-    for table, cols in drop_dead_schema_columns.DROPPED_COLUMNS.items():
+    for table, cols in {
+        'vibe_definitions': ('joint_outcome',),
+        'actions': ('parent_action_id',),
+        'album_feedback': ('legacy_author_unknown',),
+        'playlists': ('picked_legacy_mode_id',),
+        'album_item_observations': ('captured_position', 'captured_disc_number', 'captured_track_number'),
+    }.items():
         present = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
         assert not (set(cols) & present), (table, set(cols) & present)
 
@@ -172,23 +159,3 @@ def test_dead_columns_dropped_and_dependent_paths_work(store):
     assert deleted == [] and has_more is False
 
 
-def test_upgrade_from_c292_to_c295_preserves_data_and_validates(tmp_path, monkeypatch):
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade292.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:292])
-            migrate(conn)
-        before_triggers = conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
-        with monkeypatch.context() as target:
-            target.setattr(regular, 'CHANGES', regular.CHANGES[:295])
-            migrate(conn)
-        after_triggers = conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
-        assert before_triggers - after_triggers == 69
-        migrate(conn)
-        assert conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == regular.CHANGES[-1].version
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-        # Re-open validation passes cleanly
-        migrate(conn)

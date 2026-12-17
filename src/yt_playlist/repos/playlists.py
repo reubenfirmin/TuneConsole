@@ -26,6 +26,15 @@ from yt_playlist.core.sql import chunked, in_placeholders
 
 _FIRST_TRACK_THUMBNAIL = device_playlists.FIRST_TRACK_THUMBNAIL
 
+# Cleanup, Keep this one and the merge editor must see the same saved recording
+# as the device playlist, even if its source has since been reassigned.
+_PLAYLIST_RECORDINGS_SQL = f'''
+    FROM playlist_items i JOIN track_sources s ON s.id=i.track_source_id
+    JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
+    JOIN recordings current ON current.id=s.recording_id
+    JOIN recordings saved ON saved.id={resolved_recording_id_sql()}
+'''
+
 
 class PlaylistRepo(Repo):
     @snapshot_read
@@ -637,12 +646,8 @@ class PlaylistRepo(Repo):
         for page in chunked(requested):
             marks = in_placeholders(page)
             for row in self.conn.execute(
-                "SELECT pt.playlist_id, COALESCE(saved.identity_key,t.identity_key) AS identity_key "
-                "FROM playlist_items pt "
-                "JOIN catalog_tracks t ON t.id=pt.track_source_id "
-                "LEFT JOIN recordings origin ON origin.id=pt.recording_id "
-                "LEFT JOIN recordings saved ON saved.id=COALESCE(origin.redirect_recording_id,origin.id) "
-                f"WHERE pt.playlist_id IN ({marks})", page):
+                f"SELECT i.playlist_id, saved.identity_key {_PLAYLIST_RECORDINGS_SQL} "
+                f"WHERE i.playlist_id IN ({marks})", page):
                 result[row["playlist_id"]].add(row["identity_key"])
         return result
 
@@ -650,16 +655,15 @@ class PlaylistRepo(Repo):
     def cleanup_membership_facts(self, excluded_group):
         """Bulk membership read for Cleanup, independent of pair-analysis policy.
 
-        Count unique recordings as get_playlist_track_keys does. Kinds still use
-        every YouTube source, including multiple sources of the same recording.
+        Preserve playlist order and every occurrence of each saved recording.
         """
         playlists = self.get_playlists()
-        keys = {p.id: set() for p in playlists}
+        keys = {p.id: [] for p in playlists}
         types = {p.id: set() for p in playlists}
         for row in self.conn.execute(
-                'SELECT pt.playlist_id,t.identity_key,t.video_type FROM playlist_tracks pt '
-                'JOIN catalog_tracks t ON t.id=pt.track_id').fetchall():
-            keys[row['playlist_id']].add(row['identity_key'])
+                f'SELECT i.playlist_id,saved.identity_key,s.effective_video_type AS video_type '
+                f'{_PLAYLIST_RECORDINGS_SQL} ORDER BY i.playlist_id, i.position'):
+            keys[row['playlist_id']].append(row['identity_key'])
             if row['video_type'] is not None:
                 types[row['playlist_id']].add(row['video_type'])
         excluded = {r[0] for r in self.conn.execute(
@@ -691,9 +695,10 @@ class PlaylistRepo(Repo):
     @snapshot_read
     def get_playlist_tracks_with_meta(self, playlist_id) -> list[tuple]:
         rows = self.conn.execute(
-            "SELECT t.identity_key, t.video_id, t.title, t.artist, t.duration_s, t.available "
-            "FROM playlist_tracks pt JOIN catalog_tracks t ON t.id=pt.track_id "
-            "WHERE pt.playlist_id=? ORDER BY pt.position", (playlist_id,)).fetchall()
+            "SELECT saved.identity_key, s.video_id, saved.effective_title AS title, "
+            "saved.effective_artist AS artist, s.effective_duration_s AS duration_s, "
+            f"s.effective_available AS available {_PLAYLIST_RECORDINGS_SQL} "
+            "WHERE i.playlist_id=? ORDER BY i.position", (playlist_id,)).fetchall()
         return [(r["identity_key"], r["video_id"], r["title"], r["artist"], r["duration_s"], r["available"])
                 for r in rows]
 

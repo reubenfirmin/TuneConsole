@@ -1,8 +1,13 @@
 """Build independently weighted listening contexts from playlists, albums and choices."""
 import math
+import time
 
 import numpy as np
 
+from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
+from yt_playlist.core.listening_calendar import day_at
+from yt_playlist.library import listening_evidence
+from yt_playlist.library.listening_window import choice_timezone
 from yt_playlist.rec import album_feedback_state, embedding_vectors as vectors, rec_params, vector_math
 
 
@@ -102,32 +107,76 @@ def _centroids_from_playlist_rows(M, rows, stats) -> PlaylistTaste:
     return PlaylistTaste(titles, np.asarray(cents), w, pids)
 
 
-def _playlist_centroids(store, M, idx) -> PlaylistTaste:
+def _listening_days(store, now):
+    """Share admitted recording days across both spaces, counting overlapping votes once."""
+    def read():
+        publication = store.rec_proposals.get_proposals(PERMANENT_SURFACE) or {}
+        current = publication.get('current', {})
+        if 'stages' not in current:
+            return None  # Keep the serving fallback during the initial build.
+        since = now - rec_params.get_param(store, 'recent_horizon_days') * 86400
+        days = {}
+        for row in listening_evidence.eligible_plays(store, since, now):
+            if 'completed_at' not in row:
+                days.setdefault(row['identity_key'], set()).add(row['day'])
+        if current['through'] <= now:
+            for axis, weight in publication.get('weights', {}).items():
+                if weight <= 1.:
+                    continue
+                for event in publication['evidence'].get(axis, ()):
+                    if event['source'] in ('Play', 'Track choice', 'Like'):
+                        days.setdefault(event['key'], set()).add(event['day'])
+        return {key: len(dates) for key, dates in days.items()}
+    return store.memoized_read(('context-listening-days', now), read)
+
+
+def _playlist_centroids(store, M, idx, days=None) -> PlaylistTaste:
     """Per-playlist taste model over a vector space: each non-excluded playlist's normalized centroid in
     `M` (rows indexed by `idx` = {key: row}), play-weighted. Shared by playlist_taste (co-occurrence
     space) and content_taste (#38, content space)."""
-    stats = store.charts.get_playlist_listen_stats()                # {pid: (last_ts, listen_count)}
     rows = _playlist_track_rows(store, idx)
+    if days is None:
+        stats = store.charts.get_playlist_listen_stats()
+    else:
+        counts = {idx[key]: count for key, count in days.items() if key in idx}
+        stats = {pid: (None, sum(counts.get(i, 0) for i in set(items))) for _, pid, items in rows}
     return _centroids_from_playlist_rows(M, rows, stats)
 
 
-def _behavior_centroid(store, M, idx):
+def _behavior_centroid(store, M, idx, days=None):
     """Unit centroid of the tracks you've actually played, in vector space M (the behavior taste signal,
     #38). Flat membership: the A/B found play-count/like/save weighting added nothing over plain played-
     membership, so this stays simple. None when nothing you've played is modeled."""
-    rows = [idx[k] for k in store.rec_query.play_counts() if k in idx]
+    keys = store.rec_query.play_counts() if days is None else days
+    rows = [idx[k] for k in keys if k in idx]
     return _centroid_from_rows(M, rows)
 
 
-def _with_albums(store, taste, matrix, index):
+def _confirmed_days(dates, through, horizon):
+    from yt_playlist.rec import permanent_taste
+    confirmed = {}
+    for browse, tracks in dates.items():
+        for key, days in tracks.items():
+            votes = {day: [day, 1.] for day in days if day <= through}
+            kept = permanent_taste.graduate(votes, horizon, through=through)
+            if kept:
+                confirmed.setdefault(browse, {})[key] = len(kept)
+    return confirmed
+
+
+def _with_albums(store, taste, matrix, index, days, now):
     """Keep release interests separate in either vector space, including cold saved libraries."""
     base = rec_params.get_param(store, "album_saved_weight")
     returns = rec_params.get_param(store, "album_return_weight")
     feedback = album_feedback_state.state(store)
-    confirmed = (store.rec_proposals.get_proposals('choice_interests') or {}).get('album_track_days', {})
+    choices = store.rec_proposals.get_proposals('choice_interests') or {}
+    confirmed = choices.get('album_track_days', {})
+    if days is not None:
+        confirmed = _confirmed_days(choices.get('album_dates', {}), day_at(now, choice_timezone(store)),
+                                    rec_params.get_param(store, 'recent_horizon_days'))
     include_browse = set(confirmed) | {browse for browse, item in feedback.items() if item['kind'] == 'more'}
-    albums = store.memoized_read(('taste-album-inputs', frozenset(include_browse)),
-        lambda: store.collection.taste_album_contexts(include_browse=include_browse))
+    albums = store.memoized_read(('taste-album-inputs', frozenset(include_browse), now),
+        lambda: store.collection.taste_album_contexts(include_browse=include_browse, track_days=days))
     feedback_weight = rec_params.get_param(store, "album_feedback_weight") if any(
         item['kind'] == 'more' for item in feedback.values()) else 0.
     return album_contexts_from_inputs(taste, matrix, index, albums, feedback, confirmed,
@@ -265,11 +314,13 @@ def playlist_taste(store, *, now=None, vector_space=None) -> PlaylistTaste:
         keys, V, idx = vector_space
     if V is None:
         return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
-    base = store.memoized_read(('playlist-centroids',), lambda: _playlist_centroids(store, V, idx))
-    pt = _with_choices(store, _with_albums(store, base, V, idx), V, idx, now=now)
+    now = time.time() if now is None else now
+    days = _listening_days(store, now)
+    base = store.memoized_read(('playlist-centroids', now), lambda: _playlist_centroids(store, V, idx, days))
+    pt = _with_choices(store, _with_albums(store, base, V, idx, days, now), V, idx, now=now)
     if pt:
         return pt
-    bc = _behavior_centroid(store, V, idx)
+    bc = _behavior_centroid(store, V, idx, days)
     if bc is None:
         return pt
     return PlaylistTaste(["Your listening"], bc[None, :], np.array([1.0]), [None])
@@ -284,4 +335,7 @@ def content_taste(store, *, snapshot=None, now=None) -> PlaylistTaste:
     ckeys, CV, cidx = vectors.load_content_vectors(store, snapshot=snapshot)
     if CV is None:
         return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
-    return _with_choices(store, _with_albums(store, _playlist_centroids(store, CV, cidx), CV, cidx), CV, cidx, content=True, now=now)
+    now = time.time() if now is None else now
+    days = _listening_days(store, now)
+    base = _playlist_centroids(store, CV, cidx, days)
+    return _with_choices(store, _with_albums(store, base, CV, cidx, days, now), CV, cidx, content=True, now=now)

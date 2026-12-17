@@ -105,15 +105,16 @@ def test_expand_uses_current_discovery_availability_with_the_same_content_genera
     seed = seed_cluster_discoveries(store)
     generation = store.rec_model.content_generation()['generation']
 
-    def videos():
+    def recordings():
         response = client.post('/clusters/expand', json={'pos_keys': [seed], 'include_new': True, 'k': 2})
         assert response.status_code == 200
-        return [row['video_id'] for row in response.json()['ring']]
+        return [row['recording_id'] for row in response.json()['ring']]
 
-    assert videos() == ['first-video', 'second-video']
+    first, second = [store.tracks.track_detail(video)['recording_id'] for video in ('first-video', 'second-video')]
+    assert recordings() == [first, second]
     mark_cluster_video_unavailable(store)
     assert store.rec_model.content_generation()['generation'] == generation
-    assert videos() == ['second-video']
+    assert recordings() == [second]
 
 
 def _save_client(store, *, catalog=None):
@@ -141,7 +142,8 @@ def test_save_resolves_current_videos_for_the_original_recordings(store, use_alt
     expansion = client.post('/clusters/expand', json={'pos_keys': [seed], 'include_new': True, 'k': 2})
     assert expansion.status_code == 200
     ring = expansion.json()['ring']
-    assert [row['video_id'] for row in ring] == videos[:2]
+    assert [row['recording_id'] for row in ring] == [store.tracks.track_detail(v)['recording_id'] for v in videos[:2]]
+    assert all('video_id' not in row and 'local_id' not in row for row in ring)
     keys = [row['key'] for row in ring]
     mark_cluster_video_unavailable(store, use_alternate)
 

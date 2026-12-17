@@ -623,113 +623,55 @@ def test_capture_reads_committed_wal_without_copying_it(capture_paths, regular):
     assert not (target / 'state.db-wal').exists()
 
 
-def test_capture_expires_superseded_model_provenance(capture_paths):
+def test_capture_expires_superseded_model_provenance(file_backed_store, tmp_path):
+    from tests.core.test_vibe_provenance import evidence, shared_receipt
     from tests.library_image.capture import capture
-    from yt_playlist.core.migrations import vibe_file_layout
-    from yt_playlist.core.destination_schema import statements
+    from yt_playlist.composition import vibe_provenance
+    from yt_playlist.core.db_writes import atomic_write
 
-    source, target = capture_paths
-    selected, superseded, head = ('a' * 64, 'b' * 64, 'c' * 64)
-    rows = [(1, bytes.fromhex(selected)), (129, bytes.fromhex(superseded)), (257, None)]
-    evidence = source.with_suffix('.db.evidence')
-    evidence.mkdir()
-    (evidence / '.budget').write_text('0')
-    with closing(sqlite3.connect(source)) as connection, connection:
-        connection.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
-        connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_file_layout.HEAD_PREFIX + 'test', head))
-        connection.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,prediction_id INTEGER)')
-        connection.execute("INSERT INTO recording_vibes VALUES (1,'v',1),(2,'v',NULL)")
-        connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,recording_id INTEGER,vibe TEXT,'
-                           'model_generation BLOB,provenance_state TEXT,provenance_file_id INTEGER,'
-                           'provenance_fingerprint BLOB,provenance_bytes INTEGER)')
-        connection.executemany("INSERT INTO predictions(id,recording_id,vibe,model_generation,provenance_state) "
-                               "VALUES (?,1,'v',?,'ready')",
-                               rows)
-        for sql in statements():
-            if sql.startswith('CREATE TRIGGER predictions_provenance_'):
-                connection.execute(sql)
-        states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
-
-    for generation in (selected, superseded, head):
-        path = source.with_suffix('.db.vibe-models') / vibe_file_layout.hash_path(generation)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(generation)
-    for identity, _ in rows:
-        path = source.with_suffix('.db.vibe-provenance') / vibe_file_layout.chunk_path(identity // 128)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(identity))
-
-    with closing(sqlite3.connect(source)) as connection:
-        definitions = connection.execute('SELECT name,sql FROM sqlite_schema ORDER BY name').fetchall()
-        before = connection.execute(states).fetchall()
-    report = capture(source, target)
-    assert report['expired_vibe_predictions'] == 1
-    assert report['skipped_files'] == 1  # No saved onboarding progress.
-    with closing(sqlite3.connect(source)) as connection:
-        assert connection.execute(states).fetchall() == before
-    with closing(sqlite3.connect(target / 'state.db')) as connection:
-        assert connection.execute(states).fetchall() == [(1, 'ready'), (129, 'expired'), (257, 'ready')]
-        assert connection.execute('SELECT name,sql FROM sqlite_schema ORDER BY name').fetchall() == definitions
-        assert connection.execute('SELECT prediction_id FROM recording_vibes').fetchall() == [(1,), (None,)]
-    copied_models = target / 'state.db.vibe-models'
-    assert {path.stem for path in copied_models.rglob('*.json')} == {selected, head}
-    copied_provenance = target / 'state.db.vibe-provenance'
-    assert {path.relative_to(copied_provenance) for path in copied_provenance.rglob('*.json')} == {
-        vibe_file_layout.chunk_path(0), vibe_file_layout.chunk_path(2)}
+    store = file_backed_store
+    selected, mids, artist, rid = evidence(store)
+    receipt, _ = shared_receipt(store, mids, artist)
+    with atomic_write(store):
+        superseded = store.conn.execute(
+            'INSERT INTO predictions(recording_id,vibe,score,support,kind,predicted_at) '
+            "VALUES (?,'relax',.5,1,'artist',2)", (rid,)).lastrowid
+        vibe_provenance.publish_many(store.conn, [(pid, receipt, [artist]) for pid in (selected, superseded)])
+        store.conn.execute(
+            'INSERT INTO recording_vibes(recording_id,vibe,score,support,source,prediction_id) '
+            "VALUES (?,'relax',.5,1,'artist',?)", (rid, selected))
+    target = tmp_path / 'captured'
+    target.mkdir()
+    assert capture(Path(store._db_path), target)['expired_vibe_predictions'] == 1
+    states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
+    assert list(map(tuple, store.conn.execute(states))) == [(selected, 'ready'), (superseded, 'ready')]
+    with closing(sqlite3.connect(target / 'state.db')) as conn:
+        conn.row_factory = sqlite3.Row
+        assert list(map(tuple, conn.execute(states))) == [(selected, 'ready'), (superseded, 'expired')]
+        assert vibe_provenance.read(conn, selected) == {**receipt, 'inputs': mids}
 
 
-@pytest.mark.parametrize('installed_layout', [True, False], ids=['before-c121', 'after-c121'])
-def test_capture_copies_runtime_metadata_from_installed_layout(capture_paths, installed_layout):
-    import time
-
+def test_capture_copies_packed_and_loose_runtime_metadata(file_backed_store, tmp_path):
     from tests.library_image.capture import capture
-    from yt_playlist.core import metadata_file_contract
+    from yt_playlist.core.db_writes import atomic_write
     from yt_playlist.repos import metadata_runtime_files
 
-    source, target = capture_paths
-    fetched = time.time()
-    root = metadata_runtime_files.root_for_database(source, None)
-    references = [
-        ('alternatives', (5, 7), fetched), ('native', ('controlled-native',), 4),
-        ('choices', (12,), 1), ('choices', (12,), 2), ('conflicts', (9,), 3),
-    ]
-    with closing(sqlite3.connect(source)) as connection, connection:
-        connection.executescript('''
-            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
-            INSERT INTO settings VALUES ('metadata_runtime_active','1');
-            CREATE TABLE enrichment_provider_state(recording_id INTEGER,provider TEXT,at REAL,status TEXT);
-            CREATE TABLE rec_musical_sources(source_key TEXT,revision INTEGER);
-            INSERT INTO rec_musical_sources VALUES ('controlled-native',4);
-            CREATE TABLE metadata_runtime_choices(id INTEGER,revision INTEGER);
-            INSERT INTO metadata_runtime_choices VALUES (12,2);
-            CREATE TABLE metadata_file_references(kind TEXT,owner_key TEXT,revision_key TEXT,file_id INTEGER);
-        ''')
-        connection.execute('INSERT INTO enrichment_provider_state VALUES (5,?,?,?)', ('provider', fetched, 'done'))
-        if installed_layout:
-            connection.executescript('''
-                CREATE TABLE metadata_runtime_providers(id INTEGER,name TEXT);
-                INSERT INTO metadata_runtime_providers VALUES (7,'provider');
-                CREATE TABLE metadata_runtime_conflicts(id INTEGER,revision INTEGER);
-                INSERT INTO metadata_runtime_conflicts VALUES (9,3);
-            ''')
-        else:
-            connection.executescript('''
-                CREATE TABLE enrichment_provider_config(provider TEXT,metadata_provider_id INTEGER);
-                INSERT INTO enrichment_provider_config VALUES ('provider',7);
-                CREATE TABLE metadata_conflicts(runtime_id INTEGER,runtime_revision INTEGER);
-                INSERT INTO metadata_conflicts VALUES (9,3);
-            ''')
-        for identity, (kind, owner, revision) in enumerate(references, start=1):
-            connection.execute('INSERT INTO metadata_file_references VALUES (?,?,?,?)', (
-                kind, metadata_file_contract.owner_key(kind, owner),
-                metadata_file_contract.revision_key(revision), identity))
-            path = metadata_file_contract.record_path(root, identity)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(kind)
-    capture(source, target)
-    copied = metadata_runtime_files.root_for_database(target / 'state.db', None)
-    for identity, (kind, _, _) in enumerate(references, start=1):
-        assert metadata_file_contract.record_path(copied, identity).read_text() == kind
+    store = file_backed_store
+    with atomic_write(store):
+        loose = [metadata_runtime_files.publish(store.conn, 'choices', (i,), 1, {'value': i})
+                 for i in (1, 2)]
+    assert store.retention.managed.pack_small_files(min_files=2) >= 2
+    with atomic_write(store):
+        metadata_runtime_files.publish(store.conn, 'choices', (3,), 1, {'value': 3})
+    target = tmp_path / 'captured'
+    target.mkdir()
+    capture(Path(store._db_path), target)
+    with closing(sqlite3.connect(target / 'state.db')) as conn:
+        conn.row_factory = sqlite3.Row
+        for i in (1, 2, 3):
+            assert metadata_runtime_files.read(conn, 'choices', (i,), 1) == {'value': i}
+        root = metadata_runtime_files.directory(store.conn)
+        assert all(not (metadata_runtime_files.directory(conn) / path.relative_to(root)).exists() for path in loose)
 
 
 def test_capture_reads_closed_wal_database_from_readonly_directory(capture_paths):

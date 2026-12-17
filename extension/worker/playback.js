@@ -557,6 +557,18 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     if (msg.type === 'pevent' && ['rate', 'playlist_edit', 'feedback', 'subscription', 'share_intent'].includes(msg.kind)
         && msg.brandKnown !== true) return;
     const srcTabId = sender && sender.tab && sender.tab.id;
+    if (msg.type === 'playback-levels') {
+      if (srcTabId == null || sender.frameId !== 0 || typeof msg.videoId !== 'string' || !/^[\w-]{11}$/.test(msg.videoId)
+          || typeof msg.playId !== 'string' || !msg.playId || msg.playId.length > 128
+          || !Array.isArray(msg.levels) || !msg.levels.length || msg.levels.length > 64
+          || !msg.levels.every(row => Array.isArray(row) && row.length === 3 &&
+            Number.isInteger(row[0]) && row[0] >= 0 && row[0] < 100 &&
+            row.slice(1).every(n => Number.isFinite(n) && n >= 0 && n <= 1))) return;
+      const owner = await pickTab();
+      if (owner?.id === srcTabId && !owner.mutedInfo?.muted)
+        send({type: 'playback-levels', videoId: msg.videoId, playId: msg.playId, levels: msg.levels});
+      return;
+    }
     if (msg.type === 'pevent' && msg.kind === 'listening') {
       if (srcTabId == null || !sender.url?.startsWith(origin + '/') ||
           msg.brandKnown !== true || !msg.listeningId) return;
@@ -674,7 +686,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
   }
 
   function receive(msg, sender, reply) {
-    if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended"].includes(msg.type)) return;
+    if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended", "playback-levels"].includes(msg.type)) return;
     if (!sender?.url?.startsWith(origin + "/")) return;
     const received = ++observation;
     if (msg.type === 'pevent' && msg.kind === 'bye' && rescue && sender?.documentId && sender.tab?.id === rescue.tabId &&

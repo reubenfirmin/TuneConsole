@@ -46,6 +46,7 @@
       const list = document.createElement('ol');
       for (const song of songs) {
         const item = document.createElement('li');
+        if (song.video_id) item.dataset.curveVideo = song.video_id;
         item.textContent = song.artist ? `${song.title} · ${song.artist}` : song.title;
         list.append(item);
       }

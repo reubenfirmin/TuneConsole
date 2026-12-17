@@ -24,7 +24,7 @@ function tvHome(maximum = 15) {
   let acquiredAt = null;
   const clock = () => window.performance?.now() ?? Date.now();
   let startedSelection = null;
-  let playbackRetries = 0, retryPending = null;
+  let playbackRetries = 0, retryPending = null, startupRejected = false;
   let visualRequest = null, visualTimer = null, visualSerial = 0, visualTarget = null;
   const visualChecked = new Set();
   let viewObserver = null, syncView = null, updateView = null, layoutView = null, visibilityHandler = null;
@@ -112,6 +112,7 @@ function tvHome(maximum = 15) {
         keepAlive: () => owner.playerMounted || owner.starting || owner.connecting,
         command(action) {
           if (action === 'next') owner.next();
+          else if (action === 'pause' && !ownsPlayback && owner.connecting) owner.externalPlayback();
           else if (action === 'pause' || (action === 'toggle' && owner.playing)) player?.pauseVideo();
           else owner.resume();
           return true;
@@ -462,29 +463,43 @@ function tvHome(maximum = 15) {
       ++playerSerial; player?.destroy(); player = null; this.playing = false; this.playerMounted = false; this.connecting = false;
       loadedVideoId = null; releasePending = false; lastPlayerState = null;
       startedSelection = null;
-      playbackRetries = 0; retryPending = null;
+      playbackRetries = 0; retryPending = null; startupRejected = false;
       this.starting = false; this.loading = false;
       reportedPlay = false; lastPos = null; lastPosAt = 0;
       ownsPlayback = false; clearInterval(progressTimer); progressTimer = null;
       this.$refs.player.replaceChildren(); this.publish();
     },
-    async resume(retrying = false) {
-      if (!retrying) playbackRetries = 0;
+    async resume(retry = null) {
+      if (!retry) { playbackRetries = 0; retryPending = null; }
       const attempt = playerSerial;
       const selection = selectionSerial;
       const intent = playbackSerial;
       try {
         await this.acquire(() => {
           if (intent !== playbackSerial || attempt !== playerSerial || selection !== selectionSerial || this.destroyed) return;
+          // The iframe may have recovered while audio takeover was pending.
+          if (retry && (retryPending !== retry || retry.advanced())) return;
           ownsPlayback = true; acquiredAt = clock(); releasePending = false; this.error = ''; this.playerError = '';
-          if (player && loadedVideoId !== this.current?.video_id) {
-            loadedVideoId = this.current.video_id; player.loadVideoById(loadedVideoId);
+          // A rejected initial embed needs a reload, not a Play on the failed video.
+          // Spend the single retry here, after audio takeover has succeeded.
+          const reload = retry || startupRejected;
+          startupRejected = false;
+          if (reload) {
+            playbackRetries++;
+            this.playing = false; startedSelection = null;
+            this.cancelVisualCheck();
+          }
+          if (player && (reload || loadedVideoId !== this.current?.video_id)) {
+            loadedVideoId = this.current.video_id;
+            player.loadVideoById(loadedVideoId, retry?.position ?? 0);
           } else player?.playVideo();
           this.publish();
         });
       } catch (error) {
         console.debug('[TV] playback handoff not confirmed', error);
-        if (intent === playbackSerial && attempt === playerSerial && selection === selectionSerial && !this.destroyed) {
+        if (intent === playbackSerial && attempt === playerSerial && selection === selectionSerial && !this.destroyed
+            && (!retry || (retryPending === retry && !retry.advanced()))) {
+          if (retry) { this.playing = false; loadedVideoId = null; this.publish(); }
           this.connecting = false; this.playerError = 'Couldn’t start this video. Press play to try again.';
         }
       }
@@ -500,7 +515,7 @@ function tvHome(maximum = 15) {
       this.cancelVisualCheck();
       const selection = ++selectionSerial;
       startedSelection = null;
-      playbackRetries = 0; retryPending = null;
+      playbackRetries = 0; retryPending = null; startupRejected = false;
       const intent = playbackSerial;
       if (index !== this.selected) reportedPlay = false;
       this.selected = index; this.finished = false; this.error = ''; this.playerError = '';
@@ -573,6 +588,7 @@ function tvHome(maximum = 15) {
                 if (!ownsPlayback || startedSelection !== selectionSerial) return;
                 startedSelection = null;
               }
+              if (event.data === 0 || event.data === 2) retryPending = null;
               lastPlayerState = event.data;
               // Native iframe Play also has to acquire the audio player. Pause
               // an old PLAYING notification while our release is awaiting its
@@ -603,26 +619,42 @@ function tvHome(maximum = 15) {
                 this.playerError = 'Press play in the video to start watching.';
               }
             },
-            onError: event => {
+            onError: async event => {
               if (attempt !== playerSerial || this.destroyed) return;
               this.report('player_error', String(event.data));
               if (event.data === 153) {
                 this.playerError = 'YouTube could not verify this player. Reload TuneConsole and try again.';
                 this.stopPlayer(); return;
               }
-              if (!ownsPlayback || retryPending) return;
-              this.playing = false; startedSelection = null;
-              this.cancelVisualCheck(); this.publish();
-              // A startup error can arrive after a few seconds of PLAYING.
-              // Retry the same entry once, including apparent embed failures,
-              // before declaring it unavailable. Reuse the normal handoff
-              // guards so a delayed retry cannot interrupt another player.
-              loadedVideoId = null;
-              if (playbackRetries++ === 0) {
-                const retry = retryPending = {};
-                this.resume(true).finally(() => { if (retryPending === retry) retryPending = null; });
+              if (retryPending || loadedVideoId !== this.current?.video_id) return;
+              if (!ownsPlayback) {
+                if (this.connecting && intent === playbackSerial && selection === selectionSerial)
+                  startupRejected = true;
                 return;
               }
+              const started = startedSelection === selectionSerial;
+              if (started && lastPlayerState === 2) return;
+              const position = player.getCurrentTime?.();
+              const retry = retryPending = {
+                position: started && Number.isFinite(position) && position > 0 ? position : lastPos ?? 0,
+                advanced: () => started && player.getCurrentTime?.() > position,
+              };
+              // A late iframe error can arrive while frames are still playing.
+              // Check the clock before interrupting playback or consuming the retry.
+              if (started && this.playing && Number.isFinite(position)) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+                if (retryPending !== retry) return;
+                if (retry.advanced()) { retryPending = null; return; }
+              }
+              if (playbackRetries === 0) {
+                try { await this.resume(retry); }
+                finally { if (retryPending === retry) retryPending = null; }
+                return;
+              }
+              retryPending = null;
+              this.playing = false; startedSelection = null;
+              this.cancelVisualCheck(); this.publish();
+              loadedVideoId = null;
               if (![2, 100, 101, 150].includes(event.data)) {
                 this.connecting = false;
                 this.playerError = 'This video could not play. Press play to retry.';
@@ -796,7 +828,7 @@ function tvHome(maximum = 15) {
       ownsPlayback = false;
       startedSelection = null;
       playbackRetries = 0; lastPos = null; lastPosAt = 0;
-      retryPending = null;
+      retryPending = null; startupRejected = false;
       releasePending = !!player && (player.getPlayerState?.() ?? lastPlayerState) !== 2;
       player?.pauseVideo(); this.playing = false; this.publish();
     },

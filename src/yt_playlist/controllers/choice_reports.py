@@ -15,7 +15,7 @@ class ChoiceReports:
 
     def compile(self, now, *, refresh=None):
         offers, responses = self.ledger.records('opportunity'), self.ledger.records('response')
-        halflife, attribution = self.parameters()
+        halflife, attribution, horizon = self.parameters()
         aliases = self.album_ids({str(option['id']) for row in offers
             if row['observed_at'] <= now and row['at'] <= now and row['format'] == 'albums'
             for option in row['options']})
@@ -32,6 +32,7 @@ class ChoiceReports:
         report, projection, admitted, eligible = choice_statistics.compile_facts(
             offers, responses, now, halflife=halflife, attribution=attribution, album_ids=aliases,
             timezone=self.timezone(), calendars=self.calendars(), playback_episodes=self.playback_episodes,
+            horizon=horizon,
             listener_support=listener_support, mix_descriptor=self.mix_descriptor, heart_recordings=recordings)
         with self.learners() as (commands, head):
             group_bandit = commands.groups(admitted, eligible, now, head) if head else None

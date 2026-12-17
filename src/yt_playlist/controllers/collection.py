@@ -9,8 +9,11 @@ class Collection:
         self.repository, self.albums, self.aliases = repository, albums, aliases
         self.first_sounds = first_sounds
 
-    def taste_album_contexts(self, *, include_browse=()):
-        return views.taste_album_contexts(self.repository.taste_album_inputs(), include_browse)
+    def taste_album_contexts(self, *, include_browse=(), track_days=None):
+        inputs = self.repository.taste_album_inputs(history=track_days is None)
+        if track_days is not None:
+            inputs = {**inputs, 'days': track_days}
+        return views.taste_album_contexts(inputs, include_browse)
 
     def playback_source(self, playlist_ytm_id=None, video_id=None, album_browse_id=None):
         inputs = self.repository.playback_source_inputs(playlist_ytm_id, video_id, album_browse_id)

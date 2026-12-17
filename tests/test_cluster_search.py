@@ -62,6 +62,14 @@ def test_matches_nothing_returns_empty(store):
     assert _search(store, "zzzznomatch", limit=10) == []
 
 
+def test_repeated_search_sees_current_library(store):
+    _seed_library(store)
+    assert _search(store, "cafe") == []
+    store.tracks.upsert_track("new", "Café", "Charlotte", None, None)
+    _vec(store, [identity_key("Café", "Charlotte")])
+    assert [song["label"] for song in _search(store, "cafe")] == ["Café"]
+
+
 def test_song_ranking_prefers_exact_then_prefix(store):
     """Best match lands within the limit: an exact title beats a prefix match beats a mid-string hit,
     even when alphabetical order would bury it (an old pure-alpha ORDER BY surfaced the wrong rows)."""

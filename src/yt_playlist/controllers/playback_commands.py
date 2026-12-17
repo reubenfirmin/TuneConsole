@@ -191,7 +191,7 @@ class PlaybackCommands:
             sensor_health=getattr(bridge, 'sensor_health', None), radio=bool(session.get('active')),
             radio_ready=bool(session.get('active') and not session.get('starting')))
 
-    async def rate(self, action, video_id, like_status=None, *, advance=True):
+    async def rate(self, action, video_id, like_status=None, *, advance=True, player_target=None):
         playing = self.player.now_playing or {}
         requested_at = self.now()
         if like_status is None:
@@ -201,20 +201,26 @@ class PlaybackCommands:
             like_status = 'INDIFFERENT' if current == want else want
         recording = await asyncio.to_thread(self.tracks.recording_for_source, video_id) if self.tracks else None
         return await self._save_rating(recording, like_status, playing, requested_at,
-                                          video=video_id, advance=advance)
+                                          video=video_id, advance=advance, player_target=player_target)
 
-    async def rate_recording(self, recording_id, status, *, advance=True, listening_choice=''):
+    async def rate_recording(self, recording_id, status, *, advance=True, listening_choice='', player_target=None):
         playing = self.player.now_playing or {}
         requested_at = self.now()
         return await self._save_rating(recording_id, status, playing, requested_at,
-                                          advance=advance, listening_choice=listening_choice)
+                                          advance=advance, listening_choice=listening_choice, player_target=player_target)
 
-    async def _save_rating(self, recording, status, playing, requested_at, **kwargs):
+    async def _save_rating(self, recording, status, playing, requested_at, *, player_target=None, **kwargs):
         def save():
             playback = None
-            if playing.get('video_id') and playing.get('brand_known') is True:
-                account = self.identity(playing.get('brand_id') or '')
-                if account is not None:
+            current = (playing.get('video_id'), playing.get('brand_id') or '')
+            if player_target or (current[0] and playing.get('brand_known') is True):
+                video, brand = player_target or current
+                account = self.identity(brand)
+                if player_target:
+                    kwargs['player_target'] = (video, account)
+                # The player may have advanced while the rating was queued.
+                # Only a still-matching snapshot can supply listening evidence.
+                if account is not None and current == (video, brand) and playing.get('brand_known') is True:
                     queue_index = (playing.get('queue_item') or {}).get('index')
                     playback = dict(video_id=playing['video_id'], account_id=account,
                                     playlist=playing.get('playlist_ytm_id'),

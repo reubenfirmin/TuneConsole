@@ -197,7 +197,7 @@ class TasteReports:
     def experiment_decision(self, request: Request, form=Depends(request_form)):
         try:
             return experiments.decide(self.ctx.store, form.get("decision"), form.get("cohort", ""),
-                                      form.get("reason", ""), self.ctx.now())
+                                      form.get("reason", ""), self.ctx.now(), share=form.get("share"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 

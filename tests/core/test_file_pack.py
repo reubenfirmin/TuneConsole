@@ -8,7 +8,6 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao, file_pack
-from yt_playlist.core.migrations import legacy_metadata_delivery_files as metadata_delivery_files
 
 pytestmark = pytest.mark.usefixtures('no_database')
 
@@ -97,10 +96,3 @@ def test_ranges_work_on_compressed_fao_streams_and_keep_their_work_budget(tmp_pa
             pack.read(7, 5, hashlib.sha256(b'first').hexdigest())
 
 
-def test_metadata_documents_share_count_limits_and_keep_installed_encodings(tmp_path):
-    values = [{'number': index} for index in range(129)]
-    references = list(metadata_delivery_files.publish_encoded(tmp_path, map(metadata_delivery_files.encode, values)))
-    load = lambda ref: metadata_delivery_files.read(*ref)
-    assert len({ref[0] for ref in references[:128]}) == 1
-    assert references[128][0] != references[0][0]
-    assert [load(ref) for ref in references] == values

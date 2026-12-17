@@ -112,7 +112,8 @@ def reports(store):
 
     return ChoiceReports(store.rec_ledger.evidence(),
         parameters=lambda: (rec_params.get_param(store, 'choice_halflife_d'),
-                            rec_params.get_param(store, 'choice_attribution_h') * 3600),
+                            rec_params.get_param(store, 'choice_attribution_h') * 3600,
+                            rec_params.get_param(store, 'recent_horizon_days')),
         album_ids=store.collection.preferred_album_ids, learners=learners, publish=store.choice_findings.publish,
         timezone=lambda: choice_timezone(store), calendars=store.history.listening_calendars,
         playback_episodes=lambda moments: choice_playback_episodes(store, moments),

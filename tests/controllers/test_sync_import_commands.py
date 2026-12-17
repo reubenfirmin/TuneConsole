@@ -151,7 +151,7 @@ def test_schedule_uses_supplied_state_and_preserves_failed_attempt_backoff():
 def transfer_owner():
     work, lock = Work(), threading.Lock()
     stored = [None]
-    reports = Mock(spec_set=['lock', 'running', 'save', 'current', 'delete'])
+    reports = Mock(spec_set=['lock', 'running', 'message', 'save', 'current', 'delete'])
     reports.lock = lock
     reports.running = False
     reports.save.side_effect = lambda value: stored.__setitem__(0, deepcopy(value))
@@ -230,18 +230,14 @@ def test_history_repair_failure_keeps_confirmed_import_results():
 
 
 @pytest.mark.parametrize('replacement', [None, {'status': 'done'}, {'status': 'error'}])
-def test_restart_recovery_rechecks_saved_report_before_publishing(replacement, monkeypatch):
-    from yt_playlist.core import worker_coordinator
-
+def test_restart_recovery_rechecks_saved_report_before_publishing(replacement):
     settings = Mock()
     settings.spotify_import_job.return_value = {'status': 'running'}
     settings.spotify_import_header.return_value = replacement
     reports = TransferReports(settings, threading.Lock(), now=lambda: 100)
     assert reports.current()['status'] == 'error'
     settings.save_spotify_import_job.assert_not_called()
-    monkeypatch.setattr(worker_coordinator, 'finalize',
-                        lambda *args, **kwargs: pytest.fail('Inactive Spotify recovery entered writer finalize'))
-    assert reports.recover() == replacement
+    reports.mark_missing_selection('old')
     settings.save_spotify_import_job.assert_not_called()
     settings.save_spotify_import_header.assert_not_called()
 
@@ -253,13 +249,10 @@ def test_restart_retains_retry_source_and_unimported_descriptions():
         source=dict(playlists=[dict(name='Mix', tracks=[dict(title='Song', artist='Artist')])], albums=[]))
     reports = TransferReports(settings, threading.Lock(), now=lambda: 100)
     recovered = reports.current()
-    assert recovered['status'] == 'error' and recovered['account_id'] == 7
+    assert recovered['status'] == 'queued' and recovered['account_id'] == 7
     assert recovered['source']['playlists'][0]['tracks'][0]['title'] == 'Song'
     settings.save_spotify_import_job.assert_not_called()
-    reports.recover()
-    settings.save_spotify_import_job.assert_not_called()
-    settings.save_spotify_import_header.assert_called_once_with(
-        {key: value for key, value in recovered.items() if key != 'source'})
+    settings.save_spotify_import_header.assert_not_called()
     original = dict(report_schema=7, report=dict(details=dict(unmatched_tracks=[{'title': 'Song'}], albums=[])))
     assert retained_report(original)['report']['details']['unmatched_tracks'] == [{'title': 'Song'}]
 

@@ -168,6 +168,7 @@
           playlistId: selected.playlistId, occurrenceId: selected.occurrenceId,
           recordingId: selected.recordingId,
           ...(selected.radio?.episode_id ? {radio: {episode_id: selected.radio.episode_id,
+            ...(this.#current.nativeObservation ? {forwardOnly: true} : {}),
             ...(this.#current.previousExit ? {previous: this.#current.previousExit} : {})}} : {}),
         } : null;
       const identity = entry ? JSON.stringify([entry.playlistId, entry.occurrenceId, entry.radio?.episode_id ?? null]) : null;
@@ -828,7 +829,7 @@
       this.#entries = savedIndex >= 0 ?
         this.#entries.map((candidate, position) => position === index ? {...entry, nativeOccurrence: true} : candidate) :
         [...this.#entries.slice(0, index), {...entry, nativeOccurrence: true}];
-      const next = this.#current = {entry: this.#entries[index], index, paused: false,
+      const next = this.#current = {entry: this.#entries[index], index, paused: false, nativeObservation: true,
         position: Number.isFinite(playing.position) ? playing.position : 0, continuation: true};
       this.#pauseRequested = false;
       this.#adoptYouTube(next, playing.playback_id, performance.now());
@@ -844,6 +845,13 @@
           Number.isFinite(retained.snapshot_age) && retained.snapshot_age < 300 ? retained : null));
       const age = playing?.snapshot_age;
       if (local?.entry.source === 'youtube') {
+        // Music can keep the same playback token while replaying an earlier
+        // queue row. Only explicit player commands can rewind an episode.
+        const radio = local.entry.radio;
+        const observed = this.#nativeContextEntry(local, playing)?.radio;
+        if (radio?.episode_id && observed?.episode_id === radio.episode_id &&
+            Number.isInteger(observed.position) && Number.isInteger(radio.position) &&
+            observed.position < radio.position) return;
         if (!this.#starting && !local.releasing && !local.pauseCommand &&
             Number.isFinite(age) && age >= 0 && age < 8 &&
             (local.acquiredAt === undefined || requestedAt - age * 1000 >= local.acquiredAt) &&

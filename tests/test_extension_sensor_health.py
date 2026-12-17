@@ -104,8 +104,10 @@ sockets[0].readyState = Socket.OPEN;
     'healthy transport must not hide an ineligible exact-play producer');
   assert.equal(probes.at(-1).main, true);
   if (current) assert.equal(injections.filter(call => !call.files.includes('music_setup.js')).length, 0);
-  else if (scenario !== 'upgrade_unavailable')
+  else if (scenario !== 'upgrade_unavailable') {
+    assert(injections.some(call => call.files.includes('audio_capture.js')));
     assert(injections.some(call => call.world === 'MAIN' && call.files.includes('nowplaying_main.js')));
+  }
   if (scenario === 'partial_injection') {
     assert.match(report.error, /MAIN injection failed/);
     assert.match(report.error, /MAIN sensor/);

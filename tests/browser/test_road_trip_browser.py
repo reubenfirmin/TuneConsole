@@ -489,11 +489,11 @@ def test_failed_save_closes_loading_screen_and_keeps_the_draft(live_road_trip_ap
     assert store.road_trip.get_road_trip_draft(rid)["saved_playlist_id"] is None
 
 
-def test_artist_search_distinguishes_same_name_channels(live_road_trip_app, page, monkeypatch):
+def test_artist_search_distinguishes_same_name_channels(
+        live_road_trip_app, paused_road_trip_builds, page, monkeypatch):
     base_url, store = live_road_trip_app
     channels = ('UCTwinsNorth', 'UCTwinsSouth')
     store.artists.ensure_artist('Twins', provider='youtube', provider_id=channels[0])
-    dispatch_route_workers(monkeypatch, lambda fn: None)
     monkeypatch.setattr(FakeClient, 'search', lambda self, query, filter='songs': [
         {'artist': 'Twins', 'browseId': channel} for channel in channels
     ] if filter == 'artists' and query == 'Twins' else [])

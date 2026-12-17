@@ -32,8 +32,6 @@ def test_actual_library_upgrade_retention_and_wal_truncate(request, tmp_path, mo
         assert wal_result['wal_bytes'] == 0
 
         # 2. C301 retention indexes exist and queries use indexed order without temp B-trees (#2373)
-        from yt_playlist.core.migrations import storage_retention_and_trigger_fixes
-        storage_retention_and_trigger_fixes.validate(store.conn)
         for sql, expected_indexes in (
             ("SELECT id FROM collection_file_writes WHERE file_status='pending' AND id>0 ORDER BY id LIMIT 10",
              ('ix_collection_file_writes_pending',)),

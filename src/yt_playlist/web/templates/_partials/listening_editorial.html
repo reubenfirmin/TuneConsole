@@ -51,7 +51,7 @@
             <thead><tr><th scope="col">Song</th><th scope="col">Artist</th><th scope="col">Date</th><th scope="col">Ratings / skips</th></tr></thead>
             <tbody>
             {% for song in story.rating_tracks %}
-              <tr>
+              <tr data-curve-recording="{{ song.recording_id or '' }}" data-curve-video="{{ song.video_id or '' }}">
                 <th scope="row">
                   {% if song.video_id %}<a href="https://music.youtube.com/watch?v={{ song.video_id|urlencode }}" target="_blank" rel="noopener">{{ song.name }}</a>{% else %}{{ song.name }}{% endif %}
                 </th>

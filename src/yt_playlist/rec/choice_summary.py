@@ -12,7 +12,7 @@ def album_track_days(offers, responses, attribution_seconds, *, album_ids=None, 
     return attributed_album_track_days(decisions, choice_days, album_ids=album_ids)
 
 
-def attributed_album_track_days(decisions, choice_days, *, album_ids=None):
+def attributed_album_track_days(decisions, choice_days, *, album_ids=None, support=None, playback=None):
     """Confirmed tracks on distinct deliberate album-choice days.
 
     Later tracks in the chosen queue share its choice day. Continuation cannot
@@ -37,10 +37,14 @@ def attributed_album_track_days(decisions, choice_days, *, album_ids=None):
             if len(keys) == 1:
                 key = keys.pop()
                 browse = (album_ids or {}).get(event['option_id'], event['option_id'])
-                episode = browse, key, decision['offer'].get('episode_id', decision['offer']['id'])
+                origin = (playback or {}).get(choice['id'], decision['offer'].get('episode_id', decision['offer']['id']))
+                episode = browse, key, origin
                 if episode not in episodes:
                     episodes.add(episode)
                     days.setdefault(browse, {}).setdefault(key, set()).add(choice_days[choice['id']])
+    if support is not None:
+        support.update({browse: {key: sorted(values) for key, values in tracks.items()}
+                        for browse, tracks in days.items()})
     return {browse: {key: len(values) for key, values in tracks.items()} for browse, tracks in days.items()}
 
 

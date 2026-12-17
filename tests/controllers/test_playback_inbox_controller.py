@@ -1,12 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
-import json
 from threading import Event
 
 import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
-from yt_playlist.core.migrations.playback_action_formats import upgrade_inbox
 from yt_playlist.composition.application_lifecycle import inbox_for_database
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -111,26 +109,3 @@ def test_concurrent_cold_reader_and_new_capture_survive_old_listing(tmp_path, mo
     assert set(queue._offer_files) == {'old', 'new'}
 
 
-def test_upgrade_removes_duplicate_envelopes_without_losing_events(tmp_path, monkeypatch):
-    database = tmp_path / 'state.db'
-    queue = inbox_for_database(database, 'private')
-    capture = queue.capture('choice_offer', None, {'data': {
-        'record': {'id': 'menu', 'options': [{'id': 'a'}]}, 'context': {'artifact': 'model'}}}, 100)
-    row = queue.next()
-    row['body'].update(opportunity=row['body']['data']['record'],
-                       context=row['body']['data']['context'], artifacts=['model'], references=[])
-    queue.file._publish(row)
-    with monkeypatch.context() as patch:
-        patch.setattr(type(queue.file), '_publish', lambda *args: (_ for _ in ()).throw(OSError('interrupted')))
-        untouched = inbox_for_database(database, 'interrupted')
-        assert untouched.next() == row
-        with pytest.raises(OSError, match='interrupted'):
-            upgrade_inbox(untouched.file)
-    assert queue.next()['capture_id'] == capture
-    upgrade_inbox(queue.file)
-    reopened = inbox_for_database(database, 'reopened')
-    saved = reopened.next()
-    assert saved == {**row, 'body': {'data': row['body']['data']}}
-    assert reopened.artifacts() == {'model'}
-    path = next(reopened.file.records.glob('*.json'))
-    assert json.loads(fao.read(path).bytes) == saved

@@ -74,9 +74,9 @@ def test_taste_horizons_show_direct_evidence_and_consumers():
     assert ('listening-evidence', 'mix-tape-preparation') in edges
     assert {target for source, target in edges if source == 'session'} == {'now', 'taste-page'}
     assert {target for source, target in edges if source == 'recent'} == {
-        'now', 'stories', 'prepared-artist-selections', 'prepared-mix-listening', 'taste-page'}
+        'now', 'durable', 'stories', 'prepared-artist-selections', 'prepared-mix-listening', 'taste-page'}
     assert {target for source, target in edges if source == 'durable'} == {
-        'now', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion'}
+        'now', 'contexts', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion'}
     assert {'album-ranker', 'on-air-ranker', 'personalized-track-scoring',
             'prepared-artist-selections', 'taste-page',
             'group-choice'} <= {target for source, target in edges if source == 'now'}

@@ -3,18 +3,16 @@
 ## Startup and migrations
 
 The oldest supported installed baseline is
-[v0.1.21](https://github.com/reubenfirmin/TuneConsole/releases/tag/v0.1.21),
-which shipped numbered schema 107 and regular change 228. Installed databases
+[v0.1.23](https://github.com/reubenfirmin/TuneConsole/releases/tag/v0.1.23),
+which shipped regular change 387. Upgrade older installations through v0.1.23
+before running a newer build. Installed databases
 apply only pending changes after that boundary. Fresh databases load a schema
 compiled from the release's schema and seeds. Startup rejects older or
 incompatible databases before writing to them.
 
 `migrations/regular.py` owns incremental changes and the `schema_changes` ledger.
-The release registry recognizes the old numbered ledger for supported upgrades.
-The retirement migration saves its original version, name and timestamp rows
-under `installed_numbered_history` in the `early_adopter_previous_history`
-setting before removing the table. Each regular change and its ledger entry
-commit together.
+Startup preserves each applied version, name and timestamp and leaves archived
+numbered history intact. Each pending change and its ledger entry commit together.
 
 ```sh
 uv run python -m yt_playlist.core.migrations upgrade-schema /path/to/state.db
@@ -25,7 +23,7 @@ Normal startup applies pending changes before opening the UI.
 `upgrade-schema` runs the same changes on a stopped installation.
 `audit` checks a committed snapshot read-only.
 
-The compiler reads the frozen `migrations/schema/release-0.1.21.json`, applies
+The compiler reads the frozen `migrations/schema/release-0.1.23.json`, applies
 the later changes and writes `migrations/schema/current.json`.
 
 ```sh

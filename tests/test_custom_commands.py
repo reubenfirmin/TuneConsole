@@ -1,9 +1,11 @@
 """Scripts receive shared metadata off the action path, with file-based results."""
 import json
+import logging
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -53,6 +55,40 @@ def finished(commands, count):
             return records
         time.sleep(.01)
     pytest.fail(f'Expected {count} executions; got {records}')
+
+
+@pytest.mark.parametrize('maintenance', ['catalog_work_evidence', 'spotify_transfer'])
+def test_like_and_home_followups_progress_during_maintenance(commands, store, maintenance):
+    from yt_playlist.rec.home_prepared import record_visit
+    from yt_playlist.web.routes.home_views import after_response
+
+    ids = [song(store, video)[0] for video in ('first', 'second')]
+    commands.save(definition('like'))
+    ctx = SimpleNamespace(work=commands.work, store=store, logger=logging.getLogger(__name__))
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(15)
+
+    before = store.rec_ledger.card_views('comfort')
+    held = commands.work.start_worker(hold, worker=maintenance)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            assert entered.wait(5)
+            home = pool.submit(after_response, ctx, 'visit accounting', record_visit,
+                               (store, 100, ('comfort',)))
+            for recording in ids:
+                commands.emit('like', recording_id=recording)
+            rows = finished(commands, 2)
+            assert [row['event']['recording_id'] for row in reversed(rows)] == ids
+            assert all(row['exit_code'] == 0 for row in rows)
+            home.result(3)
+            assert store.rec_ledger.card_views('comfort') == before + 1
+            assert not held.done()
+        finally:
+            release.set()
+    held.result(5)
 
 
 def test_only_writer_dispatches_commands_until_application_shutdown(file_backed_store, monkeypatch):
@@ -112,31 +148,6 @@ def test_interrupted_command_edit_or_delete_keeps_saved_and_running_configuratio
         assert CommandsRepo(store).definitions() == before
     finally:
         store.conn.execute('DROP TRIGGER interrupt_command_replace')
-
-
-@pytest.mark.parametrize('kind', ['manual', 'like', 'command_exit'])
-def test_saved_single_event_commands_are_upgraded_in_place(commands, store, kind):
-    from yt_playlist.core.migrations import state_document_storage
-    key = PREFIX + 'previous-command'
-    saved = definition(kind, **({'command_id': PREFIX + 'upstream', 'exit_code': 7}
-                               if kind == 'command_exit' else {}))
-    triggers = saved.pop('triggers')
-    saved['trigger'] = triggers[0] if triggers else {'kind': 'manual'}
-    store.settings.set_setting(key, json.dumps(saved))
-    with store.conn.atomic():
-        state_document_storage.install(store.conn, None)
-    replacement = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
-                                 work=commands.work)
-    expected = [] if kind == 'manual' else [saved['trigger']]
-    actual = CommandsRepo(store).definitions()[0]
-    assert store.settings.get_setting(key) is None
-    assert 'trigger' not in actual
-    assert [{k: v for k, v in trigger.items() if v is not None} for trigger in actual['triggers']] == expected
-    assert [{k: v for k, v in trigger.items() if v is not None}
-            for trigger in replacement.list()[0]['triggers']] == expected
-    restarted = CustomCommands(CommandsRepo(store), commands.history, commands.metadata, commands.resolve,
-                               work=commands.work)
-    assert restarted.list() == replacement.list()
 
 
 def test_one_command_runs_on_each_selected_event_and_can_still_run_manually(commands, store):

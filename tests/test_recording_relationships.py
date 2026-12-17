@@ -580,15 +580,13 @@ def test_sixteen_watchtower_recordings_keep_sources_and_share_one_generated_slot
 
     new_subject = _add(store, 'unrelated', 'All Along the Watchtower', 'Another songwriter')
     unrelated = new_subject['identity_key']
-    metadata = dict(zip(keys, tracks, strict=True))
-    metadata[unrelated] = dict(video_id='unrelated', title='All Along the Watchtower',
-                               artist='Another songwriter', album='', thumbnail=None)
+    metadata = store.cluster_evidence.playable_recordings([*keys, unrelated], maximum_duration=600)
     ranked = [(key, 1 - i / 100) for i, key in enumerate([*keys, unrelated])]
     versions = store.tracks.version_policy()
-    cluster, _ = ring({'k': 12}, ranked, metadata, {}, {}, {}, {}, version_policy=versions)
+    cluster, _ = ring({'k': 12}, ranked, metadata, {}, {}, version_policy=versions)
     assert [row['key'] for row in cluster['ring']] == [keys[0], unrelated]
     assert cluster['version_notice']
-    cluster, _ = ring({'k': 12}, ranked, metadata, {}, {}, {}, {}, version_policy=versions,
+    cluster, _ = ring({'k': 12}, ranked, metadata, {}, {}, version_policy=versions,
                       occupied_keys=[keys[5]])
     assert [row['key'] for row in cluster['ring']] == [unrelated]
 

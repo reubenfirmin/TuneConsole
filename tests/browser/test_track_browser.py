@@ -953,7 +953,7 @@ def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_a
             # The regularly refreshed fragment must initialize its local formatting too.
             days.first.blur()
             with page.expect_response(lambda response: '/history' in response.url):
-                page.clock.fast_forward(2100)
+                page.clock.fast_forward(10100)
             expect(days.first).to_have_attribute('data-count', '2')
             expect(days.first).to_have_attribute('aria-label', re.compile(re.escape(dates[0])))
         finally:
@@ -1043,6 +1043,7 @@ def test_listening_history_chart_has_one_day_and_then_more_than_fifty_listens(so
     track = store.tracks.track_detail('owned-song')
     started = datetime(2026, 1, 1, 12, tzinfo=timezone.utc).timestamp()
     store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song', started)
+    page.clock.install()
     page.goto(song_app['base'] + '/track/owned-song')
     history = page.get_by_role('group', name='Listening history by date')
     expect(history.locator('.track-history-day')).to_have_count(1)
@@ -1052,7 +1053,7 @@ def test_listening_history_chart_has_one_day_and_then_more_than_fifty_listens(so
         store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song',
                                         started + n * 2 * 86400)
     with page.expect_response(lambda response: '/history' in response.url):
-        pass
+        page.clock.fast_forward(10100)
     days = history.locator('.track-history-day')
     expect(days).to_have_count(61)
     assert days.evaluate_all('(nodes) => nodes.reduce((n, el) => n + Number(el.dataset.count), 0)') == 61
@@ -1072,6 +1073,7 @@ def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_ap
     for index, offset in enumerate((0, 365, 730, 730)):
         store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song',
                                         started + offset * 86400 + index * 3600)
+    page.clock.install()
     page.set_viewport_size({'width': width, 'height': 900})
     page.goto(song_app['base'] + '/track/owned-song')
     history = page.get_by_role('group', name='Listening history by date', exact=True)
@@ -1103,7 +1105,7 @@ def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_ap
         clip=page.locator('#track-history').bounding_box())
     days.nth(1).blur()
     with page.expect_response(lambda response: '/history' in response.url):
-        pass
+        page.clock.fast_forward(10100)
     expect(days).to_have_count(3)
     history.hover(position={'x': bounds['width'] * .85, 'y': bounds['height'] * .6})
     expect(page.get_by_role('tooltip')).to_have_text(days.last.get_attribute('aria-label'))

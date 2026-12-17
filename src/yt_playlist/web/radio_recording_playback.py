@@ -163,7 +163,7 @@ class RecordingRadioPlayback:
                          'occurrenceId': occurrence['id'], 'title': occurrence['title'],
                          'artist': occurrence['artist'], 'generated': True}
             result.append({**entry, 'recordingKey': occurrence['identity_key'],
-                           'radio': {'episode_id': s.episode_id}})
+                           'radio': {'episode_id': s.episode_id, 'position': index}})
         return result
 
     def apply_reconciled(self, s, playlist, details, *, retain=True):

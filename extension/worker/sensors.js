@@ -8,7 +8,7 @@ function createSensors({version = TC_CONFIG.sensorVersion, revision = TC_CONFIG.
 
   async function inject(tabId) {
     try {
-      await chrome.scripting.executeScript({target: {tabId}, files: ["content.js", "music_setup.js"]});
+      await chrome.scripting.executeScript({target: {tabId}, files: ["content.js", "music_setup.js", "audio_capture.js"]});
       await chrome.scripting.executeScript({target: {tabId}, world: "MAIN", files: ["nowplaying_main.js"]});
       await chrome.scripting.executeScript({target: {tabId}, world: "MAIN", files: ["observer_main.js"]});
       return {ok: true, error: ""};

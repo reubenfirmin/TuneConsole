@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 import re
 
+from yt_playlist.controllers.recording_evidence import lookup_failure
 from yt_playlist.controllers.spotify_library_parse import (
     _ALBUM_STATE,
     _fingerprint,
@@ -11,6 +12,7 @@ from yt_playlist.controllers.spotify_library_parse import (
     _spotify_url,
 )
 from yt_playlist.core import recording_matching
+from yt_playlist.core.work_budget import WorkClosing, check_stopping
 from yt_playlist.core.recording_evidence import release_matches, release_tracks
 from yt_playlist.util.matching import fuzzy_ratio, normalize, track_artist
 from yt_playlist.util.retry import with_retry
@@ -31,15 +33,15 @@ def _album_fingerprint(source):
 
 
 def _album_state(store, account_id):
-    saved = {(recording_matching.text_key(a.get("title")), recording_matching.text_key(a.get("artist")))
-             for a in store.collection.get_saved_albums(account_id=account_id)}
-    editions = defaultdict(list)
-    for title, artist in saved:
-        editions[_album_title(title, artist)].append(_album_artist(artist))
-    return _load_state(store, f"{_ALBUM_STATE}:{account_id}"), saved, editions
+    editions = defaultdict(set)
+    for album in store.collection.get_saved_albums(account_id=account_id):
+        # Parse the original credit before normalization erases the separators.
+        artist = album.get('artist') or ''
+        editions[_album_title(album.get('title'), artist)].add(_album_artist(artist))
+    return _load_state(store, f"{_ALBUM_STATE}:{account_id}"), editions
 
 
-def _album_skip_reason(source, markers, saved, editions, *, fingerprint=None, edition_key=None):
+def _album_skip_reason(source, markers, editions, *, fingerprint=None, edition_key=None):
     if (fingerprint if fingerprint is not None else _album_fingerprint(source)) in markers:
         return "previously_imported"
     if edition_key is not None:
@@ -49,12 +51,7 @@ def _album_skip_reason(source, markers, saved, editions, *, fingerprint=None, ed
         wanted = _album_artist(source['artist'])
     if not wanted:
         return None
-    if isinstance(editions, dict):
-        candidates = editions.get(wanted_title, ())
-        if any(artists and (wanted <= artists or artists <= wanted) for artists in candidates):
-            return "already_in_library"
-    elif any(title == wanted_title and artists and (wanted <= artists or artists <= wanted)
-             for title, artists in editions):
+    if any(artists and (wanted <= artists or artists <= wanted) for artists in editions.get(wanted_title, ())):
         return "already_in_library"
     return None
 
@@ -95,12 +92,15 @@ def album_candidates(results, row, limit=5):
     return sorted(ranked.values(), key=lambda candidate: -candidate["score"])[:limit]
 
 
-def _artist_discography_albums(client, row, *, retry):
+def _artist_discography_albums(client, row, *, retry, failures):
     if not hasattr(client, 'get_artist'):
         return []
     try:
         artists = retry(lambda: client.search(row['artist'], filter='artists')) or []
-    except Exception:
+    except WorkClosing:
+        raise
+    except Exception as exc:
+        failures.append(exc)
         return []
     matched_ids = [
         item['browseId'] for item in artists
@@ -110,9 +110,13 @@ def _artist_discography_albums(client, row, *, retry):
     ]
     found = []
     for browse_id in matched_ids[:2]:
+        check_stopping()
         try:
             profile = retry(lambda: client.get_artist(browse_id)) or {}
-        except Exception:
+        except WorkClosing:
+            raise
+        except Exception as exc:
+            failures.append(exc)
             continue
         albums_section = profile.get('albums') or {}
         found.extend(item for item in (albums_section.get('results') or []) if isinstance(item, dict))
@@ -121,8 +125,10 @@ def _artist_discography_albums(client, row, *, retry):
                 extra = retry(lambda: client.get_artist_albums(
                     albums_section['browseId'], albums_section['params'])) or []
                 found.extend(item for item in extra if isinstance(item, dict))
-            except Exception:
-                pass
+            except WorkClosing:
+                raise
+            except Exception as exc:
+                failures.append(exc)
     return found
 
 
@@ -137,6 +143,15 @@ def find_album_candidates(client, row, limit=5, *, retry=with_retry):
     if base and base != recording_matching.text_key(row['title']):
         for artist in names:
             queries.setdefault(f'{base} {artist}', None)
+    # Search both sides of presenter and DJ credits. Retain the full edition
+    # for comparison, including volume, sampler and mix qualifiers.
+    parts = re.split(r'\b(?:mixed by|selected by|pres\.?\s|presents)\b', row['title'], flags=re.I)
+    if len(parts) > 1:
+        for part in parts:
+            fragment = part.strip(' -().')
+            if fragment and recording_matching.text_key(fragment) not in wanted_artists:
+                queries.setdefault(f'"{fragment}" {row["artist"]}', None)
+                queries.setdefault(f'"{fragment}"', None)
 
     def sort_candidates(items):
         return sorted(items, key=lambda c: (
@@ -155,25 +170,31 @@ def find_album_candidates(client, row, limit=5, *, retry=with_retry):
         return any(candidate['confident'] for candidate in batch_ranked)
 
     for query in queries:
+        check_stopping()
         try:
             options = {'ignore_spelling': True} if query.startswith('"') else {}
             found = retry(lambda: client.search(query, filter='albums', **options)) or []
+        except WorkClosing:
+            raise
         except Exception as exc:
             failures.append(exc)
             continue
         batch = [item for item in found if isinstance(item, dict) and item.get('browseId')]
         if record_batch(batch):
             return sort_candidates(scored.values())[:limit]
-    discography = [item for item in _artist_discography_albums(client, row, retry=retry) if item.get('browseId')]
+    discography = [item for item in _artist_discography_albums(
+        client, row, retry=retry, failures=failures) if item.get('browseId')]
     if record_batch(discography):
         return sort_candidates(scored.values())[:limit]
     try:
         found = retry(lambda: client.search(f'"{row["title"]}"', filter='albums', ignore_spelling=True)) or []
+    except WorkClosing:
+        raise
     except Exception as exc:
         failures.append(exc)
     else:
         record_batch([item for item in found if isinstance(item, dict) and item.get('browseId')])
-    if failures and not scored:
+    if failures and not any(c['confident'] for c in scored.values()):
         raise failures[-1]
     return sort_candidates(scored.values())[:limit]
 
@@ -200,12 +221,12 @@ def resolve_album_evidence(client, source, candidates, evidence, *, albums=None,
         return None
     linked = evidence.resolve_linked_releases(url)
     if linked.status == 'deferred':
-        raise linked.error
+        raise lookup_failure(linked.error, 'Album identity lookup deferred') from linked.error
     sources = []
     for reference in linked.value or ():
         result = evidence.resolve_release_contents(reference)
         if result.status == 'deferred':
-            raise result.error
+            raise lookup_failure(result.error, 'Album tracklist lookup deferred') from result.error
         tracks = release_tracks(result.value) if result.value else None
         if tracks is None:
             return None

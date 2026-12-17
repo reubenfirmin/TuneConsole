@@ -726,9 +726,13 @@ def mixed_app(store, tmp_path, monkeypatch):
 
     @app.middleware('http')
     async def _fast_local_polling(request, call_next):
+        local = request.url.path.startswith('/library/local') or '/recording-review' in request.url.path
+        if local:
+            # The template substitution below needs uncompressed HTML.
+            request.scope['headers'] = [(key, value) for key, value in request.scope['headers']
+                                        if key != b'accept-encoding']
         response = await call_next(request)
-        if ((request.url.path.startswith('/library/local') or '/recording-review' in request.url.path)
-                and 'text/html' in response.headers.get('content-type', '')):
+        if local and 'text/html' in response.headers.get('content-type', ''):
             from starlette.responses import Response
             chunks = [chunk async for chunk in response.body_iterator]
             body = b''.join(chunks).replace(b'every 4s', b'every 150ms')

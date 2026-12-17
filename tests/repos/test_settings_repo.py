@@ -156,7 +156,7 @@ def test_transfer_revision_is_rechecked_after_its_file_write(store, monkeypatch)
 def test_experiment_history_rejects_a_stale_append_with_other_settings(store):
     key = 'ppr_experiment_decisions'
     first = {'decision': 'retire', 'cohort': 'all', 'reason': 'first observation', 'at': 10,
-             'powered': False, 'basis': 'observation', 'live_evidence': {'ppr': {}, 'cosine': {}}}
+             'share': 0., 'basis': 'observation', 'live_evidence': {'ppr': {}, 'cosine': {}}}
     store.settings.set_setting(key, json.dumps([first]))
     second = {**first, 'reason': 'newer observation', 'at': 11}
     stale = {**first, 'reason': 'stale observation', 'at': 12}

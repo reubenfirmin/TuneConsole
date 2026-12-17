@@ -49,10 +49,10 @@ class CollectionRepo(Repo):
         self._alias_checks = OrderedDict()
 
     @snapshot_read
-    def taste_album_inputs(self):
-        return self._store.memoized_read(('album-taste-inputs', 1), self._taste_album_inputs)
+    def taste_album_inputs(self, *, history=True):
+        return self._store.memoized_read(('album-taste-inputs', history), lambda: self._taste_album_inputs(history))
 
-    def _taste_album_inputs(self):
+    def _taste_album_inputs(self, history):
         from yt_playlist.repos import genre_contract
         genre = genre_contract.expression('a')
         rows = self.conn.execute(
@@ -67,7 +67,7 @@ class CollectionRepo(Repo):
             f"LEFT JOIN {FETCH_STATE} f ON f.album_id=a.id "
             f"JOIN {PRIMARY_IDS} p ON p.album_id=a.id AND p.provider='youtube'").fetchall()
         album_keys = {row['key'] for row in rows if row['key']}
-        if album_keys:
+        if history and album_keys:
             days = {
                 row['identity_key']: row['days']
                 for row in self.conn.execute(

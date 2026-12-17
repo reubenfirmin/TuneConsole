@@ -1,7 +1,9 @@
 """Spotify source selection and retained results."""
-from collections import defaultdict
+from itertools import islice
 import csv
 import io
+
+from yt_playlist.core import recording_matching
 
 JOB_KEY = 'spotify_library_import_job'
 ACTIVE_STATUSES = {'queued', 'running'}
@@ -17,6 +19,104 @@ def recovered(job, now):
     return {**job, 'status': 'error', 'finished_at': now,
             'error': 'TuneConsole stopped before the import finished. Open the same export '
                      'again to resume recorded transfers.'}
+
+
+def unfinished(item):
+    return item.get('recheck') or item.get('status') == 'failed' or item.get('reason') in {
+        'lookup_failed', 'transfer_failed', 'lookup_or_save_failed'}
+
+
+def pending(report):
+    details = (report or {}).get('details') or {}
+    return any(unfinished(item) for group in ('playlists', 'albums', 'unmatched_tracks')
+               for item in details.get(group, ()))
+
+
+class ImportProgress:
+    """Resume by export position. Names and even entire playlists can repeat."""
+    def __init__(self, source, previous, publish, *, reassess=False):
+        self.source, self.publish = source, publish
+        self.matches = previous.get('matches', {})
+        self.report = {}
+        self.positions, self.saved, self.selected = {}, {}, {}
+        details = previous.get('details') or {}
+        for group in ('playlists', 'albums'):
+            saved = self.saved[group] = {item.get('position', i): item
+                for i, item in enumerate(details.get(group, ()))}
+            if reassess:
+                for index, item in saved.items():
+                    if item.get('tracks_unmatched') or item['status'] == 'unmatched':
+                        saved[index] = {**item, 'recheck': True}
+            self.positions[group] = [i for i in range(len(source[group]))
+                                     if i not in saved or unfinished(saved[i])]
+            self.selected[group] = [source[group][i] for i in self.positions[group]]
+        self.missing = {}
+        tracks = iter(details.get('unmatched_tracks', ()))
+        for index, item in self.saved['playlists'].items():
+            self.missing[index] = list(islice(tracks, item.get('tracks_unmatched', 0)))
+
+    def recognize_saved_albums(self, skip_reason):
+        # A queued import retains earlier ambiguous results. Recheck those
+        # against the destination Collection without repeating provider searches.
+        for index, row in self.saved['albums'].items():
+            if row['status'] == 'unmatched' and not unfinished(row):
+                reason = skip_reason(self.source['albums'][index])
+                if reason:
+                    self.saved['albums'][index] = {**row, 'status': 'skipped', 'reason': reason, 'candidates': []}
+
+    def remember(self, row):
+        match = row['match']
+        if match.get('video_id'):
+            match = recording_matching.youtube_row(match)
+        self.matches[row['source']['uri']] = dict(source=row['source'], status=row['status'], match=match)
+
+    def update(self, label, index, total):
+        self.publish(f'{label} · {index:,} of {total:,}', self)
+
+    def checkpoint(self):
+        self.publish('Transferring playlists', self, force=True)
+
+    def snapshot(self):
+        details = self.report.get('details', {})
+        merged = {'unmatched_tracks': []}
+        for group in ('playlists', 'albums'):
+            rows = self.saved[group].copy()
+            tracks = iter(details.get('unmatched_tracks', ()))
+            for index, item in zip(self.positions[group], details.get(group, ())):
+                row = {**item, 'position': index}
+                if group == 'playlists':
+                    previous = rows.get(index, {})
+                    # The receipt can be confirmed after the last job checkpoint.
+                    # Retain this job's saved occurrences even if the next pass
+                    # finds the mirror already complete.
+                    pending_count = previous.get('pending_additions', 0)
+                    if pending_count and row.get('reason') == 'previously_imported':
+                        row.update(status='imported', reason='resumed')
+                    if row['status'] in ('imported', 'partial'):
+                        row['tracks_added'] = max(row['tracks_added'], pending_count)
+                    row['tracks_added'] += previous.get('tracks_added', 0)
+                    self.missing[index] = [next(tracks) for _ in range(row['tracks_unmatched'])]
+                rows[index] = row
+            merged[group] = [rows[i] for i in sorted(rows)]
+        merged['unmatched_tracks'] = [t for i in sorted(self.missing) for t in self.missing[i]]
+        return {'details': merged, 'matches': self.matches}
+
+    def finish(self, report):
+        if 'details' not in report:
+            return report
+        self.report = report
+        result = self.snapshot()
+        details = result['details']
+        result.update(source_counts(self.source))
+        for group, statuses in [('playlists', ('imported', 'partial', 'failed', 'skipped')),
+                                ('albums', ('imported', 'unmatched', 'skipped'))]:
+            for status in statuses:
+                result[group + '_' + status] = sum(row['status'] == status for row in details[group])
+        result['tracks_imported'] = sum(row['tracks_added'] for row in details['playlists'])
+        result['tracks_unmatched'] = len(details['unmatched_tracks'])
+        if not pending(result):
+            result.pop('matches')
+        return result
 
 
 def source_counts(parsed):
@@ -55,25 +155,6 @@ def reason_label(kind, reason):
     return REASONS.get(reason, 'Import unfinished')
 
 
-def result_rows(report):
-    details = report.get('details') or {}
-    rows = []
-    for item in details.get('playlists', ()):
-        if not item.get('tracks_unmatched') and item.get('status') != 'failed':
-            continue
-        missing = item.get('tracks_unmatched', 0)
-        rows.append({'kind': 'Playlist', 'name': item['name'], 'artist': '',
-                     'result': reason_label('Playlist', item.get('reason')),
-                     'missing': None if item.get('status') == 'failed' and not missing else missing})
-    for item in details.get('albums', ()):
-        if item.get('status') != 'unmatched':
-            continue
-        rows.append({'kind': 'Album', 'name': item['title'], 'artist': item['artist'],
-                     'result': reason_label('Album', item.get('reason')),
-                     'missing': 1})
-    return rows
-
-
 def failure_rows(report):
     details = report.get('details') or {}
     tracks = [dict(kind='Track', **item) for item in details.get('unmatched_tracks', ())]
@@ -88,93 +169,24 @@ def failure_rows(report):
     return tracks + failed_playlists + albums
 
 
-def _missing_label(count):
-    if count is None:
-        return 'Whole playlist'
-    return f"{count} track{'' if count == 1 else 's'}"
-
-
-def report_view(report, *, playlist_links=None):
-    """Build summary-first sections separating retryable items from unmatched items."""
-    playlist_links = playlist_links or {}
+def report_view(report):
+    """Group finished outcomes, keeping each occurrence in its source playlist."""
     details = report.get('details') or {}
     playlists = details.get('playlists', ())
     albums = details.get('albums', ())
-    tracks_by_playlist = defaultdict(list)
-    for item in details.get('unmatched_tracks', ()):
-        tracks_by_playlist[item.get('playlist', '')].append({
-            **item,
-            'reason_label': reason_label('Track', item.get('reason')),
-        })
-
-    retryable = []
-    unmatched_playlists = []
+    tracks = iter(details.get('unmatched_tracks', ()))
+    rows = []
     for item in playlists:
-        name = item['name']
-        tracks = tracks_by_playlist.get(name, ())
-        href = playlist_links.get(name)
-        if item.get('status') == 'failed':
-            missing = len(tracks) if tracks else None
-            retryable.append({
-                'kind': 'Playlist', 'name': name, 'artist': '',
-                'result': reason_label('Playlist', item.get('reason')),
-                'missing_label': _missing_label(missing),
-                'href': href, 'tracks': tracks,
-            })
-            continue
-        if not item.get('tracks_unmatched'):
-            continue
-        transient = [track for track in tracks if track.get('reason') == 'lookup_failed']
-        permanent = [track for track in tracks if track.get('reason') != 'lookup_failed']
-        if transient:
-            retryable.append({
-                'kind': 'Playlist', 'name': name, 'artist': '',
-                'result': reason_label('Playlist', 'lookup_failed'),
-                'missing_label': _missing_label(len(transient)),
-                'href': href, 'tracks': transient,
-            })
-        if permanent or not transient:
-            shown = permanent or tracks
-            missing = len(permanent) if permanent else item.get('tracks_unmatched', 0)
-            unmatched_playlists.append({
-                'kind': 'Playlist', 'name': name,
-                'result': reason_label('Playlist', item.get('reason')),
-                'missing': missing,
-                'missing_label': _missing_label(missing),
-                'href': href, 'tracks': shown,
-            })
-
-    unmatched_albums = []
-    for item in albums:
-        if item.get('status') != 'unmatched':
-            continue
-        entry = {
-            'kind': 'Album', 'name': item['title'], 'artist': item.get('artist', ''),
-            'result': reason_label('Album', item.get('reason')),
-            'missing_label': 'Album',
-        }
-        if item.get('reason') == 'lookup_or_save_failed':
-            retryable.append(entry)
-        else:
-            unmatched_albums.append(entry)
-
-    has_issues = bool(retryable or unmatched_playlists or unmatched_albums or failure_rows(report))
+        missing = [{**track, 'result': reason_label('Track', track.get('reason'))}
+                   for track in islice(tracks, item.get('tracks_unmatched', 0))]
+        rows.append({**item, 'result': reason_label('Playlist', item.get('reason')), 'tracks': missing})
+    order = {'partial': 0, 'unmatched': 0, 'imported': 1, 'skipped': 2}
     return {
-        'summary': {
-            'playlists_imported': report.get('playlists_imported', 0),
-            'playlists_partial': sum(1 for item in playlists if item.get('status') == 'partial'),
-            'playlists_failed': report.get('playlists_failed', 0),
-            'playlists_skipped': report.get('playlists_skipped', 0),
-            'tracks_imported': report.get('tracks_imported', 0),
-            'tracks_unmatched': report.get('tracks_unmatched', 0),
-            'albums_imported': report.get('albums_imported', 0),
-            'albums_unmatched': report.get('albums_unmatched', 0),
-            'has_issues': has_issues,
-            'has_retryable': bool(retryable),
-        },
-        'retryable': retryable,
-        'unmatched_playlists': unmatched_playlists,
-        'unmatched_albums': unmatched_albums,
+        'complete': sum(row['status'] == 'imported' for row in playlists),
+        'partial': sum(row['status'] == 'partial' for row in playlists),
+        'playlists': sorted(rows, key=lambda row: 0 if row['tracks'] else order.get(row['status'], 3)),
+        'albums': sorted(({**row, 'result': reason_label('Album', row.get('reason'))} for row in albums),
+                         key=lambda row: order.get(row['status'], 3)),
     }
 
 

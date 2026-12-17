@@ -1,4 +1,5 @@
 """Acquire narrowly requested matching facts through the ordinary provider owner."""
+from copy import copy
 from dataclasses import dataclass
 import logging
 import urllib.error
@@ -11,6 +12,17 @@ from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
 
 
 logger = logging.getLogger(__name__)
+
+
+def lookup_failure(error, message):
+    """Raise a fresh exception at each caller without extending a cached traceback."""
+    if error is None:
+        return ValueError(message)
+    try:
+        fresh = copy(error)
+    except Exception:
+        return ValueError(message)
+    return fresh if fresh is not error else ValueError(message)
 
 
 @dataclass(frozen=True)

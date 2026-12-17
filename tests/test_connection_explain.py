@@ -108,7 +108,7 @@ def _put(store, vecs):
 def _vector_reader(vecs):
     repository = Mock(spec_set=['get_rec_vectors'])
     repository.get_rec_vectors.return_value = _vector_rows(vecs)
-    return SimpleNamespace(rec_model=repository)
+    return SimpleNamespace(rec_model=repository, memoized_read=lambda name, prepare: prepare())
 
 
 def test_geometry_scores_against_path_centroid(no_database):

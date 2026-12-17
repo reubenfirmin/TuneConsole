@@ -227,5 +227,5 @@ def test_local_only_recordings_can_fill_a_cluster_ring(store, cluster_client, tm
 
     assert len(ring) == 4
     assert len({row['key'] for row in ring}) == 4
-    assert all(row['key'] in keys and row['local_id'] in files
-               and row['video_id'] is None for row in ring)
+    assert all(row['key'] in keys and row['recording_id'] for row in ring)
+    assert all('local_id' not in row and 'video_id' not in row for row in ring)

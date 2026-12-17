@@ -100,8 +100,6 @@ def test_detached_starter_completion_and_defaults():
     assert not artist_start.requires_artists(owned=True, imported=True)
     assert onboarding.select_starter(preference='radio', bootstrap={
         'seeds': [], 'state': {}, 'seedMenu': None}) == {'kind': 'library', 'radio_fallback': True}
-    from yt_playlist.core.migrations.onboarding_upgrade_outputs import presented_offer
-    assert not presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
     assert home_preferences.select_format(override='albums', usage={'scores': {'mixes': 10}}) == 'albums'
 
 

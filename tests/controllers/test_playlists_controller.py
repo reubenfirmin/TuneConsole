@@ -55,13 +55,13 @@ def test_ordinary_playlist_does_not_acquire_generated_provenance(playlists):
     playlists.repository.set_playlist_provenance.assert_not_called()
 
 
-def test_cleanup_classifies_provider_types_and_retains_unique_recording_keys(playlists):
+def test_cleanup_classifies_provider_types_and_retains_recording_sequence(playlists):
     playlists.repository.cleanup_membership_facts.return_value = {
         'playlists': [SimpleNamespace(id=4, playlist_scope_id=12), SimpleNamespace(id=5, playlist_scope_id=13)],
-        'keys': {4: {'one'}, 5: {'two'}}, 'types': {4: {'MUSIC_VIDEO_TYPE_OMV', 'OTHER'}, 5: set()}, 'excluded': {4}}
+        'keys': {4: ['one', 'one'], 5: ['two']}, 'types': {4: {'MUSIC_VIDEO_TYPE_OMV', 'OTHER'}, 5: set()}, 'excluded': {4}}
     result = playlists.cleanup_memberships()
     assert result.kinds == {12: 'video', 13: 'mix'}
-    assert result.keys == {4: frozenset({'one'}), 5: frozenset({'two'})}
+    assert result.keys == {4: ('one', 'one'), 5: ('two',)}
     assert result.excluded == {4}
 
 

@@ -53,7 +53,7 @@ def test_running_import_rejects_delete_or_replacement(store):
             assert entered.wait(3)
             # Recovery may get its writer turn after Start has admitted the import.
             ctx = app.state.ctx
-            ctx.work.schedule('delayed recovery', commands(ctx).reports.recover, parallel=True).result(3)
+            ctx.work.schedule('delayed recovery', commands(ctx).resume, parallel=True).result(3)
             assert spotify_import.load_job(store)['status'] == 'running'
             for path, data in (
                 ("delete-report", {}),
@@ -174,13 +174,14 @@ def test_startup_recovers_a_genuinely_interrupted_import_and_poll_is_read_only(s
                      background_work=False)
     with TestClient(app, base_url="http://127.0.0.1:8123") as web:
         app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
+        assert app.state.ctx.work.wait(5)
         recovered = spotify_import.load_job(store)
         after = store.settings.repository.import_job_document()
         assert after['revision'] != before['revision']
-        for key in ('id', 'recovery_filename', 'recovery_digest', 'recovery_bytes'):
-            assert after[key] == before[key]
+        assert after['id'] == before['id']
         assert recovered['source'] == previous['source']
-        assert recovered["status"] == "error" and recovered["finished_at"] == 1000
+        assert recovered["status"] == "done" and recovered["finished_at"] == 1000
+        assert recovered['report']['albums_imported'] == 1
         assert recovered["account_id"] == identity and recovered["started_at"] == 900
         assert web.get("/import/spotify-library/status").status_code == 200
         assert spotify_import.load_job(store) == recovered
@@ -194,39 +195,26 @@ def test_resume_queued_during_startup_recovery_keeps_the_writer_available(store,
     app = create_app(store, lambda: {identity: remote}, background_work=False)
     ctx = app.state.ctx
     transfer = commands(ctx)
-    entered, resume_queued, release = threading.Event(), threading.Event(), threading.Event()
-    save = store.settings.save_spotify_import_header
-    submit = ctx.work.submit
+    entered, release = threading.Event(), threading.Event()
+    save = store.settings.save_spotify_import_job
 
     def pause_recovery(job):
-        assert ctx.work.coordinator.writing
         assert not transfer.reports.lock.locked()
         entered.set()
-        assert release.wait(10)
+        provider_wait(release)
         return save(job)
 
-    def track_submission(target, *args, **kwargs):
-        future = submit(target, *args, **kwargs)
-        if args and args[0] == transfer.start:
-            resume_queued.set()
-        return future
-
-    monkeypatch.setattr(store.settings, 'save_spotify_import_header', pause_recovery)
-    monkeypatch.setattr(ctx.work, 'submit', track_submission)
-    with TestClient(app, base_url='http://127.0.0.1:8123') as web, ThreadPoolExecutor(1) as pool:
+    monkeypatch.setattr(store.settings, 'save_spotify_import_job', pause_recovery)
+    with TestClient(app, base_url='http://127.0.0.1:8123') as web:
         try:
             assert entered.wait(5)
-            page = web.get('/setup?tab=import&source=spotify-library')
-            token = re.search(r'name="selection_token" value="([^"]+)"', page.text)[1]
-            resume = pool.submit(web.post, '/import/spotify-library/start', data={
-                'selection_token': token, 'identity_id': identity, 'include_albums': 'on'})
-            assert resume_queued.wait(5)
-            assert not resume.done()
+            token = transfer.selection(load_spotify_library(album_zip('Two')))['selection_token']
+            assert web.post('/import/spotify-library/start', data={
+                'selection_token': token, 'identity_id': identity, 'include_albums': 'on'}).status_code == 409
             later = ctx.work.submit(store.settings.set_setting, 'last_sync_at', '1000')
+            later.result(timeout=3)
         finally:
             release.set()
-        assert resume.result(timeout=5).status_code == 200
-        later.result(timeout=5)
         assert float(store.settings.get_setting('last_sync_at')) == 1000
         assert _wait_for_library_job(web)['status'] == 'done'
         assert remote.album_ratings == [('OLAK-One', 'LIKE')]

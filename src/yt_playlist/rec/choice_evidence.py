@@ -298,6 +298,7 @@ def refresh_report(store, now):
         'group_learning': group_learning.POLICY,
         'halflife': rec_params.get_param(store, 'choice_halflife_d'),
         'attribution': rec_params.get_param(store, 'choice_attribution_h'),
+        'horizon': rec_params.get_param(store, 'recent_horizon_days'),
         'album_identity': [2, store.collection.album_alias_revision()],
         'listener_policy': [choice_statistics.INTEREST_POLICY, choice_timezone(store),
                             {str(account): zone for account, zone in store.history.listening_calendars().items()}],

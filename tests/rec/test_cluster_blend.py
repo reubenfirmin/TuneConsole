@@ -25,6 +25,9 @@ class VStore:
     def get_setting(self, key, default=None):
         return self._settings.get(key, default)
 
+    def memoized_read(self, name, prepare):
+        return prepare()
+
 
 def _unit(*xs):
     v = np.array(xs, dtype=np.float64); return v / (np.linalg.norm(v) + 1e-9)

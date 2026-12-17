@@ -7,10 +7,11 @@ a match; absent metadata does not. Several uploads can describe one recording.
 import math
 import re
 import unicodedata
+from rapidfuzz.distance import Levenshtein
 
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.matching import recording_duration_matches
-from yt_playlist.util.recording_names import full_title
+from yt_playlist.util.recording_names import full_title, title_parts
 
 
 def text_key(value):
@@ -22,6 +23,17 @@ def text_key(value):
                    lambda match: match[0].replace('.', ''), value)
     value = re.sub(r'\b(?:and)\b|&', ' and ', value)
     return ' '.join(''.join(c if c.isalnum() else ' ' for c in value).split())
+
+
+def nearby_spelling(left, right, *, limit=2):
+    """Share one edit allowance across all normalized components of a name."""
+    if len(left) != len(right):
+        return False
+    for a, b in zip(left, right):
+        limit -= Levenshtein.distance(a, b, score_cutoff=limit)
+        if limit < 0:
+            return False
+    return True
 
 
 def title_key(value):
@@ -251,6 +263,82 @@ def performer_comparison(wanted, candidate, *, aliases=None, supported=False):
     same_credit = (sorted(word for name in left for word in name.split())
                    == sorted(word for name in right for word in name.split()))
     return 'matched' if supported and (left < right or right < left or same_credit) else 'different_performers'
+
+
+def import_spelling_agrees(wanted, candidate, aliases=None):
+    """A close spelling needs both timing and independent credit evidence."""
+    first, second = duration(wanted), duration(candidate)
+    if not first or not second or abs(first - second) > 2:
+        return False
+    if wanted.get('performer_ids') and candidate.get('performer_ids') and (
+            performer_comparison(wanted, candidate, aliases=aliases, supported=True) != 'matched'):
+        return False
+    left, right = title_key(wanted)[0], title_key(candidate)[0]
+    if not left or not right:
+        return False
+    a, b = artists(wanted, aliases), artists(candidate, aliases)
+    if not a or not b:
+        return False
+    if left == right:
+        if album(wanted) and text_key(album(wanted)) == text_key(album(candidate)):
+            # A release credit can independently spell out a shortened artist
+            # name. Keep numeric components intact (e.g. 16BL and 16 Bit Lolitas).
+            for short, full in ((a, b), (b, a)):
+                if len(short) == len(full) == 1:
+                    name = next(iter(full))
+                    credit = next(iter(short))
+                    if (text_key(album(wanted)) != left and abs(first - second) <= 1
+                            and name.startswith(credit) and len(name) > len(credit)):
+                        # Regional credits can shorten a mononym or omit the
+                        # ensemble suffix on a release by the same performer.
+                        if (name.isalpha() and len(credit) >= 3 and nearby_spelling((credit,), (name,))
+                                or len(credit.split()) >= 2 and name[len(credit):] in {
+                                    ' band', ' orchestra', ' trio', ' quartet', ' experience'}):
+                            return True
+                    initials = ''.join(w if w.isnumeric() else w[0] for w in name.split())
+                    if (len(initials) >= 3 and initials in short and len(name.split()) >= 2
+                            and f' {name} ' in f' {text_key(album(wanted))} '):
+                        return True
+            # The release and guest credit distinguish an omitted article
+            # from two unrelated artists with overlapping names.
+            primary = artist_key(wanted.get('artist') or '')
+            if (primary.startswith(('la ', 'le ', 'los ', 'las '))
+                    and primary.split(' ', 1)[1] in b and len(primary) >= 10
+                    and all(guest in text_key(full_title(candidate)) for guest in a - {primary})):
+                return True
+        if len(a - b) != 1 or len(b - a) != 1:
+            return False
+        x, y = next(iter(a - b)), next(iter(b - a))
+        if x.replace(' ', '') == y.replace(' ', ''):
+            return True
+        if x.removeprefix('dj ') == y.removeprefix('dj ') and a & b:
+            return True
+        return (min(len(x), len(y)) >= 8 and not any(c.isdigit() for c in x + y)
+                and nearby_spelling((x,), (y,), limit=1))
+    if performer_comparison(wanted, candidate, aliases=aliases, supported=True) != 'matched':
+        return False
+    markers = {'mix', 'remix', 'edit', 'live', 'vip', 'dub', 'mixed', 'unmixed',
+               'club', 'radio', 'extended', 'instrumental', 'acoustic', 'vocal', 'demo'}
+    # Allow mix/remix variation only on a separately named version.
+    if all(re.search(r'\b(?:mix|remix)$', title) for title in (left, right)):
+        names = [title.rsplit(' ', 1)[0].replace(' ', '') for title in (left, right)]
+        versions = [text_key(title_parts(row)[1]).split()[:-1] for row in (wanted, candidate)]
+        if (names[0] == names[1] and versions[0] == versions[1]
+                and set(versions[0]) - markers - {'original', 'album', 'single'}):
+            return True
+    # A dropped letter must not erase a conflicting version, volume or part number.
+    words, other = left.split(), right.split()
+    if len(words) != len(other) or min(len(left), len(right)) < 12:
+        return False
+    differences = [(x, y) for x, y in zip(words, other) if x != y]
+    if len(differences) != 1:
+        return False
+    x, y = differences[0]
+    if x in markers or y in markers or not (x + y).isalpha():
+        return False
+    return (max(len(x), len(y)) >= 4 and nearby_spelling((x,), (y,), limit=1)
+            and (x in a or y in a or x in b or y in b
+                 or (len(words) >= 4 and bool(markers.intersection(words)))))
 
 
 def unavailable_source(row):

@@ -5,7 +5,9 @@ client provider, clock, Jinja templates, sync jobs or optional setup runtime.
 """
 from __future__ import annotations
 
+import hmac
 import logging
+import secrets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -96,12 +98,15 @@ class Ctx:
     spotify_import_lock: object = field(default_factory=threading.Lock)
     tv_refill_lock: object = field(default_factory=threading.Lock)
     _tv_commands: object | None = field(default=None, init=False, repr=False)
+    _cleanup_key: bytes = field(default_factory=lambda: secrets.token_bytes(32), init=False, repr=False)
 
     def __post_init__(self):
         from yt_playlist.controllers.worker_executions import WorkerExecutions
         from yt_playlist.core.worker_ledger import WorkerLedger
         from yt_playlist.core.paths import logs_dir
-        self.work.executions = WorkerExecutions(WorkerLedger(logs_dir() / 'worker-executions'), now=self.now_fn)
+        self.work.executions = WorkerExecutions(
+            WorkerLedger(logs_dir() / 'worker-executions'), now=self.now_fn,
+            phase_clock=self.work.coordinator.phase_clock)
         self.work.coordinator.writer = self.store
         from yt_playlist.web.background_jobs import BackgroundJobs
         self.background_jobs = BackgroundJobs(self)
@@ -277,7 +282,7 @@ class Ctx:
         import logging
         from yt_playlist.controllers.clusters import Clusters
         from yt_playlist.core.activity import activity_for
-        from yt_playlist.library import playback_sources, recording_playlists
+        from yt_playlist.library import recording_playlists
         from yt_playlist.composition import cluster_composition
         from yt_playlist.composition.music_api_composition import music_api
         from yt_playlist.rec import measurement, recipes
@@ -285,14 +290,12 @@ class Ctx:
         store = self.store
         return Clusters(store.rec_query, store.discovery, store.playlist_recipes, store.cluster_evidence,
             store.rec_model, scans=ClusterScans(activity_for(self), store.read_snapshot),
-            expand=lambda reader, body: cluster_composition.expansion(reader, body, self.local_music),
-            explain=lambda reader, body: cluster_composition.explanation(reader, body, self.local_music),
+            expand=cluster_composition.expansion, explain=cluster_composition.explanation,
             recipe=lambda *args, **kwargs: recipes.cluster_recipe(store, *args, **kwargs),
             record=lambda *args, **kwargs: measurement.record_recommendations(store, *args, **kwargs),
             saved_selection=lambda *args: Ctx.generated_playlists(self).saved_selection(*args),
             now=self.now_fn, logger=getattr(self, 'logger', logging.getLogger(__name__)),
-            playable=lambda keys: cluster_composition.playable(store, keys, self.local_music),
-            playback_entry=lambda row: playback_sources.entry(self.local_music, row),
+            maximum_duration=store.rec_eligibility.maximum_duration,
             save_playlist=lambda *args, **kwargs: recording_playlists.save_generated(
                 store, music_api(self), *args, **kwargs))
 
@@ -475,6 +478,10 @@ class Ctx:
             moods=taste_analysis.track_mood_states, pending=pending_insertions,
             initial_setup=onboarding.initial_setup_pending, gc_days=lambda reader: rec_params.get_param(reader, 'generated_gc_days'))
 
+    def cleanup_choice(self, members):
+        """Bind Keep this one to exactly the remote playlists shown together."""
+        return hmac.digest(self._cleanup_key, members.encode(), 'sha256').hex()
+
     def cleanup(self):
         from yt_playlist.controllers.cleanup import Cleanup
         def capture():
@@ -483,7 +490,8 @@ class Ctx:
         return Cleanup(self.store.overlaps, self.store.accounts, capture=capture,
             publish=lambda payload, now: self.work.schedule('cleanup summary',
                 lambda: self.store.rec_proposals.put_proposals('cleanup', payload, now)),
-            paused=lambda: self.store.activity_paused, now=self.now_fn, store=self.store)
+            paused=lambda: self.store.activity_paused, now=self.now_fn, store=self.store,
+            clients=self.client_provider, command=self.work.command)
 
     def radio_commands(self):
         from yt_playlist.controllers.radio_commands import RadioCommands

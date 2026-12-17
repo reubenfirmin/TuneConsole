@@ -361,6 +361,11 @@ class LocalMusic:
             previous_catalog = self._published[1] if previous is not None else None
         snapshot = self.store.tracks.publish_local_music(
             snapshot, self.now(), finish_scan=finish_scan, previous=previous_files or previous) or snapshot
+        if previous_files is not None and previous_files is not previous:
+            # A different publication finished before this one started. The
+            # writer applied only our changes, so the input can still contain
+            # stale details for files we did not touch.
+            snapshot = self.store.tracks.load_local_music(self.now())
         shared = self.store.tracks.local_display_metadata()
         catalog = local_catalog.build(snapshot, previous=previous, catalog=previous_catalog, shared=shared)
         with self.lock:

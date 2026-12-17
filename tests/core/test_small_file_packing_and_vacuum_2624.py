@@ -1,13 +1,12 @@
 """Regression coverage for #2624 small-file packing, sparse profile coalescing, and guarded VACUUM."""
-from pathlib import Path
 import time
 
 import pytest
 
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import fao, file_collection, file_paths, sqlite_lifecycle
+from yt_playlist.core import fao, file_paths, sqlite_lifecycle
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.migrations import pack_small_files_and_prune_history, schema_definition
+from yt_playlist.core.migrations import schema_definition
 from yt_playlist.repos import metadata_runtime_files, profile_files
 from yt_playlist.repos.state_document_files import PLAYBACK, REDIRECTS
 
@@ -42,7 +41,8 @@ def _age_files(paths, seconds=20 * 60):
 
 def test_2624_schema_contract_and_pack_columns(store):
     schema_definition.validate(store.conn)
-    pack_small_files_and_prune_history.validate(store.conn)
+    columns = {row[1] for row in store.conn.execute('PRAGMA table_info(collection_file_writes)')}
+    assert {'pack_file_id', 'pack_offset', 'pack_length'} <= columns
 
 
 def test_2624_packs_runtime_metadata_and_state_documents_and_reclaims_loose_files(store):

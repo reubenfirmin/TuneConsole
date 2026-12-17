@@ -708,7 +708,9 @@ def test_retained_player_recovery_cannot_dispatch_after_a_new_user_action(store,
             assert ctx.work.wait(10)
         assert cancelled and response['ok'] is True
         assert sum(frame['type'] == 'navigate' for frame in sent) == 1
-        assert sent[0]['type'] == 'navigate' and len(sent) == cancelled[0]
+        assert sent[0]['type'] == 'navigate'
+        # Stop can only release the queue. A newer Play owns its own queue.
+        assert sent[cancelled[0]:] == ([{'type': 'radio-session', 'stop': True}] if cancel == 'stop' else [])
         assert remote.creations == 1
         assert [track['videoId'] for track in remote.playlists['PL_MIRROR_1']['tracks']] == [
             'cancel-0', 'cancel-1', 'cancel-2']

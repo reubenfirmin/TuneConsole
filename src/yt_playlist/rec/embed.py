@@ -85,7 +85,8 @@ def _centroid(V, idx, seed_groups):
 
 def connection_geometry(store, key, path_keys, exclude=()):
     """Child/path cosine and the modeled track bridging both ends of a cluster edge."""
-    return geometry(vectors.load_vectors(store), key, path_keys, exclude)
+    space = store.memoized_read(('collaborative-vectors',), lambda: vectors.load_vectors(store))
+    return geometry(space, key, path_keys, exclude)
 
 
 def geometry(space: VectorSpace, key, path_keys, exclude=()):

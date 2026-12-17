@@ -358,36 +358,3 @@ def test_musicbrainz_id_reaches_wikidata_in_the_same_pass(store, monkeypatch):
     assert run.drain_once() == 0
 
 
-def test_migration_reopens_only_wikidata_misses_without_current_id_at_check_time(store):
-    from yt_playlist.core.migrations import wikidata_prerequisites
-
-    missing = store.tracks.upsert_track('missing-id', 'Missing', 'Artist', None, 200)
-    later = store.tracks.upsert_track('later-id', 'Later', 'Artist', None, 200)
-    valid = store.tracks.upsert_track('valid-id', 'Valid', 'Artist', None, 200)
-    for tid in (missing, later):
-        subject = store.tracks.catalog_subject(tid)
-        store.enrichment_state.record_enrichment_attempt(
-            subject['identity_key'], 'wikidata', {}, now=10)
-    store.enrichment.apply_provider_fields(later, 'musicbrainz', {'mb_recording_id': RECORDING}, now=20)
-    with store.conn:
-        store.conn.execute('INSERT INTO recording_identifiers '
-            '(recording_id,scheme,entity_type,value,source,status,observed_at) '
-            "VALUES (?,'musicbrainz','recording',?,'musicbrainz','candidate',20)",
-            (store.tracks.catalog_subject(later)['recording_id'], RECORDING))
-    store.enrichment.apply_provider_fields(valid, 'musicbrainz', {'mb_recording_id': RECORDING}, now=10)
-    subject = store.tracks.catalog_subject(valid)
-    store.enrichment_state.record_enrichment_attempt(
-        subject['identity_key'], 'wikidata', {}, now=20)
-
-    wikidata_prerequisites.install(store.conn, None)
-    states = {tid: store.enrichment_state.enrichment_provider_state(
-        store.tracks.catalog_subject(tid)['recording_id'], include_previous=True)
-        for tid in (missing, later, valid)}
-    assert 'wikidata' not in states[missing]
-    assert 'wikidata' not in states[later]
-    assert states[valid]['wikidata']['status'] == 'no_match'
-    queued = [tuple(store.conn.execute(
-        'SELECT status,queued FROM enrichment_provider_state WHERE recording_id=? AND provider=?',
-        (store.tracks.catalog_subject(tid)['recording_id'], 'wikidata')).fetchone())
-        for tid in (missing, later, valid)]
-    assert queued == [('queued', 1), ('queued', 1), ('no_match', 0)]

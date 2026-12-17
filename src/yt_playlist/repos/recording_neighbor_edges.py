@@ -111,12 +111,21 @@ def pending_audio_remeasurement(conn):
     ''')}
 
 
+def install_replay_storage(conn):
+    """Use the shipped table and its reverse index for standalone graph replays."""
+    from yt_playlist.core.destination_schema import statements
+
+    for sql in statements():
+        if sql.startswith(('CREATE TABLE recording_neighbor_edges (',
+                           'CREATE INDEX ix_recording_neighbor_b ')):
+            conn.execute(sql)
+
+
 def measured_storage_bytes(pairs):
     """Measure target SQLite table and index pages for a replay's actual pairs."""
-    from yt_playlist.core.migrations import recording_neighbor_edges as schema
 
     with closing(sqlite3.connect(':memory:')) as conn:
-        schema.install(conn, None)
+        install_replay_storage(conn)
         update_pairs(conn, put=((left, right, score, support, bytes(32), 0.)
                                 for left, right, score, support in pairs))
         conn.commit()

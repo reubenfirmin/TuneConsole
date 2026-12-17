@@ -88,7 +88,7 @@ class BackgroundJobs:
         self.register('frontend journal', lambda: self.ctx._apply_frontend(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
         self.register('observation journal', lambda: self.ctx._apply_observations(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
         self.register('rating delivery', lambda: self.ctx._deliver_ratings(), JOURNAL_POLL_INTERVAL_S, priority=EVIDENCE)
-        self.ctx.work.schedule('Spotify import recovery', spotify_commands(self.ctx).reports.recover)
+        self.ctx.work.schedule('Spotify import recovery', spotify_commands(self.ctx).resume)
         self.register('playlist deletion', self._delete, 300)
         self.register('playlist deletion recheck', self._recheck, 300)
         if full:

@@ -32,7 +32,7 @@ function fixture() {
     setInterval(fn){const id=next++;timers.set(id,fn);return id},clearInterval(id){timers.delete(id)}});
   vm.runInContext(source,context);
   assert.equal(oldStopped,1,'on-demand injection upgrades the old capture controller');
-  assert.equal(window.__tcAudioCapture.revision,6);
+  assert.equal(window.__tcAudioCapture.revision,8);
   vm.runInContext(source,context);
   assert.equal(chrome.runtime.onConnect.listeners.length,1,'same-revision reinjection is idempotent');
   const port={name:'tc-audio-preview-capture',sender:{id:'extension'},onMessage:event(),

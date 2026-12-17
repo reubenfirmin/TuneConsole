@@ -53,7 +53,8 @@
     <thead><tr><th class="merge-col-toggle"></th><th class="merge-col-source">In</th><th class="num merge-col-position" title="Track number within each playlist">#</th><th>Song</th><th class="num merge-col-length">Length</th></tr></thead>
     <tbody>
       {% for t in rows %}
-      <tr class="{{ (('rowdel ' if not t.included else '') ~ ('alt-group-row ' if t.alt_group else '') ~ ('alt-group-first ' if t.alt_first else '') ~ ('alt-group-last' if t.alt_last else ''))|trim }}">
+      <tr class="{{ (('rowdel ' if not t.included else '') ~ ('alt-group-row ' if t.alt_group else '') ~ ('alt-group-first ' if t.alt_first else '') ~ ('alt-group-last' if t.alt_last else ''))|trim }}"
+          data-curve-recording="{{ t.recording_id or '' }}" data-curve-video="{{ t.video_id or '' }}">
         <td><input type="checkbox" {{ 'checked' if t.included }} class="control-auto"
                    hx-post="{{ upd }}" hx-vals='{"field": "toggle", "value": "{{ t.tid }}"}' hx-target="#merge-body" hx-swap="innerHTML"></td>
         <td>{% for i in range(members|length) %}{% if t.present[i] %}<span class="ab ab-sm ab-{{ i % 8 }}">{{ members[i].letter }}</span>{% endif %}{% endfor %}</td>

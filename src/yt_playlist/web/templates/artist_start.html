@@ -40,7 +40,7 @@
     </div>
     <div class="artist-start-songs" x-show="songs.length" x-cloak aria-label="Songs added to your library">
       <template x-for="song in songs" :key="song.video_id">
-        <div class="artist-start-song">{{ song_art(dynamic='song') }}
+        <div class="artist-start-song" :data-curve-recording="song.recording_id" :data-curve-video="song.video_id">{{ song_art(dynamic='song') }}
           <span><strong x-text="song.title"></strong><small x-text="song.artist"></small></span>
           <span class="artist-start-song-saved">In library</span>
         </div>

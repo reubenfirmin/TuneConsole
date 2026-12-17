@@ -1,16 +1,8 @@
 """Complete artist-credit writes own their projections and refresh requests."""
-from contextlib import closing
-from dataclasses import replace
-import json
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from tests.core.predecessor_catalog import seed_entry
-from yt_playlist.composition.store import Store
 from yt_playlist.core.artist_credits import Credit, Member
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_artist_credit_triggers as upgrade
 from yt_playlist.repos import artist_catalog, artist_credit_storage
 
 
@@ -33,65 +25,6 @@ def projected(store, recording):
     additional = {r[0] for r in store.conn.execute('SELECT artist_id FROM recording_additional_artists '
                                                  'WHERE recording_id=?', (recording,))}
     return primary, additional
-
-
-def test_upgrade_preserves_credits_and_rolls_back_removal(tmp_path, monkeypatch):
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:312])
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade311.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:311])
-            migrate(conn)
-            store.init_schema()
-        entry = seed_entry(conn, 'v', 'Song', 'Artist & Guest')
-        members = [(store.artists.ensure_artist(name), name) for name in ('Artist', 'Guest')]
-        seeded_credit = credit(*members)
-        with conn.atomic():
-            cid = conn.execute(
-                'INSERT INTO artist_credits(display_credit,content_digest,members_json) VALUES (?,?,?)',
-                (
-                    seeded_credit.display_credit,
-                    seeded_credit.digest(),
-                    json.dumps(seeded_credit.document()[2], separators=(',', ':')),
-                ),
-            ).lastrowid
-            conn.execute(
-                "INSERT INTO artist_credit_observations("
-                "entry_id,credit_id,source,first_seen,last_seen,processing_count,capture_kind,is_capture_head,is_selected"
-                ") VALUES (?,?,'youtube',1.,1.,1,'capture',1,1)",
-                (entry, cid),
-            )
-            conn.executemany(
-                "INSERT INTO entry_artists(entry_id,position,artist_id,credit,source) VALUES (?,?,?,?,'youtube')",
-                [(entry, idx, aid, name) for idx, (aid, name) in enumerate(members)],
-            )
-        tables = ('entry_artists', 'artist_credits', 'artist_credit_observations', 'artists', 'recordings',
-                  'recording_additional_artists', 'track_sources', 'settings', 'content_refreshes', 'schema_changes')
-        before = {table: list(map(tuple, conn.execute(f'SELECT * FROM {table}'))) for table in tables}
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[311]
-
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted removal')
-
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:311], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted removal'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        remaining = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert set(triggers) - remaining == set(upgrade.NAMES)
-        assert (len(triggers), len(remaining)) == (301, 292)
-        for table, values in before.items():
-            after = list(map(tuple, conn.execute(f'SELECT * FROM {table}')))
-            assert (after[:-1] if table == 'schema_changes' else after) == values
-        store.init_schema()
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def test_replacement_order_duplicates_trim_and_noop_publish_once(store):

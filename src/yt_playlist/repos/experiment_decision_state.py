@@ -48,12 +48,14 @@ def put(conn, values):
     if len(value) != min(LIMIT, len(current) + 1) or value[:-1] != current[-(LIMIT - 1):]:
         raise ValueError('Published experiment decisions cannot be rewritten')
     item = value[-1]
-    if (not isinstance(item, dict) or set(item) != {'decision', 'cohort', 'reason', 'at', 'powered', 'basis', 'live_evidence'}
-            or item['decision'] not in ('promote', 'retire')
+    if (not isinstance(item, dict) or set(item) != {'decision', 'cohort', 'reason', 'at', 'share', 'basis', 'live_evidence'}
+            or item['decision'] not in ('promote', 'retire', 'diversity')
             or not isinstance(item['cohort'], str) or len(item['cohort']) > 100
             or not isinstance(item['reason'], str) or not 1 <= len(item['reason'].strip()) <= 2000
             or type(item['at']) not in (int, float) or not math.isfinite(item['at'])
-            or type(item['powered']) is not bool or not isinstance(item['basis'], str)
+            or type(item['share']) not in (int, float) or not 0 <= item['share'] <= 1
+            or item['decision'] != {0: 'retire', 1: 'promote'}.get(item['share'], 'diversity')
+            or not isinstance(item['basis'], str)
             or not isinstance(item['live_evidence'], dict) or set(item['live_evidence']) != {'ppr', 'cosine'}):
         raise ValueError('Unsupported experiment decision')
     save(conn, value)

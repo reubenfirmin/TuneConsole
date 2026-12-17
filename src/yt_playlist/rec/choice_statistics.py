@@ -11,13 +11,13 @@ from yt_playlist.core.choice_learning_state import INTEREST_CONTEXTS_PER_LAYER
 from yt_playlist.rec import choice_attribution, choice_patterns, choice_summary, home_format_rules, permanent_taste
 from yt_playlist.rec.choice_learning import has_standing_support, interest_key
 
-INTEREST_POLICY = 'listener-layer-contexts-v7'
+INTEREST_POLICY = 'listener-layer-contexts-v9'
 INTENT_REPORT = 3
 
 
 def compile_facts(all_offers, all_responses, now, *, halflife, attribution, album_ids,
                   timezone=None, calendars=None, playback_episodes=None, listener_support=None,
-                  mix_descriptor=None, heart_recordings=None):
+                  mix_descriptor=None, heart_recordings=None, horizon=30):
     offers = {row['id']: row for row in all_offers if row['observed_at'] <= now and row['at'] <= now}
     responses = sorted((r for r in all_responses if r['observed_at'] <= now and r['at'] <= now),
                        key=lambda r: (r['at'], r['kind'] != 'visible', r['id']))
@@ -79,7 +79,7 @@ def compile_facts(all_offers, all_responses, now, *, halflife, attribution, albu
     dated = [(action, facts, playback.get(moment, action['offer']['episode_id']))
              for action, facts, moment in zip(actions, provenance, moments)
              if action['offer']['format'] != 'search']
-    compiled = _interests(dated, album_ids, timezone, calendars)
+    compiled = _interests(dated, album_ids, timezone, calendars, horizon)
     if listener_support is not None:
         listener_support.update(_facet_support(dated, timezone, calendars))
     standing, temporary = [], []
@@ -90,11 +90,14 @@ def compile_facts(all_offers, all_responses, now, *, halflife, attribution, albu
                       key=lambda row: -row['at'])
     projection = dict(schema=3, policy=INTEREST_POLICY, at=now, watermark=watermark,
                       contexts_total=len(compiled), contexts=contexts)
-    album_days = choice_summary.attributed_album_track_days(actions, choice_days, album_ids=album_ids)
+    dates = {}
+    album_days = choice_summary.attributed_album_track_days(actions, choice_days, album_ids=album_ids,
+        support=dates, playback={decision['choice']['id']: episode for decision, _, episode in dated})
     projection['album_track_days'] = {r['option_id']: album_days[r['option_id']]
         for r in contexts if r['format'] == 'albums' and r['option_id'] in album_days}
+    projection['album_dates'] = {key: dates[key] for key in projection['album_track_days']}
     projection['interest_version'] = hashlib.sha256(canonical([
-        INTEREST_POLICY, contexts, projection['album_track_days']])).hexdigest()
+        INTEREST_POLICY, contexts, projection['album_dates']])).hexdigest()
     return report, projection, offers, eligible
 
 
@@ -172,7 +175,21 @@ def listening_intent(actions, responses, offers, now, *, timezone, calendars, he
                date.fromisoformat(end).strftime('%b %d, %Y')) if dates else None)
 
 
-def _interests(decisions, album_ids, timezone, calendars):
+def _proof(decision, provenance, day, timezone, calendars, *, video=None):
+    """Late corroboration cannot move the original choice into a newer window."""
+    event = decision['choice']
+    known = max(event['observed_at'], decision['offer']['observed_at'])
+    outcomes = [row['observed_at'] for row in decision['outcomes']
+                if row['kind'] in ('start', 'save', 'promote', 'return') and
+                (video is None or (row['kind'] == 'start' and row['details'].get('video_id') == video
+                                   and not row['details'].get('continuation')))]
+    if outcomes:
+        known = max(known, min(outcomes))
+    available = choice_attribution.calendar_day(known, provenance, timezone, calendars)
+    return {'known_day': available} if available > day else None
+
+
+def _interests(decisions, album_ids, timezone, calendars, horizon):
     groups, episode_groups = {}, {}
     for decision, provenance, episode in decisions:
         offer, option, event = (decision[key] for key in ('offer', 'option', 'choice'))
@@ -202,7 +219,8 @@ def _interests(decisions, album_ids, timezone, calendars):
                 prior['choice_account_id'] = interest['choice_account_id']
         group['episodes'][episode] = prior, max(strength, amount)
         day = choice_attribution.calendar_day(prior['at'], prior, timezone, calendars)
-        permanent_taste.add_support(group['units'], day, episode, amount)
+        permanent_taste.add_support(group['units'], day, episode, amount,
+                                    _proof(decision, provenance, day, timezone, calendars), bounded=False)
         episode_groups.setdefault(episode, set()).add(identity)
     rows = []
     for group in groups.values():
@@ -210,7 +228,7 @@ def _interests(decisions, album_ids, timezone, calendars):
         latest_episode = max(episodes, key=lambda key: episodes[key][0]['at'])
         latest, strength = episodes[latest_episode]
         rows.append({**latest, 'days': len(group['units']), 'episodes': len(episodes),
-            'sustained': permanent_taste.reading(group['units'])['weight'] > 1.,
+            'sustained': permanent_taste.reading(permanent_taste.graduate(group['units'], horizon))['weight'] > 1.,
             'episode_support': strength / len(episode_groups[latest_episode])})
     return rows
 
@@ -222,7 +240,8 @@ def _facet_support(decisions, timezone, calendars):
         day = choice_attribution.calendar_day(event['at'], provenance, timezone, calendars)
         strength = choice_attribution.strength(decision)
         if (descriptor := option.get('descriptor_id')) and offer['format'] == 'mixes' and option.get('genres_complete'):
-            permanent_taste.add_support(mixes.setdefault(str(descriptor), {}), day, episode, strength)
+            permanent_taste.add_support(mixes.setdefault(str(descriptor), {}), day, episode, strength,
+                _proof(decision, provenance, day, timezone, calendars), bounded=False)
             continue
         # A track needs a deliberate target and its own verified onset.
         details = event.get('details') or {}
@@ -235,7 +254,8 @@ def _facet_support(decisions, timezone, calendars):
                 outcome['kind'] == 'start' and outcome['details'].get('video_id') == video
                 and not outcome['details'].get('continuation')
                 for outcome in decision['outcomes']):
-            permanent_taste.add_support(tracks.setdefault(keys.pop(), {}), day, episode, strength)
+            permanent_taste.add_support(tracks.setdefault(keys.pop(), {}), day, episode, strength,
+                _proof(decision, provenance, day, timezone, calendars, video=video), bounded=False)
     version = hashlib.sha256(canonical([INTEREST_POLICY, mixes, tracks])).hexdigest()
     return {'version': version, 'mixes': mixes, 'tracks': tracks}
 

@@ -42,7 +42,7 @@
       </tr></thead>
       <tbody>
         {% for track in rows %}
-        <tr class="srow" {% if track.available %}data-mixed-tracks='{{ [track.entry]|tojson }}'{% endif %}>
+        <tr class="srow" data-curve-recording="{{ track.recording_id or '' }}" {% if track.available %}data-mixed-tracks='{{ [track.entry]|tojson }}'{% endif %}>
           <td class="num local-row-number"><div class="track-cell">{{ first + loop.index0 }}</div></td>
           <td class="col-artwork"><div class="track-cell">
             {% from '_partials/thumbnails.html' import track_thumbnail %}

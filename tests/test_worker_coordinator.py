@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from yt_playlist.core.worker_coordinator import (
-    Again, EVIDENCE, INTERACTIVE, URGENT, WorkerCoordinator, WorkerPublication, dispatch_finalizer, finalize,
+    Again, CUSTOM_COMMAND, EVIDENCE, INTERACTIVE, URGENT, WorkerCoordinator, WorkerPublication, dispatch_finalizer, finalize,
 )
 
 
@@ -173,7 +173,7 @@ def test_explicit_user_calculation_reads_with_all_background_capacity_held(coord
     from yt_playlist.core.read_role import is_background_read
 
     coordinator.writer = file_backed_store
-    entered = [threading.Event() for _ in range(4)]
+    entered = [threading.Event() for _ in range(5)]
     release = threading.Event()
     threads, written = [], []
 
@@ -193,6 +193,8 @@ def test_explicit_user_calculation_reads_with_all_background_capacity_held(coord
     workers.append(coordinator.submit(lambda: held(2, True), priority=EVIDENCE))
     try:
         assert all(event.wait(5) for event in entered[:3])
+        script = coordinator.submit(lambda: held(4, False), priority=CUSTOM_COMMAND)
+        assert entered[4].wait(5)
         user = coordinator.submit(lambda: held(3, False), priority=INTERACTIVE)
         assert entered[3].wait(5)
         # The user lane remains bounded at one. Foreground mutations still
@@ -205,10 +207,10 @@ def test_explicit_user_calculation_reads_with_all_background_capacity_held(coord
         assert [number for number, _ in written] == [0, 1, 2]
         assert not set(threads).intersection(thread for _, thread in written)
         assert not following.running()
-        assert all(not worker.done() for worker in workers)
+        assert all(not worker.done() for worker in [*workers, script])
     finally:
         release.set()
-    for worker in [*workers, user]:
+    for worker in [*workers, script, user]:
         worker.result(5)
     assert following.result(5) == 'next calculation'
 

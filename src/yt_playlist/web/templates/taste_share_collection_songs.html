@@ -1,6 +1,6 @@
 {% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}
 {% for song in songs %}
-<li><span class="taste-share-song-identity">
+<li data-curve-video="{{ song.video_id }}"><span class="taste-share-song-identity">
   {% call track_thumbnail(artwork.get(song.video_id), song.title, css='taste-share-art') %}
     <button type="button" class="pl-play" data-play-video="{{ song.video_id }}" aria-label="Play {{ song.title }}">{{ play_icon() }}</button>
   {% endcall %}

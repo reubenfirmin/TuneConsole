@@ -48,6 +48,36 @@ def album_zip(*titles):
         {"album": title, "artist": "Artist", "uri": f"spotify:album:{title}"} for title in titles]}})
 
 
+def test_already_liked_album_finishes_local_save_without_another_rating(store):
+    iid = store.accounts.upsert_account("Main", None, True)
+    client = AlbumClient()
+    client._albums['MPRE-One']['likeStatus'] = 'LIKE'
+    report = import_spotify_library(store, album_zip('One'), client, iid, 100)
+    assert report['albums_imported'] == 1
+    assert client.album_ratings == []
+    assert len(store.collection.get_saved_albums()) == 1
+
+
+def test_saved_multi_artist_album_skips_lookup_on_its_account(store):
+    account = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'brand', False)
+    title = 'In Search Of Sunrise 15'
+    for browse in ('MPRE-short', 'MPRE-long'):
+        store.collection.add_saved_album({
+            'browse': browse, 'title': title, 'artist': 'Markus Schulz, Jerome Isma-Ae, Orkidea',
+        }, account_id=account)
+    raw = _zip({'YourLibrary.json': {'albums': [
+        {'album': title, 'artist': 'Markus Schulz', 'uri': 'spotify:album:sunrise'}]}})
+    client = AlbumClient()
+    report = import_spotify_library(store, raw, client, account, 100)
+    assert report['albums_skipped'] == 1
+    assert report['albums_imported'] == report['albums_unmatched'] == 0
+    assert report['details']['albums'][0]['reason'] == 'already_in_library'
+    assert client.searches == client.album_ratings == []
+    assert import_spotify_library(store, raw, client, other, 101)['albums_unmatched'] == 1
+    assert client.searches
+
+
 def test_album_preview_detects_ambiguity_before_any_save_and_keeps_confirmed_release(store):
     iid = store.accounts.upsert_account("Main", None, True)
     client = AlbumClient()
@@ -99,8 +129,8 @@ def test_redundant_album_artist_prefix_is_recognized_in_matching_and_saved_scope
         {'browseId': 'wrong', 'title': 'Other Artist - Live in South Beach', 'artists': [{'name': 'John Digweed'}]},
     ], source)
     assert {row['browse_id']: row['confident'] for row in candidates} == {'right': True, 'wrong': False}
-    editions = {(_album_title('Live in South Beach', 'John Digweed'), _album_artist('John Digweed'))}
-    assert _album_skip_reason(source, set(), set(), editions) == 'already_in_library'
+    editions = {_album_title('Live in South Beach', 'John Digweed'): {_album_artist('John Digweed')}}
+    assert _album_skip_reason(source, set(), editions) == 'already_in_library'
 
 
 def test_album_import_rejects_unidentified_deleted_occurrence_before_provider_write(store):

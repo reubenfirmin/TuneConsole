@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from threading import Event
 from time import monotonic, sleep
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 import wave
 
@@ -16,8 +17,6 @@ from yt_playlist.web.app import create_app
 from yt_playlist.integrations.acoustid import AcoustIDIAO, FingerprintMatch
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.library import listening_evidence, local_identification, local_audio_files, local_music
-from yt_playlist.core.migrations import local_source_cutover
-from yt_playlist.core.migrations.runner import Context
 from yt_playlist.providers import acoustid, musicbrainz
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
@@ -73,7 +72,19 @@ def acoustic_matches(store, monkeypatch, by_audio):
     ] if content in by_audio else [])
 
 
-def test_clusters_playback_tries_verified_video_when_preferred_local_file_disappears(store, tmp_path, monkeypatch):
+def _dispatch_recording(client, recording):
+    with patch.object(client.app.state.ctx.music_player, 'play', new_callable=AsyncMock,
+                      return_value={'status': 'dispatched'}) as dispatch:
+        response = client.post('/api/music/play', json={'kind': 'track', 'id': recording})
+        assert response.json()['status'] == 'dispatched'
+        entry, = dispatch.await_args.args[0]
+        assert entry['recordingId'] == recording
+        return entry
+
+
+def test_clusters_keep_recording_across_preference_changes_and_missing_file(store, tmp_path, monkeypatch):
+    from yt_playlist.rec import cluster_ranking
+
     audio = tmp_path / 'dual.mp3'
     audio.write_bytes(b'dual recording')
     monkeypatch.setattr(local_audio_files, 'read_audio_tags', lambda *_: {'duration': 180})
@@ -81,7 +92,7 @@ def test_clusters_playback_tries_verified_video_when_preferred_local_file_disapp
         'id': reference, 'title': 'Dual', 'length': 180000, 'artist-credit': [{'name': 'Artist'}],
     })
     acoustic_matches(store, monkeypatch, {b'dual recording': RECORDING})
-    store.tracks.upsert_track('verified-video', 'Dual', 'Artist', '', 180, 1)
+    video = store.tracks.upsert_track('verified-video', 'Dual', 'Artist', '', 180, 1)
     recording = store.tracks.track_detail('verified-video')['recording_id']
     store.tracks.edit_recording_relationships('verified-video', 'confirm_musicbrainz_recording',
         now=10, reference=RECORDING, candidate=None, expected_recording=recording)
@@ -93,45 +104,42 @@ def test_clusters_playback_tries_verified_video_when_preferred_local_file_disapp
         media_id, = app.state.local_music.snapshot['files']
         local_source, = store.tracks.local_sources.local_playback_sources()
         assert local_source['recording_id'] == recording
-        store.conn.execute('UPDATE track_sources SET playback_preferred=1 WHERE id=?', (local_source['id'],))
-        store.conn.commit()
         key = store.tracks.track_detail('verified-video')['identity_key']
-        params = {'key': key}
-        assert client.get('/clusters/playback', params=params).json()['entry']['localId'] == media_id
+        monkeypatch.setattr(cluster_ranking, 'rank_candidates', lambda *args, **kwargs: [(key, 1.0)])
+        rings = []
+        for source in (video, local_source['id']):
+            store.conn.execute('UPDATE track_sources SET playback_preferred=(id=?) WHERE recording_id=?',
+                               (source, recording))
+            store.conn.commit()
+            ring = client.post('/clusters/expand', json={'pos_keys': ['seed']}).json()['ring']
+            node, = ring
+            assert node['recording_id'] == recording and node['key'] == key
+            assert {'video_id', 'local_id', 'source_id'}.isdisjoint(node)
+            rings.append(ring)
+            assert client.post('/clusters/recordings', json=[key]).json() == {key: recording}
+            entry = _dispatch_recording(client, node['recording_id'])
+            assert entry['sourceId'] == source
+            if source == video:
+                assert entry['videoId'] == 'verified-video'
+            else:
+                assert entry['localId'] == media_id
+            name = f'Cluster {source}'
+            saved = client.post('/clusters/save', data={'name': name, 'central_keys': json.dumps([key])})
+            assert saved.headers.get('HX-Trigger') == 'cluster-saved', saved.text
+            playlist = next(p for p in store.playlists.repository.list_device_playlists() if p['title'] == f'{name} #1')
+            item, = store.playlists.repository.device_playlist(playlist['id'])['entries']
+            assert (item['recording_id'], item['track_source_id']) == (recording, source)
+        assert rings[0] == rings[1]
 
         # The scan has not yet noticed the missing file, so its preferred row
         # still leads the query. Dispatch must try the verified video next.
         audio.unlink()
         assert app.state.local_music.catalog['tracks'][media_id]['available']
-        fallback = client.get('/clusters/playback', params=params)
-        assert fallback.status_code == 200
-        assert fallback.json()['entry']['videoId'] == 'verified-video'
+        assert _dispatch_recording(client, recording)['videoId'] == 'verified-video'
 
 
-def install_old_local_registry(store, snapshot):
-    """Recreate the old registry shape and exercise the cutover transaction."""
-    from tests.test_local_source_storage import _restore_local_album_guards
-    _restore_local_album_guards(store)
-    for name in (*local_source_cutover.source_locators.GUARDS,
-                 *local_source_cutover.source_locators.ALBUM_GUARDS):
-        sql = store.conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()[0]
-        store.conn.execute(f'DROP TRIGGER {name}')
-        store.conn.execute(local_source_cutover.predecessor_trigger(sql, name))
-    store.conn.commit()
-    store.settings.set_setting(local_source_cutover.REGISTRY_KEY, json.dumps(snapshot))
-    store.settings.set_setting('local_music', None)
-    store.conn.execute('BEGIN IMMEDIATE')
-    local_source_cutover.install(store.conn, Context(14))
-    local_source_cutover.validate(store.conn)
-    from yt_playlist.core.migrations import local_state_files
-    local_state_files.install(store.conn, None)
-    for name in local_source_cutover.source_locators.ALBUM_GUARDS:
-        store.conn.execute(f'DROP TRIGGER {name}')
-    from yt_playlist.core.migrations import enrichment_results_and_musical_sources_cutover, local_source_files
-    local_source_files.install(store.conn, None)
-    enrichment_results_and_musical_sources_cutover._migrate_artwork_releases(store.conn)
-    store.conn.commit()
-    store.init_schema()
+def publish_local_registry(store, snapshot):
+    store.tracks.publish_local_sources(snapshot, 14)
 
 
 def test_home_does_not_request_an_extra_mix_for_registered_local_music(store, tmp_path, monkeypatch):
@@ -198,8 +206,7 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
         dual_file = next(row for row in files.values() if row['recording_id'] == recording)
         local_file = next(row for row in files.values() if row['recording_id'] != recording)
         dual_key = store.tracks.track_detail('remote-exact')['identity_key']
-        cluster_play = '/clusters/playback'
-        wait_until(lambda: client.get(cluster_play, params={'key': dual_key}).json()['entry']['source'] == 'local')
+        assert client.post('/clusters/recordings', json=[dual_key]).json() == {dual_key: recording}
         remote_recording = store.tracks.track_detail('remote-only')['recording_id']
         saved = client.post('/api/music/playlists', json={'name': 'My collection', 'tracks': [
             {'track_id': recording, 'source_id': dual_file['id']},
@@ -237,11 +244,11 @@ def test_ordinary_playlist_availability_and_edits(store, tmp_path, monkeypatch):
         (tmp_path / 'dual.mp3').rename(tmp_path / 'offline.mp3')
         store.tracks.upsert_track('remote-exact', 'Dual video', 'Artist', '', 180, available=1)
         assert client.get(play).json()['entry']['videoId'] == 'remote-exact'
-        cluster_fallback = client.get(cluster_play, params={'key': dual_key}).json()['entry']
+        cluster_fallback = _dispatch_recording(client, recording)
         assert cluster_fallback['source'] == 'youtube'
         assert cluster_fallback['videoId'] == 'remote-exact'
         assert cluster_fallback['recordingId'] == recording
-        assert client.post('/clusters/sources', json=[dual_key]).json()[dual_key]['videoId'] == 'remote-exact'
+        assert client.post('/clusters/recordings', json=[dual_key]).json() == {dual_key: recording}
         source_url = f'{path}/source/{first}'
         assert client.get(source_url).status_code == 404
         assert client.post(source_url, data={'revision': repo.device_playlist(pid)['content_hash'],
@@ -1266,8 +1273,10 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         cluster_seed = next(row for row in client.get('/clusters/search', params={'q': 'Identified'}).json()
                             if row['kind'] == 'song')
         assert cluster_seed['keys'] == [key]
-        assert client.post('/clusters/sources', json=[key]).json()[key]['recordingId'] == exact
-        assert client.get('/clusters/playback', params={'key': key}).json()['entry']['source'] in ('local', 'youtube')
+        assert cluster_seed['recordingId'] == exact
+        assert 'localId' not in cluster_seed and 'videoId' not in cluster_seed
+        assert client.post('/clusters/recordings', json=[key]).json() == {key: exact}
+        assert _dispatch_recording(client, exact)['source'] in ('local', 'youtube')
         response = client.post('/clusters/save', data={'name': 'Local cluster',
                                                        'central_keys': json.dumps([key])})
         assert 'data-generated-playlist' in response.text
@@ -1654,7 +1663,7 @@ def test_identification_recovers_an_installed_exhausted_retry_checkpoint(store, 
         with music.lock:
             snapshot = {**music.snapshot, 'identity_retry': {provider: {'at': None, 'retries': 0}}}
         media = next(iter(snapshot['files']))
-    install_old_local_registry(store, snapshot)
+    publish_local_registry(store, snapshot)
 
     monkeypatch.setattr(target, method, recovered)
     restarted = create_app(store, dict, background_work=False, now_fn=lambda: 10000.)
@@ -1667,7 +1676,7 @@ def test_identification_recovers_an_installed_exhausted_retry_checkpoint(store, 
 
 def test_unnumbered_download_title_is_clean_in_local_table_and_metadata(store, tmp_path):
     download = 'Lay Back [I_NKwXgm738]'
-    install_old_local_registry(store, {
+    publish_local_registry(store, {
         'folders': {str(tmp_path): {'indexed': 1, 'unreadable_files': []}},
         'files': {'local-download': {
             'root': str(tmp_path), 'file': f'{download}.wav', 'title': download,
@@ -1718,7 +1727,7 @@ def test_local_tracks_search_sort_pagination_and_metadata_use_the_registered_inv
     files['local-201'].update(title=download, file=f'Live recordings/{download}.wav',
                               original_tags={'container': {'date': '2004-01-23', 'genre': 'House'}})
     files['local-202']['identification'] = {'recording_id': RECORDING, 'title': 'Track 202', 'artist': 'Artist',
-                                           'matcher': 'musicbrainz-confirmed-v1'}
+                                           'matcher': 'musicbrainz-confirmed-v1', 'verified': True}
     # Background verification checks registered file revisions. Keep the
     # identified source real so a missing fixture cannot turn it unavailable.
     for row in files.values():
@@ -1726,7 +1735,7 @@ def test_local_tracks_search_sort_pagination_and_metadata_use_the_registered_inv
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'fixture audio')
         row['revision'] = local_music.file_revision(path.stat())
-    install_old_local_registry(store, {
+    publish_local_registry(store, {
         'folders': {str(first): {'indexed': 200, 'unreadable_files': []},
                     str(second): {'indexed': 3, 'unreadable_files': []}}, 'files': files,
     })
@@ -2025,31 +2034,28 @@ def test_video_recording_correction_preserves_pins_and_listening_across_restart(
         assert retained_listening() == listening
 
 
-def test_restart_upgrades_manual_matches_and_retains_negative_decisions(store, tmp_path, monkeypatch):
+def test_restart_preserves_manual_matches_and_negative_decisions(store, tmp_path, monkeypatch):
     tagged_match = {'recording_id': RECORDING, 'matcher': 'musicbrainz-tag-v1',
                     'title': 'Recording', 'artist': 'Artist', 'duration': 180, 'musicbrainz_duration': 180}
     files = {}
     for name in ('automatic', 'removed', 'confirmed', 'old-acoustid', 'unverified'):
         path = tmp_path / f'{name}.mp3'
         path.write_bytes(b'fixture audio')
-        files[f'local-{name}'] = {'file': path.name, 'title': 'Recording', 'duration': 180,
+        files[f'local-{name}'] = {'root': str(tmp_path), 'file': path.name, 'title': 'Recording', 'duration': 180,
                                  'revision': local_music.file_revision(path.stat())}
-    files['local-automatic']['identification'] = tagged_match
-    files['local-automatic']['suggestions'] = [tagged_match]
-    files['local-confirmed']['identification'] = {**tagged_match, 'matcher': 'musicbrainz-confirmed-v1'}
-    files['local-old-acoustid']['identification'] = {
-        **tagged_match, 'recording_id': OTHER_RECORDING, 'matcher': 'acoustid-musicbrainz-v1',
+    files['local-confirmed']['identification'] = {
+        **tagged_match, 'matcher': 'musicbrainz-confirmed-v1', 'verified': True,
     }
-    files['local-unverified'].update(identity_checked=True, identification={
+    files['local-old-acoustid']['identification'] = {
+        **tagged_match, 'recording_id': OTHER_RECORDING, 'matcher': 'acoustid-musicbrainz-v1', 'verified': True,
+    }
+    files['local-unverified'].update(identity_evidence={'reason': 'unverified'}, identification={
         **tagged_match, 'recording_id': WORK, 'matcher': 'acoustid-musicbrainz-v1', 'verified': False,
     })
-    files['local-removed'].update(rejected_recordings=[RECORDING], recording_reviews=[{
-        'id': 'removal', 'action': 'unlink', 'recording_id': RECORDING, 'previous_match': tagged_match,
-    }])
-    install_old_local_registry(store, {
-        'folder': str(tmp_path), 'configured_at': 100, 'indexed': len(files), 'files': files,
-        'identification_confirmations': {'local-removed': {'recording': OTHER_RECORDING}},
-        'identification_remaining': {'files': ['local-automatic', 'local-removed']},
+    files['local-removed']['rejected_recordings'] = [RECORDING]
+    publish_local_registry(store, {
+        'folders': {str(tmp_path): {'indexed': len(files), 'unreadable_files': []}},
+        'configured_at': 100, 'files': files,
     })
     acoustic_matches(store, monkeypatch, {b'fixture audio': RECORDING})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {

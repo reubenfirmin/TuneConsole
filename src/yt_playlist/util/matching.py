@@ -129,6 +129,8 @@ def is_remix(title: str) -> bool:
                 or re.search(r"\bmix\s*$", title, re.I))
 
 
+# Each keystroke reads current rows. Reuse only the normalization of identical text.
+@functools.lru_cache(maxsize=65536)
 def search_squash(s: str) -> str:
     """Punctuation/space/accent-insensitive key for substring search: 'L.S.D.' -> 'lsd',
     'Café del Mar' -> 'cafedelmar'. Builds on normalize() (accent fold, feat/remaster noise removed,

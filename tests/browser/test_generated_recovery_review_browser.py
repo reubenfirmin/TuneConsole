@@ -39,12 +39,7 @@ def test_on_air_starter_recovers_after_the_music_tab_is_closed(
         titles['prior'] = 'First song'
         script = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps([
             row['videoId'] for row in rows])).replace('__HOLD_REFRESH__', 'false')
-        script = script.replace("'Song ' + Number(next.slice(-4))", 'fixture.nativeTitles[next]')
-        script = script.replace("'Song ' + Number(watch.videoId.slice(-4))", 'fixture.nativeTitles[watch.videoId]')
-        return primary + '<script>fixture.nativeTitles = ' + json.dumps(titles) + ''';
-          fixture.title = fixture.nativeTitles[fixture.videoId] || fixture.title;
-          fixture.setBar(); fixture.setMedia();
-        </script>''' + script
+        return primary + '<script>fixture.nativeTitles = ' + json.dumps(titles) + '</script>' + script
 
     h.music_content['render'] = native_page
     h.context.route('https://music.youtube.com/fixture-playlist', lambda route: route.fulfill(json=[
@@ -176,14 +171,8 @@ def test_mix_card_after_closed_music_tab_keeps_the_complete_native_order(
         tracks = provider._tracks[identity]
         titles = {vid: row['title'] for vid, row in provider._catalog.items()}
         script = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps([row['videoId'] for row in tracks])).replace(
-            '__HOLD_REFRESH__', 'false').replace(
-                "'Song ' + Number(fixture.videoId.slice(-4))", 'fixture.nativeTitles[fixture.videoId]').replace(
-                "'Song ' + Number(next.slice(-4))", 'fixture.nativeTitles[next]').replace(
-                "'Song ' + Number(watch.videoId.slice(-4))", 'fixture.nativeTitles[watch.videoId]')
-        return primary + '<script>fixture.nativeTitles = ' + json.dumps(titles) + ''';
-          fixture.title = fixture.nativeTitles[fixture.videoId] || fixture.title;
-          fixture.setBar(); fixture.setMedia();
-        </script>''' + script
+            '__HOLD_REFRESH__', 'false')
+        return primary + '<script>fixture.nativeTitles = ' + json.dumps(titles) + '</script>' + script
 
     # The local TLS origin serves even the first extension-created navigation,
     # before Playwright can attach interception to that new browser tab.

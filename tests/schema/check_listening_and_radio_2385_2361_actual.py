@@ -7,11 +7,6 @@ import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import (
-    migrate,
-    optimize_listening_and_playback_queries as opt,
-    regular,
-)
 from yt_playlist.repos.music_api import MusicAPIRepo
 
 
@@ -46,20 +41,15 @@ def _snapshot_views(conn):
     }
 
 
-def test_actual_library_listening_and_radio_parity_and_timings(monkeypatch):
+def test_actual_library_listening_and_radio_parity_and_timings():
     report = {}
     path = managed_database(report=report)
     if path is None:
         pytest.skip('Run through scripts/test-library.py')
 
     store = Store(path)
-    boundary = next(i for i, entry in enumerate(regular.CHANGES) if entry.name == opt.NAME)
 
     with closing(store.conn) as conn:
-        with monkeypatch.context() as pre:
-            pre.setattr(regular, 'CHANGES', regular.CHANGES[:boundary])
-            migrate(conn, prepare_change=lambda name, now: store._application.prepare_migration(store, name, now))
-
         timings_before = {}
         _, timings_before['recording_listening_summary_full'] = _timed(
             lambda: conn.execute('SELECT * FROM recording_listening_summary').fetchall()

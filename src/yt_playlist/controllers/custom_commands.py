@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from yt_playlist.core.command_contract import CommandDefinition, PREFIX
 from yt_playlist.core import command_input
+from yt_playlist.core.worker_coordinator import CUSTOM_COMMAND
 
 log = logging.getLogger(__name__)
 OUTPUT_BYTES = 16 * 1024
@@ -159,7 +160,7 @@ class CustomCommands:
             raise ValueError('Commands are stopping')
         self.pending.put((uuid4().hex, key, definition.model_copy(deep=True), copy.deepcopy(event)))
         if self.future is None or self.future.done():
-            self.future = self.work.start_worker(self._work, name='custom-commands')
+            self.future = self.work.start_worker(self._work, name='custom-commands', priority=CUSTOM_COMMAND)
 
     def _work(self):
         while True:
@@ -197,6 +198,7 @@ class CustomCommands:
             record['event'] = envelope['event']
             record['track_title'] = (envelope['metadata'] or {}).get('title')
             stdin = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode()
+            self.work.checkpoint()
             if self.stopping.is_set():
                 record['status'] = 'cancelled'
                 return record

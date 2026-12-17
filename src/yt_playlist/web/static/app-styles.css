@@ -1507,6 +1507,11 @@ tbody tr { transition: background 0.12s ease; }
 tbody tr:hover { background: var(--accent-soft); }
 /* Current track supplied by the shared playbackStatus owner in track-tables.js. */
 tr.now-playing > td { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+/* Row hover and selection colors still show through the transparent drawing. */
+.has-playback-curve {
+  background-image: var(--playback-curve) !important;
+  background-size: 100% 100% !important;
+}
 tr.now-playing > td:first-child { box-shadow: inset 3px 0 0 0 var(--accent-2); }
 td.mono, .mono { font-family: var(--font-mono); font-size: var(--type-sm); }
 /* right-align numeric columns for BOTH header and cells (th + td) so they line up everywhere */
@@ -6942,7 +6947,9 @@ body:has(.page-charts) .viz-tip .vt-div {
 .page-merge .merge-col-length { width: 4rem; }
 .page-merge tbody td { padding: .35rem .4rem; border-bottom: 1px solid var(--border-subtle); font-size: .84rem; vertical-align: middle; }
 .page-merge tr.rowdel:not(.alt-group-row) td { opacity: .4; text-decoration: none; }
+.page-merge tr.rowdel.alt-group-row { opacity: 1; }
 .page-merge tr.alt-group-row td {
+  text-decoration: none;
   background: color-mix(in srgb, var(--accent) 5%, transparent);
   border-bottom: 1px dashed var(--border-subtle);
 }
@@ -6958,9 +6965,6 @@ body:has(.page-charts) .viz-tip .vt-div {
 .page-merge tr.alt-group-row td:last-child {
   border-right: 2px solid color-mix(in srgb, var(--accent) 45%, var(--border-strong));
 }
-.page-merge tr.rowdel.alt-group-row td.num,
-.page-merge tr.rowdel.alt-group-row td:nth-child(2) > *,
-.page-merge tr.rowdel.alt-group-row .merge-song-main { opacity: .4; text-decoration: none; }
 .page-merge .merge-song-cell {
   display: flex;
   align-items: center;
@@ -7883,6 +7887,11 @@ main.page-clusters { max-width: none; margin: 0; padding: 0; animation: none; }
   border-radius: .55rem;
 }
 .page-home .dash-directions .gen-card.is-focused .gen-row::before { content: none; }
+.page-home .dash-directions .gen-card.is-focused .gen-row.has-playback-curve { background-image: none !important; }
+.page-home .dash-directions .gen-card.is-focused .has-playback-curve .gen-meta {
+  background-image: var(--playback-curve) !important;
+  background-size: 100% 100%;
+}
 .page-home .dash-directions .gen-card.is-focused .gen-th { display: block; width: 100%; margin: 0; border-radius: .5rem; }
 .page-home .dash-directions .gen-card.is-focused .gen-index { position: absolute; z-index: 1; top: .45rem; left: .45rem; min-width: 1.55rem; padding: .22rem .35rem; color: var(--text); background: color-mix(in srgb, var(--surface-inset) 82%, transparent); border-radius: 1rem; text-align: center; }
 .page-home .dash-directions .gen-card.is-focused .gen-meta { position: absolute; z-index: 1; right: .38rem; bottom: .38rem; left: .38rem; padding: .48rem .55rem; background: color-mix(in srgb, var(--surface-inset) 88%, transparent); border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); border-radius: .38rem; }
@@ -8883,7 +8892,12 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .radio-home ::-webkit-scrollbar { width: 6px; height: 6px; }
 .radio-home ::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--border-strong); }
 .radio-home ::-webkit-scrollbar-track { background: transparent; }
-.radio-track-scroll .radio-playing { background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--accent) 5%, transparent)), color-mix(in srgb, var(--canvas) 85%, transparent); box-shadow: inset 3px 0 var(--accent); }
+.radio-track-scroll .radio-playing {
+  --radio-playing-wash: linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--accent) 5%, transparent));
+  background: var(--radio-playing-wash), color-mix(in srgb, var(--canvas) 85%, transparent);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.radio-track-scroll .radio-playing.has-playback-curve { background-image: var(--playback-curve), var(--radio-playing-wash) !important; }
 .radio-track-scroll .radio-playing .rownum { color: var(--accent-2); font-weight: 700; }
 .radio-junction-space { position: relative; isolation: isolate; display: grid; place-items: center; }
 .radio-junction { position: absolute; inset: 0; z-index: 1; display: block; width: 100%; height: 100%; overflow: hidden; color: var(--queue-color); transition: color .45s ease; pointer-events: none; }
@@ -10588,12 +10602,18 @@ main.page-worker-audit .page-head h1 { font-size: clamp(2.3rem, 3.5vw, 3rem); }
 .s-enter-start { opacity: 0; transform: translateY(22px) scale(.98); }
 .s-enter-end { opacity: 1; transform: none; }
 
-.page-import-report { max-width: 58rem; display: grid; gap: 1rem; }
-.import-summary-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
-  gap: .75rem 1.25rem; margin: .85rem 0 0; }
-.import-summary-stats dt { font-size: var(--type-sm); color: var(--dim); }
-.import-summary-stats dd { margin: .15rem 0 0; font-size: var(--type-ui); font-weight: 600; color: var(--text); }
-.import-report-actions { margin-top: 1rem; flex-wrap: wrap; align-items: center; }
-.import-report-actions form { margin: 0; }
-.import-track-list summary { cursor: pointer; font-weight: 500; }
-.import-track-list ul { margin: .45rem 0 0; padding-left: 1.15rem; font-size: var(--type-sm); }
+.page-import-report { max-width: 68rem; display: grid; gap: 1.25rem; font-variant-numeric: tabular-nums; }
+.import-summary-stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; }
+.import-summary-stats > div { padding-inline: 1.25rem; }
+.import-summary-stats > div + div { border-left: 1px solid var(--border-strong); }
+.import-summary-stats dt { font-size: var(--type-ui); font-weight: 600; }
+.import-summary-stats dd { margin: 0; font-size: var(--type-sm); color: var(--dim); }
+.import-summary-stats dd:first-of-type { margin: .25rem 0; font-size: 2rem; font-weight: 700; color: var(--accent); }
+.import-results { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.import-results :is(th, td) { padding: .65rem .75rem; text-align: left; overflow-wrap: anywhere; white-space: normal; }
+.import-results th:first-child { width: 38%; }
+.import-results th:last-child { width: 34%; }
+.import-results tbody th { color: var(--text); font-size: var(--type-ui); text-transform: none; letter-spacing: normal; }
+.import-recording td { color: var(--dim); font-size: var(--type-sm); }
+.import-recording td:first-child { padding-left: 2rem; color: var(--text); }
+.setup-import-table [data-spotify-active] { color: var(--accent); font-variant-numeric: tabular-nums; }

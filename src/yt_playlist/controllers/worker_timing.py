@@ -1,67 +1,36 @@
-"""Hourly worker time, measured per phase and clipped to one shared window."""
-
-
-def _union(intervals):
-    end, total = float('-inf'), 0.
-    for start, finish in sorted(intervals):
-        total += max(0., finish - max(start, end))
-        end = max(end, finish)
-    return total
-
-
-def _clip_scale(span, cutoff, now):
-    if not span:
-        return 0.
-    raw_start, raw_end = span
-    start, end = max(cutoff, raw_start), min(now, raw_end)
-    if end <= start:
-        return 0.
-    if start == raw_start and end == raw_end:
-        return 1.
-    return (end - start) / (raw_end - raw_start)
+"""Sum the coordinator's measured states in the visible hour."""
 
 
 def hourly_phases(observations, *, now):
-    """Partition wall time, with finalize first; each job counts its own work."""
-    cutoff = now - 3600
-    coverage, jobs = [], {}
-    summary_read, summary_finalize = 0., 0.
-    # An interrupted append may have succeeded before reporting a file error.
-    observations = {row['id']: row for row in observations}.values()
-    for observation in observations:
-        obs_start, obs_end = observation['started_at'], observation['finished_at']
-        start, end = max(cutoff, obs_start), min(now, obs_end)
-        if end <= start:
+    totals = dict(idle=0, read=0, finalize=0)
+    jobs = {}
+    # A file append can succeed before reporting a failure to its caller.
+    for row in {row['id']: row for row in observations}.values():
+        if row['finished_at'] <= now - 3600 or row['started_at'] >= now:
             continue
-        coverage.append((start, end))
-        fallback_span = (obs_start, obs_end)
-        if observation['read'] > 0:
-            summary_read += observation['read'] * _clip_scale(
-                observation.get('read_span') or fallback_span, cutoff, now)
-        if observation['finalize'] > 0:
-            summary_finalize += observation['finalize'] * _clip_scale(
-                observation.get('finalize_span') or fallback_span, cutoff, now)
-        for job_name, stats in observation['jobs'].items():
-            read_scale = (_clip_scale(stats.get('read_span') or fallback_span, cutoff, now)
-                          if stats['read'] > 0 else 0.)
-            fin_scale = (_clip_scale(stats.get('finalize_span') or fallback_span, cutoff, now)
-                         if stats['finalize'] > 0 else 0.)
-            if read_scale <= 0 and fin_scale <= 0:
+        names = row['jobs']
+        end = round((now - row['started_at']) * 1e9)
+        cutoff = end - 3_600_000_000_000
+        offset = 0
+        for duration, state, readers, writers in row['timeline']:
+            start, offset = offset, offset + duration
+            visible = min(offset, end) - max(start, cutoff)
+            if visible <= 0:
                 continue
-            job = jobs.setdefault(job_name, dict(read=0., finalize=0., max_finalize=None))
-            job['read'] += stats['read'] * read_scale
-            job['finalize'] += stats['finalize'] * fin_scale
-            if fin_scale > 0 and stats.get('max_finalize') is not None:
-                job['max_finalize'] = max(job['max_finalize'] or 0., stats['max_finalize'])
+            totals[state] += visible
+            for index in readers:
+                job = jobs.setdefault(names[index], dict(read=0, finalize=0, max_finalize=None))
+                job['read'] += visible
+            for index, elapsed in writers:
+                job = jobs.setdefault(names[index], dict(read=0, finalize=0, max_finalize=None))
+                job['finalize'] += visible
+                job['max_finalize'] = max(job['max_finalize'] or 0, elapsed / 1e9)
     for job in jobs.values():
+        job['read'] /= 1e9
+        job['finalize'] /= 1e9
         total = job['read'] + job['finalize']
         job['finalize_percent'] = job['finalize'] / total * 100
         job['read_percent'] = 100 - job['finalize_percent']
-    covered = _union(coverage)
-    busy = min(covered, summary_read + summary_finalize)
-    finalizing = min(busy, summary_finalize)
-    totals = dict(idle=max(0., covered - busy),
-                  read=max(0., busy - finalizing), finalize=finalizing)
-    bars = [dict(key=key, label=key.capitalize(), seconds=seconds, percent=seconds / 36)
-            for key, seconds in totals.items()]
+    bars = [dict(key=key, label=key.capitalize(), seconds=ns / 1e9, percent=ns / 36e9)
+            for key, ns in totals.items()]
     return bars, jobs

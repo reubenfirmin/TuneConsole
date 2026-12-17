@@ -346,8 +346,7 @@ class SQLiteDatabase:
         from yt_playlist.core.migrations import current, regular
         store = cls(db_path)
         try:
-            current.validate(store.conn)
-            if regular.validate(store.conn) != len(regular.CHANGES):
+            if current.validate(store.conn) != len(regular.CHANGES):
                 from yt_playlist.core.schema_contract import MigrationError
                 raise MigrationError('Domain preparation requires all regular schema changes')
             store._bind_repositories()
@@ -367,7 +366,7 @@ class SQLiteDatabase:
             if getattr(self, '_snapshot_revisions', None) is not None:
                 Revisions.unbind(self.conn)
             # Complete bounded schema changes before any application owner binds.
-            migrate(self.conn, prepare_change=lambda name, now: self._application.prepare_migration(self, name, now))
+            migrate(self.conn)
             if 'settings' not in self.__dict__:
                 self._bind_repositories()
             self._application.repair(self)

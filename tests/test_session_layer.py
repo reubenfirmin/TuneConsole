@@ -17,7 +17,8 @@ def no_database(monkeypatch):
 
 def inputs(plays=(), *, min_events=2, radio=()):
     store = Mock(spec_set=['settings', 'history', 'rec_eligibility', 'playlists', 'player_events',
-                           'transient_radio_playlists', 'memoized_read'])
+                           'transient_radio_playlists', 'memoized_read', 'rec_proposals'])
+    store.rec_proposals.get_proposals.return_value = {}
     store.memoized_read.side_effect = lambda name, read: read()
     store.settings = Mock(spec_set=['get_setting'])
     store.settings.get_setting.side_effect = {
@@ -25,7 +26,8 @@ def inputs(plays=(), *, min_events=2, radio=()):
     store.history = Mock(spec_set=['listening_window_plays', 'listening_calendars', 'live_play_activity'])
     store.history.listening_calendars.return_value = {None: 'UTC'}
     store.history.live_play_activity.return_value = []
-    store.player_events = Mock(spec_set=['playback_activity', 'completion_events'])
+    store.player_events = Mock(spec_set=['playback_activity', 'completion_events', 'latest_id'])
+    store.player_events.latest_id.return_value = 0
     store.player_events.playback_activity.return_value = []
     store.player_events.completion_events.return_value = []
     store.history.listening_window_plays.return_value = [

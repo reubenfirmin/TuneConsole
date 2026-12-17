@@ -74,6 +74,8 @@ function genReveal(id) {
   const list = card.querySelector('.gen-list');
   list.replaceChildren(...tracks.map((track, index) => {
     const row = document.createElement('li'); row.className = 'gen-row';
+    row.dataset.curveRecording = track.recording_id || '';
+    row.dataset.curveVideo = track.video_id || '';
     const number = document.createElement('span'); number.className = 'gen-index';
     number.setAttribute('aria-hidden', 'true'); number.textContent = index + 1;
     const source = track.thumbnail || (track.video_id &&

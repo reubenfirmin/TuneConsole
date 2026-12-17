@@ -62,12 +62,14 @@ window.tcRatings = (() => {
             const response = action.recordingId
               ? await fetch(`/track/recording/${action.recordingId}/rating`, {
                 method: 'POST', body: new URLSearchParams({status: action.likeStatus,
-                  advance: String(action.advance), listening_choice: action.listeningChoice}),
+                  advance: String(action.advance), listening_choice: action.listeningChoice,
+                  ...(action.playerVideo ? {player_video: action.playerVideo, player_brand: action.playerBrand} : {})}),
                 signal: AbortSignal.timeout(15000),
               })
               : await fetch('/now-playing/rate', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({videoId: action.videoId, likeStatus: action.likeStatus,
+                  playerBrand: action.playerBrand,
                   advance: action.advance, action: action.likeStatus === 'DISLIKE' ? 'dislike' : 'like'}),
                 signal: AbortSignal.timeout(15000),
               });
@@ -114,8 +116,13 @@ window.tcRatings = (() => {
       const action = chosen.get(key(subject));
       return action && !action.captured ? action.likeStatus : undefined;
     },
-    enqueue({recordingId, videoId, likeStatus, advance = true, listeningChoice = ''}) {
+    enqueue({recordingId, videoId, likeStatus, playing, advance = true, listeningChoice = ''}) {
       const action = {id: crypto.randomUUID(), recordingId, videoId, likeStatus, advance, listeningChoice};
+      // Next can finish before a queued skull reaches the app.
+      if (playing?.brand_known && videoId && playing.video_id === videoId) {
+        action.playerVideo = playing.video_id;
+        action.playerBrand = playing.brand_id || '';
+      }
       queue = queue.filter(previous => !previous.captured || key(previous) !== key(action));
       chosen.set(key(action), action);
       changed.set(key(action), ++revision);

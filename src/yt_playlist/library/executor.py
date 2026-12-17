@@ -87,6 +87,7 @@ def _remote_keys(client, provider_playlist_id):
         return None
     return {saved_video(t) for t in detail["tracks"]}
 
+
 def _verify_and_delete(store, source_playlist_id, source_client, target_client, target_ytm, now,
                        *, retained_video_ids=(), excluded_video_ids=(), backups=None,
                        action_id) -> str:
@@ -116,7 +117,11 @@ def _verify_and_delete(store, source_playlist_id, source_client, target_client, 
     missing = required - target_keys
     if missing:
         raise _MissingRequiredTracks(len(missing))
-    backup_path = backup_playlist(store, source_playlist_id, now, source_client,
+    return delete_verified_copy(store, source, source_client, source_snapshot, now, action_id, backups)
+
+
+def delete_verified_copy(store, source, source_client, source_snapshot, now, action_id, backups=None):
+    backup_path = backup_playlist(store, source.id, now, source_client,
                                   snapshot=source_snapshot)
     if backups is not None:
         backups.append(backup_path)  # retain undo evidence even if the delete response is lost

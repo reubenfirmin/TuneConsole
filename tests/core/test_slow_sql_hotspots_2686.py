@@ -2,7 +2,6 @@
 import json
 
 from tests.conftest import seed_catalog_track
-from yt_playlist.core.migrations.optimize_listening_and_playback_queries import ARTIST_FIRST_PLAY_BRANCH_SQL
 
 
 def test_2686_trends_first_play_map_artist_matches_view_including_redirects(store):
@@ -19,7 +18,8 @@ def test_2686_trends_first_play_map_artist_matches_view_including_redirects(stor
         )
     store.history.import_play_events(account_id, [('k1', 'vid-a', 1_700_200_000.0), ('k2', 'vid-b', 1_700_000_000.0)])
 
-    expected = {r['id_key']: r['first_day'] for r in store.conn.execute(ARTIST_FIRST_PLAY_BRANCH_SQL).fetchall()}
+    expected = {r['id_key']: r['first_day'] for r in store.conn.execute(
+        "SELECT id_key,first_day FROM trend_first_play WHERE kind='artist'")}
     actual = store.trends.first_play_map('artist')
     assert actual == expected
     assert f'@artist:{canonical_artist}' in actual

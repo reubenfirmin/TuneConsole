@@ -27,9 +27,14 @@ import pytest
     "seed_bare_player_playlist_stays_empty", "seed_bare_empty_player_guards",
     "seed_spa_rewrite", "seed_other_document", "seed_later", "seed_repeat", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request",
     "manual_saved", "manual_synced", "manual_other_account", "manual_repeat",
-    "manual_missing_row", "manual_missing_row_repeat", "manual_missing_row_wrong_playlist", "manual_seed_attach",
+    "manual_missing_row", "manual_missing_row_repeat", "manual_missing_row_wrong_playlist",
+    "manual_other_playlist", "manual_seed_attach", "manual_navigation_unavailable",
+    "same_song_different_playlist",
     "trimmed_row_index", "trimmed_row_index_repeat", "trimmed_row_index_other_playlist",
     "native_unavailable_then_ready", "player_ahead_of_selected_row",
+    "stream_next_stale_selection", "stream_next_omitted", "stale_selection_ended",
+    "stale_selection_ended_partial", "stale_selection_ended_alias", "stale_selection_ended_no_queue",
+    "same_size_wrong_order", "stale_history",
     "prefix_desync_not_synced",
     "non_selected_counterpart_synced", "player_substituted_slot_matches_and_learns_alias",
     "next_counterpart_does_not_hijack", "force_refresh_bypasses_8s_cooldown",
@@ -52,6 +57,7 @@ let nativeFails = false, viewFails = false, clicks = 0, toggleClicks = 0;
 let expected = ['v1', 'v2', 'v3', 'v4'];
 let selected = null, counterpart = null, savedIndex;
 let rowCounterparts = {};
+let rowPlaylists = {};
 let videoIdGroups = null;
 if (scenario === 'non_selected_counterpart_synced' || scenario === 'next_counterpart_does_not_hijack') {
   expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE'];
@@ -169,7 +175,7 @@ const app = {polymerController: {
 const queue = {queue: {store: {store: {getState: () => ({queue: available ? {
   items: nativeIds.map((id, i) => {
     const item = {playlistPanelVideoRenderer: {videoId: id,
-      navigationEndpoint: {watchEndpoint: {playlistId: nativePlaylist,
+      navigationEndpoint: {watchEndpoint: {playlistId: i in rowPlaylists ? rowPlaylists[i] : nativePlaylist,
         ...(i === selected ? {index: savedIndex} : {})}}}};
     if (i === selected) return {playlistPanelVideoWrapperRenderer: {
       primaryRenderer: item, counterpart: scenario === 'malformed_counterpart' ? {contents: []} : [
@@ -251,6 +257,31 @@ if (scenario.startsWith('trimmed_row_index')) {
   process.exit(0);
 }
 
+if (scenario === 'same_song_different_playlist') {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  // A listener started the same video in a different Music playlist.
+  // Only its playing row has a playlist ID.
+  playlist = '';
+  delete endpoint.watchEndpoint.playlistId;
+  nativePlaylist = 'OTHER';
+  const frame = {playlist: 'PLSESSION', videoIds: expected, refresh: true,
+    advanceFrom: {indices: [1], brandId: ''}};
+  observer.update(frame);
+  assert.deepEqual(commands[0].queueUpdateCommand.fetchContentsCommand.watchEndpoint,
+    {videoId: current, playlistId: 'PLSESSION'});
+  video.ended = true;
+  listeners.find(l => l.type === 'ended').callback({target: video, stopImmediatePropagation() {}});
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: 'v3', playlistId: 'PLSESSION', index: 2});
+  observer.cancel();
+  for (const type of ['tc-next', 'ended']) {
+    video.ended = type === 'ended';
+    listeners.find(l => l.type === type).callback({target: video,
+      preventDefault: forbidden, stopImmediatePropagation: forbidden});
+  }
+  assert.equal(navigations.length, 1, 'Stop leaves both manual and automatic transitions to Music');
+  process.exit(0);
+}
+
 if (scenario.startsWith('manual_')) {
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
   if (scenario === 'manual_synced') nativeIds = expected;
@@ -262,6 +293,8 @@ if (scenario.startsWith('manual_')) {
     if (scenario === 'manual_missing_row_wrong_playlist') nativePlaylist = 'OTHER';
     if (scenario === 'manual_missing_row_repeat') expected = ['v1', 'v2', 'v3', 'v2', 'v4'];
   }
+  if (scenario === 'manual_other_playlist') playlist = 'OTHER';
+  if (scenario === 'manual_navigation_unavailable') app.polymerController = null;
   const token = 'a'.repeat(32);
   if (scenario === 'manual_seed_attach') {
     playlist = nativePlaylist = 'RDAMVMv2';
@@ -275,7 +308,8 @@ if (scenario.startsWith('manual_')) {
   let cancelled = false;
   const skip = listeners.find(listener => listener.type === 'tc-next').callback;
   skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
-  const shouldAdvance = ['manual_saved', 'manual_repeat', 'manual_missing_row', 'manual_seed_attach'].includes(scenario);
+  const shouldAdvance = ['manual_saved', 'manual_repeat', 'manual_missing_row',
+    'manual_missing_row_wrong_playlist', 'manual_other_playlist', 'manual_seed_attach'].includes(scenario);
   assert.equal(cancelled, shouldAdvance);
   assert.equal(navigations.length, shouldAdvance ? 1 : 0);
   if (navigations.length) {
@@ -349,15 +383,15 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   assert.deepEqual(commands[2], {queueUpdateCommand: {fetchContentsCommand: {
     clickTrackingParams: 'tracking', watchEndpoint: expectedWatch,
   }}});
-  // If native queue is still stale when song 3 ends, ended is NOT swallowed locally;
-  // backend responds with enforceNext to enforce advancing to v4.
+  // The saved successor is known even when Music has no next row. A later
+  // backend request for the same end must not start it twice.
   nativeIds = ['v1', 'v2', 'v3'];
   video.ended = true;
   let stopped = 0;
   const ended = listeners.find(listener => listener.type === 'ended');
   ended.callback({target: video, preventDefault() {}, stopImmediatePropagation() { stopped++; }});
-  assert.equal(stopped, 0);
-  assert.equal(navigations.length, 0);
+  assert.equal(stopped, 1);
+  assert.equal(navigations.length, 1);
   result = observer.update({playlist: 'PLSESSION', videoIds: expected, refresh: true, seedPlayback,
     enforceNext: {videoId: 'v4', index: 3, endedVideoId: 'v3'}});
   assert.equal(result.enforce.status, 'navigated');
@@ -522,7 +556,7 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   } else {
     assert.equal(stopped, 0, 'synced YouTube-to-YouTube ended must not be stopped');
   }
-  assert.equal(navigations.length, 0);
+  assert.equal(navigations.length, scenario === 'ended_suppresses_stale_native_next_and_notifies_sensor' ? 1 : 0);
 } else if (scenario.startsWith('enforce_')) {
   nativeIds = [];
   if (scenario === 'enforce_retires_after_confirmation_and_never_yanks_or_loops') {
@@ -818,6 +852,114 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   const afterMount = update();
   assert.equal(afterMount.refresh, 'requested');
   assert.equal(commands.length, 1);
+} else if (scenario.startsWith('stale_selection_ended')) {
+  expected = Array.from({length: 13}, (_, i) => 'track-' + i);
+  nativeIds = scenario === 'stale_selection_ended_partial'
+    ? expected.filter((_, index) => index !== 10) : expected.slice(0, 11);
+  selected = savedIndex = 0;
+  current = endpoint.watchEndpoint.videoId = expected[10];
+  playlist = '';
+  delete endpoint.watchEndpoint.playlistId;
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  const frame = {playlist: 'PLSESSION', videoIds: expected, refresh: true,
+    advanceFrom: {indices: [10], brandId: ''}};
+  if (scenario === 'stale_selection_ended_alias') {
+    current = 'alternate-recording-id';
+    frame.videoIdGroups = expected.map((id, index) => index === 10 ? [id, current] : [id]);
+    endpoint.watchEndpoint.videoId = expected[0];
+    nativePlaylist = 'OLD';
+  }
+  if (scenario === 'stale_selection_ended_no_queue') {
+    available = false;
+    endpoint = null;
+  }
+  const playing = current;
+  video.ended = true;
+  let stopped = 0;
+  const end = () => listeners.find(l => l.type === 'ended').callback({target: video,
+    preventDefault() {}, stopImmediatePropagation() { stopped++; }});
+  if (scenario === 'stale_selection_ended_partial') {
+    rowPlaylists = {0: undefined};
+    observer.update({...frame, videoIds: [...expected, current]});
+    end();
+    assert.equal(stopped, 0, 'a repeated playing song is ambiguous');
+    assert.equal(navigations.length, 0);
+  }
+  assert.equal(observer.update(frame).playback_synced, false);
+  assert.deepEqual(commands.at(-1).queueUpdateCommand.fetchContentsCommand.watchEndpoint,
+    {videoId: playing, playlistId: 'PLSESSION'});
+  end();
+  assert.equal(stopped, 1);
+  assert.equal(navigations.length, 1);
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: expected[11], playlistId: 'PLSESSION', index: 11});
+  observer.update({...frame, enforceNext: {videoId: expected[11], index: 11, endedVideoId: current}});
+  assert.equal(navigations.length, 1);
+  video.ended = false;
+  current = expected[11];
+  observer.update({...frame, enforceNext: {videoId: expected[11], index: 11, endedVideoId: playing}});
+  current = playing;
+  observer.update(frame);
+  video.ended = true;
+  listeners.find(l => l.type === 'ended').callback({target: video,
+    preventDefault() {}, stopImmediatePropagation() { stopped++; }});
+  assert.equal(navigations.length, 2, 'a deliberate replay has its own real end');
+  current = initialVideo;
+} else if (scenario === 'stream_next_stale_selection' || scenario === 'stream_next_omitted') {
+  expected = ['closer', 'barbarella', 'nawa'];
+  nativeIds = ['closer', 'old1', 'old2'];
+  selected = savedIndex = 0;
+  current = endpoint.watchEndpoint.videoId = 'barbarella';
+  if (scenario === 'stream_next_omitted') {
+    playlist = '';
+    delete endpoint.watchEndpoint.playlistId;
+  }
+  // Neither an ambiguous repeat nor a conflicting playlist can authorize repair.
+  update(true, [...expected, current]);
+  nativePlaylist = 'OTHER';
+  update();
+  nativePlaylist = 'PLSESSION';
+  endpoint.watchEndpoint.playlistId = 'OTHER';
+  update();
+  endpoint.watchEndpoint.playlistId = playlist;
+  assert.equal(commands.length, 0);
+  const pending = update();
+  assert.equal(pending.refresh, 'requested');
+  assert.equal(pending.playback_synced, false);
+  assert.equal(pending.savedIndex, null);
+  assert.deepEqual(commands, [{queueUpdateCommand: {fetchContentsCommand: {
+    watchEndpoint: {videoId: current, playlistId: 'PLSESSION'},
+  }}}]);
+  nativeIds = ['closer', 'nawa'];
+  savedIndex = 1;
+  assert.equal(update().playback_synced, false, 'a stale row index cannot make Closer an alias of Barbarella');
+  savedIndex = 0;
+  nativeIds = expected;
+  assert.equal(update().playback_synced, false, 'the old selection alone is still stale');
+  selected = savedIndex = 1;
+  assert.equal(update().playback_synced, true);
+  assert.equal(commands.length, 1);
+  assert.equal(navigations.length, 0);
+  current = initialVideo;
+} else if (scenario === 'same_size_wrong_order' || scenario === 'stale_history') {
+  const history = scenario === 'stale_history';
+  nativeIds = history ? ['old', 'v2', 'v3', 'v4'] : ['v1', 'v2', 'v4', 'v3'];
+  const mismatch = history ? 'native[0]=old saved[0]=v1' : 'native[2]=v4 saved[2]=v3';
+  for (let i = 0; i < 4; i++) {
+    const result = update();
+    assert.equal(result.mismatch, mismatch);
+    assert.equal(result.refresh, 'requested');
+    assert.equal(result.playback_synced, false);
+    now += 8000;
+  }
+  assert.deepEqual(commands[1].queueUpdateCommand.fetchContentsCommand,
+    {watchEndpoint: {videoId: current, playlistId: playlist}});
+  assert.equal(update().refresh, 'waiting for native playlist refresh');
+  nativeIds = ['v1', 'v2', 'new', 'v4'];
+  assert.equal(update().refresh, 'requested', 'changed mismatch bypasses backoff');
+  nativeIds = expected;
+  assert.equal(update().refresh, 'confirmed');
+  assert.equal(update().mismatch, '');
+  assert.equal(commands.length, 5);
 } else if (scenario === 'player_ahead_of_selected_row') {
   // Music's player can advance to v3 before its Polymer queue store and endpoint update.
   current = 'v3';

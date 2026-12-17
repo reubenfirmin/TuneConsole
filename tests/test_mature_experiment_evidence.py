@@ -62,10 +62,10 @@ def report(store):
     return scorecard.experiment_report(store, NOW - 90 * 86400, NOW, NOW)
 
 
-def test_exact_99_cluster_prefix_cannot_power_either_arm(frozen_prefix):
+def test_exact_99_cluster_prefix_preserves_uncertainty(frozen_prefix):
     prefix = report(frozen_prefix.source)
     assert set(prefix['live']) == {'c1:ppr', 'c1:cosine'}
-    assert all(arm['clusters'] == arm['impressions'] == 99 and not arm['powered']
+    assert all(arm['clusters'] == arm['impressions'] == 99 and arm['cluster_ci95']
                for arm in prefix['live'].values())
     assert frozen_prefix.source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
     with pytest.raises(sqlite3.OperationalError, match='readonly'):
@@ -80,10 +80,10 @@ def memory_consumer(frozen_prefix):
         yield store
 
 
-def test_private_memory_copy_has_the_exact_prefix_and_cannot_promote(memory_consumer, frozen_prefix):
+def test_private_memory_copy_has_the_exact_prefix_and_can_allocate(memory_consumer, frozen_prefix):
     assert report(memory_consumer) == report(frozen_prefix.source)
-    with pytest.raises(ValueError, match='100 mature'):
-        experiments.decide(memory_consumer, 'promote', 'c1', 'The last episode is still missing', NOW)
+    _, record = experiments.decision_values(report(memory_consumer), [], 'promote', 'c1', 'Owner choice', NOW)
+    assert record['live_evidence']['ppr']['clusters'] == 99
     assert not experiments.decisions(memory_consumer)
 
 
@@ -94,11 +94,11 @@ def sibling_consumer(frozen_prefix, tmp_path_factory):
         yield store
 
 
-def test_private_wal_copy_has_the_exact_prefix_and_cannot_promote(sibling_consumer, frozen_prefix):
+def test_private_wal_copy_has_the_exact_prefix_and_can_allocate(sibling_consumer, frozen_prefix):
     assert sibling_consumer.conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
     assert report(sibling_consumer) == report(frozen_prefix.source)
-    with pytest.raises(ValueError, match='100 mature'):
-        experiments.decide(sibling_consumer, 'promote', 'c1', 'The last episode is still missing', NOW)
+    _, record = experiments.decision_values(report(sibling_consumer), [], 'diversity', 'c1', 'Variety', NOW, share=.3)
+    assert record['live_evidence']['cosine']['clusters'] == 99
     assert not experiments.decisions(sibling_consumer)
 
 
@@ -127,11 +127,11 @@ def completed_copies(memory_consumer, sibling_consumer):
     return memory_consumer, sibling_consumer
 
 
-def test_real_final_episode_makes_only_the_controlled_copy_eligible(completed_copies, frozen_prefix):
+def test_real_final_episode_preserves_controlled_assignment_in_only_one_copy(completed_copies, frozen_prefix):
     memory_consumer, sibling_consumer = completed_copies
     assert report(sibling_consumer)['live']['c1:ppr']['assignment_provenance'] == {
         'controlled': 99, 'uncontrolled': 1, 'legacy_cache': 0}
-    assert all(arm['clusters'] == 99 and not arm['powered']
+    assert all(arm['clusters'] == 99 and 'powered' not in arm
                for arm in report(frozen_prefix.source)['live'].values())
     assert memory_consumer.settings.get_setting('private_experiment') is None
     assert frozen_prefix.source.settings.get_setting('private_experiment') is None
@@ -160,7 +160,7 @@ def test_restored_then_completed_copy_matches_independent_full_production(comple
     actual = report(memory_consumer)
     assert actual == report(independent_producer)
     assert set(actual['live']) == {'c1:ppr', 'c1:cosine'}
-    assert all(arm['clusters'] == arm['impressions'] == 100 and arm['powered']
+    assert all(arm['clusters'] == arm['impressions'] == 100 and arm['cluster_ci95']
                for arm in actual['live'].values())
     assert memory_consumer.player_events.player_events_since(0) == independent_producer.player_events.player_events_since(0)
     sql = ('SELECT request_id,surface,lane,mode_id,identity_key,rank,score,policy_kind,comparison_id,ranker,served_at '
@@ -175,5 +175,5 @@ def test_generated_responses_remain_quarantined_when_real_powered_live_decision_
     score = scorecard.recommendation_scorecard(memory_consumer, BASE + 90, BASE + 1200)
     assert score['generated'] == 100 and score['organic'] == 0
     result = experiments.decide(memory_consumer, 'promote', 'c1', 'Mature live evidence meets guardrails', NOW)
-    assert result['state'] == 'retained' and result['decision']['powered']
+    assert result['state'] == 'retained' and 'controlled assignments' in result['decision']['basis']
     assert result['decision']['live_evidence']['ppr']['completion'] == 100

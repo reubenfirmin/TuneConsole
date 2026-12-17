@@ -1,4 +1,4 @@
 """Current schema bootstrap and bounded, incremental schema changes."""
-from .runner import Migration, MigrationError, migrate
+from .runner import MigrationError, migrate
 
-__all__ = ["Migration", "MigrationError", "migrate"]
+__all__ = ["MigrationError", "migrate"]

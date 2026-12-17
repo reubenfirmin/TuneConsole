@@ -28,15 +28,17 @@ def prepare(store, now):
     # listening snapshot must not mark a choice missed by the earlier Vibe
     # read as consumed. Choices after this replay's time belong to a later pass.
     inputs = _listening_inputs(store, now)
+    half_life = rec_params.get_param(store, 'choice_halflife_d')
+    retention = rec_params.get_param(store, 'recent_horizon_days')
     source = {'watermark': watermark, 'generation': None, 'timezone': timezone,
+              'retention_days': retention, 'half_life': half_life,
               'context_policy': CONTEXT_POLICY,
               'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION}
     if (all(previous.get(key) == value for key, value in source.items())
             and previous['at'] <= now < previous['expires_at']
             and not listening_changed(store, previous, now, inputs=inputs)):
         return
-    half_life = rec_params.get_param(store, 'choice_halflife_d')
-    since = now - 4 * half_life * recurring_choice_fit.DAY
+    since = now - min(retention, 4 * half_life) * recurring_choice_fit.DAY
     horizon = rec_params.get_param(store, 'choice_attribution_h') * 3600
     responses = ledger.records('response')
     if any(row['at'] > now for row in responses):

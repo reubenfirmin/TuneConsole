@@ -25,7 +25,8 @@ const tuneConsole = (() => {
     report: frame => transport.send(frame),
     onReconciled: playlist => { void radio.reconciled(playlist); },
     onSettled: playlist => { void radio.settled(playlist); }});
-  const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
+  const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn,
+    pickTab: playback.pickTab, report: frame => transport.send(frame)});
   const site = createSiteIntegration({appOrigin: TC_CONFIG.appOrigin, connected: () => transport.connected});
   const setup = createSetupIntegration({musicOrigin: TC_CONFIG.musicOrigin,
     connected: () => transport.connected, openPlayer: site.openPlayer});
@@ -40,6 +41,14 @@ const tuneConsole = (() => {
     const staged = controlQueue.catch(() => {}).then(stage);
     controlQueue = staged;
     return execute ? staged.then(execute) : staged;
+  }
+
+  // A completed refresh retires the worker retry, but the tab continues
+  // enforcing the saved order. Release both on Stop without pausing Music.
+  async function releaseQueue() {
+    await radio.cancel();
+    const musicTabs = await tabs.list();
+    await Promise.allSettled(musicTabs.map(tab => radio.cancelTab(tab.id)));
   }
 
   async function dispatch(frame) {
@@ -60,6 +69,7 @@ const tuneConsole = (() => {
       return;
     }
     if (frame?.type === 'radio-session') {
+      if (frame.stop) return serializeControl(releaseQueue);
       // A selected stream is intent, not a handshake. The companion applies
       // its boundary/update locally; independent player events report reality.
       await serializeControl(() => radio.stage(frame),
@@ -96,8 +106,18 @@ const tuneConsole = (() => {
     return requests.handle(frame);
   }
 
+  let queueReleased = false;
   const transport = createBridgeTransport({url: TC_CONFIG.bridgeUrl, dispatch, warn,
-    onStatus: () => { site.publish(); setup.publish(); },
+    onStatus: () => {
+      // One release per outage, including a worker waking up offline.
+      // An active backend sends its current queue again after reconnect.
+      if (transport.connected) queueReleased = false;
+      else if (!queueReleased) {
+        queueReleased = true;
+        void serializeControl(releaseQueue).catch(error => warn('Queue release failed', error));
+      }
+      site.publish(); setup.publish();
+    },
     onOpen: async () => { await sensors.probe(); sensors.resync(); playback.tick(); radio.tick(); playlists.tick(); songRatings.tick(); }});
 
   chrome.runtime.onMessage.addListener(site.receive);

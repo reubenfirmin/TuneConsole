@@ -10,7 +10,7 @@ from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos import artist_catalog as artists
-from yt_playlist.repos.catalog_query import is_playable_sql, playable_tracks_sql, playable_source_sql
+from yt_playlist.repos.catalog_query import playable_tracks_sql, playable_source_sql
 from yt_playlist.repos.recording_library import IN_LIBRARY_SQL, TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
 from yt_playlist.core.sql import chunked, in_placeholders
 
@@ -499,7 +499,7 @@ class ChartsRepo(Repo):
     def history_bounds(self) -> tuple:
         """(earliest, latest) snapshot taken_at across all sync history, or (None, None) if empty.
         Lets the ticker size its candle periods to how much history actually exists."""
-        from yt_playlist.core.migrations.optimize_eligible_listening_evidence import OBS_ELIGIBLE_SQL
+        from .listening_queries import OBS_ELIGIBLE_SQL
 
         pe_base = (
             'SELECT p.day FROM play_events p INDEXED BY ix_play_event_day '

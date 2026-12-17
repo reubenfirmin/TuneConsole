@@ -181,7 +181,7 @@ def test_unrelated_retained_context_cannot_acquire_playlist_listen_or_exit_attri
     projector = PlaybackObservations(store.accounts, store.tracks, history, store.settings, events,
         capture=Mock(), album_context=lambda *args, **kwargs: None, record_playback=record,
         capture_start=Mock(), observe_exit=exit, rating_observations=Mock(), confirmed_rating=Mock(),
-        observe_like=Mock(), reconcile_ratings=Mock(), attributed=lambda *args: False,
+        observe_rating=Mock(), reconcile_ratings=Mock(), attributed=lambda *args: False,
         context_body=lambda body, owner: validated_body(store, body, owner))
     projector.project(Observation('live', account, actual, 20))
     assert history.record_play_event.call_args.kwargs['playlist_ytm_id'] == 'PL-outside'

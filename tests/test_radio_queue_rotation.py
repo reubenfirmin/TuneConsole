@@ -10,19 +10,34 @@ from fastapi.testclient import TestClient
 import pytest
 
 from tests.home_fixture_support import returning_listener
+from tests.prepared_fixture_support import prepared_template
+from tests.store_fixture_support import consumer_schema
 from tests.test_playlist_mirroring import MirrorClient
 from tests.test_radio_one_way_launch import _wait_for, silent_extension  # noqa: F401
 from yt_playlist.web.app import create_app
 
 
-@pytest.fixture
-def queue_radio(store, monkeypatch, silent_extension):
+def _seed_rotation_library(store):
     returning_listener(store, 'radio')
     account = store.accounts.upsert_account('Main', None, True)
-    for index in range(96):
-        store.tracks.upsert_track(f'rotation-{index:03d}', f'Rotation song {index}',
-            f'Rotation artist {index}', duration_s=180, available=True)
-    pool = store.radio_catalog.starter_library_tracks(600)
+    store.tracks.upsert_tracks_batch([
+        dict(video_id=f'rotation-{index:03d}', title=f'Rotation song {index}',
+             artist=f'Rotation artist {index}', duration_s=180, available=True)
+        for index in range(96)
+    ])
+    return account, store.radio_catalog.starter_library_tracks(600)
+
+
+@pytest.fixture(scope='session')
+def rotation_library(tmp_path_factory):
+    database = tmp_path_factory.mktemp('rotation-library') / 'library.db'
+    with consumer_schema() as schema, prepared_template(schema, _seed_rotation_library, database=database) as template:
+        yield template
+
+
+@pytest.fixture
+def queue_radio(store, monkeypatch, silent_extension, rotation_library):
+    account, pool = rotation_library.restore(store)
     provider = MirrorClient()
     bridge, frames = silent_extension
     app = create_app(store, lambda: {account: provider}, bridge=bridge, background_work=False)
@@ -82,6 +97,25 @@ def _rotate(h, position):
     assert response.status_code == 200
     assert response.json()['ok'], response.json()
     return response
+
+
+def test_passive_earlier_slots_cannot_rewind_but_deliberate_replay_can(queue_radio):
+    h = queue_radio
+    _start(h)
+    for position in range(11):
+        _rotate(h, position)
+        _settled(h, position=position)
+    s = h.radio.session
+    heard = deepcopy(s.heard)
+    for position in range(1, 9):
+        result = h.client.post('/radio/rotate', json={**_slot(h, position), 'forward_only': True})
+        assert result.json() == {'ok': True, 'changed': False}
+    assert s.position == 10 and s.heard == heard
+    replay = h.client.post('/radio/resume', json={
+        'playlist_id': s.local_id, 'episode_id': s.episode_id, 'position': 1}).json()
+    assert replay['ok'] and replay['entries'][0]['radio']['position'] == 1
+    _rotate(h, 1)
+    assert s.position == 1
 
 
 def test_app_slot_rotations_append_and_refill_with_staggered_expiry(queue_radio, monkeypatch):

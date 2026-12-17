@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_browser_listening_duration import durations, measurement, setup_listen
-from tests.test_radio_queue_rotation import _start, queue_radio, silent_extension  # noqa: F401
+from tests.test_radio_queue_rotation import _start, queue_radio, rotation_library, silent_extension  # noqa: F401
 from yt_playlist.composition import playback_feedback
 from yt_playlist.core.activity import Activity
 from yt_playlist.core.worker_coordinator import Again, WorkerCoordinator

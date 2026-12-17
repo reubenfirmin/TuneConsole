@@ -158,6 +158,28 @@ def live_mix_tapes(monkeypatch, published_vibe_controls):
         assert not hasattr(home_prepared, name)
 
 
+def test_mix_preview_curve_is_visible_behind_the_caption(live_mix_tapes, live_app, store, page):
+    from yt_playlist.core import playback_curves
+    from yt_playlist.web.routes.bridge import _curve_root
+
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.route('https://i.ytimg.com/**', lambda route: route.fulfill(
+        path='tests/browser/fixtures/tiny.png', content_type='image/png'))
+    page.goto(live_app)
+    page.get_by_role('tab', name='Mix tapes', exact=True).click()
+    card = page.locator('#home-mode-cards > .gen-card').first
+    track = card.locator('[data-tracks]').evaluate('body => JSON.parse(body.dataset.tracks)[0]')
+    recording = track['recording_id'] or store.tracks.recording_for_source(track['video_id'])
+    playback_curves.add_levels(_curve_root(store), recording, [(i, .25, .5) for i in range(100)])
+    card.locator('.gen-poster-cell').first.click()
+    caption = card.locator('.gen-meta').first
+    expect(caption).to_be_visible()
+    expect(caption).to_have_css('background-image', re.compile('data:image/png'))
+    painted = caption.screenshot(animations='disabled')
+    caption.evaluate("el => el.style.setProperty('background-image', 'none', 'important')")
+    assert caption.screenshot(animations='disabled') != painted
+
+
 def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(
         live_mix_tapes, live_app, store, page):
     page.route('https://i.ytimg.com/**', lambda route: route.abort())

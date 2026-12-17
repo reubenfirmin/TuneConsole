@@ -347,7 +347,8 @@ for (const kind of ['radio', 'mix']) {
 }
 
 test('logical app slots rotate independently of output and dedupe native presentation', async () => {
-  const second = {...saved, recordingId: 8, occurrenceId: 18, videoId: 'second'};
+  const second = {...saved, recordingId: 8, occurrenceId: 18, videoId: 'second',
+    radio: {...saved.radio, position: 10}};
   const rotations = [], slots = [];
   const env = environment(async (path, options) => {
     if (path === '/radio/seed') return reply({ok: true, entry: seed});
@@ -385,9 +386,13 @@ test('logical app slots rotate independently of output and dedupe native present
   await env.controller.observeYouTube({connected: true, now_playing: sample(second)}, performance.now() + 20);
   assert.equal(env.controller.state().entry.occurrenceId, 18);
   assert.equal(rotations.length, 2);
-  assert.deepEqual(JSON.parse(rotations[1].body), {episode_id: 'episode', occurrence_id: 18});
+  assert.deepEqual(JSON.parse(rotations[1].body), {episode_id: 'episode', occurrence_id: 18, forward_only: true});
   assert(rotations[0].signal.aborted, 'the new slot cancels obsolete delivery');
   await env.controller.observeYouTube({connected: true, now_playing: sample(second)}, performance.now() + 30);
+  const earlier = {...saved, radio: {...saved.radio, position: 1}};
+  await env.controller.observeYouTube({connected: true, now_playing: sample(earlier)}, performance.now() + 40);
+  assert.equal(env.controller.state().entry.occurrenceId, 18);
+  assert.equal(env.controller.state().entry.videoId, 'second');
   assert.equal(rotations.length, 2);
   await env.controller.stop();
   assert.equal(slots.at(-1), null);

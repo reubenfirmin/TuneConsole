@@ -163,7 +163,7 @@ def test_get_document_and_set_document_dispatch_symmetrically(store):
         'cohort': 'cohort-a',
         'reason': 'Confirmed win',
         'at': 123.0,
-        'powered': True,
+        'share': 1.,
         'basis': 'paired',
         'live_evidence': {'ppr': 0.5, 'cosine': 0.4},
     }]

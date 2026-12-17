@@ -34,13 +34,19 @@ def _check_revision(prior, expected_revision):
         raise ValueError('Spotify transfer completion belongs to a stale revision')
 
 
-def _check_target(prior, state):
+def _check_target(prior, state, confirmed_missing):
+    # Only clear the exact vanished destination. A replacement must still
+    # acquire the revision of this cleared receipt before publishing its ID.
+    if (prior and confirmed_missing and prior['provider_playlist_id_snapshot'] == confirmed_missing
+            and state.get('marker') is None and state.get('ytm_playlist_id') is None):
+        return
     if prior and ((prior['marker'] is not None and prior['marker']!=state.get('marker')) or
                   (prior['provider_playlist_id_snapshot'] is not None and prior['provider_playlist_id_snapshot']!=state.get('ytm_playlist_id'))):
         raise ValueError('A Spotify receipt cannot change its creation marker or destination')
 
 
-def prepare_receipt(kind, account, fingerprint, value, facts, *, legacy=False, expected_revision=None):
+def prepare_receipt(kind, account, fingerprint, value, facts, *, legacy=False, expected_revision=None,
+                    confirmed_missing=None):
     prior = facts['prior']
     _check_revision(prior, expected_revision)
     if facts['known'] is None and not legacy:
@@ -49,12 +55,13 @@ def prepare_receipt(kind, account, fingerprint, value, facts, *, legacy=False, e
         raise ValueError('Unsupported Spotify receipt format')
     state = dict(value or {})
     state.pop(TOKEN,None)
-    _check_target(prior, state)
+    _check_target(prior, state, confirmed_missing)
     positions = state.get('source_video_ids',[])
     if not isinstance(positions,list) or any(v is not None and (not isinstance(v,str) or not v) for v in positions):
         raise ValueError('Unsupported Spotify ordered source slots')
     return {'kind': kind, 'account': account, 'fingerprint': fingerprint, 'value': None if value is None else state,
             'legacy': legacy, 'expected_revision': expected_revision, 'revision': uuid4().hex,
+            'confirmed_missing': confirmed_missing,
             'identity': prior['id'] if prior else facts['next_id'], 'prior_id': prior['id'] if prior else None}
 
 
@@ -64,7 +71,7 @@ def register_receipt(conn, prepared, reference):
     key = spotify_records.transfer_key(kind, account, fingerprint)
     prior = spotify_records.read(conn, key)
     _check_revision(prior, prepared['expected_revision'])
-    _check_target(prior, state)
+    _check_target(prior, state, prepared['confirmed_missing'])
     if (prior['id'] if prior else None) != prepared['prior_id']:
         raise ValueError('Spotify receipt changed before it was saved')
     if prior is None and identity < spotify_records.next_identity(conn, spotify_records.TRANSFER):

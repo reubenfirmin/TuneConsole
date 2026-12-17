@@ -200,12 +200,12 @@ class PlaybackChoices:
                 return binding
         return None
 
-    def observe_like(self, account, playlist, video, event_id, requested_ms, now):
+    def observe_rating(self, account, playlist, video, event_id, requested_ms, now, status):
         requested_at = min(requested_ms / 1000, now) if requested_ms is not None else now
-        return self.save_rating(account, playlist, video, f'player:{event_id}', requested_at, now)
+        return self.save_rating(account, playlist, video, f'player:{event_id}', requested_at, now, status=status)
 
-    def save_rating(self, account, playlist, video, capture_id, requested_at, confirmed_at):
-        """Credit a confirmed Like to the episode playing when it was requested."""
+    def save_rating(self, account, playlist, video, capture_id, requested_at, confirmed_at, *, status='LIKE'):
+        """Retain confirmed playback ratings. Only a Like earns save credit."""
         if self.paused():
             return False
         if playlist:
@@ -217,7 +217,11 @@ class PlaybackChoices:
         details = {'video_id': video, 'account_id': account, 'playlist': playlist, 'start_at': binding['at']}
         if origin := binding.get('choice_action_id'):
             details['choice_action_id'] = origin
-        return self.respond(binding['opportunity_id'], 'save', confirmed_at, option_id=binding['option_id'],
+        details.update(rating_status=status, requested_at=requested_at)
+        if status != 'LIKE':
+            details['kind'] = 'rating'
+        kind = 'save' if status == 'LIKE' else 'experience'
+        return self.respond(binding['opportunity_id'], kind, confirmed_at, option_id=binding['option_id'],
                             action_id=f'rating:{capture_id}', details=details)
 
     def continue_playback(self, account_id, playlist, video, now):

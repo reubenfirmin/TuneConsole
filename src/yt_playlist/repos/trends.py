@@ -122,10 +122,7 @@ class TrendsRepo(Repo):
 
     @synchronized
     def first_play_map(self, kind) -> dict:
-        from yt_playlist.core.migrations.optimize_listening_and_playback_queries import (
-            ARTIST_FIRST_PLAY_BRANCH_SQL,
-            TRACK_FIRST_PLAY_BRANCH_SQL,
-        )
+        from .listening_queries import TRACK_FIRST_PLAY_BRANCH_SQL
 
         if kind == 'track':
             sql = TRACK_FIRST_PLAY_BRANCH_SQL

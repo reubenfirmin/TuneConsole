@@ -1,6 +1,5 @@
 """Vibe preparation serves sampled scores and artist evidence without a fit cycle."""
 from dataclasses import replace
-import json
 import time
 from uuid import uuid4
 
@@ -295,7 +294,6 @@ def test_artist_prediction_replaces_acousticbrainz_fallback_then_yields_to_audio
 
 def test_upgrade_reprojection_replaces_estimates_and_preserves_measurements(
         uncontended_prediction_store, monkeypatch):
-    from yt_playlist.core.migrations import vibe_estimate_refresh
     from yt_playlist.rec.vibe_heuristic import EvidenceIndex
 
     store = uncontended_prediction_store
@@ -317,8 +315,7 @@ def test_upgrade_reprojection_replaces_estimates_and_preserves_measurements(
         return {**result, 'score': result['score'] / 2} if result else None
 
     monkeypatch.setattr(EvidenceIndex, 'predict', updated_rule)
-    with store.conn.atomic():
-        vibe_estimate_refresh.install(store.conn, None)
+    store.vibe_predictions.repository.queue(['*'])
     assert vibe_preparation.due(store)
     drain(store).close()
 
@@ -337,7 +334,6 @@ def test_automatic_reprojection_publishes_with_normal_worker_turn_spacing(
     import logging
     from types import SimpleNamespace
 
-    from yt_playlist.core.migrations import vibe_estimate_refresh
     from yt_playlist.rec import progressive, rec_worker
     from yt_playlist.rec.vibe_heuristic import EvidenceIndex
     from yt_playlist.rec.worker_queue import Job
@@ -356,8 +352,7 @@ def test_automatic_reprojection_publishes_with_normal_worker_turn_spacing(
         return {**result, 'score': result['score'] / 2} if result else None
 
     monkeypatch.setattr(EvidenceIndex, 'predict', updated_rule)
-    with store.conn.atomic():
-        vibe_estimate_refresh.install(store.conn, None)
+    store.vibe_predictions.repository.queue(['*'])
     clock = [1000.]
     controlled_time = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(progressive, 'time', controlled_time)

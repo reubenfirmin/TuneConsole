@@ -77,7 +77,12 @@ def response_record(offer, kind, now, *, option_id, action_id, visible, details)
             {k: item[k] for k in ('video_id', 'key') if k in item}
             if isinstance(item, dict) else item for item in details['tracks']]}
     identity = action_id or f"{offer['id']}:{kind}:{option_id or ''}"
+    at = now
+    if kind == 'choice' and offer['format'] == 'radio' and details and details.get('episode_id'):
+        requested = details.get('launch_requested_at')
+        if type(requested) in (int, float) and offer['at'] <= requested <= now:
+            at = requested
     return {'schema': 1, 'id': identity, 'opportunity_id': offer['id'], 'kind': kind,
         'option_id': str(option_id) if option_id is not None else None,
-        'at': now, 'observed_at': now, 'source': 'live', 'precision': 'exact',
+        'at': at, 'observed_at': now, 'source': 'live', 'precision': 'exact',
         'visible': sorted(map(str, visible)), 'details': details or {}}

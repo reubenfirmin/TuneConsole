@@ -1,10 +1,9 @@
-"""Saved progression, normal evidence writers, and the installed cutover."""
+"""Saved onboarding progress and evidence writers."""
 import time
 from contextlib import closing
 
 import pytest
 
-from tests.conftest import seed_catalog_track
 from tests.onboarding_support import publish_live_mix_inputs
 from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, onboarding
@@ -97,30 +96,3 @@ def test_partial_restart_and_completed_reload_keep_earned_progress(tmp_path):
     third.conn.close()
 
 
-def test_upgrade_preserves_completed_owner_and_removes_old_settings(tmp_path, monkeypatch):
-    from tests.core.predecessor_catalog import seed_entry
-    from tests.genre_catalog_support import bound_catalog
-    from yt_playlist.core.migrations import regular, schema_bootstrap
-    from yt_playlist.core.migrations.onboarding_progress import OLD_KEYS
-
-    bound_catalog(monkeypatch)
-    path = tmp_path / 'upgrade.db'
-    prior = Store(path)
-    with prior.conn.atomic():
-        schema_bootstrap.install_release(prior.conn, 1)
-    with monkeypatch.context() as predecessor:
-        predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:280])
-        prior.init_schema()
-    seed_entry(prior.conn, 'old', 'Old song', 'Artist')
-    prior.settings.set_setting('onboard_setup_complete', '1')
-    prior.settings.set_setting('home_main_unlocks_complete_at', '123')
-    prior.conn.close()
-    upgraded = Store(path)
-    upgraded.init_schema()
-    assert upgraded.onboarding_progress.read()['setup_complete']
-    state = account_growth.view(upgraded, 1000)
-    assert state['complete'] and state['main_unlocks_complete_at'] == 123
-    assert set(account_growth.MAIN_PATH) <= set(upgraded.onboarding_progress.read()['unlocked'])
-    assert not upgraded.conn.execute('SELECT key FROM settings WHERE key IN (?,?,?)', OLD_KEYS).fetchall()
-    assert upgraded.conn.execute('SELECT name FROM schema_changes WHERE version=281').fetchone()[0] == 'onboarding_progress_file'
-    upgraded.conn.close()

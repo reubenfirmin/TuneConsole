@@ -328,6 +328,9 @@ def test_cleanup_lookup_failure_cannot_render_a_technical_toast(
 
     path = '/dupe/keep-one' if operation == 'keep-one' else '/playlist/' + operation
     form = {'keep' if operation == 'keep-one' else 'playlist': pid}
+    if operation == 'keep-one':
+        copies = json.dumps(['SOURCE', 'DEST'])
+        form.update(copies=copies, choice=case['app'].state.ctx.cleanup_choice(copies))
     with monkeypatch.context() as failing:
         failing.setattr(store.playlists, 'get_playlist', fail_lookup)
         response = case['http'].post(path, data=form)

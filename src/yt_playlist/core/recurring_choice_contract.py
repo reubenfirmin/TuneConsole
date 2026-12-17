@@ -16,6 +16,10 @@ def validate(value):
     fields = {'at', 'expires_at', 'watermark', 'generation', 'audio_version',
               'taxonomy_version', 'timezone', 'context_policy', 'decisions', 'mix_facets',
               'listening', 'listening_inputs', 'live_checks', 'vibe_selections'}
+    if isinstance(value, dict) and 'retention_days' in value:
+        fields.update(('retention_days', 'half_life'))
+        if any(type(value.get(name)) is not int or value[name] <= 0 for name in ('retention_days', 'half_life')):
+            raise ValueError('Invalid recurring NOW retention')
     if not isinstance(value, dict) or set(value) != fields:
         raise ValueError('Invalid recurring NOW publication')
     times = value['at'], value['expires_at']

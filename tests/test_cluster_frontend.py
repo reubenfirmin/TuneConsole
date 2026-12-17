@@ -33,8 +33,9 @@ if (filtered[1].state!=='neutral' || !filtered[2].gpruned || filtered[3].gpruned
 const cleared = ClusterGraph.genrePrune(filtered,[2],[]);
 if (cleared[2].state!=='neutral' || cleared[3].state!=='pruned') throw Error('manual prune survives genre reset');
 const next = ClusterGraph.addChildren({nodes,nextId:5,subHues:{},subHueN:0},a,
-  [{key:'new',title:'New',artist:'Artist',video_id:'video',out_of_corpus:true}],215);
+  [{key:'new',title:'New',artist:'Artist',recording_id:123,out_of_corpus:true}],215);
 if (next.nextId!==6 || next.subHueN!==1 || next.nodes[4].parentId!==2 || !next.nodes[4].newMusic) throw Error('ring metadata');
+if (next.nodes[4].recordingId!==123 || 'vid' in next.nodes[4] || 'localId' in next.nodes[4]) throw Error('recording identity');
 if (Math.abs(Math.hypot(next.nodes[4].x-a.x,next.nodes[4].y-a.y)-215)>1e-8) throw Error('ring geometry');
 if (JSON.stringify(nodes)!==before) throw Error('input graph mutated');
 const data = new Map(), storage = {getItem:k=>data.get(k)||null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
@@ -46,6 +47,11 @@ const id = canvases.write(saved,null);
 if (!id || canvases.list()[0].label!=='Night mix') throw Error('save canvas');
 const decoded = ClusterCanvases.decode(canvases.read(id),()=>{throw Error('random seed regenerated');});
 if (decoded.randomSeed!==0 || decoded.view.z!==0.7 || decoded.boosted[0]!=='a') throw Error('restore controls');
+const old = ClusterCanvases.decode({...saved,nodes:[
+  {...root,vid:null,seeds:[{kind:'song',keys:['a'],localId:'file',recordingId:123}]},
+  {...a,vid:'video',localId:'file',recordingId:123}]},()=>0);
+if ([...old.nodes,...old.nodes[0].seeds].some(n=>'vid' in n || 'localId' in n) ||
+    old.nodes[1].recordingId!==123 || old.nodes[0].seeds[0].recordingId!==123) throw Error('source in restored graph');
 canvases.write({...saved,playlistName:'Renamed'},id);
 if (canvases.list().length!==1 || canvases.list()[0].label!=='Renamed') throw Error('rename duplicated canvas');
 const other = canvases.write(saved,null); canvases.remove(id);

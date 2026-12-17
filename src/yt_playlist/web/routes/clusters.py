@@ -20,10 +20,10 @@ def build(ctx) -> APIRouter:
     def search(q: str = ''):
         results = search_results(commands.search(q))
         keys = {key for row in results if row['kind'] == 'song' for key in row['keys']}
-        sources = commands.playable_sources(keys)
+        recordings = commands.recording_ids(keys)
         for row in results:
-            if row['kind'] == 'song' and (source := sources.get(row['keys'][0])):
-                row.update(source)
+            if row['kind'] == 'song':
+                row['recordingId'] = recordings.get(row['keys'][0])
         return JSONResponse(results)
 
     @router.get('/clusters/state/{ytm}')
@@ -37,13 +37,9 @@ def build(ctx) -> APIRouter:
     def genres():
         return JSONResponse(commands.genres())
 
-    @router.post('/clusters/sources')
-    def playable_sources(keys: list[str]):
-        return JSONResponse(commands.playable_sources(keys))
-
-    @router.get('/clusters/playback')
-    def playback(key: str):
-        return {'entry': commands.play(key)}
+    @router.post('/clusters/recordings')
+    def recording_ids(keys: list[str]):
+        return JSONResponse(commands.recording_ids(keys))
 
     @router.post('/clusters/expand')
     async def expand(request: Request):

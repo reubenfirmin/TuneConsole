@@ -115,7 +115,7 @@ const chrome = {
       }
       if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
         scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:34,
-        documentToken:'document',mainVersion:4,mainRevision:30,mainAgeMs:0};
+        documentToken:'document',mainVersion:4,mainRevision:31,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
       return {ok: true};
     },

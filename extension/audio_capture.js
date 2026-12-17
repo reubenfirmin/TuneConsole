@@ -1,7 +1,7 @@
 // Capture and inference both stay in the YTM tab. Runtime ports carry metadata.
 (() => {
   if (location.origin !== 'https://music.youtube.com') return;
-  const REVISION = 6;
+  const REVISION = 8;
   const previous = window.__tcAudioCapture;
   if (previous?.revision >= REVISION) return;
   previous?.stop();
@@ -28,10 +28,12 @@
     if (event.source !== window || event.origin !== location.origin || data?.__tcSensorVersion !== 4
         || !Number.isSafeInteger(data.__tcSensorRevision) || data.__tcSensorRevision < 8
         || !data.__tcNow) return;
-    const media = readyMedia();
+    const media = document.querySelector?.('#movie_player video') ||
+      document.querySelector?.('ytmusic-player video') || readyMedia();
     playerIdentity = {videoId: data.__tcNow.videoId, position: data.__tcNow.position,
       media, mediaPosition: media?.currentTime, source: media?.currentSrc,
       sourceObject: media?.srcObject, at: Date.now()};
+    followLevels(media, data.__tcNow);
   }
   window.addEventListener('message', playerStatus);
   const differentSong = expected => expected && playerIdentity?.videoId
@@ -49,6 +51,96 @@
     if (!Number.isFinite(delta) || delta < 0
         || delta > elapsed * (media.playbackRate || 1) + 1.5) return null;
     return anchor.position + delta;
+  }
+
+  // Read only the latest short audio window at each media timeupdate. This
+  // tap never routes sound through the extension or the Vibe recorder.
+  let meter = null;
+  function followLevels(media, now) {
+    const {videoId, duration} = now;
+    const eligible = media && !media.paused && !media.ended && media.readyState >= 2
+      && !media.mediaKeys && !media.seeking && !now.muted && !now.paused
+      && now.videoVerified && now.outputReady && !now.bindingConflict && videoId
+      && now.durationVideoId === videoId && Number.isFinite(duration) && duration > 0
+      && typeof MediaStreamTrackProcessor === 'function' && media.captureStream;
+    if (meter && (!eligible || meter.media !== media || meter.videoId !== videoId
+        || meter.source !== media.currentSrc || meter.sourceObject !== media.srcObject
+        || meter.duration !== duration || meter.listeningId !== now.listeningId
+        || meter.stalled())) meter.stop();
+    if (!eligible) return;
+    // Background tabs can stop delivering timeupdate while the player clock
+    // keeps advancing. The existing verified player report is another sample opportunity.
+    if (meter) return meter.sample();
+    let reader;
+    const tap = {};
+    try {
+      tap.stream = media.captureStream();
+      tap.guard = guard(tap.stream);
+      tap.stream.getVideoTracks().forEach(track => track.stop());
+      const track = tap.stream.getAudioTracks()[0];
+      if (!track) return release(tap);
+      reader = new MediaStreamTrackProcessor({track, maxBufferSize: 1}).readable.getReader();
+    } catch (error) {
+      release(tap);
+      return;
+    }
+    const track = tap.stream.getAudioTracks()[0];
+    const playId = now.listeningId || crypto.randomUUID();
+    let bucket = -1, total = 0, count = 0, peak = 0;
+    const stops = ['pause', 'ended', 'seeking', 'emptied', 'error', 'encrypted'];
+    const run = meter = {media, videoId, duration, listeningId: now.listeningId,
+      source: media.currentSrc, sourceObject: media.srcObject, stop, sample, stalled};
+    let pendingAt = null, lastPosition = null;
+    function stalled() {
+      // A replacement audio track may leave the old processor read unresolved.
+      return track.readyState === 'ended' || !tap.stream.getAudioTracks().includes(track) ||
+        (pendingAt !== null && media.currentTime - pendingAt > 2);
+    }
+    function stop() {
+      if (meter !== run) return;
+      meter = null;
+      track.removeEventListener('ended', stop);
+      media.removeEventListener('timeupdate', sample);
+      for (const event of stops) media.removeEventListener(event, stop);
+      reader.cancel().catch(() => {});
+      release(tap);
+    }
+    async function sample() {
+      if (pendingAt !== null || media.paused || media.seeking || media.muted || !media.volume || media.readyState < 2) return;
+      const position = songPosition(media, videoId);
+      if (position == null || position >= duration || position === lastPosition) return;
+      pendingAt = media.currentTime;
+      let frame;
+      try {
+        frame = (await reader.read()).value;
+        if (!frame) return stop();
+        if (meter !== run || media.muted || !media.volume || media.paused || media.seeking) return;
+        const heard = songPosition(media, videoId);
+        if (heard == null || heard >= duration || media.currentTime - pendingAt > 2) return;
+        lastPosition = heard;
+        const index = Math.floor(heard / duration * 100);
+        if (index !== bucket) {
+          bucket = index;
+          total = count = peak = 0;
+        }
+        const samples = new Float32Array(frame.numberOfFrames);
+        for (let planeIndex = 0; planeIndex < frame.numberOfChannels; planeIndex++) {
+          frame.copyTo(samples, {planeIndex, format: 'f32-planar'});
+          for (const x of samples) {
+            total += x * x;
+            peak = Math.max(peak, Math.abs(x));
+          }
+        }
+        count += samples.length * frame.numberOfChannels;
+        const levels = [[bucket, Math.min(1, total / count), Math.min(1, peak)]];
+        chrome.runtime.sendMessage({type: 'playback-levels', videoId, playId, levels}).catch(() => {});
+      } catch (error) { stop(); }
+      finally { frame?.close(); pendingAt = null; }
+    }
+    track.addEventListener('ended', stop);
+    media.addEventListener('timeupdate', sample);
+    for (const event of stops) media.addEventListener(event, stop);
+    sample();
   }
   const MIME = 'audio/webm;codecs=pcm', MAX_BYTES = 16 * 1024 * 1024;
   const erase = pcm => {
@@ -287,6 +379,7 @@
   const controller = window.__tcAudioCapture = {revision: REVISION,
     inspect() { return {running: !!(current || waiting)}; },
     stop() {
+    meter?.stop();
     clearWaiting();
     if (current) clean(current);
     chrome.runtime.onConnect.removeListener(connect);

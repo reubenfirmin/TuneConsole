@@ -43,7 +43,7 @@
 
 {# Recommendation tile: shared entity artwork and playback, with a separate detail
    link for the title. Extras (feedback, Add) come from the caller. #}
-{% macro tile(source, cover, title, sub, land, play=None, note=None, discovery_id=None, badge=True) -%}
+{% macro tile(source, cover, title, sub, land, play=None, note=None, discovery_id=None, badge=True, track=None) -%}
 {% from '_partials/thumbnails.html' import artist_thumbnail, album_thumbnail, track_thumbnail %}
 {% set b = {
   'neighbourhood': ('Taste', 'b-indigo'), 'rotation': ('Rotation', 'b-indigo'),
@@ -60,7 +60,7 @@
     {% else %}{{ track_thumbnail(cover, title, url=play, css='tile-image') }}{% endif %}
     {% if badge %}<span class="tile-badge {{ b[1] }}">{{ b[0] }}</span>{% endif %}
     <a class="tile-scrim"{% if land %} href="{{ land }}"{% if land.startswith('http') %} target="_blank" rel="noopener"{% endif %}{% endif %}>
-      <span class="tile-title" title="{{ title }}">{{ title }}</span>
+      <span class="tile-title" title="{{ title }}"{% if track %} data-curve-recording="{{ track.recording_id or '' }}" data-curve-video="{{ track.video_id or '' }}"{% endif %}>{{ title }}</span>
       {% if sub %}<span class="tile-sub">{{ sub }}</span>{% endif %}
       {% if note %}<span class="tile-note">{{ note }}</span>{% endif %}
     </a>
@@ -77,7 +77,7 @@
 {# A playlist title that links to YouTube Music, with its song count and (when a `kinds`
    map is in the template context) an audio/video/mixed icon. Import "with context" so the
    icon lookup works without threading the kind through every call site. #}
-{% macro pllink(ytm, title, count=None) -%}
+{% macro pllink(ytm, title, count=None, show_id=True) -%}
 {% set kind = kinds.get(ytm) if kinds is defined and kinds else None -%}
-{{ kindicon(kind) }}<a class="ptitle" href="https://music.youtube.com/playlist?list={{ ytm }}" target="_blank" rel="noopener">{{ title }}</a>{% if count is not none %}<span class="pcount">{{ count }} song{{ '' if count == 1 else 's' }}</span>{% endif %}<span class="pid">{{ ytm }}</span>
+{{ kindicon(kind) }}<a class="ptitle" href="https://music.youtube.com/playlist?list={{ ytm }}" target="_blank" rel="noopener">{{ title }}</a>{% if count is not none %}<span class="pcount">{{ count }} song{{ '' if count == 1 else 's' }}</span>{% endif %}{% if show_id %}<span class="pid">{{ ytm }}</span>{% endif %}
 {%- endmacro %}

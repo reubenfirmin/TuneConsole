@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from tests.file_custody_support import collect_collections, expire_file
-from tests.test_radio_queue_rotation import _slot, _rotate, _settled, _start, queue_radio, silent_extension
+from tests.test_radio_queue_rotation import _slot, _rotate, _settled, _start, queue_radio, rotation_library, silent_extension
 from tests.test_radio_stream_play import select
 from yt_playlist.composition.store import Store
 from yt_playlist.core import radio_journal

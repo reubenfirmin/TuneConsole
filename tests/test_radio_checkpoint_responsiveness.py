@@ -165,4 +165,6 @@ def test_stop_while_checkpoint_waits_for_writer_keeps_live_status_available(poc,
     controller.work.command(lambda: None)
     saved = controller.persistence.load()
     assert saved['stopped'] and saved['candidate_context']['now_sampled_at'] == session.candidates.now_sampled_at
-    assert (remote.playlists, remote.creations, remote.writes, frames) == before
+    # Stop releases the extension without mutating the provider playlist.
+    assert (remote.playlists, remote.creations, remote.writes) == before[:3]
+    assert frames == [*before[3], {'type': 'radio-session', 'stop': True}]

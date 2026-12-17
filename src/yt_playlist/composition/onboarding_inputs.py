@@ -1,25 +1,17 @@
-"""Bind installed onboarding capture to the live read-only feature services."""
+"""Read onboarding readiness from the live feature services."""
 import logging
 
 from yt_playlist.composition import into_recently
 from yt_playlist.controllers.growth_readiness import GrowthReadiness
-from yt_playlist.core.migrations.onboarding_upgrade_readiness import MIN_ALBUMS, POOL_TRACKS, MIN_MIXES
-from yt_playlist.library.onboarding_evidence import arrival
 from yt_playlist.providers import enrichment, lastfm
-from yt_playlist.providers.deepseek import settings as description_settings
-from yt_playlist.rec.account_growth import journey
-from yt_playlist.rec.artist_start import MIN_ARTISTS, first_set
-from yt_playlist.rec.choice_evidence import opportunity
-from yt_playlist.rec.group_viz import prepared
-from yt_playlist.rec.home_preferences import PANELS
-from yt_playlist.rec.home_prepared import collections
 from yt_playlist.rec.home_vibe import natural
-from yt_playlist.rec.onboarding_outputs import starter_album
-from yt_playlist.rec.radio_startup import eligible_seeds
-from yt_playlist.rec.tv import draw_number
 
 from yt_playlist.rec import (album_choices, album_tuning, choice_evidence, fresh_pool, group_viz, home_cards,
                              home_prepared, mix_tuning, taste_analysis, tv)
+
+MIN_MIXES = 4
+POOL_TRACKS = MIN_MIXES * 12
+MIN_ALBUMS = 2
 
 
 def tv_ready(reader, now):

@@ -9,6 +9,25 @@ from yt_playlist.rec import taste_context
 from yt_playlist.rec.taste_context import _behavior_centroid
 
 
+def test_published_contexts_drop_expired_unearned_listening(store, monkeypatch):
+    from yt_playlist.rec import permanent_taste
+    account = store.accounts.upsert_account('listener', None, True)
+    day = 86400
+    keys = []
+    for index, at in enumerate((day, 39 * day)):
+        video = f'v{index}'
+        store.tracks.upsert_track(video, video, f'Artist {index}', None, 100)
+        keys.append(store.tracks.identity_key_for_video(video))
+        store.history.record_play_event(account, keys[-1], video, at, source_timezone='UTC')
+    assert not permanent_taste.prepare(store, 40 * day)
+    space = (keys, np.eye(2), {key: i for i, key in enumerate(keys)})
+    monkeypatch.setattr(store.rec_query, 'play_counts', lambda: pytest.fail('Read lifetime history'))
+    monkeypatch.setattr(store.charts, 'get_playlist_listen_stats', lambda: pytest.fail('Read lifetime history'))
+    taste = taste_context.playlist_taste(store, now=40 * day, vector_space=space)
+    assert taste.centroids == pytest.approx(np.array([[0., 1.]]))
+    assert not taste_context.playlist_taste(store, now=71 * day, vector_space=space)
+
+
 def test_behavior_centroid_uses_flat_modeled_membership(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail('Behavior centroid consumes repository results without SQLite')

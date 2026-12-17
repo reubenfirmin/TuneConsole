@@ -551,49 +551,6 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
             assert 'data-setup-pending="false"' in html
 
 
-@pytest.mark.parametrize('surface,payload', [
-    ('home_shown', {'epoch': 4, 'signatures': ['actual-offer']}),
-    ('choice_window:mixes', {'window': '4', 'opportunity_id': 'actual-menu'}),
-    ('choice_window:albums', {'window': '4', 'opportunity_id': 'actual-menu'}),
-])
-def test_existing_actual_home_offers_backfill_setup_completion(store, surface, payload):
-    from yt_playlist.core.migrations.onboarding_upgrade_outputs import setup_completed
-    from yt_playlist.rec.choice_evidence import opportunity
-
-    _synced_thin(store)
-    store.rec_proposals.put_proposals(surface, payload, 999)
-    _, client = _client(store)
-    assert setup_completed(store, opportunity)
-    store.onboarding_progress.record(1000, setup_complete=True)
-    html = client.get('/').text
-    assert 'id="onboarding-feed"' not in html
-    assert 'class="home-dashboard"' in html
-    assert 'data-setup-pending="false"' in html
-    assert store.onboarding_progress.read()['setup_complete']
-
-
-@pytest.mark.parametrize('surface,payload', [
-    ('home_shown', {'signatures': []}),
-    ('home_shown', {'signatures': [None, '']}),
-    ('home_shown', {'signatures': 'invalid'}),
-    ('choice_window:albums', {'opportunity_id': None}),
-    ('choice_window:mixes', {'opportunity_id': ''}),
-])
-def test_empty_or_invalid_historical_offers_do_not_complete_setup(
-        store, monkeypatch, surface, payload):
-    from yt_playlist.rec import onboarding
-    from yt_playlist.core.migrations.onboarding_upgrade_outputs import setup_completed
-    from yt_playlist.rec.choice_evidence import opportunity
-
-    # These malformed rows predate the typed offer owner; current writers reject them.
-    _synced_thin(store)
-    read = store.rec_proposals.get_proposals
-    monkeypatch.setattr(store.rec_proposals, 'get_proposals',
-                        lambda name, *args, **kwargs: payload if name == surface else read(name, *args, **kwargs))
-    assert onboarding.initial_setup_pending(store, 1000)
-    assert not setup_completed(store, opportunity)
-
-
 def test_snapshot_readiness_does_not_write_setup_completion(store, monkeypatch):
     from yt_playlist.core.db_revisions import Revisions
     from yt_playlist.rec import onboarding

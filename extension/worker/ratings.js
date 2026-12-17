@@ -1,7 +1,7 @@
 // Asynchronous YouTube rating requirements belong to the browser. Newer clicks
 // for the same account and song supersede older queued states; nothing replies
 // to the app.
-function createSongRatings({requests, origin, warn = () => {}, report = () => false,
+function createSongRatings({requests, origin, pickTab, warn = () => {}, report = () => false,
     maxAttempts = 12, lifetimeMs = 3600000, baseRetryMs = 5000, maxRetryMs = 60000}) {
   const storageKey = "song-ratings";
   const MAX_REPORTED = 256;
@@ -59,11 +59,21 @@ function createSongRatings({requests, origin, warn = () => {}, report = () => fa
     });
     if (reply.status !== 200) throw Error("Rating request unavailable");
     const data = JSON.parse(reply.body);
-    if (!data || data.error || data.responseContext?.mainAppWebResponseContext?.loggedOut === true)
+    if (!data || data.error || (data.status && data.status !== "STATUS_SUCCEEDED") ||
+        data.responseContext?.mainAppWebResponseContext?.loggedOut === true)
       throw Error("Rating response unavailable");
     if (jobs.get(job.key) === job) {
       finishJob(job);
       await save();
+      // Losing the player tab must never cause a second provider write.
+      try {
+        const tab = await pickTab?.();
+        if (tab && !jobs.has(job.key)) await chrome.scripting.executeScript({
+          target: {tabId: tab.id}, world: "MAIN",
+          func: (video, brand, status) => window.__tcNowPoller?.reflectRating?.(video, brand, status),
+          args: [job.videoId, job.context.user?.onBehalfOfUser || "", job.rating],
+        });
+      } catch (error) { warn("Could not refresh the player thumbs"); }
     }
   }
 

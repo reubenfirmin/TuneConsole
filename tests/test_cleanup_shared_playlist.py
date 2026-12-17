@@ -58,7 +58,7 @@ def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, sha
 @pytest.mark.parametrize('keeper', [0, 1])
 def test_keep_one_preserves_both_memberships_of_keeper(store, shared_playlist, keeper):
     memberships, clients, ops, track = shared_playlist
-    assert ops.keep_one(memberships[keeper]) == (0, [])
+    assert ops.keep_one(memberships[keeper], ['SHARED', 'SHARED']) == (0, [])
     assert all(not client.deleted for client in clients.values())
     assert all(store.playlists.get_playlist(pid) is not None for pid in memberships)
     assert not store.actions.get_actions()
@@ -104,7 +104,7 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
     if entry == 'delete':
         ops.delete_dupe(duplicate, memberships[0])
     elif entry == 'keep_one':
-        assert ops.keep_one(memberships[0]) == (1, [])
+        assert ops.keep_one(memberships[0], ['SHARED', 'COPY']) == (1, [])
     else:
         from yt_playlist.controllers.youtube.playlist_deletion import queued_playlist_deletions, run_playlist_delete
         result = ops.apply_merge([memberships[0], duplicate], ['one'], memberships[0])
@@ -165,7 +165,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
             raise HTTPError('https://music.youtube.com/', 403, 'Forbidden', None, None)
         monkeypatch.setattr(clients[accounts[2]], 'delete_playlist', refuse_owner)
     ops = PlaylistOps(store, lambda: clients, lambda: 2)
-    deleted, errors = ops.keep_one(playlists[0])
+    deleted, errors = ops.keep_one(playlists[0], ['KEEP', 'COPY'])
     assert not clients[accounts[0]].deleted
     assert store.playlists.get_playlist(playlists[0]) is not None
     assert store.playlists.get_playlist(kept_alias) is not None
@@ -197,7 +197,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
         # uncertain attempt through the other account either.
         original = store.playlists.get_playlists
         monkeypatch.setattr(store.playlists, 'get_playlists', lambda: list(reversed(original())))
-        assert ops.keep_one(playlists[0])[0] == 0
+        assert ops.keep_one(playlists[0], ['KEEP', 'COPY'])[0] == 0
         assert len(attempts) == 1 and not clients[accounts[2]].deleted
 
 

@@ -1,8 +1,8 @@
 """Per-mode Personalized PageRank / random-walk-with-restart over the co-occurrence graph (#57).
 
-Computed once per bundle rebuild with the configured solver. Home defaults to a live 50/50
-PPR/cosine experiment. Final displayed cards and the other policy's counterfactual are recorded
-in the local recommendation ledger. Only displayed cards receive observed outcomes.
+Published group ranks contribute to On Air candidate scores. Ordinary Home assembly
+uses groups. The separate card experiment records its served and alternate lists.
+Only displayed cards receive observed outcomes.
 """
 import time
 

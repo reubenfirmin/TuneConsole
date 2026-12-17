@@ -188,5 +188,5 @@ class Settings:
         return self.workflows.receipts(account_id, token=True)
 
     @finalizer
-    def save_spotify_transfer(self, account_id, fingerprint, value):
-        return self.workflows.save_transfer(account_id, fingerprint, value)
+    def save_spotify_transfer(self, account_id, fingerprint, value, *, confirmed_missing=None):
+        return self.workflows.save_transfer(account_id, fingerprint, value, confirmed_missing=confirmed_missing)

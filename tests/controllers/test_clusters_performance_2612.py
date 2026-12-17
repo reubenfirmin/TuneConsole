@@ -43,6 +43,8 @@ def test_cluster_seed_matches_runs_as_snapshot_read_under_coordinator(file_backe
     assert [p.name for p in song_pl.playlists] == ['Solar Favorites']
     assert [a.name for a in artist.artists] == ['Neon Wave']
     assert set(artist.artists[0].keys) == {k1, k2}
+    eligible = store.cluster_evidence.playable_recordings([k1, k2, outside], maximum_duration=180, include_new=True)
+    assert set(eligible) == {k1}
 
 
 def test_cluster_expansion_bounds_topn_when_unrelated_version_groups_exist():
@@ -50,17 +52,17 @@ def test_cluster_expansion_bounds_topn_when_unrelated_version_groups_exist():
     memberships['seed'] = ['manual:seed']
     memberships['seed-alt'] = ['manual:seed']
     rows = {
-        str(i): {'video_id': f'v{i}', 'title': f'Song {i}', 'artist': 'Artist', 'album': f'Alb {i}', 'thumbnail': None}
+        str(i): {'recording_id': i+1, 'in_library': True, 'genre': 'Jazz',
+                 'title': f'Song {i}', 'artist': 'Artist', 'album': f'Alb {i}', 'thumbnail': None}
         for i in range(6)
     }
-    query = Mock(spec_set=['tracks_by_keys', 'track_genres'])
-    query.tracks_by_keys.side_effect = lambda keys: {k: rows[k] for k in keys if k in rows}
-    query.track_genres.return_value = {k: 'Jazz' for k in rows}
+    evidence = Mock(spec_set=['playable_recordings'])
+    evidence.playable_recordings.side_effect = lambda keys, **_: {k: rows[k] for k in keys if k in rows}
     genres = Mock(spec_set=['feature_axes'])
     genres.feature_axes.return_value = {'Jazz': ('jazz', None)}
     expand = Mock(return_value=[(str(i), 0.9 - i * 0.05) for i in range(6)])
     command = ClusterQuery(
-        query, Mock(), genres, Mock(),
+        Mock(), genres, evidence, maximum_duration=600,
         rank_candidates=expand, geometry=Mock(),
         version_policy=lambda: {'confirmed_memberships': memberships, 'membership_revision': '1'},
     )

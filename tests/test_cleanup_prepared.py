@@ -14,7 +14,7 @@ from yt_playlist.web.app import create_app
 def test_categories_and_summary_compare_each_candidate_once(size, monkeypatch):
     playlists = [Playlist(i, 1, f'PL{i}', f'Playlist {i}', 8, '', 1, 1, 1)
                  for i in range(size)]
-    keys = {p.id: frozenset(str(k) for k in range(p.id % 10, p.id % 10 + 8))
+    keys = {p.id: tuple(str(k) for k in range(p.id % 10, p.id % 10 + 8))
             for p in playlists}
     state = analysis.CleanupAnalysis(PlaylistMemberships(playlists, keys, {}, set()),
                                     CleanupPreferences({}, [], set(), set(), []))
@@ -30,7 +30,7 @@ def test_categories_and_summary_compare_each_candidate_once(size, monkeypatch):
     monkeypatch.setattr(analysis.CleanupAnalysis, '_candidate_pairs', counted)
     result = analysis.analyze_cleanup(state)
     payload = result.summary().as_payload()
-    expected = sum(bool(keys[a.id] & keys[b.id]) for a, b in original_combinations(playlists, 2))
+    expected = sum(bool(set(keys[a.id]) & set(keys[b.id])) for a, b in original_combinations(playlists, 2))
     assert comparisons == expected
     assert analysis.cleanup_summary(result).as_payload() == payload
     assert analysis.analyze_cleanup(state).summary().as_payload() == payload
@@ -45,12 +45,12 @@ def test_categories_and_summary_compare_each_candidate_once(size, monkeypatch):
 def test_indexed_relationships_match_all_pairs_including_ties(members, threshold):
     playlists = [Playlist(i, 1, f'P{i}', f'Playlist {i}', len(keys), '', 1, 1, 1)
                  for i, keys in enumerate(members)]
-    keys = {i: frozenset(values) for i, values in enumerate(members)}
+    keys = {i: tuple(values) for i, values in enumerate(members)}
     state = analysis.CleanupAnalysis(PlaylistMemberships(playlists, keys, {}, set()),
                                     CleanupPreferences({}, [], set(), set(), []))
     expected_dupes, expected_overlaps = [], []
     for a, b in original_combinations(playlists, 2):
-        ka, kb = keys[a.id], keys[b.id]
+        ka, kb = ({(key, 0) for key in keys[p.id]} for p in (a, b))
         shared = ka & kb
         similarity = len(shared) / len(ka | kb) if ka | kb else 0.0
         if similarity >= threshold:
@@ -64,14 +64,14 @@ def test_indexed_relationships_match_all_pairs_including_ties(members, threshold
             for f in dupes] == expected_dupes
     assert [(f.playlist_a.id, f.playlist_b.id, f.shared) for f in overlaps] == expected_overlaps
     for finding in [*dupes, *overlaps]:
-        assert finding.keys_a is keys[finding.playlist_a.id]
-        assert finding.keys_b is keys[finding.playlist_b.id]
+        assert finding.keys_a is state.occurrences[finding.playlist_a.id]
+        assert finding.keys_b is state.occurrences[finding.playlist_b.id]
         assert finding.shared_count == len(finding.shared)
 
 
 def test_sparse_disjoint_memberships_have_no_candidate_pairs():
     playlists = [Playlist(i, 1, f'P{i}', f'Playlist {i}', 1, '', 1, 1, 1) for i in range(200)]
-    keys = {p.id: frozenset([str(p.id)]) for p in playlists}
+    keys = {p.id: (str(p.id),) for p in playlists}
     state = analysis.CleanupAnalysis(PlaylistMemberships(playlists, keys, {}, set()),
                                     CleanupPreferences({}, [], set(), set(), []))
     assert list(state._candidate_pairs(0.5)) == []
@@ -87,7 +87,7 @@ def test_memberships_preferences_and_video_kinds_share_a_snapshot(file_backed_st
         track = store.tracks.upsert_track('v', 'Song', 'Artist', None, 100)
         store.playlists.set_playlist_tracks(a, [track])
         store.playlists.set_playlist_tracks(b, [track])
-        # Two videos of one recording: unique key counts, mixed video kinds.
+        # Two videos of one recording give two plays and mixed video kinds.
         other = store.tracks.upsert_track('v-other', 'Song', 'Artist', None, 100)
         with store.conn:
             recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (track,)).fetchone()[0]
@@ -109,8 +109,10 @@ def test_memberships_preferences_and_video_kinds_share_a_snapshot(file_backed_st
         with monkeypatch.context() as patch:
             patch.setattr(type(store.overlaps), 'cleanup_preferences', change_after_memberships)
             result = analysis.analyze_cleanup(prepare_cleanup(store))
-        assert len(result.groups) == 1
-        assert result.groups[0].track_count == 1
+        assert not result.groups
+        pair, = result.overlaps
+        assert sorted([pair.count_a, pair.count_b]) == [1, 2]
+        assert pair.shared_count == 1
         assert result.analysis.memberships.kinds['A'] == 'mixed'
         assert result.analysis.preferences.ignored == {}
         assert analysis.analyze_cleanup(prepare_cleanup(store)).summary().count == 1  # A is tiny; B dismissed

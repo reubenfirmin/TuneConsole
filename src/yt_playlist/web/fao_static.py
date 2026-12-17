@@ -16,7 +16,7 @@ APP_SHELL_SCRIPTS = (
     'playback-status', 'playback-sources', 'playback-storage', 'playback-radio',
     'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
     'music-client-player', 'setup-status',
-    'playback-controls', 'album-player', 'album-library', 'app',
+    'playback-controls', 'playback-curves', 'album-player', 'album-library', 'app',
     'music-search', 'app-navigation', 'rating-actions', 'player-card', 'album-listening',
     'onboarding-playback', 'song-actions', 'command-run', 'visualization-tooltips',
     'app-update',

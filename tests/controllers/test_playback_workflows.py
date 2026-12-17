@@ -11,6 +11,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.playback_observations import PlaybackObservations, admit, player_projection
 from yt_playlist.controllers.playback_commands import PlaybackCommands
+from yt_playlist.controllers.playback_choices import PlaybackChoices
 from yt_playlist.controllers.tv_commands import playback_message
 from yt_playlist.controllers.tv_artwork import TVArtwork, artwork_value
 from yt_playlist.controllers.audio_capture import AudioCapture
@@ -31,6 +32,24 @@ def test_admission_is_exact_account_scoped_and_detaches_mutable_frames():
     assert admit('player', accounts, dict(kind='rate', brandId='brand', brandKnown=False), 20) is None
 
 
+@pytest.mark.parametrize('status,kind', [('LIKE', 'save'), ('DISLIKE', 'experience'),
+                                         ('INDIFFERENT', 'experience')])
+def test_rating_has_a_direction_and_only_a_like_counts_as_a_save(status, kind):
+    ledger, respond = Mock(), Mock()
+    ledger.choice_playback.return_value = dict(at=80., opportunity_id='menu', option_id='option',
+                                               choice_action_id='launch')
+    choices = PlaybackChoices(ledger, paused=lambda: False, opportunity=Mock(),
+                              respond=respond, horizon=lambda: 600.)
+    choices.observe_rating(3, 'playlist', 'video', 7, 100000, 101., status)
+    ledger.choice_playback.assert_called_once_with(3, 'playlist', 'video', 100., 600.)
+    assert respond.call_args.args == ('menu', kind, 101.)
+    details = respond.call_args.kwargs['details']
+    assert details['rating_status'] == status
+    assert details['start_at'] == 80.
+    assert details['choice_action_id'] == 'launch'
+    assert details['requested_at'] == 100.
+
+
 def test_projection_separates_confirmed_ratings_and_exit_evidence():
     body = dict(kind='rate', url='https://music.youtube.com/youtubei/v1/like/like',
         body=json.dumps({'target': {'videoId': 'exact-video'}}), phase='settled', success=True, httpStatus=200)
@@ -46,7 +65,7 @@ def test_admitted_observation_uses_durable_capture_before_projection():
     capture, confirmed, exit = [Mock() for _ in range(3)]
     command = PlaybackObservations(*ports, capture=capture,
         album_context=Mock(), record_playback=Mock(), capture_start=Mock(), observe_exit=exit,
-        rating_observations=Mock(), confirmed_rating=confirmed, observe_like=Mock(),
+        rating_observations=Mock(), confirmed_rating=confirmed, observe_rating=Mock(),
         reconcile_ratings=Mock())
     frame = dict(kind='ended', brandId='', videoId='video', position=100, duration=100)
     assert command.observe('player', frame, 20)

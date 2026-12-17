@@ -1,5 +1,10 @@
 """One-way extension commands, separate from playback presentation.
 
+YouTube reports what is actually playing. While TuneConsole is active, its
+saved queue determines what should play next, even if the listener changes
+playlists inside Music. Alternate video IDs identify one recording, not a
+change of queue. Stop releases the extension's control of the Music tab.
+
 Sending a command never requires a completion response or now-playing event.
 Do not use output reports to schedule preparation, mutate queues or retry
 commands. Only the shared YouTube/local transition may monitor player state.
@@ -50,6 +55,7 @@ class QueueDelivery:
     published: Callable[[], None] | None = None
     require_seed: bool = False
     last_request: PlaybackRequest | None = None
+    last_connection_id: int | None = None
     membership: tuple[str, str] | None = None
     publishing: bool = False
     dirty: bool = False
@@ -76,6 +82,18 @@ class YouTubePlayback:
         if delivery:
             self.work.coordinator.cancel(f'playlist queue {id(delivery)}')
             self.work.coordinator.cancel(f'playlist publish {id(delivery)}')
+
+    def release_queue(self, delivery):
+        if delivery is None or delivery.intent is None:
+            return
+        # Stop has already made this delivery inactive. Serialize with the
+        # last send, and let the bridge protect a newer explicit Play.
+        with delivery.lock:
+            try:
+                self.bridge.send_control({'type': 'radio-session', 'stop': True}, intent=delivery.intent)
+            except BridgeError:
+                # The extension also releases control on backend shutdown.
+                pass
 
     def schedule(self, delivery, *, publish=True):
         if not self.current(delivery):
@@ -106,7 +124,12 @@ class YouTubePlayback:
     def send(self, delivery, mirror=None):
         if not self.current(delivery):
             return False
+        # Disconnect releases Music. Deduplicate only within one connection
+        # so even an unchanged queue reaches a reconnected extension.
+        connection = getattr(self.bridge, 'connection_id', None)
         with delivery.lock:
+            if delivery.last_connection_id != connection:
+                delivery.last_request = delivery.last_sync_key = None
             delivery.projection_number += 1
             number = delivery.projection_number
         observed = delivery.observed_videos() if delivery.observed_videos else None
@@ -130,6 +153,7 @@ class YouTubePlayback:
                     return False
                 if self.dispatch(request, intent=delivery.intent):
                     delivery.last_request = request
+                    delivery.last_connection_id = connection
                     delivery.last_sync_key = sync_key
                     return True
         return False
@@ -208,10 +232,9 @@ class YouTubePlayback:
         observed = delivery.observed_videos() if delivery.observed_videos else None
         extra = {'observed_videos': observed} if observed else {}
         request = self.request(delivery.playlist_id, seed_playback=delivery.seed, **extra)
-        if request is None or (playlist != request.playlist and
-                (playlist or not playback_id or delivery.seed != (video_id, playback_id))):
+        if request is None or request.advance_from is None:
             return False
-        if request.advance_from is not None and (not brand_known or brand_id != request.advance_from[1]):
+        if not brand_known or brand_id != request.advance_from[1]:
             return False
         groups = request.video_id_groups or tuple((vid,) for vid in request.video_ids)
         matches = [i for i, group in enumerate(groups) if video_id in group]

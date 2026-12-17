@@ -21,7 +21,7 @@ def report():
         return dict(clusters=100, impressions=100,
                     assignment_provenance=dict(controlled=100, uncontrolled=0, legacy_cache=0),
                     cluster_ci95=dict(played=played, completion=completion, skip=skip))
-    return dict(min_clusters_per_arm=100, live={
+    return dict(live={
         'cohort:ppr': arm([.8, .9], [.8, .9], [.0, .1]),
         'cohort:cosine': arm([.1, .2], [.1, .2], [.8, .9])})
 
@@ -31,7 +31,7 @@ def test_detached_decision_preserves_supplied_evidence_and_bounds_history():
     original = deepcopy((evidence, history))
     rows, record = experiments.decision_values(evidence, history, 'promote', 'cohort', '  Measured gain  ', 300)
     assert (evidence, history) == original
-    assert record['powered'] and record['reason'] == 'Measured gain'
+    assert record['share'] == 1. and record['reason'] == 'Measured gain'
     assert record['live_evidence']['ppr'] == evidence['live']['cohort:ppr']
     persisted = dict(rows)
     assert persisted[rec_params.SETTING_PREFIX + 'ppr_ab_share'] == '1.0'
@@ -41,7 +41,7 @@ def test_detached_decision_preserves_supplied_evidence_and_bounds_history():
 
 @pytest.mark.parametrize('failure', ['power', 'missing-arm', 'uncontrolled', 'missing-control',
                                     'played', 'completion', 'skip', 'legacy'])
-def test_detached_promotion_requires_each_existing_guardrail(failure):
+def test_uncertainty_and_assignment_limits_remain_visible_in_owner_decisions(failure):
     evidence = report()
     arm = evidence['live']['cohort:ppr']
     if failure == 'power':
@@ -56,8 +56,12 @@ def test_detached_promotion_requires_each_existing_guardrail(failure):
         arm['cluster_ci95'][failure] = [.0, 1.]
     else:
         arm['assignment_provenance']['legacy_cache'] = 1
-    with pytest.raises(ValueError):
-        experiments.decision_values(evidence, [], 'promote', 'cohort', 'Reason', 300)
+    _, keep = experiments.decision_values(evidence, [], 'diversity', 'cohort', 'Variety', 300, share=.2)
+    assert keep['share'] == .2 and keep['live_evidence']['ppr'] == arm
+    if failure == 'missing-arm':
+        assert 'no paired' in keep['basis']
+    elif failure in ('uncontrolled', 'missing-control', 'legacy'):
+        assert 'observational' in keep['basis']
     rows, record = experiments.decision_values(evidence, [], 'retire', 'cohort', 'Stop', 300)
     assert dict(rows)[rec_params.SETTING_PREFIX + 'ppr_ab_share'] == '0.0'
     assert record['decision'] == 'retire'
@@ -79,7 +83,7 @@ def test_detached_experiment_provenance_does_not_treat_repeat_views_as_clusters(
     shadows = [dict(ranker='cosine', rows=1000, opportunities=1000)]
     result = scorecard.experiment_facts(inputs, shadows, 90, 200, 100000)
     arm = result['live']['cohort:ppr']
-    assert arm['clusters'] == 1 and arm['impressions'] == 3 and not arm['powered']
+    assert arm['clusters'] == 1 and arm['impressions'] == 3 and 'powered' not in arm
     assert arm['played'] == 1
     assert arm['assignment_provenance'] == dict(controlled=1, uncontrolled=2, legacy_cache=3)
     assert result['counterfactual'] == shadows and result['counterfactual_outcomes'] is None

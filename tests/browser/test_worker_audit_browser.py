@@ -116,6 +116,7 @@ def test_worker_run_details_from_the_shared_ledger(live_app, page, request):
 
 @pytest.mark.parametrize('width', [1440])
 def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width):
+    from contextvars import Context
     from types import SimpleNamespace
     from yt_playlist.controllers.worker_executions import WorkerExecutions
     from yt_playlist.core.paths import logs_dir
@@ -136,7 +137,12 @@ def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width)
     executions.run('catalog_groom', work, 300, 100)
     advance(180)
     executions.run('enrichment', work, 150, 50, 5)
-    executions.run('catalog_work_evidence', work, 300, .125)
+    def catalog():
+        advance(285)
+        # A radio turn finishes while the catalog sweep is still in progress.
+        Context().run(executions.run, 'radio_session', work, 5)
+        return work(10, .125)
+    executions.run('catalog_work_evidence', catalog, skip_empty=True)
     advance(3600 - clock.tick)
     executions.observe(force=True)
 

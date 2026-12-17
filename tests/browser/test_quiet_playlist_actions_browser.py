@@ -241,11 +241,14 @@ def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page
         open_action(case, page, 'add-tracks')
         dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
         assert started.wait(5)
-        with page.expect_event('requestfailed', predicate=lambda request: '/alternates/duration?' in request.url):
+        # Switch while the first lookup is still pending. Waiting between
+        # songs would let the request's own 20-second timeout pass this test.
+        with page.expect_event('requestfailed', timeout=5000,
+                               predicate=lambda request: '/alternates/duration?video_id=old-version' in request.url):
             dialog.get_by_role('button', name='Close', exact=True).click()
-        case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
-        page.get_by_role('button', name='More actions for Next Song', exact=True).click()
-        page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
+            case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
+            page.get_by_role('button', name='More actions for Next Song', exact=True).click()
+            page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
         expect(dialog.locator('h3')).to_contain_text('Next Song')
         expect(dialog.locator('.alt-dur')).to_have_text('5:00')
         release.set()

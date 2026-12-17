@@ -17,6 +17,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.rec import rec_params, transient
 from yt_playlist.web.app import create_app
+from yt_playlist.core.worker_coordinator import BACKGROUND
 
 
 @pytest.fixture(scope='module')
@@ -112,7 +113,7 @@ def _client(store, spotify_clients):
                            base_url="http://127.0.0.1:8123")
 
 
-def _wait_for_library_job(web, timeout=30.0):
+def _wait_for_library_job(web, timeout=30.0, *, deferred=False):
     ctx = web.app.state.ctx
     deadline = time.monotonic() + timeout
     # Admission happens before the worker starts. Wait for its completion signal
@@ -127,7 +128,7 @@ def _wait_for_library_job(web, timeout=30.0):
     finally:
         ctx.store._lock.release()
     job = json.loads(raw) if raw else None
-    assert job and job["status"] not in ("queued", "running"), (
+    assert job and (job["status"] == 'queued' if deferred else job["status"] not in ("queued", "running")), (
         f"Spotify library worker stopped without a finished job: {job}")
     assert not ctx.spotify_import_lock.locked()
     return job
@@ -140,21 +141,22 @@ def _select_library(web, payload=None):
     return re.search(r'name="selection_token" value="([^"]+)"', response.text)[1], response
 
 
-def _import_library(web, store, identity, *, payload=None, indices=(0,), albums=True):
+def _import_library(web, store, identity, *, payload=None, indices=(0,), albums=True, deferred=False):
     token, _ = _select_library(web, payload)
     response = web.post("/import/spotify-library/start", data={
         "selection_token": token, "identity_id": str(identity),
         "playlist_index": [str(index) for index in indices],
         "include_albums": "on" if albums else ""})
     assert response.status_code == 200
-    job = _wait_for_library_job(web)
-    assert job["status"] == "done", job
+    assert 'Your Spotify import is underway' in response.text and 'hx-get' not in response.text
+    job = _wait_for_library_job(web, deferred=deferred)
+    assert job["status"] == ("queued" if deferred else "done"), job
     return job
 
 
 def test_setup_offers_local_export_import_without_oauth(store, spotify_clients):
     body = _client(store, spotify_clients).get("/setup?tab=import").text
-    assert "Previous imports" in body and "Import from" in body
+    assert 'aria-label="Imports"' in body and "Import from" in body
     assert "Import Spotify listening history" in body
     assert "Extended streaming history" in body
     assert "Account data" in body
@@ -170,12 +172,12 @@ def _finish_spotify_history(client, files):
     response = client.post("/import/spotify", files=files)
     assert response.status_code == 200
     assert response.headers.get("HX-Retarget") == "#spotify-import-block"
-    if "Spotify history import is running" not in response.text:
-        return response
+    assert 'Your Spotify import is underway' in response.text
+    assert 'hx-get' not in response.text and 'spinner' not in response.text
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         polled = client.get("/import/spotify/status")
-        if polled.status_code == 200 and "Spotify history import is running" not in polled.text:
+        if polled.status_code == 200 and "Spotify import complete" in polled.text:
             return polled
         time.sleep(0.01)
     raise AssertionError("Spotify history import did not finish in time")
@@ -327,12 +329,15 @@ def test_select_then_import_saves_actual_results_and_original_failures(store, sp
     assert response.status_code == 200
     job = _wait_for_library_job(web)
     assert job["status"] == "done" and job["report"]["tracks_imported"] == 1
-    assert remote.added == [(remote.created[0][0], ["yt-song"])]
+    assert not remote.added and not remote.created
+    assert store.playlists.get_playlists()[0].track_count == 1
     report = web.get("/import/spotify-library/report")
     assert "Spotify import results" in report.text
     assert "Imported mix" in report.text and "Missing album" in report.text
-    assert 'href="/cleanup"' in report.text
-    assert 'href="/import/spotify-library/unimported.csv"' in report.text
+    assert 'Missing song' in report.text
+    assert 'Open playlist organizer' not in report.text
+    assert 'href="/import/spotify-library/unimported.csv"' not in report.text
+    assert 'Delete this report' not in report.text and 'Import another file' not in report.text
     download = web.get("/import/spotify-library/unimported.csv")
     assert "Missing song" in download.text and "Missing artist" in download.text
     assert "Missing album" in download.text
@@ -373,7 +378,7 @@ def test_matching_is_background_and_single_use(store, spotify_clients):
         release.set()
     assert _wait_for_library_job(web)["status"] == "done"
     assert not commands(ctx).reports.running
-    assert len(remote.created) == 1
+    assert not remote.created and len(store.playlists.get_playlists()) == 1
 
 
 def test_destination_and_selection_bind_import(store, spotify_clients):
@@ -386,6 +391,10 @@ def test_destination_and_selection_bind_import(store, spotify_clients):
     job = _import_library(web, store, second, payload=_playlists_zip(
         ("Excluded", ["One"]), ("Selected", ["One"])), indices=(1,), albums=False)
     assert job["report"]["playlists_found"] == 1
+    assert not a.created and not b.created
+    from tests.test_playlist_mirroring import settle_mirror
+    playlist, = store.playlists.get_playlists()
+    assert settle_mirror(store.youtube, playlist.id, {first: a, second: b}) == 'confirmed'
     assert a.created == [] and b.created[0][1] == "Selected"
     assert store.playlists.get_playlists()[0].account_id == second
 
@@ -436,7 +445,7 @@ def test_completed_report_survives_restart_and_deletion_keeps_receipts(store):
         assert web.post("/import/spotify-library/delete-report", follow_redirects=False).status_code == 303
         assert store.settings.spotify_import_job() is None
         assert _import_library(web, store, iid, albums=False)["report"]["tracks_imported"] == 0
-        assert len(remote.created) == len(store.playlists.get_playlists()) == 1
+        assert not remote.created and len(store.playlists.get_playlists()) == 1
 
 
 def test_import_supplies_library_and_curated_evidence_without_sync(store, spotify_clients):
@@ -457,30 +466,32 @@ def test_import_supplies_library_and_curated_evidence_without_sync(store, spotif
     assert store.settings.get_setting("last_sync_at") is None
 
 
-def test_transfer_failure_keeps_other_results_and_failed_names(store, spotify_clients):
-    class BrokenFirst(FakeClient):
-        def create_playlist(self, title, description):
-            if title == "Broken":
-                raise RuntimeError("Controlled create failure")
-            return super().create_playlist(title, description)
+def test_transfer_failure_keeps_other_results_and_failed_names(store, spotify_clients, monkeypatch):
+    save = store.playlists.save_import_selection
+
+    def broken_first(title, *args, **kwargs):
+        if title == "Broken":
+            raise RuntimeError("Controlled local failure")
+        return save(title, *args, **kwargs)
+
+    monkeypatch.setattr(store.playlists, 'save_import_selection', broken_first)
 
     from tests.test_spotify_library_import import _playlists_zip
     iid = store.accounts.upsert_account("main", None, True)
     song = _track("yt-One", "One", "Artist")
-    remote = BrokenFirst(search_results=[song], catalog={"yt-One": song})
+    remote = FakeClient(search_results=[song], catalog={"yt-One": song})
     web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
     job = _import_library(web, store, iid, payload=_playlists_zip(
-        ("Broken", ["One"]), ("Good", ["One"])), indices=(0, 1), albums=False)
+        ("Broken", ["One"]), ("Good", ["One"])), indices=(0, 1), albums=False, deferred=True)
     assert job["report"]["playlists_failed"] == job["report"]["playlists_imported"] == 1
-    page = web.get("/import/spotify-library/report").text
-    assert "Broken" in page and "Good" not in page
-    sheet = web.get("/import/spotify-library/unimported.csv").text
-    assert "Broken" in sheet and "One" in sheet and "Playlist transfer unfinished" in sheet
-    assert remote.created[0][1] == "Good"
+    assert web.get("/import/spotify-library/report", follow_redirects=False).status_code == 303
+    assert job['report']['details']['playlists'][0]['name'] == 'Broken'
+    assert 'Queued' in web.get('/setup/import-summary').text
+    assert store.playlists.get_playlists()[0].title == "Good" and not remote.created
 
 
 @pytest.mark.parametrize('missing', [False, True])
-def test_report_tracks_confirmed_background_transfer_without_replaying_writes(
+def test_report_ready_before_background_transfer_without_replaying_writes(
         store, spotify_clients, missing):
     from tests.test_playlist_mirroring import settle_mirror
     from tests.test_spotify_library_import import _playlists_zip
@@ -501,21 +512,78 @@ def test_report_tracks_confirmed_background_transfer_without_replaying_writes(
     web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
     titles = ['One', 'One'] + (['Missing'] if missing else [])
     job = _import_library(web, store, iid, payload=_playlists_zip(('Lagged', titles)), albums=False)
-    assert job['report']['tracks_unmatched'] == len(titles)
-    assert 'Lagged' in web.get('/import/spotify-library/unimported.csv').text
+    assert job['status'] == 'done' and not remote.created
+    assert job['report']['tracks_imported'] == 2 and job['report']['tracks_unmatched'] == int(missing)
+    assert web.get('/import/spotify-library/report', follow_redirects=False).status_code == 200
     playlist, = store.playlists.get_playlists()
-    assert settle_mirror(store.youtube, playlist.id, {iid: remote}) == 'confirmed'
+    with pytest.raises(TimeoutError, match='create receipt lost'):
+        settle_mirror(store.youtube, playlist.id, {iid: remote})
     writes = list(remote.created), list(remote.added)
-    # A new application reads the saved attempt and the ordinary worker's proof.
+    # The report is final even while the mirror is waiting to find its creation.
     reopened = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
+    reopened.app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
+    assert _wait_for_library_job(reopened)['status'] == 'done'
     sheet = reopened.get('/import/spotify-library/unimported.csv').text
     assert 'Playlist transfer unfinished' not in sheet
     assert ('Missing' in sheet) == missing
     assert 'One' not in sheet
     page = reopened.get('/import/spotify-library/report').text
-    assert ('Lagged' in page) == missing
+    assert 'Lagged' in page and ('Missing' in page) == missing
     assert (list(remote.created), list(remote.added)) == writes
-    assert store.settings.spotify_import_job()['report'] == job['report']
+    assert store.settings.spotify_import_job()['report']['tracks_unmatched'] == int(missing)
+    assert store.settings.spotify_import_job()['report']['tracks_imported'] == 2
+    assert settle_mirror(store.youtube, playlist.id, {iid: remote}) == 'confirmed'
+    assert len(remote.created) == 1
+
+
+def test_queued_spotify_import_finishes_with_27_local_songs_and_an_interrupted_mirror(
+        store, spotify_clients, monkeypatch):
+    from tests.test_playlist_mirroring import settle_mirror
+    from tests.test_spotify_library_import import SongClient, _playlists_zip
+    from yt_playlist.library.spotify_library import (
+        import_spotify_library, load_spotify_library, prepare_spotify_library,
+    )
+
+    account = store.accounts.upsert_account('Main', None, True)
+    titles = [f'Song {i}' for i in range(27)]
+    raw = _playlists_zip(('Two insertions', titles))
+    client = SongClient()
+    prepared = prepare_spotify_library(load_spotify_library(raw), client)
+    for index in (7, 10):
+        prepared['playlists'][0]['resolution'][index].update(status='unmatched', match=None)
+    assert import_spotify_library(store, raw, client, account, 100, prepared=prepared)['tracks_imported'] == 25
+    playlist, = store.playlists.get_playlists()
+    assert settle_mirror(store.youtube, playlist.id, {account: client}) == 'confirmed'
+    remote = client.created[0][0]
+    assert import_spotify_library(store, raw, client, account, 101)['tracks_imported'] == 2
+    # Reproduce an interrupted import saved before local completion was sufficient.
+    state = store.youtube.mirror_state(playlist.id)
+    assert store.youtube.repository.set_mirror_attempt(playlist.id, state['local_revision'],
+        {'kind': 'conflict', 'reason': 'interrupted_update', 'observed_at': 102})
+    (key, receipt), = store.settings.spotify_transfer_receipts(account).items()
+    receipt.update(complete=False, order_verified=False, pending_slots=[7, 10],
+                   ytm_playlist_id=remote, last_run_added=0)
+    store.settings.save_spotify_transfer(account, key, receipt)
+    store.settings.save_spotify_import_job({
+        'status': 'queued', 'account_id': account, 'source': load_spotify_library(raw),
+        'report': {'details': {'playlists': [{
+            'name': playlist.title, 'status': 'failed', 'reason': 'transfer_failed', 'tracks_found': 27,
+            'tracks_added': 25, 'pending_additions': 2, 'tracks_unmatched': 2}],
+            'unmatched_tracks': [{'title': titles[i], 'reason': 'transfer_failed'} for i in (7, 10)],
+            'albums': []}}})
+    monkeypatch.setattr(client, 'get_playlist', lambda *a, **kw: pytest.fail('import read the mirror'))
+    web = spotify_clients(create_app(store, lambda: {account: client}, background_work=False))
+    web.app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
+    job = _wait_for_library_job(web)
+    assert job['status'] == 'done'
+    assert job['report']['tracks_imported'] == 27 and job['report']['tracks_unmatched'] == 0
+    assert not job['report']['details']['unmatched_tracks']
+    assert web.get('/import/spotify-library/report').status_code == 200
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(playlist.id)['entries']] == [
+        'yt-' + title for title in titles]
+    assert len(client._tracks[remote]) == 25 and len(client.created) == 1
+    assert store.youtube.mirror_state(playlist.id)['mirror_attempt']['reason'] == 'interrupted_update'
+    assert import_spotify_library(store, raw, client, account, 103)['playlists_skipped'] == 1
 
 
 def test_interrupted_import_keeps_input_without_reupload(store, spotify_clients):
@@ -524,18 +592,14 @@ def test_interrupted_import_keeps_input_without_reupload(store, spotify_clients)
     store.settings.save_spotify_import_job({
         "status": "running", "account_id": iid, "source": load_spotify_library(_library_payload())})
     web = spotify_clients(create_app(store, lambda: {iid: FakeClient()}, background_work=False))
-    page = web.get("/setup?tab=import&source=spotify-library")
-    assert "Choose what to import" in page.text
-    token = re.search(r'name="selection_token" value="([^"]+)"', page.text)[1]
-    assert web.post("/import/spotify-library/start", data={
-        "selection_token": token, "identity_id": iid, "playlist_index": "0"}).status_code == 200
+    web.app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
     assert _wait_for_library_job(web)["status"] == "done"
 
 
 def test_spotify_library_selection_uses_singular_track_for_one_song_playlist(store, spotify_clients):
     iid = store.accounts.upsert_account("main", None, True)
     store.settings.save_spotify_import_job({
-        "status": "running",
+        "status": "error",
         "account_id": iid,
         "source": {
             "playlists": [

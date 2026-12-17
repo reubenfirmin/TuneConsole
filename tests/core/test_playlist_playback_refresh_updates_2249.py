@@ -1,55 +1,10 @@
 """Playlist lifecycle and completed playback publish refresh in their owner transaction."""
-from contextlib import closing
-from dataclasses import replace
 import json
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_playlist_and_playback_refresh_triggers as upgrade
 def revision(store):
     return store.conn.execute('SELECT refresh_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0]
-
-
-def test_upgrade_preserves_data_and_rolls_back_interruption(tmp_path, monkeypatch):
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:310])
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade309.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:309])
-            migrate(conn)
-            store.init_schema()
-        account = store.accounts.upsert_account('main', None, True)
-        store.playlists.create_device_playlist('Empty', [], allow_empty=True, account_id=account)
-        store.player_events.record_player_event(account, 'ended', None, 120., 120., None, '{}', 1.)
-        tables = ('playlists', 'playlist_scopes', 'player_events', 'settings', 'schema_changes', 'content_refreshes')
-        before = {table: list(map(tuple, conn.execute(f'SELECT * FROM {table}'))) for table in tables}
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[-1]
-
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted removal')
-
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:-1], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted removal'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        remaining = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert set(triggers) - remaining == set(upgrade.NAMES)
-        assert len(remaining) == 306
-        for table, values in before.items():
-            after = list(map(tuple, conn.execute(f'SELECT * FROM {table}')))
-            assert (after[:-1] if table == 'schema_changes' else after) == values
-        store.init_schema()
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 @pytest.mark.parametrize('generated', [False, True])

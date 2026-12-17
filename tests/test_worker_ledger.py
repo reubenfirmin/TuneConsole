@@ -15,7 +15,7 @@ def run(job, finished_at, *, duration=1):
 
 def observation(identity, finished_at):
     return dict(kind='phases', id=identity, started_at=finished_at - 1,
-                finished_at=finished_at, read=0.0, finalize=0.0, jobs={})
+                finished_at=finished_at, jobs=[], timeline=[[1_000_000_000, 'idle', [], []]])
 
 
 def test_audit_retains_latest_old_runs_and_expires_rolling_windows(tmp_path):
@@ -201,24 +201,43 @@ def test_legacy_inline_phase_lines_are_ignored_and_split_phase_records_load(tmp_
     assert [p['id'] for p in ledger.records(timings=True)] == ['split-ok']
 
 
-def test_malformed_phase_summary_and_interrupted_phase_tail_are_isolated(tmp_path):
+def test_malformed_timeline_and_interrupted_phase_tail_are_isolated(tmp_path):
     ledger = WorkerLedger(tmp_path)
-    valid = dict(kind='phases', id='ok', started_at=10, finished_at=15, read=2.0, finalize=1.0,
-                 read_span=[10, 12], finalize_span=[12, 13],
-                 jobs=dict(home=dict(read=2.0, finalize=1.0, max_finalize=1.0,
-                                     read_span=[10, 12], finalize_span=[12, 13])))
+    valid = dict(kind='phases', id='ok', started_at=10, finished_at=15, jobs=['home'],
+                 timeline=[[2_000_000_000, 'read', [0], []],
+                           [1_000_000_000, 'finalize', [], [[0, 1_000_000_000]]],
+                           [2_000_000_000, 'idle', [], []]])
     ledger.append(valid)
     phase_file = tmp_path / 'phases-1970-01-01.jsonl'
     with phase_file.open('ab') as stream:
         stream.write(b'{"kind":"phases","id":"truncated"')
-    # Invalid summaries (overflow, negative, bad span) are ignored; append repairs the tail.
-    ledger.append(dict(kind='phases', id='bad-overflow', started_at=15, finished_at=20,
-                       read=4.0, finalize=3.0, jobs={}))
-    ledger.append(dict(kind='phases', id='bad-neg', started_at=15, finished_at=20,
-                       read=-1.0, finalize=0.0, jobs={}))
-    ledger.append(dict(kind='phases', id='bad-span', started_at=15, finished_at=20,
-                       read=1.0, finalize=0.0, read_span=[10, 16], jobs={}))
-    second = dict(kind='phases', id='ok-2', started_at=20, finished_at=25, read=0.0, finalize=0.0, jobs={})
+    ledger.append(dict(valid, id='bad-overflow', timeline=[[6_000_000_000, 'read', [0], []]]))
+    ledger.append(dict(valid, id='bad-neg', timeline=[[-1, 'read', [0], []]]))
+    ledger.append(dict(valid, id='bad-job', timeline=[[5_000_000_000, 'read', [1], []]]))
+    ledger.append(dict(valid, id='bad-write', timeline=[[5_000_000_000, 'finalize', [], [[0, -1]]]]))
+    ledger.append(dict(valid, id='bad-compression', timeline='truncated'))
+    second = observation('ok-2', 25)
     ledger.append(second)
     _, phases = ledger.audit(lambda: 30)
     assert [p['id'] for p in phases] == ['ok', 'ok-2']
+
+
+def test_summary_without_transitions_is_skipped_once_and_does_not_hide_runs(tmp_path, monkeypatch):
+    ledger = WorkerLedger(tmp_path)
+    completed = run('catalog_work_evidence', 20)
+    ledger.append(completed)
+    ledger.append(dict(kind='phases', id='summary', started_at=10, finished_at=20,
+                       read=8.0, finalize=2.0, jobs={}))
+    assert ledger.audit(lambda: 20) == ((completed,), ())
+    decode = json.loads
+    decoded = []
+
+    def read(line):
+        decoded.append(line)
+        return decode(line)
+
+    monkeypatch.setattr('yt_playlist.core.worker_ledger.json.loads', read)
+    fresh = observation('new', 21)
+    ledger.append(fresh)
+    assert ledger.audit(lambda: 21) == ((completed,), (fresh,))
+    assert len(decoded) == 1

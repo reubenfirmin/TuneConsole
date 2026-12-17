@@ -87,19 +87,22 @@ def test_22_retry_resumes_playlist_after_second_batch_failure(db):
     client = FailSecondBatch()
     raw = spotify_zip(101)
     first = import_spotify_library(db, raw, client, 1, 100)
-    assert first["playlists_failed"] == 1
-    assert first["tracks_imported"] == 100
-    assert first["details"]["playlists"][0]["tracks_unmatched"] == 1
-    assert db.playlists.get_playlists()[0].track_count == 101
+    assert first["playlists_imported"] == 1 and not client.created
+    assert first["tracks_imported"] == 101
+    assert first["details"]["playlists"][0]["tracks_unmatched"] == 0
+    saved, = db.playlists.get_playlists()
+    assert saved.track_count == 101
+    from tests.test_playlist_mirroring import settle_mirror
+    with pytest.raises(RuntimeError, match="transient failure"):
+        settle_mirror(db.youtube, saved.id, {1: client})
     expected = [f"vid_Song_{index}" for index in range(101)]
     remote_id = client.created[0][0]
     assert [row["videoId"] for row in client._tracks[remote_id]] == expected[:100]
     again = import_spotify_library(db, raw, client, 1, 101)
-    assert again["playlists_imported"] == 1
-    # The saved result reports this attempt's additions, as the UI labels it.
-    # The completed playlist includes the previously confirmed 100-song prefix.
-    assert again["tracks_imported"] == again["details"]["playlists"][0]["tracks_added"] == 1
-    assert again["details"]["playlists"][0]["reason"] == "resumed"
+    assert again["playlists_skipped"] == 1
+    assert again["tracks_imported"] == again["details"]["playlists"][0]["tracks_added"] == 0
+    assert again["details"]["playlists"][0]["reason"] == "previously_imported"
+    assert settle_mirror(db.youtube, saved.id, {1: client}) == 'confirmed'
     assert again["tracks_unmatched"] == 0
     assert again["details"]["unmatched_tracks"] == []
     assert len(client.created) == 1, {"remote_playlists_created": client.created}

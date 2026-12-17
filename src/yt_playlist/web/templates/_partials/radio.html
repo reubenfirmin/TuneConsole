@@ -29,7 +29,7 @@
         </span>
       </button>
         <span class="radio-seed-info">
-          <a :href="song.href || trackUrl(song)"><strong x-text="song.title" :title="song.title"></strong></a>
+          <a :href="song.href || trackUrl(song)" :data-curve-recording="song.recording_id" :data-curve-video="song.video_id"><strong x-text="song.title" :title="song.title"></strong></a>
           <span x-text="song.artist" :title="song.artist"></span>
         </span>
       </div>
@@ -108,7 +108,7 @@
           <ol class="radio-direction-tracks">
             <template x-for="(song, index) in branch.tracks" :key="song.key">
               <li class="radio-proposed-track" :class="{'is-pending': isPendingSong(branch, song), 'is-skipping': isSkippingSong(branch, song)}"
-                  :data-video-id="song.video_id" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-stream"
+                  :data-video-id="song.video_id" :data-curve-recording="song.recording_id || ''" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-stream"
                   :data-discovery-offer="branch.id ? 'on-air-stream:' + branch.id : null"
                   :title="(isSkippingSong(branch, song) ? 'Will be skipped · ' : '') + song.title + ' · ' + song.artist"
                   :aria-description="isSkippingSong(branch, song) ? 'Will be skipped when ' + pendingSong.title + ' starts' : null">

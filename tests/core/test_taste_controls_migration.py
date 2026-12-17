@@ -17,7 +17,7 @@ from yt_playlist.repos.collection_retention import OwnershipScan
 
 def decision(at):
     return {'decision':'retire','cohort':'cohort','reason':'Insufficient live evidence','at':at,
-            'powered':False,'basis':'operator retirement; insufficient live evidence',
+            'share':0.,'basis':'Operator decision with no paired live comparison',
             'live_evidence':{'ppr':None,'cosine':None}}
 
 

@@ -67,18 +67,20 @@ def test_canvas_controls_fit_before_and_after_restore(page, cluster_library, sto
     _add(page, ARTISTS[0], "artist")
     toolbar = page.locator(".cluster-search-row")
     editor = page.get_by_role("region", name="Edit central cluster")
-    for width in (None, 1440, 1920):
-        if width:
-            page.set_viewport_size({"width": width, "height": 1050})
+    for restored in (False, True):
+        if restored:
+            page.set_viewport_size({"width": 1920, "height": 1050})
             page.reload()
         expect(page.locator(".setup-banner")).to_be_visible(visible=not setup_complete)
         expect(page.locator(".cluster-center .cn-seed")).to_have_text(ARTISTS[0])
         expect(page.locator(".cluster-search.docked")).to_be_visible()
         # Check before any click can scroll an obscured control into view.
-        for control in (page.locator(".cluster-exit"), toolbar, page.locator(".cluster-savebar"),
-                        page.locator(".cluster-zoombar")):
-            expect(control).to_be_in_viewport(ratio=1)
-        assert page.evaluate("window.scrollY") == 0
+        for width in ((1440, 1920) if restored else (1920, 1440)):
+            page.set_viewport_size({"width": width, "height": 1050})
+            for control in (page.locator(".cluster-exit"), toolbar, page.locator(".cluster-savebar"),
+                            page.locator(".cluster-zoombar")):
+                expect(control).to_be_in_viewport(ratio=1)
+            assert page.evaluate("window.scrollY") == 0
         toolbar.get_by_role("textbox", name="Add artists, playlists, or songs to the central cluster").click()
         toolbar.get_by_role("button", name="Edit seeds").click()
         expect(editor).to_be_visible()
@@ -110,16 +112,23 @@ def test_save_bar_leaves_zoom_controls_clickable(page, cluster_library, store, s
         if restored:
             page.reload()
         expect(bar).to_be_visible()
-        for width in (1000, 960, 1024, 1280):
+        for width in (1000, 1024, 1280, 960):
             page.set_viewport_size({"width": width, "height": 768})
             bounds = bar.bounding_box()
             zoom = page.locator(".cluster-zoombar").bounding_box()
             assert bounds["x"] + bounds["width"] < zoom["x"], (width, bounds, zoom)
             assert abs(bounds["x"] * 2 + bounds["width"] - width) < 1
             assert bar.evaluate("el => el.scrollWidth <= el.clientWidth")
-            for title in ("Zoom in", "Zoom out", "Fit / recenter"):
-                page.get_by_title(title, exact=True).click()
-            bar.get_by_role("button", name="Save playlist").click(trial=True)
+            assert page.locator(".cluster-zoombar button, .cluster-savebar .cta").evaluate_all("""
+                buttons => buttons.length === 4 && buttons.every(button => {
+                    const {x, y, width, height} = button.getBoundingClientRect();
+                    return !button.disabled && button.contains(document.elementFromPoint(x + width/2, y + height/2));
+                })
+            """), width
+        # Exercise the controls at the narrowest width and again after restore.
+        for title in ("Zoom in", "Zoom out", "Fit / recenter"):
+            page.get_by_title(title, exact=True).click()
+        bar.get_by_role("button", name="Save playlist").click(trial=True)
 
 
 @pytest.mark.parametrize("setup_complete", [False, True])
@@ -385,7 +394,7 @@ def curated_canvas(page, cluster_library, action_evidence):
     page.evaluate(f"""() => {{
       const c = {DATA};
       const track = (id, parentId, extra = {{}}) => ({{id, parentId, kind: 'track',
-        key: 'key' + id, label: 'Song ' + id, sub: 'Artist', vid: 'v' + id,
+        key: 'key' + id, label: 'Song ' + id, sub: 'Artist', recordingId: id,
         depth: parentId === 1 ? 1 : 2, state: 'neutral', x: id * 100, y: 0, ...extra}});
       c._applyState({{v: 1, nextId: 9, rootId: 1, playlistName: 'Curated canvas',
         randomSeed: 42, allowedFamilies: ['Techno'], boosted: ['key5'], trunk: [2, 3, 7],
@@ -416,7 +425,7 @@ def test_refinement_failure_preserves_canvas_and_allows_retry(page, curated_canv
         requests.append(route.request.post_data_json)
         if len(requests) != fail_at:
             route.fulfill(json={"ring": [{"key": f"new{len(requests)}", "title": "New song",
-                                          "artist": "New artist", "video_id": "new"}]})
+                                          "artist": "New artist", "recording_id": 100}]})
         elif failure == "network":
             route.abort()
         elif failure == "http":
@@ -593,7 +602,7 @@ def test_growth_discards_stale_success_and_failure(page, curated_canvas, change,
     }}""", change)
     before = page.evaluate("canvasShape(false)")
     pending[0].fulfill(status=503 if failure else 200, json={"ring": [
-        {"key": "late", "title": "Late response", "artist": "Artist", "video_id": "late"}]})
+        {"key": "late", "title": "Late response", "artist": "Artist", "recording_id": 101}]})
     page.evaluate("pendingGrowth")
     assert page.evaluate("canvasShape(false)") == before
     assert page.evaluate(f"{DATA}.clusterError") == "Current error"
@@ -658,7 +667,7 @@ def test_deep_link_stops_after_stale_seed_or_growth(page, curated_canvas, phase,
             pending.append(route)
         else:
             route.fulfill(json={"ring": [
-                {"key": "first", "title": "First song", "artist": "Artist", "video_id": "first"}]})
+                {"key": "first", "title": "First song", "artist": "Artist", "recording_id": 102}]})
 
     page.route("**/clusters/expand", expand)
     with page.expect_request(lambda request: request.url.endswith('/clusters/expand') and (
@@ -679,7 +688,7 @@ def test_deep_link_stops_after_stale_seed_or_growth(page, curated_canvas, phase,
     assert pending
     count = len(expansions)
     pending[0].fulfill(json={"ring": [
-        {"key": "late", "title": "Late song", "artist": "Artist", "video_id": "late"}]})
+        {"key": "late", "title": "Late song", "artist": "Artist", "recording_id": 103}]})
     page.evaluate("pendingDeepLink")
     assert len(expansions) == count
     assert page.evaluate("canvasShape(false)") == before

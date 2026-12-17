@@ -67,6 +67,7 @@ def stop_radio(radio, *, launch_id=None, episode_id=None, ending=None):
             elif submit_stopped:
                 radio.work.submit(radio._finish_episode, s, episode_id, ending, at)
             if notify:
+                radio.playback.release_queue(s.delivery)
                 radio._notify_ui(playback=True)
             return {"ok": True, **radio.status()}
         with radio.ctx.store.read_view() as reader:
@@ -121,6 +122,7 @@ def stop_radio(radio, *, launch_id=None, episode_id=None, ending=None):
     if s:
         # Stop is live cancellation; only its checkpoint needs the writer.
         # Never restore a session or borrow the writer in this request.
+        radio.playback.release_queue(s.delivery)
         radio.work.submit(radio._persist, s)
         radio._notify_ui(playback=True)
     else:
@@ -360,7 +362,7 @@ def publish_recording_start(radio, s, launch, intent, *, replaced=None, used_see
             radio.used_seed_menu = choice['menu_id']
             radio.ctx.store.settings.set_setting(used_seed_menu_setting, choice['menu_id'])
             radio.listening.record_seed_choice(choice['menu_id'], choice['option_id'],
-                                               s.episode_id, radio.ctx.now_fn())
+                                               s.episode_id, radio.ctx.now_fn(), requested_at=launch.requested_at)
         radio._notify_ui(playback=True)
         return True, previous
 

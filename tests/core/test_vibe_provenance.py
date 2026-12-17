@@ -1,10 +1,8 @@
 """File-owned lineage preserves exact original evidence and transaction boundaries."""
 from tests.file_custody_support import export_owner, restore_owner
 from tests.store_fixture_support import file_consumer_store
-import hashlib
 import shutil
 from yt_playlist.core import sqlite as sqlite3
-import json
 from contextlib import closing
 
 import pytest
@@ -13,9 +11,6 @@ from yt_playlist.core import fao
 from yt_playlist.composition import vibe_provenance as owner
 from yt_playlist.composition import vibe_models as vibe_model_files
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.migrations import vibe_file_layout as upgrade
-from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.composition.store import Store
 
 DAY = 86400
@@ -82,58 +77,6 @@ def shared_receipt(store, mids, artist, *, conditioning=None):
     return vibe_model_files.receipt(generation, [artist], .01, .05, conditioning=conditioning), value
 
 
-@pytest.mark.parametrize('version', [1, 2])
-def test_upgrade_rekeys_reserved_model_and_shared_pack_together(file_consumer_store, version):
-    from yt_playlist.repos import provenance_file_writes, vibe_model_file_writes
-
-    store, conn = file_consumer_store, file_consumer_store.conn
-    pid, mids, artist, rid = evidence(store)
-    manifest = {'format': version, 'vibe': 'relax', 'configuration': {}, 'inputs': [
-        {'measurement': mid, 'recording': recording, 'artists': [artist], 'input_digest': digest,
-         'score': .5, 'support': 1., 'version': 'retired', 'source': 'provider_measurement/retired'}
-        for mid, recording, digest in conn.execute('SELECT id,recording_id,input_digest FROM measurements ORDER BY id')]}
-    raw = canonical(manifest)
-    generation = hashlib.sha256(raw).hexdigest()
-    receipt = vibe_model_files.receipt(generation, [artist], .01, .05, conditioning={'genre': 'jazz', 'album': None})
-    with atomic_write(store):
-        identity = vibe_model_file_writes.reserve(conn, generation, len(raw))
-        old_model = vibe_model_files.directory(conn) / vibe_model_files.relative(identity)
-        fao.write(old_model, raw)
-        vibe_model_file_writes.complete(conn, identity, generation, len(raw))
-        conn.execute("UPDATE vibe_definitions SET joint_head=? WHERE vibe='relax'", (generation,))
-        other = conn.execute("INSERT INTO predictions(recording_id,vibe,score,support,kind,predicted_at) "
-                             "VALUES (?,'relax',.5,1,'artist',2)", (rid,)).lastrowid
-        record, = owner.ProvenanceFiles.describe([(pid, receipt, [artist]), (other, mids, [artist])])[0]
-        record['file_id'], = provenance_file_writes.reserve(conn, [record])
-        old_pack = owner.directory(conn) / owner.file_relative(record['file_id'])
-        fao.write(old_pack, record['raw'])
-        provenance_file_writes.complete(conn, [record])
-        conn.execute('UPDATE predictions SET model_generation=? WHERE id=?', (bytes.fromhex(generation), pid))
-        for key, marker, length in record['markers']:
-            conn.execute("UPDATE predictions SET provenance_fingerprint=?,provenance_bytes=?,"
-                         "provenance_file_id=?,provenance_state='ready' WHERE id=?",
-                         (marker, length, record['file_id'], key))
-    with pytest.raises(MigrationError, match='original evidence'), atomic_write(store):
-        conn.execute('UPDATE predictions SET provenance_fingerprint=? WHERE id=?', (b'x'*32, other))
-        upgrade.install(conn, set())
-    assert vibe_model_files.linked(conn, pid) == generation
-    assert fao.read(old_model).bytes == raw and fao.read(old_pack).bytes == record['raw']
-    obsolete = set()
-    with atomic_write(store):
-        upgrade.install(conn, obsolete)
-        upgrade.validate(conn)
-    assert obsolete == {old_model, old_pack}
-    current = vibe_model_files.linked(conn, pid)
-    assert current != generation
-    assert conn.execute("SELECT joint_head FROM vibe_definitions WHERE vibe='relax'").fetchone()[0] == current
-    assert owner.read(conn, pid) == {**receipt, 'generation': current, 'inputs': mids}
-    assert owner.read(conn, other) == {'inputs': mids, 'artists': [artist]}
-    assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-    with atomic_write(store):
-        upgrade.install(conn, set())
-    assert vibe_model_files.linked(conn, pid) == current
-
-
 def test_rebuild_failure_never_publishes_partial_references(file_consumer_store, monkeypatch):
     store, conn = file_consumer_store, file_consumer_store.conn
     pid, mids, artist, _rid = evidence(store)
@@ -153,36 +96,6 @@ def test_rebuild_failure_never_publishes_partial_references(file_consumer_store,
         owner.publish_many(conn, [(pid, receipt, [artist])])
         assert selected == list(owner.references(conn))
     assert owner.read(conn, pid) == {**receipt, 'inputs': mids}
-
-
-def test_upgrade_keeps_current_manifest_bytes_and_only_removes_known_paths(file_consumer_store):
-    store, conn = file_consumer_store, file_consumer_store.conn
-    _pid, mids, artist, _rid = evidence(store)
-    receipt, manifest = shared_receipt(store, mids, artist)
-    generation = receipt['generation']
-    root = vibe_model_files.directory(conn)
-    original = root / upgrade.hash_path(generation)
-    other = original.with_name('notes.json')
-    fao.write(other, b'{}')
-    with atomic_write(store):
-        identity = store.vibe_models.repository.file_reference(generation)
-        conn.execute("DELETE FROM collection_file_writes WHERE kind='vibe-model'")
-        conn.execute("UPDATE vibe_definitions SET joint_head=? WHERE vibe='relax'", (generation,))
-    fao.delete(root / vibe_model_files.relative(identity))
-    fao.write(original, b'{}')
-    with pytest.raises(fao.CorruptFile), atomic_write(store):
-        upgrade.install(conn, set())
-    assert not list(root.glob('by-id/*/*.json'))
-    fao.write(original, canonical(manifest))
-    with atomic_write(store):
-        upgrade.install(conn, set())
-        upgrade.validate(conn)
-    assert original.exists()
-    assert store.vibe_models.read(generation) == manifest
-    upgrade.cleanup(conn)
-    upgrade.cleanup(conn)
-    assert not original.exists() and other.exists()
-    assert store.vibe_models.read(generation) == manifest
 
 
 @pytest.mark.parametrize('boundary', ['file', 'status'])

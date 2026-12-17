@@ -181,6 +181,7 @@ const context = vm.createContext({
       if (details.files) return [{result: null}];
       return [{result: {
         ok: true, observerVersion: 25, playback_synced: false, refresh: 'waiting for native slot match',
+        mismatch: 'selected row',
         viewRefresh: 'waiting for playback refresh', autoplay: 'off',
         native: {available: true, videoIds: ['a', 'b'], playlistIds: ['PL1'], selectedIndex: 0,
                  selectedItem: {videoId: 'a'}},
@@ -205,6 +206,7 @@ vm.runInContext(fs.readFileSync('extension/worker/radio.js', 'utf8'), context);
   assert.equal(reports[0].nativeAvailable, true);
   assert.equal(reports[0].selectedVideo, 'a');
   assert.equal(reports[0].playerVideo, 'b');
+  assert.equal(reports[0].mismatch, 'selected row');
   assert.equal(reports[0].refresh, 'waiting for native slot match');
   assert(saved['radio-intent'], 'unsynced radio intent retained before cancel');
   await radio.cancel();

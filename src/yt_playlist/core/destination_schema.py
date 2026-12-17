@@ -1,4 +1,4 @@
-"""The frozen v0.1.21 baseline and the compiled current database schema."""
+"""The frozen v0.1.23 baseline and the compiled current database schema."""
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -7,15 +7,19 @@ from .schema_contract import MigrationError
 
 
 FORMAT = 1
-RELEASE_CHANGE = 228
+RELEASE_CHANGE = 387
 DEFINITION = Path(__file__).with_name('migrations') / 'schema' / 'current.json'
-RELEASE_DEFINITION = DEFINITION.with_name('release-0.1.21.json')
+RELEASE_DEFINITION = DEFINITION.with_name('release-0.1.23.json')
 
 
 @lru_cache(maxsize=1)
 def definition():
+    return _read(DEFINITION)
+
+
+def _read(path):
     try:
-        document = json.loads(DEFINITION.read_text())
+        document = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
         raise MigrationError('Cannot read the shipped destination definition') from error
     if (not isinstance(document, dict) or type(document.get('format')) is not int
@@ -43,11 +47,8 @@ def statements():
 
 @lru_cache(maxsize=1)
 def release_definition():
-    """The schema and seeds produced by the published v0.1.21 migration runner."""
-    try:
-        document = json.loads(RELEASE_DEFINITION.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as error:
-        raise MigrationError('Cannot read the shipped 0.1.21 baseline') from error
-    if not isinstance(document, dict) or len(document.get('regular_history', ())) != RELEASE_CHANGE:
-        raise MigrationError('Incomplete shipped 0.1.21 change history')
+    """Read the exact destination shipped in v0.1.23."""
+    document = _read(RELEASE_DEFINITION)
+    if len(document['regular_history']) != RELEASE_CHANGE:
+        raise MigrationError('Incomplete shipped 0.1.23 change history')
     return document

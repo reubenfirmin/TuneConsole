@@ -1,15 +1,8 @@
 """Complete score, link, profile and album writes invalidate measured evidence."""
-from contextlib import closing
-from dataclasses import replace
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from tests.core.predecessor_catalog import seed_entry
-from yt_playlist.composition.store import Store
 from yt_playlist.core.artist_credits import Credit, Member
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_vibe_evidence_triggers, remove_vibe_link_triggers, remove_album_evidence_triggers
 from yt_playlist.core.vibe_publication import PreparedVibes
 from yt_playlist.providers.base import MetadataObservation
 from yt_playlist.rec import musical_profiles, vibe_heuristic
@@ -41,55 +34,6 @@ def _evidence_rows(store):
             for table in ('measurements', 'recording_vibes', 'rec_vibe_pending', 'rec_musical_sources',
                           'rec_musical_links', 'albums', 'album_tracklists', 'album_track_occurrences',
                           'album_occurrence_sources', 'album_item_observations')}
-
-
-@pytest.mark.parametrize('version,upgrade,before_count,after_count', [
-    (314, remove_vibe_evidence_triggers, 283, 277),
-    (315, remove_vibe_link_triggers, 277, 274),
-    (316, remove_album_evidence_triggers, 274, 264),
-])
-def test_evidence_cutovers_preserve_data_history_and_rollback(tmp_path, monkeypatch, version, upgrade, before_count, after_count):
-    bound_catalog(monkeypatch)
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:version])
-    store = Store(tmp_path / f'evidence-{version}.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:-1])
-            migrate(conn)
-            store.init_schema()
-        entry = seed_entry(conn, 'evidence-one', 'Evidence one', 'Evidence artist')
-        rid = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-        # Seed the historical format without invoking destination-schema writers.
-        with conn.atomic():
-            measurement = conn.execute(
-                'INSERT INTO measurements(recording_id,vibe,score,support,source,input_digest,measured_at) '
-                "VALUES (?,'relax',.7,1,'audio_measurement','evidence-1',20)", (rid,)).lastrowid
-            conn.execute('INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id,artist_key) '
-                         "VALUES (?,'relax',.7,1,'audio_measurement',?,'[1]')", (rid, measurement))
-        store.collection.cache_album_tracklist('evidence-album', 'Evidence album', 'Evidence artist', None,
-                                              [], entries=[{'entry_id': entry}])
-        before = _evidence_rows(store)
-        history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[-1]
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted evidence migration')
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:-1], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted evidence'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        remaining = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert set(triggers) - remaining == set(upgrade.NAMES)
-        assert (len(triggers), len(remaining)) == (before_count, after_count)
-        assert _evidence_rows(store) == before
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:-1] == history
-        store.init_schema()
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def test_selected_publication_invalidates_warm_index_once_and_replay_is_quiet(store):

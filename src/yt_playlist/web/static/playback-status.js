@@ -102,6 +102,10 @@
     return socket?.readyState === WebSocket.OPEN;
   }
 
+  function sendLocalLevels(localId, playId, levels) {
+    if (isConnected()) socket.send(JSON.stringify({type: 'playback-levels', localId, playId, levels}));
+  }
+
   function sendHeartbeat(page) {
     if (socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({type: 'heartbeat', page: page || ''}));
@@ -128,6 +132,7 @@
     }
     const current = socket;
     current.addEventListener('open', () => {
+      if (socket === current) window.dispatchEvent(new CustomEvent('playback-socket-open'));
       if (socket === current && radioSubscribed) sendSubscription();
       if (socket === current && maintenanceSubscribed) {
         socket.send(JSON.stringify({type: 'subscribe', maintenance: true}));
@@ -149,6 +154,8 @@
         window.tvPlaybackControls?.observeAudio?.(data, clock());
         window.playbackController?.observeYouTube(data, clock());
         render();
+      } else if (message.type === 'playback-levels') {
+        window.dispatchEvent(new CustomEvent('playback-levels', {detail: data}));
       } else if (message.type === 'radio' && radioSubscribed) {
         window.dispatchEvent(new CustomEvent('radio-live-update', {detail: data}));
       } else if (message.type === 'maintenance' && maintenanceSubscribed) {
@@ -208,7 +215,7 @@
   }
 
   const status = window.playbackStatus = {snapshot: null, audioSnapshot: null, currentAudio,
-    start, stop, progress, subscribeRadio, subscribeMaintenance, subscribeSync, isConnected, sendHeartbeat};
+    start, stop, progress, subscribeRadio, subscribeMaintenance, subscribeSync, isConnected, sendHeartbeat, sendLocalLevels};
   window.addEventListener('tv-playback-state', render);
   window.addEventListener('tv-playback-progress', refreshTvSample);
   window.addEventListener('pagehide', stop);

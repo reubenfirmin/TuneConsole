@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 30; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 31; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -182,7 +182,7 @@
     } catch (e) {}
     return { brandKnown: false, brandId: "" };
   }
-  function playerBarInfo(includeBinding, info) {
+  function playerBarInfo(includeBinding, info, preferButtons) {
     var bar = { videoId: "", ratingVideoId: "", title: "", artist: "", thumbnail: "", likeStatus: "", albumBrowseId: "" };
     // Only correlated probes include diagnostics. Keep field names and candidate IDs bounded;
     // never copy Polymer objects, account config, or arbitrary page data into bridge logs.
@@ -259,11 +259,11 @@
       if (rating && bar.ratingVideoId) {
         var like = rating.querySelector("#button-shape-like button");
         var dislike = rating.querySelector("#button-shape-dislike button");
-        bar.likeStatus = rating.getAttribute("like-status") ||
-          ((like && like.getAttribute("aria-pressed") === "true") ? "LIKE" :
+        var pressed = (like && like.getAttribute("aria-pressed") === "true") ? "LIKE" :
            (dislike && dislike.getAttribute("aria-pressed") === "true") ? "DISLIKE" :
            (like && like.getAttribute("aria-pressed") === "false" &&
-            dislike && dislike.getAttribute("aria-pressed") === "false") ? "INDIFFERENT" : "");
+            dislike && dislike.getAttribute("aria-pressed") === "false") ? "INDIFFERENT" : "";
+        bar.likeStatus = (preferButtons && pressed) || rating.getAttribute("like-status") || pressed;
       }
       if (!bar.videoId) return bar;
       var album = document.querySelector('ytmusic-player-bar a[href*="/browse/MPRE"], ' +
@@ -271,6 +271,78 @@
       if (album) bar.albumBrowseId = decodeURIComponent(new URL(album.href, location.href).pathname.split("/browse/")[1] || "");
     } catch (e) {}
     return bar;
+  }
+
+  var thumbObserver, thumbHost, thumbs;
+  var thumbSelector = "ytmusic-like-button-renderer";
+  function watchThumbs(info, bar, identity) {
+    if (typeof MutationObserver === "undefined") return;
+    var host = document.querySelector("ytmusic-player-bar");
+    if (host !== thumbHost) {
+      thumbObserver?.disconnect();
+      thumbHost = host;
+      if (host) {
+        thumbObserver = new MutationObserver(onThumbs);
+        thumbObserver.observe(host, {subtree: true, childList: true, attributes: true,
+          attributeFilter: ["like-status", "aria-pressed"], attributeOldValue: true});
+      }
+    }
+    var renderer = host?.querySelector(thumbSelector);
+    if (!renderer || !identity.brandKnown || !info.videoId || info.bindingConflict ||
+        info.videoId !== bar.ratingVideoId || adPlaying()) {
+      thumbs = null;
+    } else if (thumbs?.renderer !== renderer || thumbs.video !== info.videoId || thumbs.brand !== identity.brandId) {
+      // Initial paint and rebinding to a different song are snapshots, never clicks.
+      thumbs = {renderer: renderer, video: info.videoId, brand: identity.brandId, status: bar.likeStatus};
+    } else {
+      bar.likeStatus = thumbs.status;
+    }
+  }
+
+  function onThumbs(records) {
+    var renderer = thumbHost.querySelector(thumbSelector);
+    if (!renderer) { thumbs = null; return; }
+    var changes = records.filter(function (record) {
+      return record.type === "attributes" && renderer.contains(record.target) &&
+        record.oldValue !== record.target.getAttribute(record.attributeName) &&
+        (record.target === renderer || record.target.matches("#button-shape-like button, #button-shape-dislike button"));
+    });
+    if (!changes.length && renderer === thumbs?.renderer) return;
+    var info = playerInfo(), identity = account(), previous = thumbs;
+    var buttonsOnly = changes.length && changes.every(function (r) { return r.attributeName === "aria-pressed"; });
+    var bar = playerBarInfo(false, info, buttonsOnly);
+    var status = bar.likeStatus;
+    watchThumbs(info, bar, identity);
+    if (!thumbs || previous !== thumbs || !changes.length || thumbs.status === status ||
+        !["LIKE", "DISLIKE", "INDIFFERENT"].includes(status)) return;
+    var initial = thumbs.status;
+    thumbs.status = status;
+    if (!initial) return;
+    var requestedAt = Date.now();
+    queueMicrotask(async function () {
+      var intercepted = await window.__tcFetchHook?.matchesThumb?.(info.videoId, identity.brandId, status);
+      if (poller.stopped || status !== previous.status || intercepted) return;
+      window.postMessage({__tcCuration: {kind: "rate", phase: "thumb", likeStatus: status,
+        videoId: info.videoId, ratingVideoId: bar.ratingVideoId, playlistId: info.playlist,
+        brandKnown: true, brandId: identity.brandId, requestedAt: requestedAt}}, targetOrigin);
+      sample();
+    });
+  }
+
+  function reflectRating(videoId, brandId, status) {
+    var info = playerInfo(), identity = account(), bar = playerBarInfo(false, info);
+    watchThumbs(info, bar, identity);
+    if (!thumbs || thumbs.video !== videoId || thumbs.brand !== brandId ||
+        !["LIKE", "DISLIKE", "INDIFFERENT"].includes(status)) return;
+    // The API has already saved this value. A click would toggle it or advance twice.
+    var renderer = thumbs.renderer, controller = renderer.polymerController || renderer;
+    thumbs.status = status;
+    if (controller.data && typeof controller.set === "function") controller.set("data.likeStatus", status);
+    if ("likeStatus" in controller) controller.likeStatus = status;
+    renderer.setAttribute("like-status", status);
+    renderer.querySelector("#button-shape-like button")?.setAttribute("aria-pressed", String(status === "LIKE"));
+    renderer.querySelector("#button-shape-dislike button")?.setAttribute("aria-pressed", String(status === "DISLIKE"));
+    sample();
   }
   function metadata(info, bar) {
     var md = navigator.mediaSession && navigator.mediaSession.metadata;
@@ -499,6 +571,7 @@
       }
       var bar = playerBarInfo(probeId !== undefined, info);
       var meta = metadata(info, bar), identity = account();
+      watchThumbs(info, bar, identity);
       // Send account availability even before the player is ready, so DOM fallback can safely
       // attribute a play without borrowing identity from a previous track.
       reportListening();
@@ -574,10 +647,12 @@
   // Future updates can replace this sensor without reloading a tab or leaving duplicate listeners.
   // A legacy boolean marker cannot stop its old interval; content.js ignores its unversioned frames.
   var poller = window.__tcNowPoller = { version: SENSOR_VERSION, revision: SENSOR_REVISION,
+    reflectRating: reflectRating,
     listening: listening,
     onEnded: function (nativeEvent) { handleVideoEnded(nativeVideo(), nativeEvent); },
     lastSampleAt: null, stopped: false, stop: function () {
     poller.stopped = true;
+    thumbObserver?.disconnect();
     clearInterval(timer);
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);

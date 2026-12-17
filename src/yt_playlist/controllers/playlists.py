@@ -51,7 +51,8 @@ class Playlists:
     def device_playlist_entry(self, playlist_id, occurrence):
         return self.repository.device_playlist_entry(playlist_id, occurrence)
 
-    def observe_video(self, track, *, video=None):
+    @staticmethod
+    def _video_input(track, video=None):
         """Keep supplied source evidence for every playlist ingestion path."""
         video = video or track.get('video_id') or track.get('videoId')
         if not video:
@@ -60,16 +61,18 @@ class Playlists:
         if not artist and (track.get('credits') or track.get('artists')):
             artist = ', '.join(person.get('name') or '' for person in track.get('credits') or track['artists']
                                if isinstance(person, dict))
-        return self.tracks.upsert_track(video, track.get('title') or '', artist, **source_fields(track),
+        return dict(video_id=video, title=track.get('title') or '', artist=artist, **source_fields(track),
             thumbnail=track.get('thumbnail') or best_thumb(track.get('thumbnails')), library=False)
 
+    def observe_video(self, track, *, video=None):
+        return self.tracks.upsert_track(**self._video_input(track, video))
+
     def video_entries(self, tracks):
-        entries = []
-        for track in tracks:
-            source_id = self.observe_video(track)
-            source = self.tracks.catalog_subject(source_id)
-            entries.append((source_id, source['recording_id'], track.get('recording_reference')))
-        return entries
+        tracks = list(tracks)
+        sources = self.tracks.upsert_tracks_batch([self._video_input(track) for track in tracks])
+        # Resolve recording identities after local matching has finished for the whole selection.
+        return [(source, self.tracks.catalog_subject(source)['recording_id'], track.get('recording_reference'))
+                for source, track in zip(sources, tracks, strict=True)]
 
     def create_video_playlist(self, title, tracks, *, account_id=None, generated=False, now=None,
                               creation_key=None):
@@ -79,20 +82,21 @@ class Playlists:
                                            account_id=account_id, now=now, creation_key=creation_key)
 
     def save_import_selection(self, title, selected, *, new_slots, account_id, creation_key, now,
-                              existing_id=None, library_origin=None):
+                              existing_id=None, library_origin=None, mirror_attempt=None):
         """Save source-slot occurrences before any provider import work."""
         ordered = [(slot, {**track, 'recording_reference': f'{creation_key}:{slot}'})
                    for slot, track in selected]
         entries = self.video_entries([track for _, track in ordered])
         return self._publish_import_selection(title, ordered, entries, new_slots=new_slots,
             account_id=account_id, creation_key=creation_key, now=now,
-            existing_id=existing_id, library_origin=library_origin)
+            existing_id=existing_id, library_origin=library_origin, mirror_attempt=mirror_attempt)
 
     @finalizer
     def _publish_import_selection(self, title, ordered, entries, *, new_slots, account_id,
-                                  creation_key, now, existing_id, library_origin):
+                                  creation_key, now, existing_id, library_origin, mirror_attempt):
         playlist_id = existing_id or self.create_device_playlist(
-            title, entries, account_id=account_id, creation_key=creation_key, now=now)
+            title, entries, account_id=account_id, creation_key=creation_key, now=now,
+            mirror_attempt=mirror_attempt)
         self.repository.claim_import_occurrences(playlist_id, [
             (slot, entry[0], track['videoId'], entry[2], entry[1])
             for (slot, track), entry in zip(ordered, entries)], now=now,
@@ -303,7 +307,7 @@ class Playlists:
 
     def cleanup_memberships(self):
         facts = self.repository.cleanup_membership_facts(GENERATED_GROUP)
-        keys = {identity: frozenset(values) for identity, values in facts['keys'].items()}
+        keys = {identity: tuple(values) for identity, values in facts['keys'].items()}
         kinds = {playlist.playlist_scope_id: media_kind(facts['types'][playlist.id], populated=bool(keys[playlist.id]))
                  for playlist in facts['playlists']}
         return PlaylistMemberships(facts['playlists'], keys, kinds, facts['excluded'])

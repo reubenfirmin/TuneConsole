@@ -10,12 +10,34 @@ from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.core.sql import in_placeholders
 
 
-_PLAY_QUEUE = (
-    'LEFT JOIN playlist_scopes p ON p.provider_playlist_id=CASE '
-    "WHEN substr(e.playlist_ytm_id,1,6)='RDAMPL' THEN substr(e.playlist_ytm_id,7) ELSE e.playlist_ytm_id END "
-    "AND (p.account_id IS NULL OR p.account_id=e.account_id) AND p.origin='tuneconsole' AND p.adopted=0 "
-)
-_GENERATED_PLAY = '(e.is_generated IS 1 OR p.id IS NOT NULL) AS generated'
+# A queue may have a local membership, an app scope or a YouTube mirror.
+# Keep one row per occurrence even when several sources confirm the same event.
+_LISTENING_PLAYS = """
+    WITH radio AS (
+        SELECT id,provider_playlist_id FROM playlist_scopes
+        WHERE radio_origin=1 OR id IN (SELECT playlist_scope_id FROM radio_sessions WHERE playlist_scope_id IS NOT NULL)
+    )
+    SELECT e.id,e.account_id,e.identity_key,e.video_id,e.played_at,e.playlist_ytm_id,
+           e.membership_ref_id,c.day,c.timezone,e.local_entry_id,e.local_completed_at,e.audible_s,
+           coalesce(nullif(y.effective_duration_s,0),nullif(y.duration_s,0),l.duration_s) track_duration,
+           EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=e.id AND s.source='live') live,
+           EXISTS (SELECT 1 FROM player_events a WHERE a.kind='listen_start' AND a.is_album=1
+                   AND a.account_id=e.account_id AND a.video_id=e.video_id AND a.at=e.played_at
+                   AND a.playlist_ytm_id IS e.playlist_ytm_id) album_start,
+           (e.is_generated IS 1 OR EXISTS (
+               SELECT 1 FROM playlist_scopes p WHERE p.provider_playlist_id=e.queue
+               AND (p.account_id IS NULL OR p.account_id=e.account_id)
+               AND p.origin='tuneconsole' AND p.adopted=0)) generated,
+           (m.playlist_scope_id IN (SELECT id FROM radio) OR e.queue IN (SELECT id FROM radio)
+            OR e.queue IN (SELECT provider_playlist_id FROM radio)) on_air
+    FROM (SELECT pe.*,CASE WHEN substr(playlist_ytm_id,1,6)='RDAMPL' THEN substr(playlist_ytm_id,7)
+                           ELSE playlist_ytm_id END queue FROM play_event_subjects pe) e
+    JOIN play_event_calendar c ON c.event_id=e.id
+    LEFT JOIN playlists m ON m.id=e.membership_ref_id
+    LEFT JOIN track_sources y ON y.video_id=e.video_id
+    LEFT JOIN track_sources l ON l.id=e.local_entry_id
+    WHERE EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=e.id)
+"""
 _SPOTIFY_RECONCILE_DEPENDENCIES = frozenset({
     ('recordings', 'group:catalog'),
     ('track_sources', ''),
@@ -492,17 +514,10 @@ class HistoryRepo(Repo):
     @snapshot_read
     def listening_window_plays(self, since, until, *, live_only=False):
         """One row per exact play with the provenance needed for listening layers."""
-        live_join = 'JOIN' if live_only else 'LEFT JOIN'
+        live = ' AND live' if live_only else ''
         return [dict(row) for row in self.conn.execute(
-            'SELECT DISTINCT e.id, e.account_id, e.identity_key, e.video_id, e.played_at, e.playlist_ytm_id, '
-            f's.event_id IS NOT NULL AS live, {_GENERATED_PLAY}, '
-            'COALESCE(NULLIF(y.effective_duration_s,0),NULLIF(y.duration_s,0),l.duration_s) AS track_duration, '
-            'e.local_entry_id,e.local_recording_reference,e.audible_s,e.local_completed_at '
-            f"FROM play_event_subjects e {live_join} play_event_sources s ON s.event_id=e.id AND s.source='live' "
-            'LEFT JOIN track_sources y ON y.video_id=e.video_id '
-            'LEFT JOIN track_sources l ON l.id=e.local_entry_id '
-            f'{_PLAY_QUEUE}'
-            'WHERE e.played_at BETWEEN ? AND ? ORDER BY e.played_at,e.id', (since, until))]
+            _LISTENING_PLAYS + f' AND e.played_at BETWEEN ? AND ?{live} ORDER BY e.played_at,e.id',
+            (since, until))]
 
     @snapshot_read
     def live_play_activity(self, since, until):
@@ -515,22 +530,26 @@ class HistoryRepo(Repo):
     def taste_replay_page(self, after, until, *, limit):
         """Original exact observations, ordered by occurrence and a stable tie-breaker."""
         return [dict(row) for row in self.conn.execute(
-            'SELECT DISTINCT e.id,e.account_id,e.identity_key,e.played_at,c.day,e.playlist_ytm_id, '
-            f'{_GENERATED_PLAY} '
-            'FROM play_event_subjects e JOIN play_event_calendar c ON c.event_id=e.id '
-            f'{_PLAY_QUEUE}'
-            'WHERE (e.played_at,e.id)>(?,?) AND e.played_at<=? '
-            'AND EXISTS (SELECT 1 FROM play_event_sources s WHERE s.event_id=e.id) '
+            _LISTENING_PLAYS + ' AND (e.played_at,e.id)>(?,?) AND e.played_at<=? '
             'ORDER BY e.played_at,e.id LIMIT ?', (*after, until, limit))]
 
     @snapshot_read
-    def taste_rating_page(self, after, until, *, limit):
+    def taste_rating_page(self, after, until, *, limit, active=False):
+        # The action history remains available to attribution. Only the learning
+        # projection replaces a withdrawn vote, scoped to its account and video.
+        condition = "a.status='LIKE'"
+        if active:
+            condition = """a.status IN ('LIKE','DISLIKE') AND NOT EXISTS (
+                SELECT 1 FROM player_events later WHERE later.kind='confirmed_rating'
+                AND later.account_id=a.account_id AND later.video_id=a.video_id
+                AND later.rating_source IN ('api','action') AND later.at<=?
+                AND (later.at,later.rating_action_id)>(a.at,a.id))"""
         return [dict(row) for row in self.conn.execute(
-            'SELECT a.id,a.account_id,r.identity_key,a.at played_at,cal.listening_timezone AS timezone '
+            'SELECT a.id,a.account_id,r.identity_key,a.at played_at,a.status,cal.listening_timezone AS timezone '
             f'FROM {rating_actions.VIEW} a JOIN track_sources y USING(video_id) JOIN recordings r ON r.id=y.recording_id '
             'LEFT JOIN accounts cal ON cal.id=a.account_id '
-            "WHERE a.status='LIKE' AND a.source IN ('api','action') AND (a.at,a.id)>(?,?) "
-            'AND a.at<=? ORDER BY a.at,a.id LIMIT ?', (*after, until, limit))]
+            f"WHERE {condition} AND a.source IN ('api','action') AND (a.at,a.id)>(?,?) "
+            'AND a.at<=? ORDER BY a.at,a.id LIMIT ?', (*([until] if active else []), *after, until, limit))]
 
     @snapshot_read
     def taste_rating_revision(self, through):
@@ -561,10 +580,10 @@ class HistoryRepo(Repo):
         return tuple(row)
 
     @snapshot_read
-    def next_taste_like(self, after):
+    def next_taste_rating(self, after):
         return self.conn.execute(
-            f"SELECT MIN(at) FROM {rating_actions.VIEW} WHERE status='LIKE' "
-            "AND source IN ('api','action') AND at>?", (after,)).fetchone()[0]
+            f"SELECT MIN(at) FROM {rating_actions.VIEW} WHERE source IN ('api','action') AND at>?",
+            (after,)).fetchone()[0]
 
     @synchronized
     def record_takeout_import(self, fingerprint, account_id, imported_at, observed_start, observed_end, unparsed_dates) -> int:

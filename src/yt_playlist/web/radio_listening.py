@@ -45,9 +45,12 @@ class RadioListening:
         self.store, self.policy = store, policy
         self.lock, self.now_fn = lock, now_fn
 
-    def record_seed_choice(self, menu_id, option_id, episode_id, requested_at):
-        choice_evidence.safe_respond(self.store, menu_id, 'choice', requested_at,
-            option_id=option_id, details={'episode_id': episode_id})
+    def record_seed_choice(self, menu_id, option_id, episode_id, published_at, *, requested_at=None):
+        details = {'episode_id': episode_id}
+        if requested_at is not None:
+            details['launch_requested_at'] = requested_at
+        choice_evidence.safe_respond(self.store, menu_id, 'choice', published_at,
+            option_id=option_id, details=details)
 
     def _set_offer_context(self, planned, s, history):
         planned.offer_time = self.now_fn()

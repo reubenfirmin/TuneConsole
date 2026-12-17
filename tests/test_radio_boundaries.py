@@ -82,7 +82,7 @@ def test_stop_while_a_refill_is_running_cannot_publish_or_reactivate_it(poc, mon
         release.set()
     wait_for_preparation(controller)
     assert controller.ctx.store.playlists.device_playlist(session.local_id) == saved
-    assert frames == before
+    assert frames == [*before, {'type': 'radio-session', 'stop': True}]
     assert controller.persistence.load()['stopped']
 
 

@@ -139,7 +139,8 @@
     </tr></thead>
     <tbody x-ref="body">
     {% for b in bans %}
-      <tr class="srow" data-title="{{ b.title|lower }}" data-artist="{{ b.artist|lower }}" data-album="{{ b.album|lower }}">
+      <tr class="srow" data-curve-recording="{{ b.recording_id or '' }}" data-curve-video="{{ b.video_id or '' }}"
+          data-title="{{ b.title|lower }}" data-artist="{{ b.artist|lower }}" data-album="{{ b.album|lower }}">
         <td>
           {% from '_partials/thumbnails.html' import track_thumbnail %}
           {{ track_thumbnail(b.thumbnail, b.title, recording_id=b.recording_id, video_id=b.video_id) }}

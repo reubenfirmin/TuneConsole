@@ -12,6 +12,71 @@ from yt_playlist.rec import group_learning, permanent_taste, rec_params, transie
 DAY = 86400
 
 
+def test_graduation_requires_a_live_window_and_keeps_an_earned_one():
+    def weight(units):
+        return permanent_taste.reading(permanent_taste.graduate(units, 30, through='2026-09-30'))['weight']
+
+    units = {'2026-06-01': ['a', 1.], '2026-06-05': ['b', .25]}
+    assert weight({**units, '2026-07-01': ['c', .25]}) == 1.
+    assert weight({**units, '2026-06-30': ['c', .25]}) > 1.
+    assert weight({**units, '2026-06-30': ['c', .25, {'known_day':'2026-07-02'}]}) == 1.
+    assert weight({**units, '2026-06-30': ['a', .25]}) == 1.
+    assert weight({**units, '2026-06-30': ['c', .25],
+                   '2026-08-01': ['d', 1., {'direction': -1, 'at': 1}]}) == 1.
+
+
+@pytest.mark.parametrize('page_size', [1, 32])
+def test_history_cannot_graduate_expired_plays_or_withdrawn_ratings(store, page_size):
+    account = store.accounts.upsert_account('listener', None, True)
+    key = _track(store, 'dated', 'Song', 'Dated', 'rock')
+    at = 25 * DAY + 43200
+    for day in (0, 1, 61):
+        store.history.record_play_event(account, key, 'dated', at+day*DAY, source_timezone='UTC')
+    store.tracks.record_item_ratings(account, {'dated':'LIKE'}, source='api', now=at+61*DAY+30)
+    axis = 'artist:Dated'
+    assert axis not in _complete(store, at+62*DAY, page_size)['weights']
+    for day in (63, 64):
+        store.history.record_play_event(account, key, 'dated', at+day*DAY, source_timezone='UTC')
+    assert _complete(store, at+65*DAY, page_size)['weights'][axis] > 1.
+    store.tracks.record_item_ratings(account, {'dated':'INDIFFERENT'}, source='api', now=at+67*DAY)
+    permanent_taste.prepare(store, at+68*DAY, page_size=page_size)
+    assert axis not in store.rec_proposals.get_proposals(PERMANENT_SURFACE)['weights']
+    result = _complete(store, at+68*DAY, page_size)
+    assert axis not in result['weights']
+    assert all(e['source'] != 'Like' for e in result['evidence'][axis])
+
+
+def test_three_separate_dislikes_can_establish_a_negative_preference(store):
+    account = store.accounts.upsert_account('listener', None, True)
+    for day in range(3):
+        video = f'no-{day}'
+        _track(store, video, video, 'No', 'rock')
+        store.tracks.record_item_ratings(account, {video:'DISLIKE'}, source='api', now=(25+day)*DAY)
+    result = _complete(store, 30*DAY, page_size=1)
+    assert result['weights']['artist:No'] < 1.
+    assert result['facets']['artist:No']['direction'] == -1
+
+
+def test_late_metadata_cannot_qualify_a_new_facet_after_dormancy(store):
+    account = store.accounts.upsert_account('listener', None, True)
+    key = _track(store, 'late', 'Late', 'Artist', 'rock')
+    start = 25 * DAY + 3600
+    for day in range(3):
+        store.history.record_play_event(account, key, 'late', start + day * DAY, source_timezone='UTC')
+    store.tracks.record_item_ratings(account, {'late': 'LIKE'}, source='api', now=start + 2 * DAY + 1)
+    first = _complete(store, start + 3 * DAY)
+    assert first['weights']['artist:Artist'] > 1
+    _complete(store, start + 70 * DAY)
+    track = store.tracks.track_ids_for_videos(['late'])['late']
+    store.tracks.set_track_genre(track, 'techno')
+    # Another observation triggers a replay with the changed metadata.
+    _track(store, 'other', 'Other', 'Elsewhere', 'rock')
+    store.tracks.record_item_ratings(account, {'other': 'LIKE'}, source='api', now=start + 71 * DAY)
+    updated = _complete(store, start + 72 * DAY)
+    assert updated['weights']['artist:Artist'] > 1
+    assert 'genre:techno' not in updated['weights']
+
+
 def _track(store, video, title, artist, genre):
     track = store.tracks.upsert_track(video, title, artist)
     store.tracks.set_track_genre(track, genre)
@@ -23,6 +88,32 @@ def _complete(store, until, page_size=2):
         if not permanent_taste.prepare(store, until, page_size=page_size):
             return store.rec_proposals.get_proposals(PERMANENT_SURFACE)
     raise AssertionError('Listener replay did not finish')
+
+
+def test_stage_handoffs_retain_one_onset_and_only_fetch_the_tail(file_backed_store, monkeypatch):
+    store = file_backed_store
+    account = store.accounts.upsert_account('listener', None, True)
+    key = _track(store, 'stage', 'Stage', 'Stages', 'rock')
+    at = 30 * DAY + 3600
+    store.history.record_play_event(account, key, 'stage', at, source_timezone='UTC')
+    first = _complete(store, at + 10)['current']
+    stages = first['stages']
+    assert [len(stages[s]) for s in ('now', 'today', 'recent')] == [1, 0, 0]
+    onset = stages['now'][0]
+    history = type(store.history)
+    original = history.listening_window_plays
+    reads = []
+
+    def observe(repo, since, until):
+        reads.append(since)
+        return original(repo, since, until)
+
+    monkeypatch.setattr(history, 'listening_window_plays', observe)
+    earlier = _complete(store, at + 12 * 3600)['current']
+    assert earlier['stages'] == {'now': [], 'today': [onset], 'recent': []}
+    recent = _complete(store, at + DAY)['current']
+    assert recent['stages'] == {'now': [], 'today': [], 'recent': [onset]}
+    assert reads == [first['through'], earlier['through']]
 
 
 def test_restartable_baseline_uses_real_dates_and_independent_support(file_backed_store):
@@ -67,7 +158,10 @@ def test_restartable_baseline_uses_real_dates_and_independent_support(file_backe
     expected = {**result['weights'], 'genre:blocked': 0.}
     assert store.rec_model.baseline_weights(now) == expected
     assert store.rec_model.baseline_weights(now + 300 * DAY) == expected
-    assert _complete(store, now + 300 * DAY) == result
+    idle = _complete(store, now + 300 * DAY)
+    assert idle['weights'] == result['weights']
+    assert not any(idle['current']['stages'].values())
+    assert 'artist:Rock artist' not in idle['facets']
     assert store.rec_model.weight_records()['artist:Legacy']['weight'] == 2.
 
 

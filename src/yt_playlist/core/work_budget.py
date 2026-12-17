@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from typing import Callable
 
 from yt_playlist.core.work_errors import WorkBudgetExceeded
+from yt_playlist.util.retry import NonRetryableError
 
 _CURRENT_WORK = ContextVar("tuneconsole_activity", default=None)
 _CANCELLATION = ContextVar("tuneconsole_cancellation", default=None)
 _DEADLINE = ContextVar("tuneconsole_work_deadline", default=None)
 
 
-class WorkClosing(RuntimeError):
+class WorkClosing(NonRetryableError):
     pass
 
 

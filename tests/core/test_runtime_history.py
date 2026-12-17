@@ -7,7 +7,6 @@ from yt_playlist.repos import artist_credit_storage as artist_credits
 from yt_playlist.repos import credit_retention
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.migrations import retire_credit_checkpoint
 
 
 def retention_step(store, now):
@@ -90,24 +89,6 @@ def test_preparation_rolls_back_and_resumes_without_deleting_current_evidence(st
     assert store.conn.execute('SELECT is_capture_head FROM artist_credit_observations WHERE id=?', (second,)).fetchone()[0] == 1
     assert store.conn.execute('SELECT retired FROM artist_credit_observations WHERE id=?', (first,)).fetchone()[0] == 1
     assert not retention_step(store, 31 * DAY)
-
-
-def test_installed_legacy_captures_retire_but_current_unknown_selection_survives(store):
-    entry = store.tracks.upsert_track('v', 'Song', 'Initial', None, 200)
-    credit = store.conn.execute('SELECT credit_id FROM artist_credit_observations LIMIT 1').fetchone()[0]
-    with atomic_write(store):
-        old = store.conn.execute('INSERT INTO artist_credit_observations(entry_id,credit_id,source,processing_count,capture_kind) '
-                                 "VALUES (?,?,?,1,'legacy_capture')", (entry, credit, 'legacy_literal')).lastrowid
-    assert not retention_step(store, 1)
-    assert store.conn.execute('SELECT 1 FROM artist_credit_observations WHERE id=?', (old,)).fetchone()
-    with atomic_write(store):
-        store.conn.execute('DROP INDEX ix_artist_credit_expiry')
-        store.conn.execute(retire_credit_checkpoint.OLD)
-        store.conn.execute("INSERT INTO settings VALUES('artist_credit_retention','{}')")
-        retire_credit_checkpoint.install(store.conn, None)
-        retire_credit_checkpoint.validate(store.conn)
-    assert not store.conn.execute('SELECT 1 FROM artist_credit_observations WHERE id=?', (old,)).fetchone()
-    assert store.conn.execute('SELECT count(*) FROM artist_credit_observations WHERE is_selected=1').fetchone()[0] == 1
 
 
 def test_replay_protects_immutable_credit_members_after_observation_expiry(store):

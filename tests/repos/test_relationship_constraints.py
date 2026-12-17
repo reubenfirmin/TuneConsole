@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from yt_playlist.core.migrations import Migration,MigrationError,migrate
 from yt_playlist.composition.store import Store
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import capture_template

@@ -4,8 +4,8 @@ Worker calculations run on a bounded executor with query-only connections.
 They submit synchronous finalizers to the coordinator and may wait for those
 results; the coordinator never waits for a calculation. Frontend writes take
 priority over queued finalizers. Explicitly independent calculations may share
-two bounded reader slots; evidence and explicit user calculations each retain
-one independent reader slot. All local publications still use the sole writer.
+two bounded reader slots. Evidence, interactive calculations and custom commands
+each retain one slot. All local publications still use the sole writer.
 """
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
@@ -21,12 +21,14 @@ import time
 from typing import Protocol
 
 from yt_playlist.core.domain_lock import require_unlocked
+from yt_playlist.core.worker_phases import WorkerClock
 
 
 URGENT = 0
 EVIDENCE = 1
 INTERACTIVE = 2
 BACKGROUND = 3
+CUSTOM_COMMAND = 4
 _CURRENT = ContextVar('tuneconsole_worker_coordinator', default=None)
 _FINALIZER = ContextVar('tuneconsole_worker_finalizer', default=None)
 _PRIORITY = ContextVar('tuneconsole_worker_priority', default=BACKGROUND)
@@ -261,8 +263,8 @@ class WorkerTurn:
         if coordinator.writer is not None:
             from yt_playlist.core.db_context import RequestRead
             from yt_playlist.core.read_role import background_reads
-            # Explicit user calculations use ordinary request reader capacity.
-            if self.priority != INTERACTIVE:
+            # User actions use ordinary request reader capacity.
+            if self.priority not in (INTERACTIVE, CUSTOM_COMMAND):
                 phase.enter_context(background_reads())
             phase.enter_context(RequestRead(coordinator.writer).entered())
 
@@ -283,6 +285,7 @@ class WorkerCoordinator:
     def __init__(self, writer=None, *, clock=time.monotonic):
         self.writer = writer
         self.clock = clock
+        self.phase_clock = WorkerClock(clock)
         self._condition = threading.Condition()
         self._turns = {}
         self._cancelled = set()
@@ -317,10 +320,9 @@ class WorkerCoordinator:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stopping = False
-            # Two independent maintenance calculations, one evidence drain and
-            # one explicit user calculation. A long sync or stream replacement
-            # must not keep Start/Apply waiting for maintenance to finish.
-            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='worker-reader')
+            # A script can run for minutes. Keep its serial queue independent
+            # of both maintenance readers, evidence and interactive work.
+            self._executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix='worker-reader')
             self._thread = threading.Thread(target=self._run, name='worker-coordinator', daemon=True)
             self._thread.start()
 

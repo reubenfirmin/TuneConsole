@@ -16,6 +16,7 @@ from tests.repository_mock_support import no_database, repository_store
 @pytest.fixture
 def vector_store(no_database):
     return repository_store(
+        values={'memoized_read': lambda name, prepare: prepare()},
         settings={'get_setting': None},
         rec_model={'get_rec_vectors': [], 'content_generation': {'library': []}},
     )

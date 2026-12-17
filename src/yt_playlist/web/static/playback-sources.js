@@ -56,8 +56,59 @@
     return 'retry';
   }
 
+  function measureLocalLevels(audio, playId) {
+    const url = audio.getAttribute('src');
+    if (!url?.startsWith(LOCAL_AUDIO_PREFIX) || !audio.captureStream || !window.AudioContext) return;
+    let stream, context, analyser;
+    const localId = decodeURIComponent(url.slice(LOCAL_AUDIO_PREFIX.length));
+    let bucket = -1, total = 0, count = 0, peak = 0;
+    function stop() {
+      audio.removeEventListener('timeupdate', sample);
+      stream?.getTracks().forEach(track => track.stop());
+      context?.close().catch(() => {});
+    }
+    // Analyse a copy. The HTML audio element remains the sole audible output.
+    try {
+      stream = audio.captureStream();
+      context = new AudioContext();
+      analyser = context.createAnalyser();
+      context.createMediaStreamSource(stream).connect(analyser);
+    } catch (error) {
+      stop();
+      return;
+    }
+    const samples = new Float32Array(analyser.fftSize);
+    function sample() {
+      const position = audio.currentTime, duration = audio.duration;
+      if (context.state !== 'running' || audio.paused || audio.seeking || audio.muted || !audio.volume ||
+          audio.readyState < 2 || !Number.isFinite(duration) || !(position >= 0 && position < duration)) return;
+      analyser.getFloatTimeDomainData(samples);
+      const index = Math.floor(position / duration * 100);
+      if (index !== bucket) {
+        bucket = index;
+        total = count = peak = 0;
+      }
+      for (const x of samples) {
+        total += x * x;
+        peak = Math.max(peak, Math.abs(x));
+      }
+      count += samples.length;
+      window.playbackStatus.sendLocalLevels(localId, playId, [[bucket, Math.min(1, total / count), Math.min(1, peak)]]);
+    }
+    audio.addEventListener('timeupdate', sample);
+    return stop;
+  }
+
   function localSource(progress) {
     const audio = document.body.appendChild(document.createElement('audio'));
+    let stopLevels, playId;
+    function finishLevels() {
+      stopLevels?.();
+      stopLevels = null;
+    }
+    audio.addEventListener('playing', () => { stopLevels ||= measureLocalLevels(audio, playId); });
+    for (const event of ['pause', 'ended', 'emptied', 'error', 'seeking']) audio.addEventListener(event, finishLevels);
+    window.addEventListener('pagehide', finishLevels);
     let lastAudible = null;
     function reportProgress() {
       if (audio.getAttribute('src') && Number.isFinite(audio.duration)) {
@@ -97,6 +148,7 @@
     return {
       reportProgress,
       async start(entry, onEnded, signal, onFailure, position) {
+        playId = String(Date.now());
         lastAudible = null;
         ended = onEnded;
         failed = () => onFailure(audio.error || new Error('Local audio failed'));
@@ -119,6 +171,7 @@
         }
       },
       async stop() {
+        finishLevels();
         lastAudible = null;
         if (ended) audio.removeEventListener('ended', ended);
         if (failed) audio.removeEventListener('error', failed);

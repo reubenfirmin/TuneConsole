@@ -15,11 +15,11 @@ def bootstrap(conn, registry, changes, now, *, validation):
 
 def install_release(conn, now):
     baseline = destination_schema.release_definition()
-    install(conn, baseline['statements'], baseline['seeds'], baseline['regular_history'], now,
-            numbered=baseline['numbered_history'])
+    install(conn, baseline['destination_statements'], baseline['destination_seeds'],
+            baseline['regular_history'], now)
 
 
-def install(conn, statements, seeds, changes, now, *, numbered=()):
+def install(conn, statements, seeds, changes, now):
     if not conn.in_transaction:
         raise MigrationError('Destination bootstrap requires an owned transaction')
     if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
@@ -45,9 +45,6 @@ def install(conn, statements, seeds, changes, now, *, numbered=()):
             conn.execute(sql)
         conn.executemany('INSERT INTO schema_changes VALUES (?,?,?)',
                          [(version, name, now) for version, name in changes])
-        if numbered:
-            conn.executemany('INSERT INTO schema_migrations VALUES (?,?,?)',
-                             [(version, name, now) for version, name in numbered])
         for sql in guards:
             conn.execute(sql)
         if conn.execute('PRAGMA foreign_key_check').fetchone():

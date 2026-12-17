@@ -43,6 +43,10 @@ def _ws_barrier(ws, bridge, *, timeout=3):
     worker = threading.Thread(target=probe, daemon=True)
     worker.start()
     request = _receive_json(ws, timeout=timeout)
+    # Queue updates and Stop are one-way controls. They can arrive before
+    # the probe on a joined radio session and need no reply.
+    while request.get('type') == 'radio-session' and 'id' not in request:
+        request = _receive_json(ws, timeout=timeout)
     ws.send_json({'id': request['id'], 'status': 200, 'body': '{}'})
     assert done.wait(timeout), 'WS barrier did not complete'
     assert not errors, errors[0]

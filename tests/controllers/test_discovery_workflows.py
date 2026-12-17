@@ -81,17 +81,16 @@ def test_catalog_population_bounds_requests_respects_exact_ownership_and_remembe
 
 def test_cluster_query_expands_then_detached_ring_keeps_recording_and_album_limits():
     from yt_playlist.controllers.clusters import ClusterQuery
-    rows = {str(i): dict(video_id=f'v{i}', title=f'Song {i}', artist='Artist',
+    rows = {str(i): dict(recording_id=i+1, in_library=True, genre='Jazz', title=f'Song {i}', artist='Artist',
                          album='Same album' if i < 3 else 'Another album', thumbnail=None) for i in range(5)}
-    query = Mock(spec_set=['tracks_by_keys', 'track_genres'])
-    query.tracks_by_keys.side_effect = lambda keys: {key: rows[key] for key in keys if key in rows}
-    query.track_genres.return_value = {key: 'Jazz' for key in rows}
+    evidence = Mock(spec_set=['playable_recordings'])
+    evidence.playable_recordings.side_effect = lambda keys, **_: {key: rows[key] for key in keys if key in rows}
     genres = Mock(spec_set=['feature_axes'])
     genres.feature_axes.return_value = {'Jazz': ('jazz', None)}
     expand = Mock(return_value=[(key, 1 - int(key)/10) for key in rows])
-    command = ClusterQuery(query, Mock(), genres, Mock(), rank_candidates=expand, geometry=Mock())
+    command = ClusterQuery(Mock(), genres, evidence, rank_candidates=expand, geometry=Mock(), maximum_duration=600)
     payload, offered = command.expansion({'pos_keys': ['seed'], 'k': 6})
-    assert [row['video_id'] for row in payload['ring']] == ['v0', 'v1', 'v3', 'v4']
+    assert [row['recording_id'] for row in payload['ring']] == [1, 2, 4, 5]
     assert offered == []
     assert expand.call_args.kwargs['topn'] == 24
     assert all(row['family'] == 'jazz' for row in payload['ring'])
@@ -227,20 +226,20 @@ def test_discovery_page_reads_each_pool_and_impressions_use_the_existing_owner()
 
 
 def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command():
-    rows = {key: {'video_id': key, 'title': key, 'artist': 'Artist', 'album': '', 'thumbnail': None}
-            for key in ('library', 'cold', 'central')}
-    store = repository_store(query={'tracks_by_keys': {'library': rows['library'], 'central': rows['central']}},
-        discovery={'playable_discoveries_by_keys': {'cold': rows['cold']}}, recipes={}, evidence={}, model={})
+    rows = {key: {'recording_id': i, 'title': key} for i, key in enumerate(('library', 'cold', 'central'), 1)}
+    store = repository_store(query={}, discovery={}, recipes={}, evidence={'playable_recordings': rows}, model={})
     save_playlist = Mock(return_value=9)
     saved_selection = Mock()
     recipe = Mock(return_value=({'model': 'cluster'}, ['cold', 'library', 'central']))
     command = Clusters(store.query, store.discovery, store.recipes, store.evidence, store.model,
-        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, save_playlist=save_playlist,
+        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, save_playlist=save_playlist, maximum_duration=lambda: 600,
         record=Mock(), saved_selection=saved_selection, now=lambda: 1000, logger=Mock())
     result = command.save('Mix', ['library', 'cold'], ['central'], ['Artist'], ['jazz'], 'shuffle', {'nodes': []})
     assert result['added'] == 3 and result['pid'] == 9
     recipe.assert_called_once_with(['library', 'cold', 'central'], ['Artist'], ['jazz'], journey='shuffle')
-    assert [track['video_id'] for track in save_playlist.call_args.args[1]] == ['cold', 'library', 'central']
+    assert save_playlist.call_args.args[1] == [
+        {'key': 'cold', 'recording_id': 2}, {'key': 'library', 'recording_id': 1},
+        {'key': 'central', 'recording_id': 3}]
     assert save_playlist.call_args.kwargs == {'recipe': {'model': 'cluster'},
                                               'canvas': {'nodes': []}, 'now': 1000}
     saved_selection.assert_called_once_with(9, save_playlist.call_args.args[1], {'model': 'cluster'})

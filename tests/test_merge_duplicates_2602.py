@@ -1,6 +1,8 @@
 """Tests for #2602: /merge alternate-version grouping, contiguous placement, and Only picking."""
 from types import SimpleNamespace
 
+import pytest
+
 from tests.conftest import FakeClient, _track
 from tests.web_support import _client, complete_merge_update
 from yt_playlist.controllers.merge_drafts import edit, member_tracks, ordered
@@ -22,7 +24,7 @@ def test_member_tracks_groups_alternate_versions_and_orders_contiguously():
     ]
     seq_b = [
         ('k-open', 'v-open', 'Opening', 'Artist One', 200, 1),
-        ('k-lg-554', 'v-lg-554', 'L&G Psychedelic', 'Almunia', 354, 1),
+        ('k-lg-554', 'v-lg-554', 'L&G Psychedlic', 'Almunia', 354, 1),
         ('k-unique-b', 'v-ub', 'Detour', 'Artist Four', 190, 1),
         ('k-end', 'v-end', 'Closing', 'Artist Three', 220, 1),
     ]
@@ -53,7 +55,37 @@ def test_member_tracks_groups_alternate_versions_and_orders_contiguously():
     ducks_tids = [r['tid'] for r in ordered(tracks, {'sort': 'playlist', 'mode': 'ducks', 'pick': {}})]
     assert abs(ducks_tids.index('k:k-lg-554') - ducks_tids.index('k:k-lg-617')) == 1
     assert max(ducks_tids.index('k:k-lg-554'), ducks_tids.index('k:k-lg-617')) < ducks_tids.index('k:k-unique-b')
-    assert ducks_tids.index('k:k-unique-b') < ducks_tids.index('k:k-mid') or True  # both are single-playlist odd ducks
+    assert max(ducks_tids.index('k:k-lg-554'), ducks_tids.index('k:k-lg-617')) < ducks_tids.index('k:k-mid')
+
+
+@pytest.mark.parametrize('title,artist,grouped', [
+    ('L&G Psychdelic', 'Almunia', True),
+    ('L&G Psychedlc', 'Almunia', True),
+    ('L&G Psychedelic', 'Almniaa', True),
+    ('L&G Psychedlic (Live)', 'Almuni', True),
+    ('L&G Psychedlc', 'Almuni', False),
+    ('L&G Psychedlic', 'Almniaa', False),
+    ('L&G Psychedelic', '', False),
+    ('', 'Almunia', False),
+])
+def test_merge_shares_two_edits_between_title_and_artist(title, artist, grouped):
+    _, tracks = member_tracks([_pl(1, 'A'), _pl(2, 'B')], {}, [
+        [('long', 'v1', 'L&G Psychedelic', 'Almunia', 377, 1)],
+        [('short', 'v2', title, artist, 354, 1)],
+    ])
+    assert len(tracks) == 2
+    assert tracks[0]['alt_group'] == tracks[1]['alt_group']
+    assert (tracks[0]['alt_group'] is not None) == grouped
+
+
+def test_only_cannot_exclude_a_distant_song_through_a_chain_of_typos():
+    members, tracks = member_tracks([_pl(1, 'A'), _pl(2, 'B')], {}, [
+        [('first', 'v1', 'Sunrise', 'Almunia', 200, 1),
+         ('last', 'v3', 'Sunshine', 'Almunia', 300, 1)],
+        [('middle', 'v2', 'Sunrine', 'Almunia', 250, 1)],
+    ])
+    params = edit({'excluded': [], 'pick': {}}, members, tracks, 'only', 'k:middle')
+    assert len(params['excluded']) == 1
 
 
 def test_edit_only_selects_one_version_switches_and_preserves_multi_select():
@@ -86,7 +118,7 @@ def test_merge_routes_render_version_group_border_only_button_and_apply(store):
     t_open = store.tracks.upsert_track('v-open', 'Opening', 'Opener', None, 180, 1)
     t_mid = store.tracks.upsert_track('v-mid', 'Middle', 'MidArtist', None, 200, 1)
     t_lg_a = store.tracks.upsert_track('v-lga', 'L&G Psychedelic', 'Almunia', None, 377, 1)
-    t_lg_b = store.tracks.upsert_track('v-lgb', 'L&G Psychedelic', 'Almunia', None, 354, 1)
+    t_lg_b = store.tracks.upsert_track('v-lgb', 'L&G Psychedlic', 'Almunia', None, 354, 1)
     # Also test a catalog version_group relationship linking two differently named versions.
     t_vg_1 = store.tracks.upsert_track('v-vg1', 'Alpha Prelude', 'VG Artist', None, 250, 1)
     t_vg_2 = store.tracks.upsert_track('v-vg2', 'Omega Reprise', 'VG Artist', None, 140, 1)
@@ -106,7 +138,7 @@ def test_merge_routes_render_version_group_border_only_button_and_apply(store):
                 _track('v-lga', 'L&G Psychedelic', 'Almunia', 377),
                 _track('v-vg1', 'Alpha Prelude', 'VG Artist', 250)],
         'PLB': [_track('v-open', 'Opening', 'Opener', 180),
-                _track('v-lgb', 'L&G Psychedelic', 'Almunia', 354),
+                _track('v-lgb', 'L&G Psychedlic', 'Almunia', 354),
                 _track('v-mid', 'Middle', 'MidArtist', 200),
                 _track('v-vg2', 'Omega Reprise', 'VG Artist', 140)],
     })

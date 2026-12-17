@@ -15,7 +15,7 @@
   <table class="taste-experiment-table" aria-label="{{ title }}">
     <thead><tr><th scope="col">Song</th>{% for p in selected %}<th scope="col">{{ p.name }}</th>{% endfor %}</tr></thead>
     <tbody>{% for row in items %}
-      <tr>
+      <tr data-curve-recording="{{ row.track.recording_id or '' }}" data-curve-video="{{ row.track.video_id or '' }}">
         <th scope="row">{{ tracks.song(row.track) }}</th>
         {% for result in row.results %}
         {% set d = result.decision %}

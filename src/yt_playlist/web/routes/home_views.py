@@ -2,6 +2,7 @@
 from fastapi import Response
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
+from yt_playlist.core.worker_coordinator import INTERACTIVE
 from yt_playlist.composition.home_board_composition import board
 from yt_playlist.rec.home_prepared import card_record_gate
 from yt_playlist.web import artist_links
@@ -37,7 +38,7 @@ def prepare_attempt(request):
 def after_response(ctx, label, operation, args):
     try:
         if not ctx.store.activity_paused and not getattr(ctx.store, '_evidence_maintenance', 0):
-            ctx.work.worker('home_followup', operation, *args)()
+            ctx.work.start_worker(operation, args=args, worker='home_followup', priority=INTERACTIVE).result()
     except WorkClosing:
         return
     except Exception:

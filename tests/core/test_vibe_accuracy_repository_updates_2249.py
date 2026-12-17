@@ -1,15 +1,8 @@
 """Complete Vibe input transactions own one accuracy notification."""
-from contextlib import closing
-from dataclasses import replace
 from yt_playlist.core import sqlite as sqlite3
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from tests.core.predecessor_catalog import seed_entry
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_vibe_accuracy_triggers as upgrade
 from yt_playlist.repos.vibe_predictions import RETAIN_SECONDS
 from yt_playlist.core.vibe_publication import PreparedVibes
 from yt_playlist.repos import vibe_model_queries
@@ -40,52 +33,6 @@ def publication(store, rid, *, count=1, source='audio_measurement', forecast=10.
 def snapshot(conn):
     return {table: list(map(tuple, conn.execute(f'SELECT * FROM {table} ORDER BY 1')))
             for table in ('measurements', 'predictions', 'recording_vibes', 'collection_file_writes', 'rec_vibe_pending')}
-
-
-def test_cutover_preserves_inputs_and_rolls_back_interrupted_removal(tmp_path, monkeypatch):
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:313])
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade312.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:312])
-            migrate(conn)
-            store.init_schema()
-        entry = seed_entry(conn, 'accuracy-owner', 'Accuracy owner', 'Artist')
-        rid = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-        # Seed the C312 format directly; current repositories target the
-        # destination schema, including columns added after this cutover.
-        with conn.atomic():
-            conn.execute('INSERT INTO measurements(recording_id,vibe,score,support,source,input_digest,measured_at) '
-                         "VALUES (?,'relax',.7,1,'audio_measurement','owner-1',20)", (rid,))
-            conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,predicted_at,'
-                         'provenance_fingerprint,provenance_bytes,provenance_state) '
-                         "VALUES (?,'relax',.4,1,'artist',10,?,1,'ready')", (rid, b'a'*32))
-        VibeModelsRepo(store).reserve_file('a'*64, 50)
-        before = snapshot(conn)
-        history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[312]
-
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted removal')
-
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:312], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted removal'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        remaining = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert set(triggers) - remaining == set(upgrade.NAMES)
-        assert (len(triggers), len(remaining)) == (292, 283)
-        assert snapshot(conn) == before
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:-1] == history
-        store.init_schema()
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 @pytest.mark.parametrize('source,forecast,predictions,expected', [

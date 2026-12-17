@@ -195,22 +195,34 @@ def build_file_metadata(snapshot, identity):
 
 
 def apply_file_metadata(music, identity, metadata):
-    if music.metadata(identity) is None:
+    snapshot = music.snapshot
+    row = snapshot.get('files', {}).get(identity)
+    if row is None or row['root'] not in snapshot.get('folders', {}):
         return False
-    with music.lock:
-        snapshot = music._published[0]
-        files = snapshot['files']
-        row = files.get(identity)
-        if row is None or row['root'] not in snapshot.get('folders', {}):
-            return False
+    # Identification can publish between reading the form's file and saving
+    # it. Compare against the actual input snapshot, then reapply just the
+    # submitted fields once if the writer kept newer facts for the same file.
+    for _ in range(2):
         original = original_metadata(row)
         values = {field: value for field, value in {**row.get('metadata', {}), **metadata}.items()
                   if value != original[field]}
         updated = {**row, 'metadata': values}
         if updated == row:
             return True
-        next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
-    music._publish(next_snapshot)
+        next_snapshot = {**snapshot, 'files': {**snapshot['files'], identity: updated}}
+        music._publish(next_snapshot, previous_files=snapshot)
+        with music.lock:
+            snapshot = music._published[0]
+        saved = snapshot.get('files', {}).get(identity)
+        if (saved is None or saved['root'] not in snapshot.get('folders', {})
+                or any(saved[key] != row[key] for key in ('root', 'file', 'revision'))):
+            return False
+        current = display_metadata(saved)
+        if all(current[field] == value for field, value in metadata.items()):
+            break
+        row = saved
+    else:
+        return False
     # After association, recording selections also serve the YouTube
     # copy. A local edit must use the same metadata owner as Track Info.
     recording = music.store.tracks.recording_for_source(identity)

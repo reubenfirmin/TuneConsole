@@ -1,3 +1,4 @@
+import hmac
 import json
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -169,11 +170,12 @@ class MergeHandlers:
         url = urlunsplit((ret.scheme, ret.netloc, ret.path, query, ret.fragment))
         return Response(status_code=200, headers={"HX-Redirect": url})
 
-    def dupe_keep_one(self, request: Request, keep: int = Form(...)):
-        # Collapse a cluster of identical playlists to one: delete every other copy with the same
-        # track set, each remote-verified against the keeper. One click resolves the whole group.
+    def dupe_keep_one(self, request: Request, keep: int = Form(...),
+                      copies: str = Form(...), choice: str = Form(...)):
+        if not hmac.compare_digest(choice.encode(), self.ctx.cleanup_choice(copies).encode()):
+            return _refresh()
         try:
-            _deleted, errors = self.ctx.work.command(self.ctx.ops().keep_one, keep)
+            _deleted, errors = self.ctx.work.command(self.ctx.ops().keep_one, keep, json.loads(copies))
         except ActionInputError as exc:
             return self._outcome(request, f'keep-outcome-{keep}', exc)
         except Exception:  # noqa: BLE001

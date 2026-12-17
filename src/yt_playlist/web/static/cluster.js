@@ -28,7 +28,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     editingSeeds: false, seedBusy: false, randomSeed: Math.floor(Math.random() * 0x100000000),
     clusterError: '', retryAction: null, _seedChangeToken: null, _canvasRevision: 0,
     _searchToken: null, _deepLinkToken: null, _loadStateToken: null,
-    _sourceLookup: null, _sourceRetry: null,
+    _recordingLookup: null, _recordingRetry: null,
     _centerHeight: 90,
     _pendingView: null,
     playlistName: '', saveMode: 'all', pendingSave: null,
@@ -46,7 +46,6 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       const el = this.$refs.graph;
       const fg = renderer.mount(el, () => this._renderView(), {
         hover: n => this._onHover(n), click: (n, e) => this._click(n, e),
-        play: n => this.play(n),
         dragEnd: n => { n.fx = n.x; n.fy = n.y; n._userPinned = true; this._canvasRevision++; this.persist(); },
         frame: () => this._positionOverlays(), zoomEnd: () => this.persist(),
         tick: graph => {
@@ -123,8 +122,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     },
     destroy() {
       this._flushState();
-      this._cancelSourceLookup();
-      this._playRequest?.abort();
+      this._cancelRecordingLookup();
       this._searchToken = this._deepLinkToken = this._loadStateToken = this._seedChangeToken = null;
       this._canvasRevision++;
       canvasWatch?.destroy();
@@ -351,7 +349,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       for (const n of this.nodes) { if (n.x != null) { n.fx = n.x; n.fy = n.y; } }
       const restored = this.nodes;
       this._feed();
-      this._refreshRestoredSources();
+      this._refreshRestoredRecordings();
       this.$nextTick(() => {
         if (this.nodes !== restored) return;
         setTimeout(() => {
@@ -362,54 +360,44 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       });
       return true;
     },
-    _cancelSourceLookup() {
-      if (this._sourceRetry != null) clearTimeout(this._sourceRetry);
-      this._sourceRetry = null;
-      this._sourceLookup?.abort();
-      this._sourceLookup = null;
+    _cancelRecordingLookup() {
+      if (this._recordingRetry != null) clearTimeout(this._recordingRetry);
+      this._recordingRetry = null;
+      this._recordingLookup?.abort();
+      this._recordingLookup = null;
     },
-    _refreshRestoredSources() {
-      this._cancelSourceLookup();
+    _refreshRestoredRecordings() {
+      this._cancelRecordingLookup();
       const keys = new Set(this.centralSongKeys());
-      for (const node of this.nodes) {
-        if (!node.key) continue;
-        keys.add(node.key);
-        node.vid = null;
-        node.localId = null;
-      }
-      for (const seed of this.centralSeeds()) {
-        if (seed.kind === 'song') seed.localId = null;
-      }
+      for (const node of this.nodes) if (node.key) keys.add(node.key);
       if (!keys.size) return;
 
-      const lookup = this._sourceLookup = new AbortController();
+      const lookup = this._recordingLookup = new AbortController();
       const refresh = async (delay, attempts) => {
-        this._sourceRetry = null;
+        this._recordingRetry = null;
         try {
-          const response = await fetch(this.sourceUrl('/clusters/sources'), {
+          const response = await fetch('/clusters/recordings', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify([...keys]),
             signal: AbortSignal.any([lookup.signal, AbortSignal.timeout(3500)]),
           });
-          if (!response.ok) throw Object.assign(new Error('Source lookup failed'), {status: response.status});
-          const sources = await response.json();
+          if (!response.ok) throw Object.assign(new Error('Recording lookup failed'), {status: response.status});
+          const recordings = await response.json();
           if (lookup.signal.aborted) return;
           for (const node of this.nodes) {
-            if (!keys.has(node.key)) continue;
-            node.vid = sources[node.key]?.videoId ?? null;
-            node.localId = sources[node.key]?.localId ?? null;
-            node.recordingId = sources[node.key]?.recordingId ?? null;
+            if (keys.has(node.key)) node.recordingId = recordings[node.key] ?? null;
           }
           for (const seed of this.centralSeeds()) {
-            if (seed.kind === 'song') seed.localId = sources[seed.keys[0]]?.localId ?? null;
+            if (seed.kind === 'song') seed.recordingId = recordings[seed.keys[0]] ?? null;
           }
-          this._sourceLookup = null;
+          this._recordingLookup = null;
+          this._kick();
         } catch (error) {
           if (lookup.signal.aborted || error.name === 'AbortError') return;
-          console.debug('[Clusters] Could not refresh saved sources', error);
+          console.debug('[Clusters] Could not refresh saved recordings', error);
           if (attempts && (!error.status || error.status >= 500 || error.status === 429)) {
-            this._sourceRetry = setTimeout(() => refresh(delay * 2, attempts - 1), delay);
-          } else this._sourceLookup = null;
+            this._recordingRetry = setTimeout(() => refresh(delay * 2, attempts - 1), delay);
+          } else this._recordingLookup = null;
         }
       };
       refresh(1000, 3);
@@ -419,7 +407,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     _setActive(id) { this.activeId = id; canvasStorage.setActive(id); },
     _refreshSwitcher() { this.canvases = canvasStorage.list(); this.activeId = canvasStorage.active(); },
     _resetMem() {
-      this._cancelSourceLookup();
+      this._cancelRecordingLookup();
       this.pendingSave = null;
       this.$root.querySelector('#cluster-save-result').replaceChildren();
       this._canvasRevision++;
@@ -470,10 +458,6 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
     },
 
     // --- search / seeding -------------------------------------------------------------------------
-    sourceUrl(path, params = {}) {
-      const search = new URLSearchParams(params);
-      return search.size ? path + '?' + search : path;
-    },
     async search() {
       const q = this.query.trim();
       const context = this._graphContext(), token = rawColl({});
@@ -481,7 +465,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       if (!q) { this.results = []; this.seedSel = -1; return []; }
       const current = () => this._searchToken === token && this._currentGraph(context) && this.query.trim() === q;
       try {
-        const r = await fetch(this.sourceUrl('/clusters/search', {q}));
+        const r = await fetch('/clusters/search?' + new URLSearchParams({q}));
         if (!r.ok) throw new Error('Could not search');
         const results = await r.json();
         if (!current()) return;
@@ -598,7 +582,7 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
       const fresh = !root;
       if (!root) {
         root = { id: this.nextId++, parentId: null, kind: 'central', state: 'central', depth: 0,
-                 seeds: [], keys: [], key: null, vid: null, x: CENTER, y: CENTER, fx: CENTER, fy: CENTER };
+                 seeds: [], keys: [], key: null, x: CENTER, y: CENTER, fx: CENTER, fy: CENTER };
         this.rootId = root.id; this.nodes.push(root);
       }
       root.seeds.push({ label: r.label, kind: r.kind, keys: r.keys, recordingId: r.recordingId });
@@ -714,26 +698,6 @@ function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
         if (n.state !== 'pruned') { n.state = 'pruned'; n.gpruned = false; changed = true; }
       }
       if (changed) { this._canvasRevision++; this._kick(); this.persist(); }
-    },
-    async play(n) {
-      this._playRequest?.abort();
-      if (n?.key) {
-        const request = this._playRequest = new AbortController();
-        const revision = this._canvasRevision;
-        try {
-          const response = await fetch(this.sourceUrl('/clusters/playback', {key: n.key}),
-            {signal: AbortSignal.any([request.signal, AbortSignal.timeout(3500)])});
-          const {entry} = response.ok ? await response.json() : {};
-          if (entry && !request.signal.aborted && revision === this._canvasRevision) {
-            window.playbackController.play([entry], 0);
-          }
-        } catch (error) {
-          if (!request.signal.aborted) console.debug('[Clusters] Could not start playback', error);
-        } finally {
-          if (this._playRequest === request) this._playRequest = null;
-        }
-        return;
-      }
     },
 
     // --- genre whitelist --------------------------------------------------------------------------

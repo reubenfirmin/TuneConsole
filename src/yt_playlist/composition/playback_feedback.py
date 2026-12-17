@@ -63,9 +63,9 @@ def _attribute(store, row, result, *, rating_confirmed):
         _record_save(store, row, acquisition)
     if row['kind'] == 'rating' and rating_confirmed is not None:
         rating_confirmed()
-    if row['kind'] == 'rating' and body['status'] == 'LIKE' and (context := body.get('playback')) is not None:
+    if row['kind'] == 'rating' and (context := body.get('playback')) is not None:
         playback(store, synchronous=True).save_rating(account, context['playlist'], body['video_id'],
-                                                      row['capture_id'], context['at'], now)
+                                                      row['capture_id'], context['at'], now, status=body['status'])
     elif row['kind'] == 'live':
         if result:
             store.history.publish_listen_progress(now, now, live=True)
@@ -79,7 +79,7 @@ def _attribute(store, row, result, *, rating_confirmed):
         # Readers can now see the confirmed recording rating, even if attribution waits.
         if event['rating'] is not None and rating_confirmed is not None:
             rating_confirmed()
-        if event['video'] and (event['exit'] or (result and event['rating'] == 'LIKE')):
+        if event['video'] and (event['exit'] or (result and event['rating'] is not None)):
             event_id = store.player_events.event_for_capture(account, now, row['capture_id'])
             if event_id is not None:
                 choices = playback(store, synchronous=True)
@@ -88,8 +88,8 @@ def _attribute(store, row, result, *, rating_confirmed):
                     choices.observe(account, playlist, event['video'], event['kind'],
                                     event['position'], event['duration'], event_id, now)
                 else:
-                    choices.observe_like(account, playlist, event['video'], event_id,
-                                         event['payload'].get('requestedAt'), now)
+                    choices.observe_rating(account, playlist, event['video'], event_id,
+                                           event['payload'].get('requestedAt'), now, event['rating'])
     if row['kind'] == 'live':
         store.command_hooks.playback_started(video_id=body.get('videoId'), at=now,
                                        account_id=account, body=body)

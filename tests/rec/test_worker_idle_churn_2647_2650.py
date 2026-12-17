@@ -78,10 +78,10 @@ def test_provisional_execution_defers_midrun_observe_and_discards_empty_run(tmp_
     snapshots = []
 
     def empty_task():
-        ticks['mono'] = 2.0
-        snapshots.append(len(executions._snapshot(ticks['mono'], 'mid', include_provisional=False)['jobs']))
-        snapshots.append(len(executions._snapshot(ticks['mono'], 'mid', include_provisional=True)['jobs']))
+        ticks['mono'] = 8.0
         executions.observe(force=False)
+        snapshots.append(len(executions.ledger.records(timings=True)))
+        snapshots.append(len(executions.timings()[1][-1]['jobs']))
         return 0
 
     assert executions.run('bundle_ranking', empty_task, skip_empty=True) == 0
