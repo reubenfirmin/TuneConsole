@@ -7,7 +7,7 @@ import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.composition.store import Store
-from yt_playlist.providers import enrichment
+from yt_playlist.providers import enrichment, enrichment_policy
 from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.util import genre_catalog
 
@@ -17,22 +17,28 @@ def test_installed_preference_upgrade_and_restart():
     path = managed_database(report=report)
     if path is None:
         pytest.skip('Run through scripts/test-library.py')
+    check_preferences(path, report)
+    report_file('preference-storage-actual.json').write_text(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+def check_preferences(path, report):
     keys = ('enrichment_order', 'genres_seeded', 'genre_catalog_revision', 'genre_defaults',
             'playlist_merge_dismissals')
     with closing(sqlite3.connect(path)) as conn:
-        saved = dict(conn.execute('SELECT key,value FROM settings WHERE key IN (?,?,?,?,?)', keys))
+        saved = dict(conn.execute("SELECT key,value FROM settings WHERE key GLOB 'enrichment:*'"))
+        old_state = conn.execute(
+            'SELECT initialized,catalog_revision,has_default_baseline FROM genre_catalog_state WHERE id=1'
+        ).fetchone()
+        old_baseline = [row[0] for row in conn.execute(
+            'SELECT genre_name FROM genre_default_baseline ORDER BY genre_name')] if old_state[2] else None
+        old_groups = dict(conn.execute('SELECT signature,created_at FROM playlist_merge_dismissals'))
+        old_members = conn.execute(
+            'SELECT signature,playlist_scope_id FROM playlist_merge_dismissal_members ORDER BY 1,2'
+        ).fetchall()
         history = conn.execute('SELECT * FROM schema_changes ORDER BY version').fetchall()
         counts = {table: conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
                   for table in ('recordings', 'track_sources', 'playlists', 'playlist_scopes')}
-    names = [item['name'] for item in enrichment.PROVIDERS]
-    old_providers = json.loads(saved.get('enrichment_order', '[]'))
-    known = {}
-    for item in old_providers:
-        if item['name'] in names:
-            known.setdefault(item['name'], bool(item.get('enabled', True)))
-    old_order = enrichment._repair_order([*known, *(name for name in names if name not in known)])
-    old_baseline = json.loads(saved['genre_defaults']) if 'genre_defaults' in saved else None
-    old_groups = json.loads(saved.get('playlist_merge_dismissals', '{}'))
 
     store = Store(path)
     try:
@@ -41,17 +47,12 @@ def test_installed_preference_upgrade_and_restart():
             'SELECT * FROM schema_changes ORDER BY version')][:len(history)] == history
         assert not store.conn.execute('SELECT key FROM settings WHERE key IN (?,?,?,?,?)', keys).fetchall()
         assert store.genres.repository.catalog_state() == {
-            'initialized': bool(saved.get('genres_seeded')),
-            'revision': saved.get('genre_catalog_revision'),
-            'defaults': sorted(set(old_baseline)) if old_baseline is not None else None}
+            'initialized': bool(old_state[0]), 'revision': old_state[1], 'defaults': old_baseline}
         config = enrichment.load_config(store)
-        assert [item['name'] for item in config] == old_order
-        assert {item['name']: item['enabled'] for item in config} == {
-            name: known.get(name, True) for name in names}
-        assert dict(store.conn.execute('SELECT signature,created_at FROM playlist_merge_dismissals')) == {
-            signature: group.get('created_at') for signature, group in old_groups.items()}
-        assert {group['signature']: group['members'] for group in store.overlaps.get_ignored_merges()} == {
-            signature: sorted(set(group['members'])) for signature, group in old_groups.items()}
+        assert config == enrichment_policy.normalize_config(saved)
+        assert dict(store.conn.execute('SELECT signature,created_at FROM playlist_merge_dismissals')) == old_groups
+        assert sorted((group['signature'], member) for group in store.overlaps.get_ignored_merges()
+                      for member in group['members']) == old_members
         assert {table: store.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
                 for table in counts} == counts
 
@@ -97,7 +98,5 @@ def test_installed_preference_upgrade_and_restart():
                       provider_count=len(config), historical_baseline_count=len(old_baseline or []),
                       preserved_dismissal_count=len(old_groups),
                       target_schema=reopened.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0])
-        report_file('/tmp/preference-storage-actual.json').write_text(json.dumps(report, indent=2))
-        print(json.dumps(report, indent=2))
     finally:
         reopened.conn.close()

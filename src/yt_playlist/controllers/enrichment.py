@@ -99,6 +99,7 @@ class EnrichmentCommands:
         self.start_enrichment = start_enrichment
         self.playlists = playlists
         self.album_entries = album_entries
+        self._active_stats_cache = None
 
     def start(self, *, playlist_id=None, album_browse=None):
         if playlist_id is not None and self.playlists is not None and self.playlists.get_playlist(playlist_id) is None:
@@ -126,13 +127,6 @@ class EnrichmentCommands:
         now = self.now()
         activity = dict(self.worker.activity) if self.worker and self.worker.activity else {}
         busy = bool(self.worker and self.worker.busy)
-        store = (
-            getattr(self.reports, '_store', None)
-            or getattr(getattr(self.reports, 'repository', None), '_store', None)
-            or getattr(self.settings, '_store', None)
-            or getattr(getattr(self.settings, 'repository', None), '_store', None)
-        )
-        read_view = getattr(store, 'read_view', None)
 
         def _load_aggregates():
             active_run_id = self.settings.get_setting('enrich_active_run_id')
@@ -168,27 +162,16 @@ class EnrichmentCommands:
                 ),
             }
 
-        if callable(read_view):
-            with read_view() as reader:
-                epoch = reader.db_epoch() if hasattr(reader, 'db_epoch') else None
-                mono = time.monotonic()
-                if busy:
-                    cached = getattr(self, '_active_stats_cache', None)
-                    if cached is not None and cached[0] == id(store) and mono - cached[1] < 5.0:
-                        return _with_live(cached[2])
-                    aggregates = _load_aggregates()
-                    self._active_stats_cache = (id(store), mono, aggregates)
-                    return _with_live(aggregates)
-                cache_key = (id(store), epoch, int(now // 15)) if epoch is not None else None
-                cached = getattr(self, '_query_cache', None)
-                if cache_key is not None and cached is not None and cached[0] == cache_key:
-                    return _with_live(cached[1])
-                aggregates = _load_aggregates()
-                if cache_key is not None:
-                    self._query_cache = (cache_key, aggregates)
-                return _with_live(aggregates)
-
-        return _with_live(_load_aggregates())
+        # Only active polling repeats full-library scans every few seconds.
+        # Refresh immediately on completion, even within that interval.
+        if not busy:
+            self._active_stats_cache = None
+            return _with_live(_load_aggregates())
+        mono = time.monotonic()
+        cached = self._active_stats_cache
+        if cached is None or mono - cached[0] >= 5.0:
+            cached = self._active_stats_cache = (mono, _load_aggregates())
+        return _with_live(cached[1])
 
     def detail(self, view, page):
         total = (self.reports.queue_remaining() if view == 'queue' else

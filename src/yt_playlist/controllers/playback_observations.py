@@ -5,6 +5,7 @@ import json
 import math
 
 from yt_playlist.core.player_frames import PLAYBACK_KINDS, CURATION_KINDS, _curation_fields, _PAYLOAD_EXTRAS, _RATE_STATUS, _BODY_CAP
+from yt_playlist.library.playback_context import normalize_playlist_id
 from yt_playlist.util.matching import identity_key
 
 
@@ -45,6 +46,8 @@ def player_snapshot(msg, previous=None):
             snapshot[key] = bool(msg[field])
     if 'outputReady' in msg:
         snapshot['output_ready'] = msg['outputReady'] is True and msg.get('videoVerified') is True
+    if msg.get('correctingQueue') is True:
+        snapshot['correcting_queue'] = True
     if (msg.get('videoVerified') is True and not msg.get('bindingConflict')
             and msg.get('playbackFailure') in ('media_decode', 'media_unsupported', 'youtube_unplayable')):
         snapshot['playback_failure'] = msg['playbackFailure']
@@ -66,12 +69,22 @@ def player_snapshot(msg, previous=None):
         elif previous and previous.get('video_id') == snapshot['video_id'] and key in previous:
             snapshot[key] = previous[key]
     item = msg.get('queueItem')
+    item_playlist = normalize_playlist_id(item.get('playlist') if isinstance(item, dict) else '')
+    snapshot_playlist = normalize_playlist_id(snapshot.get('playlist_ytm_id') or '')
     if (snapshot['video_id'] and isinstance(item, dict) and isinstance(item.get('videoId'), str)
-            and 0 < len(item['videoId']) <= 128 and item.get('playlist')
-            and item['playlist'] == snapshot.get('playlist_ytm_id')):
-        snapshot['queue_item'] = {'video_id': item['videoId'], 'playlist': item['playlist']}
+            and 0 < len(item['videoId']) <= 128 and item_playlist
+            and item_playlist == snapshot_playlist):
+        queue_item = {'video_id': item['videoId'], 'playlist': item['playlist']}
+        if isinstance(item.get('videoIds'), list):
+            video_ids = list(dict.fromkeys(
+                vid for vid in (item['videoId'], *item['videoIds'])
+                if isinstance(vid, str) and 0 < len(vid) <= 128
+            ))[:8]
+            if len(video_ids) > 1:
+                queue_item['video_ids'] = video_ids
         if type(item.get('index')) is int and 0 <= item['index'] < 100000:
-            snapshot['queue_item']['index'] = item['index']
+            queue_item['index'] = item['index']
+        snapshot['queue_item'] = queue_item
     return snapshot
 
 
@@ -112,6 +125,7 @@ def _text_body(raw):
 def player_projection(body):
     """Interpret an admitted frame without repositories or worker callbacks."""
     kind = (body.get('kind') or '').strip()
+    rating = None
     if kind in PLAYBACK_KINDS:
         video, playlist, action = body.get('videoId') or None, body.get('playlist') or None, None
         position, duration = body.get('position'), body.get('duration')
@@ -130,15 +144,25 @@ def player_projection(body):
         requested_at = body.get('requestedAt')
         if kind == 'rate' and type(requested_at) is int and 0 < requested_at <= 2**53 - 1:
             payload['requestedAt'] = requested_at
+        if kind == 'rate' and video:
+            if confirmed_rate(body):
+                rating = _RATE_STATUS.get(action)
+            elif (body.get('phase') == 'thumb' and body.get('brandKnown') is True
+                  and video == body.get('videoId') == body.get('ratingVideoId')
+                  and body.get('likeStatus') in _RATE_STATUS.values()):
+                # A change on the bound native controls is distinct from a
+                # periodic bar readout or a successful HTTP response.
+                rating = body['likeStatus']
+                payload = dict(phase='thumb', status=rating, requestedAt=payload.get('requestedAt'))
     return dict(kind=kind, video=video, playlist=playlist, position=position, duration=duration,
         payload=payload, exit=kind in {'track_exit', 'ended', 'bye'},
-        rating=_RATE_STATUS[action] if kind == 'rate' and confirmed_rate(body) and video and action in _RATE_STATUS else None)
+        rating=rating)
 
 
 class PlaybackObservations:
     def __init__(self, accounts, tracks, history, settings, events, *, capture,
                  album_context, record_playback, capture_start, observe_exit,
-                 rating_observations, confirmed_rating, observe_like, reconcile_ratings,
+                 rating_observations, confirmed_rating, observe_rating, reconcile_ratings,
                  attributed=None, command_started=lambda **context: None, command_exit=lambda **context: None,
                  command_state=lambda **context: None, context_body=lambda body, account: body):
         self.accounts, self.tracks, self.history, self.settings, self.events = accounts, tracks, history, settings, events
@@ -146,7 +170,7 @@ class PlaybackObservations:
         self.album_context, self.record_playback, self.capture_start = album_context, record_playback, capture_start
         self.observe_exit, self.rating_observations = observe_exit, rating_observations
         self.confirmed_rating, self.reconcile_ratings = confirmed_rating, reconcile_ratings
-        self.observe_like = observe_like
+        self.observe_rating = observe_rating
         self.attributed = attributed or (lambda body, now, account, album: bool(album))
         self.command_started, self.command_exit = command_started, command_exit
         self.command_state = command_state
@@ -268,9 +292,9 @@ class PlaybackObservations:
         if projected['rating'] is not None:
             changed = self.confirmed_rating(account, video, projected['rating'], now,
                                             playlist=playlist, capture_id=f'player:{event_id}')
-            if projected['rating'] == 'LIKE':
-                if not attribute:
-                    return changed
-                if changed:
-                    self.observe_like(account, playlist, video, event_id, payload.get('requestedAt'), now)
+            if not attribute:
+                return changed
+            if changed:
+                self.observe_rating(account, playlist, video, event_id, payload.get('requestedAt'), now,
+                                    projected['rating'])
         return True

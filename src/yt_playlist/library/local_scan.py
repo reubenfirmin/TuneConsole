@@ -26,26 +26,6 @@ def audio_files(root):
                     yield path, info
 
 
-def _same_audio(previous, current):
-    return (bool(previous.get('audio_digest')) and previous['audio_digest'] == current['audio_digest']
-            and previous.get('audio_layout') == current.get('audio_layout')
-            and previous.get('duration') == current.get('duration'))
-
-
-def _retain_tag_rewrites(files, previous):
-    # Tag editors can replace the inode. Prefer the old inode wherever it was found
-    # before considering replacements at its old path.
-    missing_paths = {row['file']: (identity, row) for identity, row in previous.items() if identity not in files}
-    retained = {}
-    for identity, row in files.items():
-        if identity not in previous and (missing := missing_paths.get(row['file'])):
-            old_id, old_row = missing
-            if _same_audio(old_row, row):
-                identity, row = old_id, {**old_row, **row}
-        retained[identity] = row
-    return retained
-
-
 def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report, checked, now):
     """Return a complete proposed snapshot, or None if the scan was cancelled."""
     root_name = str(root)
@@ -58,7 +38,6 @@ def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report,
     by_inode = {tuple(row['revision'][:2]): (identity, row)
                 for identity, row in previous.items() if row.get('revision')}
     probe = audio_tool('ffprobe')
-    decoder = audio_tool('ffmpeg')
     files = {}
     unreadable_files = []
     unsupported_files = []
@@ -92,10 +71,6 @@ def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report,
                     row['original_tags'] = tags.get('original_tags', {})
                     row['artwork_stream'] = tags.get('artwork_stream')
                     row.update((key, tags[key]) for key in ('recording_tag', 'audio_layout') if key in tags)
-            if not row.get('audio_digest'):
-                if cancelled():
-                    return
-                row['audio_digest'] = local_audio_files.audio_digest(root, row, decoder)
         else:
             row = resumed.get(tuple(revision))
             if row is not None:
@@ -120,17 +95,14 @@ def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report,
                     row.setdefault('original_tags', {})
                 if cancelled():
                     return
-                row['audio_digest'] = local_audio_files.audio_digest(root, row, decoder)
-                existing_id = old_id if old_id in all_files else prior_paths.get(name)
-                if (row['audio_digest'] is None and existing_id is not None
-                        and previous[existing_id].get('audio_digest')):
-                    pending_probes.add(existing_id)
-                    unreadable_files.append(name)
-                    summary['unreadable'] += 1
-                    continue
             checked(row)
-            if cached and _same_audio(cached, row):
+            # A rename changes ctime. Only follow the same inode with unchanged
+            # size and mtime across a move, never a copy at the old path.
+            if (cached and cached['revision'][:4] == revision[:4]
+                    and (cached['file'] != name or old_id in missing)):
                 media_id, row = old_id, {**cached, **row}
+                if association := row.get('source_association'):
+                    row['source_association'] = {**association, 'revision': revision}
             else:
                 media_id = entity_id('audio', (root_name, revision))
         seen.add(inode)
@@ -139,13 +111,9 @@ def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report,
         report(summary)
     if not os.path.samestat(root_before, root.stat()):
         raise OSError('Music folder changed during the scan')
-    retained = _retain_tag_rewrites(files, previous)
-    for identity, row in retained.items():
+    retained = files
+    for row in retained.values():
         row.pop('probe_pending', None)
-        prior = previous.get(identity)
-        if (prior and row.get('source_association') and row['revision'] != prior['revision']
-                and _same_audio(prior, row)):
-            row['source_association'] = {**row['source_association'], 'revision': row['revision']}
         if row.get('identity_evidence', {}).get('reason') in ('file_changed', 'fingerprint_unavailable'):
             row.pop('identity_evidence')
     # A failed probe cannot verify a changed file or establish that the old source is gone.
@@ -162,6 +130,6 @@ def scan_folder(root, root_identity, snapshot, checkpoint, *, cancelled, report,
                                  if identity not in retained},
                               **{identity: row for identity, row in previous.items()
                                  if identity not in retained and any(row.get(key) for key in
-                                     ('identification', 'source_association', 'rejected_recordings',
+                                     ('recording_origin', 'identification', 'source_association', 'rejected_recordings',
                                       'metadata'))}},
             'configured_at': snapshot.get('configured_at', now())}

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["sqlean.py==3.55.0"]
 # ///
 """Prepare once and run local actual-library checks in private CoW snapshots."""
 import argparse
@@ -13,6 +13,7 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 from tests.library_image.manager import DEFAULT_IMAGE, DEFAULT_VOLUME, Manager, ROOT, command
 
 

@@ -23,13 +23,28 @@ def selections(items):
 
 
 def test_relax_adds_positive_evidence_without_changing_raw_intensity():
-    relaxed = song('relaxed', energize=.5, release=.1, relax=.85)
-    other = song('other', energize=.5, release=.1, relax=.1)
-    assert musical_character.intensity(relaxed) == musical_character.intensity(other) == .5
-    assert musical_character.chill_evidence(relaxed) == .85
-    assert musical_character.chill_evidence(other) == .5
+    relaxed = song('relaxed', energize=.4, release=.1, relax=.85)
+    other = song('other', energize=.4, release=.1, relax=.1)
+    assert musical_character.intensity(relaxed) == musical_character.intensity(other) == .4
+    assert musical_character.chill_evidence(relaxed) == pytest.approx(.725)
+    assert musical_character.chill_evidence(other) == pytest.approx(.35)
+    preference = radio_intensity.preference(.12, 1)
+    assert radio_intensity.selection_value(relaxed, preference) < radio_intensity.selection_value(other, preference)
     choices = selections([relaxed, other])
     assert choices.count('relaxed') > choices.count('other') > 0
+
+
+def test_point_nine_is_outside_the_window_and_weak_relax_counts_within_it():
+    point_nine = song('Point 9', energize=.616719, release=.39, relax=.32, confidence=.26)
+    for position in (1, 4):
+        assert radio_intensity.narrow([point_nine], radio_intensity.preference(.12, position)) == []
+    low_relax = song('low', energize=.33, relax=.32)
+    high_relax = song('high', energize=.33, relax=.65)
+    # Low activation used to mask either Relax score. Even at the tightest
+    # setting these two tracks should now be in different preference bands.
+    pref = radio_intensity.preference(0, 0)
+    assert radio_intensity.band(radio_intensity.selection_value(low_relax, pref)) > radio_intensity.band(
+        radio_intensity.selection_value(high_relax, pref))
 
 
 def test_reliable_low_estimate_beats_the_same_low_score_with_weak_evidence():

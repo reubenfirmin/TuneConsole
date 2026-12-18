@@ -1,38 +1,21 @@
-"""Actual-library upgrade verification that C374 reaches zero persistent SQLite triggers."""
+"""Check the installed library and direct content writes without persistent triggers."""
 import json
 
 import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, remove_remaining_schema_triggers
 from yt_playlist.repos import collection_file_writes, content_work
 
 
-def test_actual_library_reaches_zero_persistent_triggers(monkeypatch):
+def test_actual_library_has_zero_persistent_triggers():
     report = {}
     path = managed_database(report=report)
     if path is None:
         pytest.skip('Run through scripts/test-library.py')
 
-    boundary = next(
-        i for i, change in enumerate(regular.CHANGES)
-        if change.name == remove_remaining_schema_triggers.NAME
-    )
-
     store = Store(path)
     try:
-        with monkeypatch.context() as prior:
-            prior.setattr(regular, 'CHANGES', regular.CHANGES[:boundary])
-            migrate(
-                store.conn,
-                prepare_change=lambda name, now: store._application.prepare_migration(store, name, now),
-            )
-        triggers_before = [
-            row[0]
-            for row in store.conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name")
-        ]
-        assert set(triggers_before) == set(remove_remaining_schema_triggers.NAMES)
         history_before = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
 
         store.init_schema()
@@ -57,7 +40,6 @@ def test_actual_library_reaches_zero_persistent_triggers(monkeypatch):
         collection_file_writes.validate_receipt('profile', 'recording', 128)
 
         report.update(
-            triggers_before=triggers_before,
             triggers_after=triggers_after,
             triggers_remaining=len(triggers_after),
             direct_content_enqueue='passed',

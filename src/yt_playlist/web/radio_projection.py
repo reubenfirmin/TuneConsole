@@ -61,7 +61,10 @@ def history_tracks(tracks, heard, position, furthest):
                  if candidates else None)
         if index is not None:
             for pos in range(cursor, index):
-                history.append((prefix[pos], pos))
+                # Preserve explicit failed attempts. A gap in the saved order
+                # alone is neither an attempt nor a playback observation.
+                if prefix[pos].get('unplayed'):
+                    history.append((prefix[pos], pos))
             cursor = max(cursor, index + 1)
             queued = prefix[index]
             if track.get('video_id') and track['video_id'] == queued.get('video_id'):
@@ -72,7 +75,8 @@ def history_tracks(tracks, heard, position, furthest):
         # earlier song after another listen belongs in the timeline as well.
         history.append((track, index))
     for pos in range(cursor, len(prefix)):
-        history.append((prefix[pos], pos))
+        if pos == max(0, position) or prefix[pos].get('unplayed'):
+            history.append((prefix[pos], pos))
     # Observations can repeat a song or outlive its removal from the queue.
     # History row numbers are therefore not saved playlist positions.
     return [{**track, 'radio_position': pos} for track, pos in history]

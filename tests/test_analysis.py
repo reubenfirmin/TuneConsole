@@ -20,7 +20,7 @@ def _memberships(store, rows):
     playlists = [Playlist(i, 1, remote, title, len(keys), 'h', 1., 1., 1.)
                  for i, (remote, title, keys) in enumerate(rows, 1)]
     store.playlists.cleanup_memberships.return_value = PlaylistMemberships(
-        playlists, {p.id: frozenset(keys) for p, (_, _, keys) in zip(playlists, rows)}, {}, set())
+        playlists, {p.id: tuple(sorted(keys)) for p, (_, _, keys) in zip(playlists, rows)}, {}, set())
     return [p.id for p in playlists]
 
 def _seed_two_playlists(store, keys_a, keys_b):
@@ -52,7 +52,7 @@ def test_find_overlaps_below_dupe_threshold(store):
     _seed_two_playlists(store, ["a", "b", "c", "d"], ["a", "z", "y", "w"])  # 1 shared, jaccard 1/7
     ov = find_overlaps(prepare_cleanup(store), dupe_threshold=0.7)
     assert len(ov) == 1
-    assert ov[0].shared == {"a|x"}
+    assert ov[0].shared == {("a|x", 0)}
 
 def test_dupe_at_exact_threshold_boundary(analysis_store):
     # A={"k1","k2","k3"}, B={"k1","k2","k4"}: shared=2, union=4, jaccard=0.5

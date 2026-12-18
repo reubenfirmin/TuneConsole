@@ -2,7 +2,6 @@
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import time
-from unittest.mock import Mock
 from tests.derived_rating_support import seed_dislike
 from tests.home_fixture_support import publish_album_pool
 
@@ -16,11 +15,9 @@ from yt_playlist.composition.store import Store
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import (
-    album_feedback, audio_vibe_specialists, home_prepared, home_vibe,
-    musical_character, vibe_preparation, vibe_recording_rules, vibe_support,
+    album_feedback, audio_vibe_specialists, musical_character, vibe_preparation, vibe_support,
 )
 from yt_playlist.composition import onboarding_inputs as growth_readiness
-from yt_playlist.core.migrations import onboarding_upgrade_readiness
 
 
 @contextmanager
@@ -130,19 +127,6 @@ def test_album_gate_needs_an_actual_choice_and_rechecks_feedback(store):
     store.accounts.upsert_account('Main', None, True)
     album_feedback.set_feedback(store, 'MPRE0', 'reject', now=1000)
     assert not growth_readiness.albums(store, 1000)
-
-
-def test_small_interludes_need_a_useful_shelf_rather_than_a_cache_row():
-    collections = {key: [] for key in ('discovery_tracks', 'discovery_albums', 'rediscover',
-                                      'rediscover_albums', 'rediscover_tracks')}
-    collections['discovery_tracks'] = [{}]
-    collections['rediscover_tracks'] = [{}]
-    assert not onboarding_upgrade_readiness.discover(collections)
-    assert not onboarding_upgrade_readiness.revisit(collections)
-    collections['discovery_tracks'] *= 10
-    collections['rediscover_tracks'] *= 12
-    assert onboarding_upgrade_readiness.discover(collections)
-    assert onboarding_upgrade_readiness.revisit(collections)
 
 
 def test_vibe_input_requires_supported_prediction_or_measurement():

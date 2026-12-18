@@ -54,14 +54,14 @@ class MaintenanceCommands:
 
     def choices_due(self):
         """Check retained choices on every scheduled pass, without gating publication."""
-        from yt_playlist.rec import choice_evidence, daily_model_selection
+        from yt_playlist.rec import choice_evidence
         from yt_playlist.rec import recurring_choices
         now = self.now()
         fit = recurring_choices.publication(self.store)
         return (fit is None or now >= fit['document']['expires_at']
                 or fit['document']['watermark'] != self.store.rec_ledger.evidence().generation()
                 or recurring_choices.listening_changed(self.store, fit['document'], now)
-                or choice_evidence.daily_due(self.store, now) or daily_model_selection.due(self.store, now))
+                or choice_evidence.daily_due(self.store, now))
 
     def tv_due(self, dirty):
         from yt_playlist.rec import tv

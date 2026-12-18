@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize('scenario', ['closed_tab', 'loading_document', 'superseded'])
+@pytest.mark.parametrize('scenario', ['closed_tab', 'loading_document', 'navigated', 'superseded'])
 def test_latest_queue_delivery_retries_without_replaying(scenario):
     node = shutil.which('node')
     if node is None:
@@ -16,12 +16,26 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const scenario = process.argv[1];
 let timer, attempts = 0, ready = false, release;
-const applied = [];
+const applied = [], pageErrors = [];
 const context = vm.createContext({
   setTimeout: callback => { timer = callback; return callback; },
   clearTimeout: () => { timer = null; },
   chrome: {scripting: {executeScript: async options => {
     if (scenario === 'loading_document' && !ready) throw Error('Document is loading');
+    if (scenario === 'navigated' && options.args) {
+      // Navigation replaced the page after script installation. Execute the
+      // actual injected callback, including any exception visible to Music.
+      const window = ready ? {__tcRadioSession: {update(frame) {
+        applied.push(frame);
+        return {ok: true, playback_synced: true};
+      }}} : {};
+      try {
+        return [{result: vm.runInNewContext('(' + options.func + ')(frame)', {window, frame: options.args[0]})}];
+      } catch (error) {
+        pageErrors.push(error.message);
+        return [{}];
+      }
+    }
     if (options.args) applied.push(options.args[0]);
     return [{result: {ok: true, playback_synced: true}}];
   }}},
@@ -45,6 +59,7 @@ const first = {playlist: 'one', videoIds: ['first', 'second'], refresh: true,
     assert.equal(applied[0].playlist, 'new');
   } else {
     const initial = await session.update(first);
+    assert.deepEqual(pageErrors, []);
     assert.equal(initial.ok, false);
     assert.equal(applied.length, 0);
     assert.equal(typeof timer, 'function');

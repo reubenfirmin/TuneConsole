@@ -126,7 +126,7 @@
 {% if companion %}
 <details class="album-page-companion" data-choice-opportunity="{{ companion_recipe.opportunity_id }}" data-choice-option="companion">
   <summary data-choice-action="open">Continue from this record · {{ companion|length }} tracks</summary>
-  <ol>{% for track in companion %}<li>{{ track.artist }} · <a href="{{ track_url(track) }}">{{ track.title }}</a></li>{% endfor %}</ol>
+  <ol>{% for track in companion %}<li data-curve-recording="{{ track.recording_id or '' }}" data-curve-video="{{ track.video_id or '' }}">{{ track.artist }} · <a href="{{ track_url(track) }}">{{ track.title }}</a></li>{% endfor %}</ol>
   <form hx-post="/home/generate" hx-target="this" hx-swap="outerHTML">
     <input type="hidden" name="name" value="Around {{ album.title }}">
     <input type="hidden" name="tracks" value="{{ companion|tojson|forceescape }}">

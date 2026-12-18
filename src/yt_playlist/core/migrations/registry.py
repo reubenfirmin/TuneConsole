@@ -1,5 +1,12 @@
 """Applied numbered history, retained as data without historical converters."""
-from .runner import Migration
-from ..destination_schema import definition
+from typing import NamedTuple
 
-MIGRATIONS = tuple(Migration(version, name) for version, name in definition()['numbered_history'])
+from ..destination_schema import release_definition
+
+
+class NumberedEntry(NamedTuple):
+    version: int
+    name: str
+
+
+MIGRATIONS = tuple(NumberedEntry(*entry) for entry in release_definition()['numbered_history'])

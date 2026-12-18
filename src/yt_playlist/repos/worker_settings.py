@@ -13,8 +13,7 @@ _COLLECTION_STATE_KEYS = frozenset({
     'rec_content_genre_revision', 'rec_content_inputs', 'rec_content_model',
     'rec_fit_inputs', 'rec_group_shadow_checkpoint', 'rec_group_shadow_progress',
     'rec_mode_fit_inputs', 'rec_preparation_basis', 'rec_preparation_fit',
-    'rec_preparation_full', 'rec_selection_active_run', 'rec_selection_display_run',
-    'rec_selection_live_run', 'rec_selection_restore', 'rec_vibe_version',
+    'rec_preparation_full', 'rec_vibe_version',
 })
 _COLLECTION_STATE_PREFIXES = (
     'enrich_provider_refresh:',
@@ -27,7 +26,7 @@ _WORKFLOW_PREFIXES = (
     'spotify_library_imported_playlists:',
     'spotify_library_imported_albums:',
 )
-_RECOMMENDATION_OUTPUT_KEYS = frozenset({'radio_seed_offer', 'rec_autotune_result'})
+_RECOMMENDATION_OUTPUT_KEYS = frozenset({'radio_seed_offer'})
 _TASTE_CONTROL_KEYS = frozenset({
     'ppr_experiment_decisions',
     'taste_comparison_baseline_v2',
@@ -61,7 +60,6 @@ _RETIRED_SETTING_KEYS = frozenset({
     'playlist_created_at_backfilled',
     'playlist_recipe_id_high_water',
     'radio_used_seed_menu',
-    'rec_selection_paused',
     'recommendation_refresh_acknowledged',
     'recommendation_refresh_revision',
     'recording_mix_selection_ready',

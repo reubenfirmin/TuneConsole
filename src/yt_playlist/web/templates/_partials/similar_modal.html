@@ -19,7 +19,7 @@
       <div class="alt-list">
         {% for f in items %}
         {% if pid %}
-        <label class="alt-row">
+        <label class="alt-row" data-curve-recording="{{ f.recording_id or '' }}" data-curve-video="{{ f.video_id or '' }}">
           <input type="checkbox" name="track"
                  value='{{ {"videoId": f.video_id, "recording_id": f.recording_id, "title": f.title, "artist": f.artist,
                             "album": f.album, "thumbnail": f.thumbnail}|tojson }}'>
@@ -30,7 +30,7 @@
           </span>
         </label>
         {% else %}
-        <div class="alt-row" data-video-id="{{ f.video_id or '' }}">
+        <div class="alt-row" data-video-id="{{ f.video_id or '' }}" data-curve-recording="{{ f.recording_id or '' }}">
           {{ track_thumbnail(f.thumbnail, f.title, recording_id=f.recording_id, video_id=f.video_id) }}
           <span class="alt-meta">
             <a class="alt-title" href="{{ track_url(f) }}" @click.stop>{{ f.title }}</a>

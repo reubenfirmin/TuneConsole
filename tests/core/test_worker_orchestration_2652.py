@@ -102,6 +102,7 @@ def test_road_trip_launch_admits_single_activity_token():
         artist_genre=lambda *_a: None,
         served=lambda *_a: None,
         identity=lambda *_a: None,
+        draft_recordings=lambda keys: {},
         record=lambda *_a: None,
     )
     job = SimpleNamespace(recipe_id=1, revision='r1', done=False)

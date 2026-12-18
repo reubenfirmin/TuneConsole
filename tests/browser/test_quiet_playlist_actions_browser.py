@@ -51,10 +51,18 @@ def prepare_playlist(case, operation):
     case['copy_target'] = target
 
 
-def open_action(case, page, operation):
+def open_action(case, page, operation, *, via_playlists=False):
     page.set_viewport_size({'width': 1440, 'height': 1000})
     url = case['base'] + ('/playlists' if operation == 'copy-into' else f"/playlist/{case['source']}")
-    page.goto(url)
+    if via_playlists:
+        page.goto(case['base'] + '/playlists')
+        page.evaluate('window.playlistIndexDocument = document')
+        page.locator(f'tr[data-playlist-id="{case["source"]}"]:visible a.ptitle').click()
+        expect(page).to_have_url(url)
+        expect(page.get_by_role('button', name='More actions for Owned Song', exact=True)).to_be_visible()
+        assert page.evaluate('window.playlistIndexDocument === document')
+    else:
+        page.goto(url)
     page.evaluate('window.quiet879Document = document')
     if operation == 'copy-into':
         page.locator(f'tr[data-playlist-id="{case["source"]}"]:visible input[type=checkbox]').check()
@@ -220,7 +228,8 @@ def _alternate_scrolling_workflow(case, page, action_evidence, viewport, release
     assert_quiet_action(page)
 
 
-def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page, monkeypatch):
+@pytest.mark.parametrize('switch_song', [False, True], ids=['leave-closed', 'switch-song'])
+def test_alternate_duration_cancels_on_close(quiet_actions_app, page, monkeypatch, switch_song):
     case = quiet_actions_app
     prepare_playlist(case, 'add-tracks')
     case['main']._search_results = [_track('old-version', 'Owned Song (Live)', 'Artist', dur=None)]
@@ -241,11 +250,20 @@ def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page
         open_action(case, page, 'add-tracks')
         dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
         assert started.wait(5)
-        with page.expect_event('requestfailed', predicate=lambda request: '/alternates/duration?' in request.url):
+        # Opening another song also cancels the lookup. Closing alone must
+        # abort it while the provider is blocked, before the 20-second timeout.
+        with page.expect_event('requestfailed', timeout=5000,
+                               predicate=lambda request: '/alternates/duration?video_id=old-version' in request.url) as failed:
             dialog.get_by_role('button', name='Close', exact=True).click()
-        case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
-        page.get_by_role('button', name='More actions for Next Song', exact=True).click()
-        page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
+            if switch_song:
+                case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
+                page.get_by_role('button', name='More actions for Next Song', exact=True).click()
+                page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
+        assert failed.value.failure == 'net::ERR_ABORTED'
+        if not switch_song:
+            expect(dialog).not_to_be_visible()
+            assert_quiet_action(page)
+            return
         expect(dialog.locator('h3')).to_contain_text('Next Song')
         expect(dialog.locator('.alt-dur')).to_have_text('5:00')
         release.set()
@@ -258,15 +276,41 @@ def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page
         release.set()
 
 
-@pytest.mark.parametrize('failure', ['unavailable', 'mismatched', 'malformed'])
-def test_alternate_duration_failure_keeps_other_times_selection_and_add(
-        quiet_actions_app, page, failure):
-    case = quiet_actions_app
+def prepare_alternate_pair(case):
     prepare_playlist(case, 'add-tracks')
     case['main']._search_results = [
         _track('owned-live', 'Owned Song (Live)', 'Artist', dur=None),
         _track('other-version', 'Owned Song (Remix)', 'Artist', dur=None)]
     case['main']._song_durations.update({'owned-live': 300, 'other-version': 257})
+
+
+@pytest.mark.parametrize('via_playlists', [False, True], ids=['direct', 'from-playlists'])
+def test_add_alternate_versions_once(quiet_actions_app, page, via_playlists):
+    case = quiet_actions_app
+    prepare_alternate_pair(case)
+    url, submit = open_action(case, page, 'add-tracks', via_playlists=via_playlists)
+    dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
+    expect(dialog.locator('.alt-dur')).to_have_text(['5:00', '4:17'])
+    dialog.locator('input[data-video-id="other-version"]').check()
+    posts = []
+    page.on('request', lambda req: posts.append(req.method) if req.url == url + '/add-tracks' else None)
+    submit()
+    expect(dialog).not_to_be_visible()
+    rows = page.locator('#playlist-track-body tr.srow')
+    expect(rows).to_have_count(4)
+    expected = ['owned-song', 'owned-live', 'other-version', 'next-song']
+    assert rows.evaluate_all('rows => rows.map(row => row.dataset.vid)') == expected
+    saved = case['store'].charts.playlist_tracks_detail(case['source'])
+    assert [track['video_id'] for track in saved] == expected
+    assert posts == ['POST']
+
+
+@pytest.mark.parametrize('failure', ['unavailable', 'mismatched', 'malformed'])
+def test_alternate_duration_failure_keeps_other_times_selection_and_add(
+        quiet_actions_app, page, failure):
+    case = quiet_actions_app
+    prepare_alternate_pair(case)
+
     def fail_time(route):
         if failure == 'unavailable':
             route.fulfill(status=503, body='')

@@ -28,16 +28,6 @@ MBID_DEDUPE_REVISIT_SECONDS = 3600
 _MBID_DEDUPE_IDLE = WeakKeyDictionary()
 
 
-def _store_epoch(store):
-    read_view = getattr(store, 'read_view', None)
-    if callable(read_view):
-        with read_view() as reader:
-            db_epoch = getattr(reader, 'db_epoch', None)
-            return db_epoch() if callable(db_epoch) else None
-    db_epoch = getattr(store, 'db_epoch', None)
-    return db_epoch() if callable(db_epoch) else None
-
-
 def _get_mbid_idle(store):
     try:
         return _MBID_DEDUPE_IDLE.get(store)
@@ -324,21 +314,17 @@ def _run_duplicate_recording_dedupe_one(store, now):
 
 
 def _run_mbid_dedupe_one(store, now):
-    cached = _get_mbid_idle(store)
-    epoch = _store_epoch(store)
-    if cached is not None and now < cached['next_at'] and epoch is not None and cached['epoch'] == epoch:
-        return False
     rows = store.tracks.repository.duplicate_mbid_candidates()
+    if not rows:
+        _set_mbid_idle(store, None)
+        return False
+    cached = _get_mbid_idle(store)
     rows_sig = tuple(
         (r['recording_id'], r['id'], r['mb_recording_id'], r['title'], r['artist'],
          r['source_type'], r['video_id'], r['available'])
         for r in rows
     )
-    if not rows:
-        _set_mbid_idle(store, {'epoch': epoch, 'sig': (), 'next_at': now + MBID_DEDUPE_REVISIT_SECONDS})
-        return False
     if cached is not None and now < cached['next_at'] and cached['sig'] == rows_sig:
-        cached['epoch'] = epoch
         return False
     aliases = store.tracks.artist_aliases()
     by_mbid = {}
@@ -366,7 +352,7 @@ def _run_mbid_dedupe_one(store, now):
             )
             _set_mbid_idle(store, None)
             return True
-    _set_mbid_idle(store, {'epoch': epoch, 'sig': rows_sig, 'next_at': now + MBID_DEDUPE_REVISIT_SECONDS})
+    _set_mbid_idle(store, {'sig': rows_sig, 'next_at': now + MBID_DEDUPE_REVISIT_SECONDS})
     return False
 
 

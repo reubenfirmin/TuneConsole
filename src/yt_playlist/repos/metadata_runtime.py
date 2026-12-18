@@ -107,7 +107,7 @@ def copy_provider_answers(conn, previous_recording, target_recording):
     if not conn.in_transaction:
         raise RuntimeError('Provider answer reassociation needs a writer transaction')
     port = files.RuntimeMetadataFiles(files.directory(conn))
-    rows = conn.execute("SELECT provider,at FROM enrichment_provider_state WHERE recording_id=? "
+    rows = conn.execute("SELECT provider,at,status FROM enrichment_provider_state WHERE recording_id=? "
                         "AND status<>'queued' ORDER BY provider", (previous_recording,)).fetchall()
     for row in rows:
         provider, at = row['provider'], float(row['at'])
@@ -117,10 +117,16 @@ def copy_provider_answers(conn, previous_recording, target_recording):
         identity = provider_id(conn, provider, create=False)
         if identity is None:
             raise ValueError('Provider answer has no retained provider identity')
-        answer = files.read(conn, 'alternatives', (previous_recording, identity), at)
-        record = describe('alternatives', (target_recording, identity), at, answer)
-        record['file_id'] = metadata_file_writes.reserve(conn, record)
-        with port.write_reserved([record]):
+        # Empty misses and retries can have only SQL state. When a receipt
+        # exists, always verify its document, including for a retry with prior data.
+        owner = (previous_recording, identity)
+        reference = metadata_file_writes.reference(conn, 'alternatives', owner, at)
+        record = None
+        if reference is not None or row['status'] not in ('no_match', 'retry'):
+            answer = port.read('alternatives', owner, at, reference=reference)
+            record = describe('alternatives', (target_recording, identity), at, answer)
+            record['file_id'] = metadata_file_writes.reserve(conn, record)
+        with port.write_reserved([record] if record is not None else []):
             conn.execute('INSERT INTO enrichment_provider_state '
                          '(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) '
                          'SELECT ?,provider,cycle,at,status,failures,retry_at,error,queued '
@@ -131,8 +137,9 @@ def copy_provider_answers(conn, previous_recording, target_recording):
                          'SELECT ?,provider,position,completed_at,found,offered_genre '
                          'FROM enrichment_provider_outcomes WHERE recording_id=? AND provider=?',
                          (target_recording, previous_recording, provider))
-            metadata_file_writes.complete(conn, record, kind='alternatives',
-                                          owner=(target_recording, identity), revision=at)
+            if record is not None:
+                metadata_file_writes.complete(conn, record, kind='alternatives',
+                                              owner=(target_recording, identity), revision=at)
 
 
 def subject(conn, entry):

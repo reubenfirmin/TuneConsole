@@ -9,10 +9,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from logging import Logger
-import threading
 from typing import Any, Protocol
 from copy import deepcopy
-import weakref
 
 from yt_playlist.rec import (home_audit, home_themes, home_vibe, journeys, musical_character,
                              mix_tuning, ordering, rec_params, recipes, surfaces)
@@ -21,34 +19,12 @@ from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.controllers.recommendation_query import RecommendationQuery
 from yt_playlist.controllers.recommendation_ledger import RecommendationLedger
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
-from yt_playlist.controllers.recommendation_publications import MixCandidates
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.rec.mode_selection import PROTO_SIZE, ROTATION_POOL, CARD_LABELS as _CARD_LABELS
 from yt_playlist.util.matching import identity_key
 from yt_playlist.util.version_policy import VersionPolicy, VersionSelection, capture, freshness_key
 
 _ROW_LANES = ("wheelhouse", "explore", "comfort", "fresh")
-_MIX_BATCH_LOCK = threading.Lock()
-_MIX_BATCH_CACHE: weakref.WeakKeyDictionary[Any, tuple[Any, Any, tuple]] = weakref.WeakKeyDictionary()
-
-
-def _get_cached_mix_batch(root, key):
-    with _MIX_BATCH_LOCK:
-        try:
-            entry = _MIX_BATCH_CACHE.get(root)
-        except TypeError:
-            return None
-        if entry is not None and entry[0] == key:
-            return entry[1], entry[2]
-    return None
-
-
-def _set_cached_mix_batch(root, key, batch, dependencies):
-    with _MIX_BATCH_LOCK:
-        try:
-            _MIX_BATCH_CACHE[root] = (key, batch, dependencies)
-        except TypeError:
-            pass
 
 
 class HomeRepositories(Protocol):
@@ -106,12 +82,6 @@ class CardsResult:
 class PoolResult:
     proto: dict | None = None
     pool: dict | None = None
-
-
-@dataclass(frozen=True)
-class MixBatch:
-    groups: dict | None
-    candidates: MixCandidates
 
 
 from yt_playlist.rec.home_card_values import experiment_id
@@ -195,12 +165,12 @@ def journey_values(items, journey, seed, decades, lastp, plays, axes, profiles, 
             if isinstance(item, dict) else item for item in ordered]
 
 
-def _group_cards(store, now, epoch, groups, include, avoid, batch=None, *, version_policy=None):
+def _group_cards(store, now, epoch, groups, include, avoid, by_group=False, *, version_policy=None):
     from yt_playlist.rec import group_home
     if not groups:
         return None
     return {'cards': group_home.assemble(store, now, epoch, groups, include=include, avoid=avoid,
-                                         mix_candidates=batch.candidates if batch is not None else None,
+                                         by_group=by_group,
                                          version_policy=version_policy),
             'context': groups['context']}
 
@@ -368,39 +338,12 @@ class HomeCards:
         self.store, self.jobs, self.logger = store, jobs, logger
         self.genre_options, self.selection_data = genre_options, selection_data
         self.reuse_mix_candidates = reuse_mix_candidates
-        self._mix_batch = None
-        self._mix_batch_version = None
-        self._mix_batch_dependencies = ()
 
     @classmethod
     def live(cls, store, jobs, logger, summary):
         distributions = (summary['breadth']['families'], dict(summary['eras']))
         return cls(store, jobs, logger, genre_options=summary['genre_options'],
                    selection_data={'library_distributions': distributions}, reuse_mix_candidates=True)
-
-    def _load_mix_batch(self, now, prepared):
-        from yt_playlist.rec import fresh_pool, group_home, stored_groups, stored_home
-        store = self.store
-        groups = group_home.inputs(store, now, prepared)
-        slots = []
-        if groups:
-            slots.extend(stored_groups.source(lane)
-                         for lane in group_home.library_lanes(store, groups['meta'], include_fallback=False))
-        slots.extend(stored_home.unmodeled_slots())
-        candidates = store.recommendations.mix_candidates(list(dict.fromkeys(slots)), fresh_pool.SLOTS)
-        return MixBatch(groups, candidates)
-
-    def _current_flat_batch(self, batch, now, prepared):
-        """Refresh moving membership while keeping the same ranked candidate read."""
-        from yt_playlist.rec import group_home, group_viz
-        with self.store.read_view(pinned=True) as reader:
-            head = group_viz.prepared(reader)
-            context = {**(prepared or {}), 'group_head': head,
-                       'vibe_rank': (prepared or {}).get('vibe_rank') or home_vibe.ranker(reader, now)}
-            groups = group_home.inputs(reader, now, context)
-        # Membership is read with the ranked candidates in Selection's pinned
-        # view, so a group move between Home requests never reuses old rows.
-        return MixBatch(groups, batch.candidates)
 
     def options(self):
         return self.genre_options if self.genre_options is not None else home_themes.genre_options(self.store)
@@ -449,34 +392,9 @@ class HomeCards:
                 prepared = {'dists': distributions, 'vibe_rank': home_vibe.ranker(store, now)}
         checkpoint = (prepared or {}).get('checkpoint')
         reads = getattr(store, '_snapshot_reads', None)
-        batch = None
-        if self.reuse_mix_candidates and not vibe:
-            db_epoch = store.db_epoch() if hasattr(store, 'db_epoch') else None
-            cacheable = not hasattr(store, 'db_epoch') or db_epoch is not None
-            root = getattr(store, '_evidence_source', store)
-            cache_key = (store.recommendations.catalog_read_version(), db_epoch) if cacheable else None
-            cached = _get_cached_mix_batch(root, cache_key) if cache_key is not None else None
-            loaded = cached is None
-            if loaded:
-                with (reads.capture() if reads is not None else nullcontext(())) as dependencies:
-                    batch = self._load_mix_batch(now, prepared)
-                if cache_key is not None:
-                    _set_cached_mix_batch(root, cache_key, batch, dependencies)
-                group_dependencies = dependencies
-            else:
-                cached_batch, group_dependencies = cached
-                repo = getattr(store.recommendations, 'repository', None)
-                candidates = cached_batch.candidates.rebind(repo) if repo is not None else cached_batch.candidates
-                batch = MixBatch(cached_batch.groups, candidates)
-            groups = batch.groups
-            if groups and not loaded and 'generation' not in groups['preview']:
-                with (reads.capture() if reads is not None else nullcontext(())) as current_dependencies:
-                    batch = self._current_flat_batch(batch, now, prepared)
-                groups = batch.groups
-                group_dependencies = (*group_dependencies, *current_dependencies)
-        else:
-            with (reads.capture() if reads is not None else nullcontext(())) as group_dependencies:
-                groups = group_home.inputs(store, now, prepared)
+        by_group = self.reuse_mix_candidates and not vibe
+        with (reads.capture() if reads is not None else nullcontext(())) as group_dependencies:
+            groups = group_home.inputs(store, now, prepared)
         if groups:
             groups = group_home.current_context(store, groups, now, steered=bool(vibe or include or avoid))
         context = groups['context'] if groups else None
@@ -494,7 +412,7 @@ class HomeCards:
             if reads is not None:
                 reads.include(group_dependencies)
             options = {'version_policy': versions} if versions else {}
-            return _group_cards(store, now, epoch, groups, include, avoid, batch, **options)
+            return _group_cards(store, now, epoch, groups, include, avoid, by_group, **options)
 
         with (reads.capture() if reads is not None else nullcontext(())) as selection_dependencies:
             groups = store.memoized_read(group_key, select) if checkpoint is not None else select()
@@ -519,6 +437,13 @@ class HomeCards:
                         used.update(proto['recipe']['facets'].get(facet, ()))
                 return proto
 
+        batch = None
+        if by_group:
+            from yt_playlist.rec import fresh_pool, stored_home
+            # Fresh spans groups. Only the unmodeled fallback also needs the
+            # entire library lanes, and only if no group could supply a card.
+            slots = () if cards else stored_home.unmodeled_slots()
+            batch = store.recommendations.mix_candidates(slots, fresh_pool.SLOTS)
         if cards:
             protos = []
             completion = prepared
@@ -554,13 +479,13 @@ class HomeCards:
         if include:
             protos = [p for p in protos if p["lane"] != "fresh"]
         if not any(p["lane"] == "fresh" for p in protos):
-            if fresh := self.built_fresh(parameters, now, mix_candidates=batch.candidates if batch else None,
+            if fresh := self.built_fresh(parameters, now, mix_candidates=batch,
                                          card_builder=card_builder, preparation=prepared):
                 protos.append(fresh)
         if batch is not None:
             tracks = [track for proto in protos for track in proto['tracks']]
             store.recommendations.explain_mix(tracks)
-            missing = batch.candidates.load_display(tracks)
+            missing = batch.load_display(tracks)
             if missing:
                 for proto in protos:
                     proto['tracks'] = [track for track in proto['tracks']

@@ -500,6 +500,39 @@ def _album_bridge(sent, *, connected=True):
                            playback_intent_current=lambda _: True, send_control=send)
 
 
+@pytest.mark.parametrize('publish_first', [False, True])
+def test_shared_song_keeps_the_played_release_across_publication(store, publish_first):
+    from tests.rec.test_listener_affinity import START, _listen
+    from tests.rec.test_permanent_taste import DAY, _complete
+    from yt_playlist.rec import listener_affinity, listener_appetite, listener_familiarity, listener_fatigue
+
+    client, fc, account = _client(store)
+    fc._albums['MPREb_x']['audioPlaylistId'] = 'OLAK5uy_album'
+    compilation = _album()['MPREb_x']
+    compilation.update(title='Compilation', audioPlaylistId='OLAK5uy_hits')
+    compilation['tracks'][1].update(videoId='v3', title='Three')
+    fc._albums['MPREb_hits'] = compilation
+    sent = []
+    client.app.state.ctx.bridge = _album_bridge(sent)
+    assert client.get('/album?browse=MPREb_x').status_code == 200
+    for day in range(6):
+        assert client.post('/album/play', data={'browse_id': 'MPREb_x'}).status_code == 204
+        assert sent[-1]['url'].endswith('v=v1&list=OLAK5uy_album')
+        key = store.tracks.identity_key_for_video('v1')
+        _listen(store, account, key, 'v1', START + day * DAY, 'OLAK5uy_album')
+    now = START + 6 * DAY
+    if publish_first:
+        _complete(store, now)
+    assert client.get('/album?browse=MPREb_hits').status_code == 200
+    assert {r['release_id'] for r in store.history.listening_window_plays(START, now)} == {'MPREb_x'}
+    _complete(store, now + DAY)
+    for model in (listener_affinity, listener_appetite, listener_fatigue, listener_familiarity):
+        assert set(model.for_listener(store, account, now + DAY)['release']) == {'MPREb_x'}
+    known = listener_familiarity.for_listener(store, account, now + DAY)
+    assert known['release']['MPREb_x']['days'] == 6
+    assert set(known['recording']) == {key}
+
+
 def test_album_play_requires_connection_and_confirms_exact_queue_separately(store):
     c, fc, _iid = _client(store)
     fc._albums['MPREb_x']['audioPlaylistId'] = 'OLAK5uy_album'

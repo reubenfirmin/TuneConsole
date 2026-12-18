@@ -44,6 +44,8 @@
 <p class="section-note">Choose a copy to keep. The other copies are backed up before deletion.</p>
 {% for g in groups %}
   {% set member_ytms = g.playlists | map(attribute="playlist_scope_id") | join(',') %}
+  {% set copies = g.playlists | map(attribute="provider_playlist_id") | list | tojson | string %}
+  {% set choice = cleanup_choice(copies) %}
   <div class="card group section-block workflow-case">
     <div class="group-head cluster">
       <strong>{{ g.playlists|length }} identical copies</strong>
@@ -57,12 +59,12 @@
       {% for p in g.playlists %}
         <tr>
           <td><span class="tag amber">{{ identities[p.account_id] }}</span>
-              {{ pllink(p.provider_playlist_id, p.title, p.track_count) }}</td>
+              {{ pllink(p.provider_playlist_id, p.title, p.track_count, show_id=False) }}</td>
           <td class="cell-actions" x-data="actionOutcome('keep-outcome-{{ p.id }}')"
               @htmx:before-request.camel="start()" @htmx:after-request.camel="settle($event)"
               @app-page-leaving.window="saveRecovery($event)" @app-page-changed.window="restoreRecovery($event)">
             <button type="button" class="cta"
-                    hx-post="/dupe/keep-one" hx-vals='{"keep": {{ p.id }}}' hx-indicator="closest .card"
+                    hx-post="/dupe/keep-one" hx-vals='{{ {"keep": p.id, "copies": copies, "choice": choice}|tojson }}' hx-indicator="closest .card"
                     title="Keep this copy, delete the rest">Keep this one</button>
             <span id="keep-outcome-{{ p.id }}" x-ref="outcome" class="action-outcome muted small" role="status"></span>
             <span class="action-outcome muted small" x-show="failedAction" x-cloak>Cleanup isn't complete. Review Actions before trying again.</span>

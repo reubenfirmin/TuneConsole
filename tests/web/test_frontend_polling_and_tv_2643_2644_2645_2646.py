@@ -402,11 +402,15 @@ ctx.globalThis = ctx;
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio.js', 'utf8'), ctx);
 
-const radio = vm.runInContext('radioHome({state: {active: true, playlist_id: "pl1"}})', ctx);
+const radio = vm.runInContext('radioHome({state: {active: true, playlist_id: "pl1", position: 0, tracks: [{recording_id: 11, video_id: "vid11"}]}})', ctx);
 radio.$refs = {playlist: null};
 radio.visible = true;
 radio.bridgeStatus = {connected: true, now_playing: {paused: false, source: {kind: 'radio'}}};
 assert.equal(radio.artworkView.moving, true);
+radio.syncRecordPlayback({connected: true, now_playing: {paused: false, recording_id: 11, video_id: 'vid11', source: {kind: 'album'}}});
+assert.equal(radio.artworkView.moving, true, 'playing the On Air track keeps artwork moving even with album source');
+radio.syncRecordPlayback({connected: true, now_playing: {paused: false, recording_id: 99, video_id: 'vid99', source: {kind: 'album'}}});
+assert.equal(radio.artworkView.moving, false, 'playing a different album track pauses On Air artwork');
 radio.syncArtworkMotion = () => { motionSyncs++; };
 radio.syncRecordPlayback({connected: true, now_playing: {paused: true, source: {kind: 'radio'}}});
 assert.equal(radio.artworkView.moving, false);
@@ -419,7 +423,7 @@ const fixedRect = {left: 10, top: 20, width: 400, height: 200};
 const plRect = {height: 300};
 artwork.$refs = {
   fieldContent: {getBoundingClientRect: () => fixedRect},
-  junction: {getBoundingClientRect: () => ({left: 0, top: 100, width: 800, height: 112})},
+  junction: {closest: () => null, getBoundingClientRect: () => ({left: 0, top: 100, width: 800, height: 112})},
   directions: {querySelectorAll: () => [{dataset: {slot: '0'}, getBoundingClientRect: () => ({left: 100, width: 100})}]},
   playlist: {querySelector: () => null, getBoundingClientRect: () => plRect},
   tuningControl: {getBoundingClientRect: () => ({left: 380, top: 110, width: 40})},
@@ -524,7 +528,6 @@ def test_2646_htmx_guards_editorial_batch_analytics_pause_and_album_url_hoist(st
     assert "document.getElementById('local-recording-association')?.offsetParent !== null" in pending
     assert "document.visibilityState === 'visible'" in Path('src/yt_playlist/web/templates/_partials/album_notes.html').read_text(encoding='utf-8')
     assert 'offsetParent' in Path('src/yt_playlist/web/templates/_partials/album_notes.html').read_text(encoding='utf-8')
-    assert "document.visibilityState === 'visible'" in Path('src/yt_playlist/web/templates/_partials/autotune_status.html').read_text(encoding='utf-8')
     assert "document.visibilityState === 'visible'" in Path('src/yt_playlist/web/templates/_partials/content_maintenance.html').read_text(encoding='utf-8')
     assert 'offsetParent !== null' in Path('src/yt_playlist/web/templates/_partials/taste_viz_overview.html').read_text(encoding='utf-8')
     assert '[data-group-phase]' in Path('src/yt_playlist/web/templates/_partials/taste_panel.html').read_text(encoding='utf-8')
@@ -783,7 +786,7 @@ const apCtx = vm.createContext({
   },
 });
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/album-player.js', 'utf8'), apCtx);
-for (const fn of apDocListeners.get('DOMContentLoaded')) fn();
+for (const fn of apDocListeners.get('alpine:initialized')) fn();
 assert.equal(btn.title, 'Pause Alb');
 
 // 2c. home-discovery.js resets flush pending flags when hidden clears flush timers
@@ -821,7 +824,7 @@ const hdCtx = vm.createContext({
   queueMicrotask,
 });
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/home-discovery.js', 'utf8'), hdCtx);
-hdDoc.dispatchEvent(new Event('DOMContentLoaded'));
+hdDoc.dispatchEvent(new Event('alpine:initialized'));
 ioCallback([{target: tileEl, isIntersecting: true, intersectionRatio: 1}]);
 const dwell = [...hdTimeouts.values()].find(t => t.ms >= 750);
 assert.ok(dwell);

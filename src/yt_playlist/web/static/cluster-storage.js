@@ -17,7 +17,11 @@ const ClusterCanvases = (() => {
   }
   function decode(state, randomSeed) {
     if (!state || state.v !== 1 || !Array.isArray(state.nodes) || !state.nodes.length) return null;
-    return {...state, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
+    // Older drafts embedded the audio source on nodes and song seeds.
+    const recording = ({vid, localId, ...item}) => item;
+    const nodes = state.nodes.map(node => node.seeds
+      ? {...recording(node), seeds: node.seeds.map(recording)} : recording(node));
+    return {...state, nodes, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
       allowedFamilies: state.allowedFamilies || [], boosted: state.boosted || [],
       playlistName: state.playlistName || '', saveMode: state.saveMode || 'all',
       journey: state.journey || 'auto', journeyName: state.journeyName || 'Pick for me',

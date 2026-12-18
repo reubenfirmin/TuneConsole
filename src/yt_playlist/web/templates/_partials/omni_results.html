@@ -10,7 +10,7 @@
     <div class="omni-head">{{ s.title }}</div>
     {% for it in s.rows %}
     {% if it.type == 'track' %}
-    <div class="omni-row omni-song" data-library-video="{{ it.video_id }}">
+    <div class="omni-row omni-song" data-library-video="{{ it.video_id }}" data-curve-recording="{{ it.song.recording_id or '' }}" data-curve-video="{{ it.video_id or '' }}">
       {{ song_art(it.song) }}
       <a class="omni-text" href="{{ it.href }}"><span class="omni-label">{{ it.label }}</span>
         {% if it.sub %}<span class="omni-sub">{{ it.sub }}</span>{% endif %}</a>

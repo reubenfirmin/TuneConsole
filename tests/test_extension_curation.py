@@ -61,12 +61,12 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
   const init={method:'POST',body:JSON.stringify({target:{videoId:'v'}})};
   if(previous==='legacy') window.__tcFetchHook=true;
   else {
-    vm.runInContext(source.replace('var REVISION = 4;', 'var REVISION = 3;'),context);
+    vm.runInContext(source.replace('var REVISION = 5;', 'var REVISION = 4;'),context);
     assert.equal(window.fetch(url,init),promise);
   }
   const oldHook=window.__tcFetchHook;
   vm.runInContext(source,context);
-  assert.equal(window.__tcFetchHook.revision,4);
+  assert.equal(window.__tcFetchHook.revision,5);
   if(previous==='older') assert.equal(oldHook.stopped,true);
   const installed=window.fetch;
   vm.runInContext(source,context);

@@ -22,14 +22,4 @@
     <p><a href="/setup?tab=import&amp;source=spotify">Import Spotify history</a></p>
   </section>
   {% endif %}
-
-  <section class="model-health-section model-health-tuning" aria-labelledby="model-tuning-title">
-    <div class="model-health-section-head">
-      <h2 id="model-tuning-title">Automatic model selection</h2>
-      <p>We test which setup best predicts the unplayed tracks in your library you’ll listen to later. Each picks 20 tracks using your earlier library and listening data.</p>
-    </div>
-    <div class="card model-health-tuning-card">
-      {% include "_partials/autotune_status.html" %}
-    </div>
-  </section>
 </div>

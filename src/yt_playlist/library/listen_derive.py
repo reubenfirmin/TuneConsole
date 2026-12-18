@@ -1,9 +1,10 @@
 """#91 Read-time classification of raw player exits and explicit Next requests.
 
-Thresholds live here as constants so tuning them is a server change. Rows stay
-raw; skip judgments and temporary recording breaks are recomputed on read.
+Keep raw rows unchanged. Recompute judgments with the current listener settings.
 """
 from collections import deque
+from typing import NamedTuple
+import math
 
 COMPLETION_RATIO = 0.85   # listened to >= 85% of the track -> completion
 BOUNCE_MAX_S = 3.0        # left within 3s -> a mis-click, not a taste signal
@@ -16,28 +17,39 @@ SKIP_BLACKOUT_DAYS = (1, 2, 4, 7)
 SKIP_HISTORY_DAYS = SKIP_REPEAT_WINDOW_DAYS + max(SKIP_BLACKOUT_DAYS)
 
 
-def classify_exit(position, duration) -> str:
+class ExitRules(NamedTuple):
+    completion_ratio: float = COMPLETION_RATIO
+    bounce_s: float = BOUNCE_MAX_S
+    skip_ratio: float = SKIP_RATIO
+    skip_max_s: float = SKIP_MAX_S
+
+
+def classify_exit(position, duration, rules=ExitRules()) -> str:
     """One exit observation -> completion | skip | bounce | partial | unknown."""
-    if position is None or not duration or duration <= 0:
+    if (not all(type(value) in (float, int) and math.isfinite(value) for value in (position, duration))
+            or position < 0 or duration <= 0):
         return "unknown"
     ratio = position / duration
-    if ratio >= COMPLETION_RATIO:
+    if ratio >= rules.completion_ratio:
         return "completion"
-    if position < BOUNCE_MAX_S:
+    if position < rules.bounce_s:
         return "bounce"
-    if ratio <= SKIP_RATIO and position <= SKIP_MAX_S:
+    if ratio <= rules.skip_ratio and position <= rules.skip_max_s:
         return "skip"
     return "partial"
 
 
-def skip_events(events):
+def response_class(details):
+    """Older detached reports can lack the link to player telemetry."""
+    return details.get('response') or classify_exit(details.get('position'), details.get('duration'))
+
+
+def skip_events(events, rules=ExitRules()):
     """One skip per playback, shared by Charts and temporary recording breaks.
 
     The query owner excludes advances caused by a rating. An explicit Next and
     the subsequent measured exit/goodbye are observations of the same skip.
     """
-    import math
-
     previous = {}
     for event in sorted(events, key=lambda row: row['at']):
         at, position, duration = event['at'], event['position'], event['duration']
@@ -46,7 +58,10 @@ def skip_events(events):
         measured = all(
                 isinstance(value, (int, float)) and math.isfinite(value)
                 for value in (position, duration))
-        if not explicit and (not measured or classify_exit(position, duration) != 'skip'):
+        if 'response' in event:
+            if event['response'] != 'skip':
+                continue
+        elif not explicit and (not measured or classify_exit(position, duration, rules) != 'skip'):
             continue
         key = event['key']
         episode = (key, event['account_id'])
@@ -65,7 +80,7 @@ def skip_events(events):
         yield event
 
 
-def skip_blackouts(events, now):
+def skip_blackouts(events, now, rules=ExitRules()):
     """Temporary recording exclusions, independent of likes and taste weights.
 
     Repeated skips within thirty days extend the break to two, four, then seven
@@ -76,7 +91,7 @@ def skip_blackouts(events, now):
     """
     expiries, recent = {}, {}
     since = now - SKIP_HISTORY_DAYS * 86400
-    for event in skip_events(event for event in events if since <= event['at'] <= now):
+    for event in skip_events((event for event in events if since <= event['at'] <= now), rules):
         key, at = event['key'], event['at']
         skips = recent.setdefault(key, deque(maxlen=len(SKIP_BLACKOUT_DAYS)))
         while skips and skips[0] < at - SKIP_REPEAT_WINDOW_DAYS * 86400:

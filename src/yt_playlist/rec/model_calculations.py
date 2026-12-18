@@ -1,7 +1,7 @@
 """Fit the established models privately and publish one coherent generation.
 
 The worker owns scheduling. This module keeps full fits off the serving connection:
-the SVD/SGNS objective, content encoder and artist model retain
+the SVD objective, content encoder and artist model retain
 their existing implementations. Requests keep using the last published generation.
 """
 import hashlib
@@ -27,7 +27,7 @@ class MemoryBudgetExceeded(RuntimeError):
 
 
 class FitCache:
-    """Bounded detached SVD/SGNS work retained across deferred publications.
+    """Bounded detached SVD work retained across deferred publications.
 
     One worker owns this cache. Every lookup follows a fresh guarded input read;
     nothing in the cache can publish itself or bypass snapshot validation.
@@ -72,7 +72,6 @@ def _fingerprint(value):
 
 @dataclass(frozen=True)
 class PreparationInputs:
-    method: str
     dim: int
     baskets: list
     weights: dict | None
@@ -157,10 +156,10 @@ def _place_orphans(core_keys, core_matrix, orphan_candidates, content_rows):
     return rows
 
 
-def calculate(captured, now, *, keep_collaborative=False, memory_bytes=None, fit_cache=None,
+def calculate(captured, now, *, memory_bytes=None, fit_cache=None,
               new_generation=lambda: uuid.uuid4().hex):
     """Fit detached inputs, chaining later fingerprints through earlier stage outputs."""
-    method, dim = captured.method, captured.dim
+    dim = captured.dim
     baskets, weights = captured.baskets, captured.weights
     vectors = {}
     recording = RecordingModelUpdate()
@@ -202,13 +201,11 @@ def calculate(captured, now, *, keep_collaborative=False, memory_bytes=None, fit
         if _has_meaningful_content(inputs, key)
     )
     orphan_stamp = (orphan_candidates, content_inputs) if orphan_candidates and generation.get('library') else None
-    fit_inputs = _fingerprint(['canonical-baskets-2', method, dim, baskets, weights, orphan_stamp])
-    if keep_collaborative:
-        recording = replace(recording, fit_fingerprint=fit_inputs)
-    elif captured.recording_fit != fit_inputs:
+    fit_inputs = _fingerprint(['canonical-baskets-2', 'svd', dim, baskets, weights, orphan_stamp])
+    if captured.recording_fit != fit_inputs:
         _check_fit_memory(baskets, dim, memory_bytes)
         def fit_tracks():
-            keys, matrix = training.build_vectors_from_baskets(baskets, dim=dim, method=method, weights=weights)
+            keys, matrix = training.build_vectors_from_baskets(baskets, dim=dim, weights=weights)
             return _place_orphans(keys, matrix, orphan_candidates, generation.get('library') or ())
         vectors['rec_vectors'] = (fit_cache.vectors('tracks', fit_inputs, fit_tracks)
                                   if fit_cache is not None else fit_tracks())

@@ -283,14 +283,14 @@ def test_2637_mbid_dedupe_backs_off_when_unmergeable_and_wakes_on_new_candidate(
     assert not catalog_work_grooming._run_mbid_dedupe_one(store, 1000.0)
     assert counts == {'candidates': 1, 'aliases': 1}
 
-    # Unchanged DB epoch within revisit window skips both SQL queries cleanly.
+    # Check for new candidates without rebuilding the artist alias index.
     assert not catalog_work_grooming._run_mbid_dedupe_one(store, 1060.0)
-    assert counts == {'candidates': 1, 'aliases': 1}
+    assert counts == {'candidates': 2, 'aliases': 1}
 
-    # Unrelated DB write bumps epoch, re-checks candidates signature, and still skips artist_aliases.
+    # Unrelated writes do not trigger another alias scan.
     store.settings.set_setting('unrelated_setting', '1')
     assert not catalog_work_grooming._run_mbid_dedupe_one(store, 1120.0)
-    assert counts == {'candidates': 2, 'aliases': 1}
+    assert counts == {'candidates': 3, 'aliases': 1}
 
     # Adding a new mergeable MBID pair wakes immediately.
     m1 = store.tracks.upsert_track('w-1', 'Wake Track', 'Wake Artist', 'X', 200, True, video_type='MUSIC_VIDEO_TYPE_ATV')
@@ -299,7 +299,7 @@ def test_2637_mbid_dedupe_backs_off_when_unmergeable_and_wakes_on_new_candidate(
     store.enrichment.apply_provider_fields(m1, 'musicbrainz', {'mb_recording_id': new_mbid}, providers=('musicbrainz',))
     store.enrichment.apply_provider_fields(m2, 'musicbrainz', {'mb_recording_id': new_mbid}, providers=('musicbrainz',))
     assert catalog_work_grooming._run_mbid_dedupe_one(store, 1180.0)
-    assert counts == {'candidates': 3, 'aliases': 2}
+    assert counts == {'candidates': 4, 'aliases': 2}
     assert store.tracks.recording_for_source('w-1') == store.tracks.recording_for_source('w-2')
 
 

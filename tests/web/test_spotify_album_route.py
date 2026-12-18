@@ -69,7 +69,7 @@ def test_album_destination_report_and_retry(store):
     with web_client(store, clients) as web:
         report = web.get("/import/spotify-library/report")
         assert 'Spotify import results' in report.text
-        assert '<table>' not in report.text and 'Album saved' not in report.text
+        assert 'import-results' in report.text and 'Album saved' in report.text
         assert web.post("/import/spotify-library/delete-report", follow_redirects=False).status_code == 303
         retry = _import_library(web, store, second, payload=album_zip("One"), indices=())
         assert retry["report"]["albums_skipped"] == 1

@@ -72,7 +72,7 @@ def recall_from_inputs(reference, memberships, *, k=20, min_size=5, seed=0):
             "lift": (recall / baseline) if recall and baseline else None}
 
 
-def _causal_window(store, cutoff, end, k, dim, method, memory_bytes=None) -> dict:
+def _causal_window(store, cutoff, end, k, dim, memory_bytes=None) -> dict:
     """Fit at ``cutoff`` and score organic, previously-unplayed outcomes in [cutoff, end).
 
     The explicit as-of baskets are fitted in memory without loading live vectors, so neither
@@ -96,18 +96,18 @@ def _causal_window(store, cutoff, end, k, dim, method, memory_bytes=None) -> dic
     generated = evidence.generated_only_keys_between(cutoff, end) - after
     return causal_recall(baskets=baskets, coverage=coverage, weights=weights,
         before=set(counts), after=after, generated=generated,
-        cutoff=cutoff, end=end, k=k, dim=dim, method=method, memory_bytes=memory_bytes)
+        cutoff=cutoff, end=end, k=k, dim=dim, memory_bytes=memory_bytes)
 
 
 def causal_recall(*, baskets, coverage, weights, before, after, generated,
-                  cutoff, end, k, dim, method, memory_bytes=None):
+                  cutoff, end, k, dim, memory_bytes=None):
     """Fit and evaluate one causal window using only captured historical facts."""
     check_cancellable_work()
     if memory_bytes is not None:
         from yt_playlist.rec.model_calculations import _check_fit_memory
         _check_fit_memory(baskets, dim, memory_bytes)
     keys, V = training.build_vectors_from_baskets(
-        baskets, dim=dim, method=method, weights=weights)
+        baskets, dim=dim, weights=weights)
     check_cancellable_work()
     base = {"cutoff": cutoff, "end": end, "k": k, "coverage": coverage,
             "baskets": len(baskets), "vectors": len(keys)}
@@ -138,7 +138,7 @@ def causal_recall(*, baskets, coverage, weights, before, after, generated,
             "lift": (recall / baseline) if recall and baseline else None}
 
 
-def rolling_temporal_recall(store, holdout_days=None, k=20, windows=3, dim=None, method=None,
+def rolling_temporal_recall(store, holdout_days=None, k=20, windows=3, dim=None,
                             memory_bytes=None) -> dict:
     """Leakage-free rolling forward-prediction evaluation.
 
@@ -155,18 +155,16 @@ def rolling_temporal_recall(store, holdout_days=None, k=20, windows=3, dim=None,
     if dim is None:
         _keys, live, _idx = vector_reads.load_vectors(store)
         dim = live.shape[1] if live is not None and live.ndim == 2 else training.DIM
-    if method is None:
-        method = store.settings.get_setting("rec_embed_method") or "svd"
     span = holdout_days * 86400.0
     rows = []
     for i in range(max(1, int(windows))):
         end = hi - i * span + 1e-6       # include a snapshot exactly at the newest known timestamp
         cutoff = end - span
-        rows.append(_causal_window(store, cutoff, end, k, int(dim), method, memory_bytes=memory_bytes))
-    return temporal_report(rows, holdout_days=holdout_days, k=k, windows=windows, dim=dim, method=method)
+        rows.append(_causal_window(store, cutoff, end, k, int(dim), memory_bytes=memory_bytes))
+    return temporal_report(rows, holdout_days=holdout_days, k=k, windows=windows, dim=dim)
 
 
-def temporal_report(rows, *, holdout_days, k, windows, dim, method):
+def temporal_report(rows, *, holdout_days, k, windows, dim):
     """Aggregate captured window results without replacing insufficient windows."""
     viable = [row for row in rows if row["recall"] is not None]
     trials = sum(row["trials"] for row in viable)
@@ -174,7 +172,7 @@ def temporal_report(rows, *, holdout_days, k, windows, dim, method):
     recalls = [row["recall"] for row in viable]
     out = {"recall": hits / trials if trials else None, "k": k, "trials": trials,
            "windows": rows, "viable_windows": len(viable), "requested_windows": len(rows),
-           "holdout_days": holdout_days, "method": method, "dim": int(dim),
+           "holdout_days": holdout_days, "method": "svd", "dim": int(dim),
            "generated_excluded": sum(row["generated_excluded"] for row in rows),
            "stddev": float(np.std(recalls)) if recalls else None,
            "causal": True, "partial_reconstruction": True}

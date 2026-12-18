@@ -15,8 +15,8 @@ def spotify_history_job_state(settings, *, active=False, progress=None, include_
     """Return persisted Spotify history job state, reconciling stale active runs on read."""
     if active:
         return {
-            'status': 'running',
-            'message': progress or 'Waiting for other history work…',
+            'status': 'running' if progress else 'queued',
+            'message': progress or 'Queued',
             'dismissed': False,
         }
     if callable(getattr(type(settings), 'get_document', None)):
@@ -68,7 +68,8 @@ class HistoryImports:
     def _create_job(self, source):
         job = self.jobs.create(kind='history_import')
         job.parameters = {'source': source}
-        job.events.append({'text': 'Waiting for other history work…'})
+        if source != 'spotify':
+            job.events.append({'text': 'Waiting for other history work…'})
         return job
 
     def _launch_job(self, job, source, raw):
@@ -88,12 +89,13 @@ class HistoryImports:
 
     def start(self, source, raw):
         if source == 'spotify':
-            existing = self.jobs.latest('history_import', {'source': source})
-            if existing is not None and not existing.done:
-                return self.current_state('spotify')
+            job, created = self.jobs.create_or_rejoin('history_import', {'source': source})
+            if created:
+                self._launch_job(job, source, raw)
+            return self.current_state('spotify')
         job = self._create_job(source)
         self._launch_job(job, source, raw)
-        return self.current_state('spotify') if source == 'spotify' else self.status(source)
+        return self.status(source)
 
     async def run(self, source, raw):
         job = self._create_job(source)

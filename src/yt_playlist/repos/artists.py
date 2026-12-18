@@ -53,9 +53,13 @@ class ArtistRepo(Repo):
                 return None
             scope = enrichment_recordings_sql(
                 'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
-            independent = '''JOIN artist_provider_ids available
-                ON available.artist_id IN (a.id,other.id)
-                AND available.provider IN ('musicbrainz','discogs')''' if independent_only else ''
+            # Keep this a per-pair lookup. Without LIMIT SQLite 3.55 can flatten
+            # EXISTS and scan all artists for each independent provider ID.
+            independent = '''AND EXISTS (
+                SELECT 1 FROM artist_provider_ids available
+                WHERE available.artist_id IN (a.id,other.id)
+                  AND available.provider IN ('musicbrainz','discogs')
+                LIMIT 1)''' if independent_only else ''
             row = reader.conn.execute(f'''
                 WITH aliases AS MATERIALIZED (
                     SELECT artist_id,groom_artist_name(alias) AS name FROM artist_aliases)
@@ -63,12 +67,12 @@ class ArtistRepo(Repo):
                 JOIN aliases own ON own.artist_id=a.id
                 JOIN aliases peer ON peer.name=own.name AND own.name<>''
                 JOIN artists other ON other.id=peer.artist_id
-                {independent}
                 JOIN entry_artists c ON c.artist_id=a.id
                 JOIN track_sources s ON s.id=c.entry_id
                 WHERE a.id>? AND a.redirect_artist_id IS NULL AND a.provisional=0
                   AND a.contextual_credit=0 AND other.redirect_artist_id IS NULL
                   AND other.id<>a.id AND other.provisional=0 AND other.contextual_credit=0
+                  {independent}
                   AND EXISTS (SELECT 1 FROM ({scope}))
                 ORDER BY a.id LIMIT 1
             ''', (0 if next_at in state else state.get(cursor, 0),)).fetchone()
@@ -143,9 +147,8 @@ class ArtistRepo(Repo):
 
     @snapshot_read
     def alias_rows(self):
-        return self._epoch_cached(
-            '_artist_alias_index_cache',
-            ('artist_aliases', 'artists'),
+        return self._store.memoized_read(
+            'artist-alias-index',
             lambda: artist_policy.AliasIndex(
                 self.conn.execute(
                     'SELECT COALESCE(a.redirect_artist_id,a.id) artist_id,l.alias '

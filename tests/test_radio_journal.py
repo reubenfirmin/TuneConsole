@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from tests.file_custody_support import collect_collections, expire_file
-from tests.test_radio_queue_rotation import _slot, _rotate, _settled, _start, queue_radio, silent_extension
+from tests.test_radio_queue_rotation import _slot, _rotate, _settled, _start, queue_radio, rotation_library, silent_extension
 from tests.test_radio_stream_play import select
 from yt_playlist.composition.store import Store
 from yt_playlist.core import radio_journal
@@ -46,6 +46,43 @@ def test_visible_options_choice_and_local_replay(queue_radio):
     assert heard['at'] <= choice['at'] <= heard['ended_at']
     assert any(e['kind'] == 'slot' and e['recording'] == head for e in events)
     assert not any(key in json.dumps(events) for key in ('thumbnail', 'artist', 'title', 'posterior'))
+
+
+def test_skipped_saved_song_stays_pending_until_it_really_plays(file_backed_store):
+    store = file_backed_store
+    account = store.accounts.upsert_account('Owner', None, True)
+    videos = ['ZzaqnOmV2fw', '9IqCAFk22Kc', 'Nim2CLdJ-0M']
+    sources = [store.tracks.upsert_track(video, title, artist) for video, title, artist in zip(
+        videos, ['FOIMAL', 'Forest of Wishes', 'Love Lights the Underground'], ['First', 'Kliment', 'Groove Armada'])]
+    tracks = [store.radio_catalog.details([video])[video] for video in videos]
+    playlist = store.playlists.create_device_playlist('On Air', [
+        (source, track['recording_id'], None) for source, track in zip(sources, tracks)], generated=True)
+    scope = store.playlists.get_playlist(playlist).playlist_scope_id
+    entries = store.playlists.device_playlist(playlist)['entries']
+    state = dict(version=2, phase='playing', episode_id='skipped', identity=None, started_at=99,
+                 app_owned=True, local_id=playlist, tracks=tracks, heard=[], journal=[], position=-1)
+    checkpoints = store.radio_checkpoints
+    token = checkpoints.save(json.dumps(state), expected=None)
+    for position in (0, 2):
+        track = tracks[position]
+        radio_journal.slot(state['journal'], track, entries[position]['id'], 100 + position)
+        state['heard'].append(track)
+        store.history.record_play_event(account, track['key'], videos[position], 100 + position,
+                                        playlist_ytm_id=scope, browser_listen_id=f'start-{position}')
+    state.update(position=2, furthest=2)
+    token = checkpoints.save(json.dumps(state), expected=token)
+    assert [row['state'] for row in checkpoints.repository.checkpoint_facts()['queue']] == [
+        'played', 'pending', 'current']
+    # Even an explicit selection and an unrelated play elsewhere are insufficient.
+    radio_journal.slot(state['journal'], tracks[1], entries[1]['id'], 104)
+    store.history.record_play_event(account, tracks[1]['key'], videos[1], 105,
+                                    playlist_ytm_id='elsewhere', browser_listen_id='unrelated')
+    token = checkpoints.save(json.dumps(state), expected=token)
+    assert checkpoints.repository.checkpoint_facts()['queue'][1]['state'] == 'pending'
+    store.history.record_play_event(account, tracks[1]['key'], videos[1], 106,
+                                    playlist_ytm_id=scope, browser_listen_id='replay', new_queue_start=True)
+    checkpoints.save(json.dumps(state), expected=token)
+    assert checkpoints.repository.checkpoint_facts()['queue'][1]['state'] == 'played'
 
 
 def test_archive_keeps_native_observations_and_collects_recovery(file_backed_store):

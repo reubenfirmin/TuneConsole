@@ -323,21 +323,28 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     }).catch(e => warn("Navigate failed", e));
   }
 
-  async function stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex) {
+  async function stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex, desired = null) {
     const message = {type: "next", videoId};
     if (brandId !== undefined) message.brandId = brandId;
     if (ratingAdvance === true) message.ratingAdvance = true;
     if (playlist !== undefined) message.playlist = playlist;
     if (queueIndex !== undefined) message.queueIndex = queueIndex;
-    // One ID names one native advance, including retries after worker restart.
+    if (desired?.targetVideoId && desired?.targetPlaylist) {
+      message.targetVideoId = desired.targetVideoId;
+      message.targetPlaylist = desired.targetPlaylist;
+      if (Number.isSafeInteger(desired.targetIndex)) message.targetIndex = desired.targetIndex;
+      if (Array.isArray(desired.videoIds)) message.videoIds = desired.videoIds;
+      if (Array.isArray(desired.videoIdGroups)) message.videoIdGroups = desired.videoIdGroups;
+    }
+    // One ID names one navigation, including retries after worker restart.
     message.intentId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await seeking.cancel();
     await skipping.stage(message);
     return () => skipping.tick();
   }
 
-  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex) {
-    const run = await stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex);
+  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex, desired = null) {
+    const run = await stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex, desired);
     return run();
   }
 
@@ -350,14 +357,15 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     if (state.tabId != null && state.tabId !== tab.id) return {ok: false, done: true};
     if (brandId !== undefined && typeof brandId !== "string")
       return {ok: false, done: true, error: "Invalid player account"};
-    const ready = result => result.ok && result.reply?.receiverRevision >= TC_CONFIG.accountBoundNextRevision &&
+    const ready = result => result.ok && result.reply?.receiverRevision >= TC_CONFIG.receiverRevision &&
+      result.reply.mainRevision >= TC_CONFIG.sensorRevision &&
       typeof result.reply.documentToken === 'string';
     const checked = await ensureReadySensor({tabId: tab.id, probe: () => sensors.ping(tab.id, false),
       ready, inject: id => sensors.inject(id), current});
     if (checked.aborted) return {ok: false};
     const sensor = checked.result;
     if (!ready(sensor)) return {ok: false, error: "The player needs updated intent controls"};
-    // A fresh document cannot know whether the old document already clicked.
+    // A fresh document cannot know whether the old document already navigated.
     // Retire that ambiguous advance rather than applying it to a new player.
     const documentToken = sensor.reply.documentToken;
     if (state.documentToken && state.documentToken !== documentToken) return {ok: false, done: true};
@@ -375,7 +383,9 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
   async function stagePlayPause(frame = {}) {
     if (!['play', 'pause', 'seek'].includes(frame.action)) return () => ({ok: false});
     if (frame.action === 'pause') {
-      await navigation.cancel();
+      // A delayed Next navigates Music and starts audio. Retire it before
+      // delivering Pause so neither its timer nor a worker restart can play it.
+      await Promise.all([navigation.cancel(), skipping.cancel()]);
       cancelRescue();
     }
     const slot = frame.action === 'seek' ? seeking : controls;
@@ -557,6 +567,20 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     if (msg.type === 'pevent' && ['rate', 'playlist_edit', 'feedback', 'subscription', 'share_intent'].includes(msg.kind)
         && msg.brandKnown !== true) return;
     const srcTabId = sender && sender.tab && sender.tab.id;
+    if (msg.type === 'playback-levels') {
+      if (srcTabId == null || sender.frameId !== 0 || typeof msg.videoId !== 'string' || !/^[\w-]{11}$/.test(msg.videoId)
+          || typeof msg.playId !== 'string' || !msg.playId || msg.playId.length > 128
+          || !Number.isSafeInteger(msg.bucketCount) || msg.bucketCount < 1 || msg.bucketCount > 86400 * 2
+          || !Array.isArray(msg.levels) || !msg.levels.length || msg.levels.length > 64
+          || !msg.levels.every(row => Array.isArray(row) && row.length === 3 &&
+            Number.isInteger(row[0]) && row[0] >= 0 && row[0] < msg.bucketCount &&
+            row.slice(1).every(n => Number.isFinite(n) && n >= 0 && n <= 1))) return;
+      const owner = await pickTab();
+      if (owner?.id === srcTabId && !owner.mutedInfo?.muted)
+        send({type: 'playback-levels', videoId: msg.videoId, playId: msg.playId,
+          bucketCount: msg.bucketCount, levels: msg.levels});
+      return;
+    }
     if (msg.type === 'pevent' && msg.kind === 'listening') {
       if (srcTabId == null || !sender.url?.startsWith(origin + '/') ||
           msg.brandKnown !== true || !msg.listeningId) return;
@@ -651,6 +675,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
       metadataVerified: msg.metadataVerified !== false,
       videoVerified: msg.videoVerified === true,
       outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
+      correctingQueue: msg.correctingQueue === true,
       thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
       playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "",
       position: msg.position, duration: msg.duration,
@@ -674,7 +699,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
   }
 
   function receive(msg, sender, reply) {
-    if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended"].includes(msg.type)) return;
+    if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended", "playback-levels"].includes(msg.type)) return;
     if (!sender?.url?.startsWith(origin + "/")) return;
     const received = ++observation;
     if (msg.type === 'pevent' && msg.kind === 'bye' && rescue && sender?.documentId && sender.tab?.id === rescue.tabId &&

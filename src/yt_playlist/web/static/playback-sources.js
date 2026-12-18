@@ -56,11 +56,110 @@
     return 'retry';
   }
 
+  function measureLocalLevels(audio, playId) {
+    const url = audio.getAttribute('src');
+    if (!url?.startsWith(LOCAL_AUDIO_PREFIX) || !audio.captureStream ||
+        typeof MediaStreamTrackProcessor !== 'function' || !(audio.duration > 0) || !Number.isFinite(audio.duration)) return;
+    const localId = decodeURIComponent(url.slice(LOCAL_AUDIO_PREFIX.length));
+    const bucketCount = Math.ceil(audio.duration * 2);
+    let nextPosition = audio.currentTime;
+    let missing = nextPosition === 0 ? Infinity : 0;
+    let stream, track, reader, samples, bucket = -1, power = 0, count = 0, peak = 0;
+    function flush() {
+      if (!count) return;
+      const levels = [[bucket, Math.min(1, power / count), Math.min(1, peak)]];
+      power = count = peak = 0;
+      window.playbackStatus.sendLocalLevels(localId, playId, bucketCount, levels);
+    }
+    function stop() {
+      reader?.cancel().catch(() => {});
+      reader = null;
+      stream?.getTracks().forEach(track => track.stop());
+      flush();
+    }
+    // Analyse a copy. The HTML audio element remains the sole audible output.
+    try {
+      stream = audio.captureStream();
+      track = stream.getAudioTracks()[0];
+      reader = new MediaStreamTrackProcessor({track, maxBufferSize: 32}).readable.getReader();
+    } catch (error) {
+      stop();
+      return;
+    }
+    async function readLevels() {
+      try {
+        while (reader) {
+          const {value: frame} = await reader.read();
+          if (!frame) break;
+          try {
+            const position = audio.currentTime;
+            if (!reader || audio.paused || audio.seeking || audio.muted || !audio.volume ||
+                audio.readyState < 2 || !(position >= 0 && position < audio.duration)) continue;
+            // Captured PCM can lead the output clock. Count samples between
+            // discontinuities and split each channel at the same song boundary.
+            const rate = frame.sampleRate / audio.playbackRate;
+            // Capture may miss whole blocks before the tap opens. A late
+            // callback overstates that gap, so keep the smallest estimate
+            // until the initial output buffer has played.
+            if (missing > 0 && nextPosition < .5) {
+              const stats = track.stats;
+              if (!stats || stats.minimumLatency * frame.sampleRate / 1000 < frame.numberOfFrames) missing = 0;
+              else {
+                const buffered = stats.latency * frame.sampleRate / 1000;
+                const captured = stats.deliveredFrames - frame.numberOfFrames;
+                missing = Math.min(missing, Math.round((position * rate + buffered - captured) / frame.numberOfFrames));
+                if (missing > 0 && position * rate >= buffered) {
+                  nextPosition += missing * frame.numberOfFrames / rate;
+                  missing = 0;
+                }
+              }
+            }
+            if (Math.abs(position - nextPosition) >= .5) nextPosition = position;
+            const start = Math.round(nextPosition * rate);
+            nextPosition = (start + frame.numberOfFrames) / rate;
+            if (samples?.length !== frame.numberOfFrames) samples = new Float32Array(frame.numberOfFrames);
+            for (let offset = 0; offset < frame.numberOfFrames;) {
+              const index = Math.floor(2 * (start + offset) / rate);
+              if (index >= bucketCount) break;
+              if (index !== bucket) flush();
+              bucket = index;
+              const end = Math.min(frame.numberOfFrames, Math.ceil((index + 1) * rate / 2) - start);
+              const length = end - offset;
+              for (let planeIndex = 0; planeIndex < frame.numberOfChannels; planeIndex++) {
+                frame.copyTo(samples, {planeIndex, format: 'f32-planar', frameOffset: offset, frameCount: length});
+                for (let i = 0; i < length; i++) {
+                  const x = samples[i];
+                  power += x * x;
+                  peak = Math.max(peak, Math.abs(x));
+                }
+                count += length;
+              }
+              offset = end;
+            }
+          } finally { frame.close(); }
+        }
+      } catch (error) { console.debug('Playback measurement interrupted', error); }
+      finally { stop(); }
+    }
+    readLevels();
+    return stop;
+  }
+
   function localSource(progress) {
-    const audio = document.body.appendChild(document.createElement('audio'));
+    let audio, stopLevels, playId;
+    function finishLevels() {
+      stopLevels?.();
+      stopLevels = null;
+    }
+    // Chromium can deliver the first audio frames before the playing event.
+    // Either the play request or the metadata can arrive first.
+    function startLevels() {
+      if (!audio.paused && audio.readyState >= 1) stopLevels ||= measureLocalLevels(audio, playId);
+    }
+    window.addEventListener('pagehide', finishLevels);
     let lastAudible = null;
     function reportProgress() {
-      if (audio.getAttribute('src') && Number.isFinite(audio.duration)) {
+      if (audio?.getAttribute('src') && Number.isFinite(audio.duration)) {
         const position = audio.currentTime;
         const now = performance.now();
         const audible = (!audio.paused || audio.ended) && !audio.seeking && !audio.muted && audio.volume > 0;
@@ -72,11 +171,18 @@
         progress({position, duration: audio.duration, range, ended: audio.ended});
       }
     }
-    audio.addEventListener('playing', reportProgress);
-    audio.addEventListener('timeupdate', reportProgress);
-    audio.addEventListener('ended', reportProgress);
-    for (const event of ['pause', 'seeking', 'volumechange', 'waiting', 'ratechange']) {
-      audio.addEventListener(event, () => { lastAudible = null; });
+    function bindAudio(element) {
+      // Queued pause and emptied events from a retired file must not close
+      // the next file's capture or change its listening ranges.
+      function listen(events, handle) {
+        for (const event of events) element.addEventListener(event, () => {
+          if (audio === element) handle();
+        });
+      }
+      listen(['play', 'loadedmetadata', 'playing'], startLevels);
+      listen(['pause', 'ended', 'emptied', 'error', 'seeking'], finishLevels);
+      listen(['playing', 'timeupdate', 'ended'], reportProgress);
+      listen(['pause', 'seeking', 'volumechange', 'waiting', 'ratechange'], () => { lastAudible = null; });
     }
     let ended = null;
     let failed = null;
@@ -97,6 +203,13 @@
     return {
       reportProgress,
       async start(entry, onEnded, signal, onFailure, position) {
+        // Chromium can attach a new file to the previous captureStream even
+        // after its tracks were stopped. Give each file its own element so
+        // capture starts at the first frame. Pause and seek keep that element.
+        audio?.remove();
+        audio = document.body.appendChild(document.createElement('audio'));
+        bindAudio(audio);
+        playId = String(Date.now());
         lastAudible = null;
         ended = onEnded;
         failed = () => onFailure(audio.error || new Error('Local audio failed'));
@@ -119,6 +232,7 @@
         }
       },
       async stop() {
+        finishLevels();
         lastAudible = null;
         if (ended) audio.removeEventListener('ended', ended);
         if (failed) audio.removeEventListener('error', failed);
@@ -212,11 +326,9 @@
     };
   }
 
-  function createOwnershipLock({onRelease, isIdle}) {
+  function createOwnershipLock({isIdle}) {
     let releaseOwner = null;
     let ownerRequest = null;
-    let ownerReleased = Promise.resolve();
-    let handoffChannel = null;
     let pendingOperations = 0;
 
     function releaseIfIdle() {
@@ -224,23 +336,6 @@
       const release = releaseOwner;
       releaseOwner = null;
       release?.();
-    }
-
-    if (typeof BroadcastChannel === 'function') {
-      handoffChannel = new BroadcastChannel('tuneconsole-playback-handoff');
-      handoffChannel.addEventListener('message', ({data}) => {
-        if (data?.kind !== 'release' || !data.id || !releaseOwner) return;
-        // The old owner confirms silence before the clicked tab can start its
-        // replacement. A failed source stop retains the lock and gets no reply.
-        void onRelease().then(async () => {
-          window.tvPlaybackControls?.release();
-          releaseIfIdle();
-          if (!releaseOwner) {
-            await ownerReleased;
-            handoffChannel.postMessage({kind: 'released', id: data.id});
-          }
-        });
-      });
     }
 
     function acquire() {
@@ -257,39 +352,15 @@
             resolve(true);
           });
         }));
-        ownerReleased = held.catch(() => {});
         held.catch(reject);
       }).finally(() => { ownerRequest = null; });
       return ownerRequest;
     }
 
-    function requestHandoff() {
-      if (!handoffChannel) return Promise.resolve();
-      const id = crypto.randomUUID();
-      return new Promise(resolve => {
-        const finish = () => {
-          clearTimeout(timeout);
-          handoffChannel.removeEventListener('message', received);
-          resolve();
-        };
-        const received = ({data}) => {
-          if (data?.kind === 'released' && data.id === id) finish();
-        };
-        const timeout = setTimeout(finish, 5000);
-        handoffChannel.addEventListener('message', received);
-        handoffChannel.postMessage({kind: 'release', id});
-      });
-    }
-
-    async function whileOwned(operation, onBusy, handoff = false) {
+    async function whileOwned(operation, onBusy) {
       pendingOperations++;
       try {
-        let owned = await acquire();
-        if (!owned && handoff && handoffChannel && window.navigator?.locks) {
-          await requestHandoff();
-          if (ownerRequest) await ownerRequest.catch(() => {});
-          owned = await acquire();
-        }
+        const owned = await acquire();
         return await (owned ? operation() : onBusy?.(window.navigator?.locks
           ? 'Playback is open in another TuneConsole tab.'
           : 'Use Chrome on localhost to play this track.'));
@@ -300,7 +371,6 @@
     }
 
     return {
-      hasLock: () => Boolean(releaseOwner),
       whileOwned,
       releaseIfIdle,
     };

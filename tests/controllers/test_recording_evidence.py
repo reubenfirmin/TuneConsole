@@ -342,4 +342,5 @@ def test_import_composes_the_search_iao_with_alias_and_annotation_proof_and_reta
     assert comparison['provider_artists'] == upload['artists']
     calls = list(provider.mock_calls)
     assert import_spotify_library(store, raw, youtube, account, 101)['tracks_imported'] == 0
-    assert len(native.created) == 1 and provider.mock_calls == calls
+    assert not native.created and provider.mock_calls == calls
+    assert len(store.playlists.get_playlists()) == 1

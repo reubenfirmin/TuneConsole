@@ -1,9 +1,90 @@
-"""Context-local worker phase attribution shared by the coordinator and execution ledger."""
+"""The coordinator's wall clock and context-local worker attribution."""
+import threading
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain
 
 _RUNNING = ContextVar('worker_execution', default=())
+
+
+class WorkerClock:
+    """Close one wall-clock interval whenever a worker enters or leaves a grant."""
+
+    def __init__(self, monotonic):
+        self.monotonic = monotonic
+        self.lock = threading.RLock()
+        self.observed = self._since = monotonic()
+        self._active = {}
+        self._closed = deque()
+
+    def _interval(self, end):
+        grants = tuple(self._active.values())
+        state = 'idle'
+        if grants:
+            state = 'finalize' if any(phase == 'finalize' for _, _, phase, _ in grants) else 'read'
+        return self._since, end, state, grants
+
+    def transition(self, execution, job, phase):
+        with self.lock:
+            previous = self._active.get(id(execution))
+            old = previous[2] if previous else None
+            if phase == old:
+                return old
+            tick = self.monotonic()
+            if tick > self._since:
+                self._closed.append(self._interval(tick))
+                while self._closed and self._closed[0][1] <= tick - 3600:
+                    self._closed.popleft()
+            self._since = tick
+            if phase:
+                self._active[id(execution)] = (execution, job, phase, tick)
+            else:
+                self._active.pop(id(execution), None)
+            return old
+
+    def snapshot(self, tick):
+        """Include the open interval without splitting it on every audit request.
+
+        Keep the grants until provisional polls resolve. An empty poll can drop
+        out without losing any other reader or writer active at that instant.
+        Durations are deltas between monotonic timestamps in nanoseconds.
+        """
+        start = max(self.observed, tick - 3600)
+        jobs, timeline = {}, []
+        for begin, end, state, grants in chain(self._closed, (self._interval(tick),)):
+            begin = max(begin, start)
+            duration = round((end - start) * 1e9) - round((begin - start) * 1e9)
+            if duration <= 0:
+                continue
+            readers, writers = [], []
+            for execution, job, phase, entered in grants:
+                if not execution.record:
+                    continue
+                index = jobs.setdefault(job, len(jobs))
+                if phase == 'finalize':
+                    writers.append([index, round((end - entered) * 1e9)])
+                else:
+                    readers.append(index)
+            if len(readers) + len(writers) != len(grants):
+                # An empty poll withdrew its grant after this interval closed.
+                state = 'finalize' if writers else 'read' if readers else 'idle'
+            if state == 'idle' and timeline and timeline[-1][1] == 'idle':
+                timeline[-1][0] += duration
+            else:
+                timeline.append([duration, state, readers, writers])
+        return start, list(jobs), timeline
+
+    def coalesce_idle(self):
+        """Keep a single open idle interval without writing empty polls."""
+        if not self._active:
+            self._closed.clear()
+            self._since = self.observed
+
+    def flushed(self, tick):
+        self.observed = self._since = tick
+        self._closed.clear()
 
 
 @contextmanager
@@ -14,11 +95,11 @@ def worker_phase(phase):
         yield
         return
     controller, job, execution = running[-1]
-    previous = controller._switch(execution, job, phase)
+    previous = controller.phase_clock.transition(execution, job, phase)
     try:
         yield
     finally:
-        controller._switch(execution, job, previous)
+        controller.phase_clock.transition(execution, job, previous)
 
 
 @contextmanager

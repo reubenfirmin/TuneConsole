@@ -126,5 +126,5 @@ function initVizTooltip() {
     if (current && !current.isConnected) hide();
   });
 }
-window.addEventListener('DOMContentLoaded', initVizTooltip);
+document.addEventListener('alpine:initialized', initVizTooltip);
 

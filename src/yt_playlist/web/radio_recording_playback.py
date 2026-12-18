@@ -163,7 +163,7 @@ class RecordingRadioPlayback:
                          'occurrenceId': occurrence['id'], 'title': occurrence['title'],
                          'artist': occurrence['artist'], 'generated': True}
             result.append({**entry, 'recordingKey': occurrence['identity_key'],
-                           'radio': {'episode_id': s.episode_id}})
+                           'radio': {'episode_id': s.episode_id, 'position': index}})
         return result
 
     def apply_reconciled(self, s, playlist, details, *, retain=True):
@@ -478,7 +478,9 @@ class RecordingRadioPlayback:
 
     def observed_entry(self, s, playing, account):
         """Resolve actual output without requiring publication of our intent."""
-        if not self.owns_output(s, playing, account):
+        # Keep reporting what Music plays, but do not move the saved queue
+        # past the requested song while its natural transition is being fixed.
+        if playing.get('correcting_queue') or not self.owns_output(s, playing, account):
             return None
         context_entries = self.store.playlists.playback_context_entries(s.local_id)
         if not context_entries:

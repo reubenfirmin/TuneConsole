@@ -147,9 +147,9 @@ FEATURES = (
              "src/yt_playlist/web/static/listening-editorial.js"), app_area="Taste & history"),
     feature("model-maintenance", "Automatic model maintenance",
             "Updates recommendation models in the background. The Future listening check uses exact play times and includes date-only history when the whole local day fits the period and the play was already recorded.",
-            "In Tools, open Taste Model and select Model health to see model status, prediction checks and automatic selection results.",
+            "In Tools, open Taste Model and select Model health to see coverage, build status and prediction checks.",
             ("src/yt_playlist/rec/rec_worker.py", "src/yt_playlist/rec/model_calculations.py",
-             "src/yt_playlist/rec/daily_model_selection.py", "src/yt_playlist/rec/model_health.py",
+             "src/yt_playlist/rec/model_health.py",
              "src/yt_playlist/rec/eval_recs.py"), app_area="Backend", backend=True),
 )
 
@@ -179,8 +179,8 @@ EDGES = (
     Edge("durable", "completion", "Adjust candidate ranking using repeated suggestion reasons for the destination playlist."),
     Edge("discovered-track-pool", "completion", "Resolve playable YouTube videos for related-artist discoveries before genre screening."),
     Edge("taxonomy", "clusters", "Label each ring candidate's genre family and preserve diversity."),
-    Edge("metadata", "clusters", "Resolve playable local files and Library YouTube videos for new rings, restored canvases and saved mixes."),
-    Edge("discovered-track-pool", "clusters", "Resolve playable Discovery YouTube videos for rings, restored canvases and saved mixes.", "New music enabled or Discovery recordings on the canvas"),
+    Edge("metadata", "clusters", "Identify playable Library recordings for new rings, restored canvases and saved mixes."),
+    Edge("discovered-track-pool", "clusters", "Identify playable Discovery recordings for rings, restored canvases and saved mixes.", "New music enabled or Discovery recordings on the canvas"),
     Edge("revisit-preparation", "revisit", "Serve and rotate the worker-prepared album, playlist and song shelves."),
     Edge("listening-evidence", "stories", "Dated listens establish topic eligibility and long-term listening helps identify familiar subjects."),
     Edge("recent", "stories", "Recent facet leans help rank eligible subjects."),
@@ -201,9 +201,9 @@ EDGES = (
     Edge("listening-evidence", "enrichment", "Retained listens can qualify a recording through the personal library."),
     Edge("curated-collections", "enrichment", "Tracks on Collection albums can qualify through the personal library."),
     Edge("discovered-track-pool", "enrichment", "A recording's Discovery candidate identifies its YouTube video for enrichment outside the personal library."),
-    Edge("daily-selection", "model-maintenance", "Automatic maintenance schedules the embedding comparison and promotion policy."),
+    Edge("track-svd", "model-maintenance", "Rebuild track relationships when the underlying song sets change."),
     Edge("listening-evidence", "model-maintenance", "The Future listening check uses earlier plays for listening context and optional training weights, then scores later organic plays."),
-    Edge("relationship-baskets", "model-maintenance", "The Future listening check refits the active embedding setup using playlist and listening baskets reconstructed before each cutoff."),
+    Edge("relationship-baskets", "model-maintenance", "The Future listening check refits track SVD using playlist and listening baskets reconstructed before each cutoff."),
     Edge("joint-vibe", "model-maintenance", "Update predictions in the background as new audio scores arrive."),
     Edge("acousticbrainz-vibes", "model-maintenance", "Automatic maintenance checks for new paired observations once a day."),
     Edge("taxonomy", "analytics", "Canonical genre families describe listening breadth and supply energy estimates for the monthly recap."),
@@ -225,4 +225,4 @@ EDGES = (
     Edge("joint-vibe", "taste-page", "In Taste Model / Vibes, show the estimated score distribution and a separate confidence curve for artist-based estimates. Confidence grows with relevant agreeing evidence and falls with disagreement. Compare earlier and latest predictions with each song's first audio score, grouped by first-audio week or month, newest first. Show coverage for two, one or no prior predictions without grouping or gating by model identity."),
     Edge("acousticbrainz-vibes", "taste-page", "Include qualifying AcousticBrainz estimates in fit counts, average estimated fits and share of recorded plays."),
 ) + tuple(Edge(key, "taste-page", "Inspect this profile's supported values, coverage or prepared organization.")
-          for key in ("contexts", "choices", "group-choice", "daily-selection"))
+          for key in ("contexts", "choices", "group-choice", "track-svd"))

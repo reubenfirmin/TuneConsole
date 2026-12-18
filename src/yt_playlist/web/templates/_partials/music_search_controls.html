@@ -13,7 +13,7 @@
   <p class="music-search-note" x-show="tracksDone && !trackResults.length">No matching tracks in your Library or Discovery.</p>
   <button class="btn-ghost" type="button" x-show="!loading && !tracksDone" @click="search()">Search tracks again</button>
   <template x-for="track in trackResults" :key="track.track_id">
-    <div class="music-search-entity">
+    <div class="music-search-entity" :data-curve-recording="track.track_id">
       {% from '_partials/thumbnails.html' import track_thumbnail %}
       {{ track_thumbnail('track.artwork', "track.title || 'Untitled track'", dynamic=true, request="{kind: 'track', id: track.track_id}") }}
       <div class="music-search-entity-copy"><strong x-text="track.title || 'Untitled track'"></strong><span x-text="track.artist || 'Unknown artist'"></span></div>

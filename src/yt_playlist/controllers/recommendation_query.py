@@ -127,6 +127,9 @@ class RecommendationQuery:
     def library_keys(self):
         return self.repository.library_keys()
 
+    def listener_subjects(self):
+        return self.repository.listener_subjects()
+
     def library_artists(self):
         return set(self.artists.public_keys(self.repository.library_artist_ids()).values())
 

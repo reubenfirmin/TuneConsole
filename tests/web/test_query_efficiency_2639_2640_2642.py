@@ -188,6 +188,12 @@ def test_conflict_support_breakdown_caches_content_and_stats_snapshot_with_busy_
     res2 = enrich.query()
     assert len(snaps) == 1
     assert res1['enabled'] is True and res2['enabled'] is False
+    worker.busy = False
+    enrich.query()
+    assert len(snaps) == 2
+    worker.busy = True
+    enrich.query()
+    assert len(snaps) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +201,7 @@ def test_conflict_support_breakdown_caches_content_and_stats_snapshot_with_busy_
 # ---------------------------------------------------------------------------
 
 
-def test_taste_viz_caches_by_db_epoch_and_mode_layers_filters_member_keys(store, monkeypatch):
+def test_taste_viz_mode_layers_filters_member_keys(store, monkeypatch):
     head = {'groups': [{'group_id': 'g1', 'name': 'One', 'size': 10, 'display': True}]}
     reads = []
     monkeypatch.setattr(live_group_queries, 'member_keys', lambda conn, keys=None: (

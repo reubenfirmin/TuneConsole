@@ -21,11 +21,6 @@ var homeBoardUpdates = homeBoardUpdates || new Set();
 var homeRefreshRevisions = homeRefreshRevisions || new WeakMap();
 var homeBoardRevision = homeBoardRevision || 0;
 
-function homeBoardRefreshGuard(root) {
-  const revision = homeBoardRevision;
-  return () => revision === homeBoardRevision && !homeBoardUpdates.size && !genHomeBusy(root);
-}
-
 document.addEventListener('htmx:beforeRequest', event => {
   const detail = event.detail;
   if (detail.elt?.id === 'home-vibe-form' && detail.target?.id === 'home-mode-cards') {
@@ -74,6 +69,8 @@ function genReveal(id) {
   const list = card.querySelector('.gen-list');
   list.replaceChildren(...tracks.map((track, index) => {
     const row = document.createElement('li'); row.className = 'gen-row';
+    row.dataset.curveRecording = track.recording_id || '';
+    row.dataset.curveVideo = track.video_id || '';
     const number = document.createElement('span'); number.className = 'gen-index';
     number.setAttribute('aria-hidden', 'true'); number.textContent = index + 1;
     const source = track.thumbnail || (track.video_id &&

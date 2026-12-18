@@ -163,7 +163,7 @@ test('the production worker receives ensure-playlist-items over its socket with 
     runtime: {onMessage: event(), onStartup: event(), onInstalled: event(),
       getManifest: () => ({version: 'test'}), getURL: name => `https://extension.test/${name}`},
     tabs: {async query() {return [{id: 7, url: 'https://music.youtube.com/'}];},
-      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event()},
     alarms: {create() {}, onAlarm: event()},
     scripting: {async executeScript() {return [{result: {ok: true}}];}},
@@ -313,7 +313,7 @@ test('control frames serialize so navigate cannot wipe a following radio-session
       async sendMessage(_id, msg) {
         events.push(['msg', msg.type]);
         if (msg.type === 'pause-for-tv') return {ok: true, paused: true};
-        return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};
+        return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};
       },
       onRemoved: event(), onUpdated: event(),
     },
@@ -379,7 +379,7 @@ test('onReconciled passes forceRefresh=true into radio_session.js on the matchin
     tabs: {
       async query() {return [{id: 7, url: 'https://music.youtube.com/watch?v=keep&list=PL'}];},
       async get(id) {return {id, url: 'https://music.youtube.com/watch?v=keep&list=PL'};},
-      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event(),
     },
     alarms: {create() {}, onAlarm: event()},
@@ -449,7 +449,7 @@ test('radio session defers premature refresh while fresh exact edit is pending a
     tabs: {
       async query() {return [{id: 7, url: 'https://music.youtube.com/watch?v=keep&list=PL'}];},
       async get(id) {return {id, url: 'https://music.youtube.com/watch?v=keep&list=PL'};},
-      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event(),
     },
     alarms: {create() {}, onAlarm: event()},
@@ -551,7 +551,7 @@ test('settled playlist without remote mutation clears premature 8s radio refresh
     tabs: {
       async query() {return [{id: 7, url: 'https://music.youtube.com/watch?v=keep&list=PL'}];},
       async get(id) {return {id, url: 'https://music.youtube.com/watch?v=keep&list=PL'};},
-      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event(),
     },
     alarms: {create() {}, onAlarm: event()},

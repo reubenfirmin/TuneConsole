@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("scenario", ["like", "dislike", "403", "500", "reject", "request", "override"])
+@pytest.mark.parametrize("scenario", ["like", "dislike", "403", "500", "reject", "request", "url", "override"])
 def test_rating_fetch_outcome(scenario):
     node = shutil.which("node")
     if node is None:
@@ -26,7 +26,8 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
   const body=JSON.stringify({target:{videoId:'v'}});
   const action=scenario==='dislike'?'dislike':'like';
   const url=`https://music.youtube.com/youtubei/v1/like/${action}?key=x`;
-  const request=['request','override'].includes(scenario) ? new Request(url,{method:'POST',body}) : url;
+  const request=['request','override'].includes(scenario) ? new Request(url,{method:'POST',body}) :
+    scenario==='url' ? new URL(url) : url;
   const init=scenario==='request'?undefined:{method:'POST',body:scenario==='override'?'override':body};
   const returned=window.fetch(request,init);
   assert.equal(returned,original);
@@ -52,6 +53,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
   assert.equal(event.brandKnown,true);
   assert.equal(event.brandId,'brand');
   assert.equal(event.phase,'settled');
+  assert.equal(event.url,url.split('?')[0]);
   assert.equal(event.requestedAt,1000);
   assert.equal(event.success,!['403','500','reject'].includes(scenario));
   assert.equal(event.httpStatus,scenario==='reject'?0:response.status);

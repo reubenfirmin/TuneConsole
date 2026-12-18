@@ -13,6 +13,10 @@ SOURCE_LABELS = {'mix_tapes': 'Mix Tapes steering', 'taste_genres': 'Taste Model
 
 def repeated(store, start, end, *, include_active=True):
     rows = store.player_events.steering_observations(start, end)
+    return repeated_observations(store, rows, end, include_active=include_active)
+
+
+def repeated_observations(store, rows, end, *, include_active=True):
     if not rows:
         return []
     active = None if include_active else listening_window.active_session(store, end)
@@ -43,6 +47,7 @@ def repeated(store, start, end, *, include_active=True):
         return []
     calendars = store.history.listening_calendars()
     default_timezone = machine_timezone()
-    return [{**dict(row), 'source': SOURCE_LABELS[row['source']], 'episode': session.episode,
+    return [{**dict(row), 'account_id': session.account, 'source': SOURCE_LABELS[row['source']],
+             'episode': session.episode,
              'day': day_at(row['at'], calendars.get(int(session.account), default_timezone))}
             for row, session in votes.values() if row['axis'] in repeated_axes]

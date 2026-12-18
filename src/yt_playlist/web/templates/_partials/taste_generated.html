@@ -48,7 +48,7 @@
         {% if recipe.get('detail') %}<p class="generation-recipe-detail">{{ recipe.detail }}</p>{% endif %}
         {% set example = generation.examples[recipe.source] %}
         {% if example %}
-        <div class="generation-example">
+        <div class="generation-example" data-curve-recording="{{ example.recording_id or '' }}" data-curve-video="{{ example.video_id or '' }}">
           {% from '_partials/thumbnails.html' import track_thumbnail %}
           {{ track_thumbnail(example.thumbnail, example.title, recording_id=example.recording_id, video_id=example.video_id, css='generation-example-art') }}
           <div><span>Example track · may not be in your current mix</span><strong>{% if example.video_id %}<a href="{{ track_url(example) }}">{{ example.title }}</a>{% else %}{{ example.title }}{% endif %}</strong><small>{{ example.artist }}</small></div>

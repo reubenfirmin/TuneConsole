@@ -14,8 +14,6 @@ def build(ctx) -> APIRouter:
 
     @router.get("/sync/active")
     def sync_active():
-        # The dashboard console polls this to attach to whatever library sync is running (the
-        # automatic background one included), then streams it via /sync/events/{job_id}.
         job = sync.current()
         return {"job_id": job.id if job else None}
 

@@ -13,24 +13,37 @@ logger = logging.getLogger(__name__)
 STATUSES = {'LIKE', 'DISLIKE', 'INDIFFERENT'}
 
 
-def save(store, recording, status, now, *, video=None, playback=None,
+def save(store, recording, status, now, *, video=None, playback=None, player_target=None,
          advance=False, listening_choice=''):
     if status not in STATUSES:
         raise ActionInputError('rating_invalid')
     track = store.tracks.recording_detail(recording) if recording is not None else None
     if recording is not None and track is None:
         return {'ok': False}
-    try:
-        account = store.accounts.get_master_account().id
-    except ValueError:
-        account = None
+    if track:
+        recording = track['recording_id']
+    if player_target:
+        playing, account = player_target
+        # Keep the recording choice local if the clicked source was reassociated.
+        if (store.tracks.recording_for_source(playing) != recording if track else playing != video):
+            account = None
+    else:
+        # An unrelated player snapshot cannot change the account of a library action.
+        playing = None
+        try:
+            account = store.accounts.get_master_account().id
+        except ValueError:
+            account = None
     if recording is None and account is None:
         return {'ok': False}
     if track:
-        recording = track['recording_id']
-        videos = list(store.tracks.recording_rating_statuses(recording, account)) if account is not None else []
-        if not videos and not track['rating_local_id'] and track['rating_video_id']:
-            videos = [track['rating_video_id']]
+        videos = []
+        if account is not None:
+            videos = list(store.tracks.recording_rating_statuses(recording, account))
+            if playing and playing not in videos:
+                videos.insert(0, playing)
+            elif not videos and not track['rating_local_id'] and track['rating_video_id']:
+                videos = [track['rating_video_id']]
     else:
         videos = [video] if isinstance(video, str) and video.strip() else []
         if not videos:
@@ -100,11 +113,11 @@ def attribute(store, row):
             and context['account_id'] == account and recording is not None
             and store.tracks.repository.recording_rating_status(recording) == 'DISLIKE'):
         _record_rating_advance(store, row, recording, context)
+    if context and context['account_id'] == account and context.get('video_id') in videos:
+        from yt_playlist.composition.choice_composition import playback
+        playback(store, synchronous=True).save_rating(account, context['playlist'], context['video_id'],
+            row['capture_id'], context['at'], now, status=data['status'])
     if data['status'] == 'LIKE':
-        if context and context['account_id'] == account and context.get('video_id') in videos:
-            from yt_playlist.composition.choice_composition import playback
-            playback(store, synchronous=True).save_rating(account, context['playlist'], context['video_id'],
-                row['capture_id'], context['at'], now)
         if data.get('listening_choice') and recording is not None:
             from yt_playlist.rec.search_choices import liked
             liked(store, data['listening_choice'], recording, now)

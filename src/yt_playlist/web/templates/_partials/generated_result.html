@@ -8,7 +8,7 @@
   {% if selected_tracks %}
   <ol class="gen-recovery-tracks" aria-label="Your selected songs">
     {% for track in selected_tracks %}
-    <li data-generation-video="{{ track.video_id }}">
+    <li data-generation-video="{{ track.video_id }}" data-curve-recording="{{ track.recording_id or '' }}" data-curve-video="{{ track.video_id or '' }}">
       {% from '_partials/thumbnails.html' import track_thumbnail %}
       {{ track_thumbnail(track.thumbnail or ('https://i.ytimg.com/vi/' ~ (track.video_id|urlencode) ~ '/hqdefault.jpg'), track.title, recording_id=track.recording_id, video_id=track.video_id, css='gen-th') }}
       <span class="gen-meta"><a class="gen-title" href="https://music.youtube.com/watch?v={{ track.video_id|urlencode }}" target="_blank" rel="noopener">{{ track.title }}</a><span class="gen-artist">{{ track.artist }}</span></span>

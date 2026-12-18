@@ -1,6 +1,5 @@
 """Compare sparse production calculations with the former dense math on fixed inputs."""
-from collections import Counter
-from itertools import islice, permutations
+from itertools import permutations
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +8,6 @@ from scipy.sparse import csc_array, csr_array, issparse
 
 from yt_playlist.core.activity import Activity, WorkClosing
 from yt_playlist.rec import embedding_training as training, ppr
-from yt_playlist.rec.pair_stream import PairStream, _shuffled_indices
 
 
 def fixture_baskets(n=96):
@@ -149,88 +147,14 @@ def test_small_library_still_builds_finite_vectors():
     np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), 1, atol=1e-6)
 
 
-@pytest.mark.parametrize("count", [0, 1, 2, 3, 7, 8, 9, 127, 128, 129, 999, 4097])
-def test_bounded_shuffle_visits_every_index_once_and_is_seeded(count):
-    def shuffled(seed):
-        batches = list(_shuffled_indices(count, np.random.default_rng(seed), 17))
-        assert all(0 < len(batch) <= 17 for batch in batches)
-        return np.concatenate(batches) if batches else np.array([], dtype=np.int64)
-
-    indices = shuffled(115)
-    np.testing.assert_array_equal(np.sort(indices), np.arange(count))
-    np.testing.assert_array_equal(indices, shuffled(115))
-    if count > 8:
-        assert not np.array_equal(indices, shuffled(116))
-
-
-def test_pair_stream_preserves_every_pair_and_negative_sampling_counts():
-    keys = list("abcdef")
-    baskets = [list("abc"), list("bcd"), list("abc"), [], ["e"]]
-    stream = PairStream(baskets, keys)
-    expected = Counter(pair for basket in baskets for pair in permutations(basket, 2))
-    pairs = [(keys[a], keys[b]) for ci, cj in stream.batches(np.random.default_rng(0), 5)
-             for a, b in zip(ci, cj)]
-    assert Counter(pairs) == expected and stream.count == len(pairs)
-    assert all(a != b for a, b in pairs)
-    np.testing.assert_array_equal(stream.context_counts,
-        [sum(count for (a, b), count in expected.items() if b == key) for key in keys])
-
-
-def test_huge_pair_universe_keeps_only_memberships_and_current_batch():
-    keys = [str(i) for i in range(10000)]
-    stream = PairStream([keys], keys)
-    assert stream.count == 99990000
-    assert sum(value.nbytes for value in vars(stream).values()
-               if isinstance(value, np.ndarray)) < len(keys) * 32
-    first = list(islice(stream.batches(np.random.default_rng(0), 64), 2))
-    assert [len(ci) for ci, cj in first] == [64, 64]
-    assert all(np.all(ci != cj) for ci, cj in first)
-
-
-def test_streamed_item2vec_is_seeded_finite_and_preserves_output_format():
-    keys, baskets = fixture_baskets(32)
-    actual_keys, actual = training.item2vec(baskets, keys, 8, epochs=2)
-    assert actual_keys == keys and actual.shape == (32, 8) and actual.dtype == np.float32
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(np.linalg.norm(actual, axis=1), 1, atol=1e-6)
-    np.testing.assert_array_equal(actual, training.item2vec(baskets, keys, 8, epochs=2)[1])
-
-
-def test_streamed_item2vec_keeps_cluster_recall_against_former_full_shuffle(monkeypatch):
-    rng = np.random.default_rng(115)
-    groups = [[f"cluster-{j}-{i:02d}" for i in range(12)] for j in range(6)]
-    keys = [key for group in groups for key in group]
-    baskets = [rng.choice(group, size=int(rng.integers(5, 10)), replace=False).tolist()
-               for group in groups for _ in range(40)]
-    streamed = training.item2vec(baskets, keys, 16)[1]
-
-    class FormerPairs:
-        """The old materialized pair array and Fisher-Yates epoch order; same SGD below."""
-        def __init__(self, baskets, keys):
-            index = {key: i for i, key in enumerate(keys)}
-            self.pairs = np.array([(index[a], index[b]) for basket in baskets
-                                   for a, b in permutations(basket, 2)])
-            self.count = len(self.pairs)
-            self.context_counts = np.bincount(self.pairs[:, 1], minlength=len(keys))
-
-        def batches(self, rng, batch_size):
-            order = rng.permutation(self.count)
-            for start in range(0, self.count, batch_size):
-                batch = self.pairs[order[start:start + batch_size]]
-                yield batch[:, 0], batch[:, 1]
-
-    monkeypatch.setattr(training, "PairStream", FormerPairs)
-    former = training.item2vec(baskets, keys, 16)[1]
-
-    def cluster_recall(vectors):
-        similarities = vectors @ vectors.T
-        np.fill_diagonal(similarities, -np.inf)
-        neighbors = np.argsort(-similarities, axis=1)[:, :5]
-        return float(np.mean(neighbors // 12 == np.arange(len(keys))[:, None] // 12))
-
-    before, after = cluster_recall(former), cluster_recall(streamed)
-    assert after >= .8
-    assert after >= before - .05
+def test_fit_is_invariant_to_basket_and_member_order():
+    baskets = [[f'key-{(start + offset) % 20}' for offset in range(7)] for start in range(20)]
+    baskets += [baskets[0]]  # Repeated baskets still carry repeated evidence.
+    reordered = [list(reversed(basket)) + [basket[0]] for basket in reversed(baskets)]
+    first = training.build_vectors_from_baskets(baskets, dim=4)
+    second = training.build_vectors_from_baskets(reordered, dim=4)
+    assert first.keys == second.keys
+    np.testing.assert_array_equal(first.matrix, second.matrix)
 
 
 def test_cooccurrence_stops_between_sparse_products(monkeypatch):
@@ -250,17 +174,3 @@ def test_cooccurrence_stops_between_sparse_products(monkeypatch):
     with pytest.raises(WorkClosing):
         work.wrap("embedding", training.cooc_matrix, baskets, keys)()
     assert len(calls) == 1 and work.wait(0)
-
-
-def test_pair_shuffle_stops_before_generating_another_batch():
-    work = Activity()
-
-    def calculate():
-        batches = _shuffled_indices(100000000, np.random.default_rng(0), 64)
-        assert len(next(batches)) == 64
-        work.close_admission()
-        next(batches)
-
-    with pytest.raises(WorkClosing):
-        work.wrap("item2vec", calculate)()
-    assert work.wait(0)

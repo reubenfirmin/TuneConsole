@@ -165,5 +165,5 @@
   window.addEventListener('album-listening-view', position);
   window.addEventListener('resize', position);
   window.addEventListener('scroll', position, true);
-  document.addEventListener('DOMContentLoaded', refresh, {once: true});
+  document.addEventListener('alpine:initialized', refresh, {once: true});
 })();

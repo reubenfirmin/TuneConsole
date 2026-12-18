@@ -12,7 +12,8 @@ RETENTION_BATCH_SIZE = 256
 
 
 class RecommendationLedger:
-    def __init__(self, repository, guard, *, ledger_factory, playback, impressions):
+    def __init__(self, repository, guard, *, ledger_factory, playback, impressions, measured_exits=None):
+        self.measured_exits = measured_exits
         self.repository, self.guard = repository, guard
         self.ledger_factory = ledger_factory
         self.playback = playback
@@ -33,6 +34,8 @@ class RecommendationLedger:
         owners = facts.owners(keys, start - horizon, end + horizon, policy_kind='live')
         plays, responses = facts.outcomes(keys, start, end + horizon)
         exits = facts.exits(start, end + horizon, kinds=('track_exit', 'bye', 'ended'))
+        if self.measured_exits is not None:
+            exits = self.measured_exits(exits, end + horizon)
         videos = facts.video_owners({row['video_id'] for row in exits if row['video_id']},
                                    start - horizon, end + horizon, policy_kind='live')
         attribution = Attribution(owners, videos, plays, responses, exits, horizon)

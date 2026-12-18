@@ -12,7 +12,7 @@ class ChoiceLearning:
         excluded = dict.fromkeys(('unseen', 'future_context', 'missing_context',
             'unmapped_definition', 'legacy_ambiguous'), 0)
         decisions = list(choice_bandit.admitted_decisions(offers, responses, now, excluded, params=params,
-            formats=('mixes', 'radio'), choice_implies_visible=True))
+            formats=('mixes',), choice_implies_visible=True))
         admitted = {oid: offer for oid, offer, *_ in decisions}
         expanded = {oid: self.expand(offer['options']) for oid, offer in admitted.items()}
         exit_ids = {event['details']['player_event_id'] for event in responses if event['opportunity_id'] in admitted

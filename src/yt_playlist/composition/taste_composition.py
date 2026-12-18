@@ -7,7 +7,7 @@ from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.library import eclecticism
 from yt_playlist.composition import taste_reading_composition
 from yt_playlist.rec import (album_choices, album_tuning, group_serving, group_viz,
-    model_health, model_selection, progressive, rec_params, recurring_choice_display,
+    model_health, progressive, rec_params, recurring_choice_display,
     scorecard, surfaces, taste_analysis, vibe_accuracy)
 from yt_playlist.util import genre_catalog
 
@@ -27,7 +27,7 @@ def liked_landscape(store, now):
 
 def taste(store, *, rec_worker=None):
     ranked = lambda now, *args: surfaces.taste_comparison(store, now, *args)
-    changes = Taste(store.settings, store.rec_model, ranked=ranked, selection=store.model_selection,
+    changes = Taste(store.settings, store.rec_model, ranked=ranked,
                    steering=store.player_events.record_steering, adjusting=lambda: atomic_write(store))
     readings = SimpleNamespace(
         engine=lambda: taste_reading_composition.read(store, 'engine_panel'),
@@ -49,7 +49,6 @@ def taste(store, *, rec_worker=None):
         listening_patterns=lambda now: recurring_choice_display.view(store, now),
         listening_layers=lambda now, **kw: taste_reading_composition.read(store, 'listening_windows', now, **kw),
         facet_evidence=lambda facet, through: taste_reading_composition.read(store, 'facet_evidence', facet, through),
-        selection=lambda now, **kw: model_selection.view(store, now, **kw),
         vibe_training=store.vibe_predictions.training_coverage,
         vibe_accuracy=lambda: [vibe_accuracy.history(store.vibe_models.accuracy, key)
                                for key in vibe_accuracy.PRESETS],

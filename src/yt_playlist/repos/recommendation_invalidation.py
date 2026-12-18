@@ -39,11 +39,6 @@ def playlist_items_changed(conn, playlist_id):
         queue_refresh(conn)
 
 
-def _invalidate_selection(conn):
-    # Retain rollback evidence without restoring models from before an identity change.
-    conn.execute('UPDATE rec_model_selection_runs SET identity_version=0 WHERE identity_version=2')
-
-
 def clear_display(conn, *, retain_serving=False):
     from yt_playlist.repos import home_outputs, home_revisit_progress, listening_outputs
     surfaces = home_outputs.SURFACES - set(SERVING_SURFACES) if retain_serving else home_outputs.SURFACES
@@ -72,7 +67,6 @@ def clear_findings(conn, *, retain_serving=False):
 def catalog_changed(conn):
     """Track consumers filter superseded keys, so keep their completed generation while fitting."""
     queue_refresh(conn)
-    _invalidate_selection(conn)
 
 
 def artist_reconciled(conn):
@@ -89,4 +83,3 @@ def artist_reconciled(conn):
     from yt_playlist.repos.model_state import ArtistModelUpdate, save_artist
     save_artist(conn, ArtistModelUpdate(encoder=None, fit_fingerprint=None), None)
     queue_refresh(conn)
-    _invalidate_selection(conn)

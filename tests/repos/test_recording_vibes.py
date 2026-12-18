@@ -269,26 +269,25 @@ def test_vibe_card_boundaries_reuse_one_response_and_refresh_after_scores_or_sco
         assert reader.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
         assert reader.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
         assert calls == [2]
-    # An uncontended pinned snapshot shares the current committed epoch, so a
-    # subsequent read with no intervening write reuses the cached boundaries.
+    # A fresh read calculates its own boundaries, even without a write.
     assert store.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
-    assert calls == [2]
+    assert calls == [2, 2]
     with store.read_view(pinned=True) as older:
         with store.conn:
             save_measured_vibe(store.conn, recordings['high'], 'relax', .90)
-        # An older pinned snapshot stays isolated and never pollutes the shared cache.
+        # The earlier snapshot still sees the original scores.
         assert older.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
-        assert calls == [2, 2]
+        assert calls == [2, 2, 2]
     assert store.vibe_predictions.categorize(prediction)['vibes'] == []
-    assert calls == [2, 2, 2]
+    assert calls == [2, 2, 2, 2]
     with store.conn:
         save_measured_vibe(store.conn, recordings['high'], 'relax', .60)
     assert store.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
-    assert calls == [2, 2, 2, 2]
+    assert calls == [2, 2, 2, 2, 2]
     account = store.accounts.upsert_account('main', None, True)
     assert store.history.record_play_event(account, keys['outside'], 'outside', 100, source_timezone='UTC')
     assert store.vibe_predictions.categorize(prediction)['vibes'] == []
-    assert calls == [2, 2, 2, 2, 3]
+    assert calls == [2, 2, 2, 2, 2, 3]
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'relax_joint_channel')

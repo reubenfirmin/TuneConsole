@@ -243,7 +243,7 @@ SPOTIFY = Owner('spotify-records', ('spotify_import_report', 'spotify_import_cur
 WORKERS = Owner('worker-documents', ('catalog_artist_identity_sweep', 'catalog_relationship_groom_v1',
     'catalog_provider_work_sweep', 'catalog_youtube_credits_sweep', 'catalog_duplicate_dedupe_sweep',
     'graph_groom_cursor', 'group_worker_progress',
-    'metadata_expiry_checkpoint', 'daily_model_schedule', 'taste_mode_maintenance', 'tv_preparation',
+    'metadata_expiry_checkpoint', 'taste_mode_maintenance', 'tv_preparation',
     'content_preparation_basis', 'content_preparation_fit', 'recording_rank_progress'),
     prefixes=('cleanup:', 'association-plan:'),
     extra_names=('enrich_active_run_id', 'enrich_caught_up_at', 'graph_initial_sweep_complete'))
@@ -264,10 +264,9 @@ REDIRECTS = Owner(
     extra_names=('relationship_revision',),
 )
 TASTE = Owner('taste-controls', ('taste_saved_checkpoint', 'taste_saved_comparison'),
-    extra_names=('experiment_decision_history', 'taste_session_weights_v1', 'rec_selection_paused'))
+    extra_names=('experiment_decision_history', 'taste_session_weights_v1'))
 ACTION_BACKUPS = Owner('action-backup-inventories', prefixes=('action:',))
 PLAYLIST_UNDO = Owner('playlist-undo', prefixes=('playlist:',))
-MODEL_RUNS = Owner('model-run-artifacts', prefixes=('result:', 'forecast:', 'restore:'), max_bytes=256 * 1024 * 1024)
 RECIPES = Owner('recipe-selections', prefixes=('facets:', 'road-trip:', 'draft:'))
 LOCAL = Owner('local-library-state', ('local_music', 'local_music_scan_checkpoint'), prefixes=('file:',),
     extra_names=('local_filename_formats',))
@@ -280,7 +279,7 @@ PLAYBACK = Owner(
 )
 OWNERS = {owner.domain: owner for owner in (
     LISTENER, PATTERNS, HOME, HISTORY, CONTEXTS, COMMANDS, PREPARATION, CHOICES, TV, ANNOTATIONS, SPOTIFY,
-    WORKERS, MODEL_STATE, SYNC, FIT, REDIRECTS, TASTE, ACTION_BACKUPS, PLAYLIST_UNDO, MODEL_RUNS, RECIPES, LOCAL, PROVIDERS, PLAYBACK)}
+    WORKERS, MODEL_STATE, SYNC, FIT, REDIRECTS, TASTE, ACTION_BACKUPS, PLAYLIST_UNDO, RECIPES, LOCAL, PROVIDERS, PLAYBACK)}
 
 
 def _decode_document(encoded, size, name):

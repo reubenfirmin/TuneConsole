@@ -88,7 +88,7 @@ def test_health_checks_show_zero_scores_and_explain_samples(store, monkeypatch):
 
 
 def test_health_summary_does_not_treat_missing_variety_as_focused_taste(store):
-    html = _client(store).get("/taste/model-status").text
+    html = _client(store).get("/taste/panels/health").text
     assert "No track similarity model has been built yet" in html
     assert "0 of 0 Library recordings have a genre tag" in html
     assert "focused" not in html.lower()

@@ -6,8 +6,8 @@ function syncTopbarH() {
     document.documentElement.style.setProperty('--topbar-h', (rail ? 0 : tb.offsetHeight) + 'px');
   }
 }
-window.addEventListener('DOMContentLoaded', syncTopbarH);
-window.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('alpine:initialized', syncTopbarH);
+document.addEventListener('alpine:initialized', () => {
   const topbar = document.querySelector('.topbar');
   if (topbar) new ResizeObserver(syncTopbarH).observe(topbar);
 });

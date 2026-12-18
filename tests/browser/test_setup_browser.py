@@ -134,7 +134,7 @@ def test_setup_import_renders_one_source_and_keeps_progress_after_navigation(
     page.goto(f'{base}/setup')
     expect(page.get_by_role('tab', name='Home', exact=True)).to_have_attribute('aria-selected', 'true')
     page.get_by_role('tab', name='Import', exact=True).click()
-    expect(page.get_by_role('heading', name='Previous imports')).to_be_visible()
+    expect(page.get_by_role('heading', name='Imports', exact=True)).to_be_visible()
     picker = page.get_by_label('Import from')
     expect(picker).to_have_value('')
     takeout_panel = page.locator('#setup-takeout')
@@ -219,9 +219,9 @@ def test_setup_import_summary_shows_comparable_history_counts(live_identity_setu
     page.set_viewport_size({'width': width, 'height': 950})
     page.goto(f'{t.base}/setup?tab=import')
     summary = page.locator('#setup-import-summary')
-    table = summary.get_by_role('table', name='Previous imports')
+    table = summary.get_by_role('table', name='Imports')
     expect(table.get_by_role('columnheader')).to_have_text([
-        'Source', 'Listening history', 'Artists from history', 'Last import', 'Transfer'])
+        'Source', 'Listening history', 'Artists from history', 'Last import', 'Status'])
     expect(table.locator('tbody tr')).to_have_count(3)
     for source in ('Spotify listening history', 'YouTube listening history'):
         expect(table.get_by_role('row').filter(has_text=source).locator('td').first).to_have_text('1')
@@ -249,6 +249,9 @@ def test_spotify_transfer_status_keeps_previous_import_date(live_identity_setup,
     transfer = reports(t.ctx)
     summary = page.locator('#setup-import-summary')
     transfer.running = True
+    transfer.message = 'Matching tracks · 32 of 82'
+    history, created = t.ctx.jobs.create_or_rejoin('history_import', {'source': 'spotify'})
+    assert created
     try:
         transfer.save({
             'account_id': account.id, 'status': 'running', 'phase': 'import', 'playlists_found': 3,
@@ -256,13 +259,20 @@ def test_spotify_transfer_status_keeps_previous_import_date(live_identity_setup,
         })
         page.goto(f'{t.base}/setup?tab=import')
         expect(summary.get_by_text('2026-11-07', exact=True)).to_be_visible()
-        summary.get_by_role('button', name='View transfer status').click()
-        expect(page.get_by_label('Import from')).to_have_value('spotify-library')
-        expect(page.locator('#spotify-library-import-block')).to_contain_text(
-            'Spotify library import is running in the background.')
+        expect(page.get_by_label('Import from')).to_have_value('')
+        active = summary.locator('[data-spotify-active]')
+        expect(active).to_have_text(['Matching tracks · 32 of 82', 'Queued'])
+        history.events.append({'text': 'Reading history'})
+        transfer.message = 'Saving albums · 1 of 2'
+        expect(active).to_have_text(['Saving albums · 1 of 2', 'Reading history'])
+        for path, image in [('spotify', 'spotify-history.svg'), ('spotify-library', 'spotify-import.webp')]:
+            notice = page.request.get(f'{t.base}/import/{path}/notice').text()
+            assert image in notice and 'href="/setup?tab=import">View status' in notice
         page.screenshot(path=str(Path(request.config.getoption('output')) /
                                  'setup-spotify-prior-and-running.png'))
     finally:
+        history.done = True
+        transfer.message = None
         transfer.running = False
 
     for job, role, action in (

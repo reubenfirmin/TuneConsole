@@ -10,7 +10,6 @@ from yt_playlist.repos import (
 )
 from yt_playlist.repos import album_tuning_state
 from yt_playlist.repos import taste_control_state
-from yt_playlist.repos import model_selection_heads
 from yt_playlist.repos import worker_documents
 from yt_playlist.repos import local_document_state
 from yt_playlist.repos.worker_settings import require_plain_setting_key
@@ -24,7 +23,6 @@ def _sync_put(conn, values):
 _DOCUMENT_OWNERS = (
     (worker_documents.KEYS, worker_documents.get, worker_documents.read_document, worker_documents.put),
     (album_tuning_state.KEYS, album_tuning_state.get, album_tuning_state.read_document, album_tuning_state.put),
-    (model_selection_heads.KEYS, model_selection_heads.get, model_selection_heads.get, model_selection_heads.put),
     (experiment_decision_state.KEYS, experiment_decision_state.get, experiment_decision_state.read_document, experiment_decision_state.put),
     (local_document_state.KEYS, local_document_state.get, local_document_state.read_document, local_document_state.put),
     (content_preparation_state.KEYS, content_preparation_state.get, content_preparation_state.read_checkpoint, content_preparation_state.put),

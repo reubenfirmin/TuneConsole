@@ -57,7 +57,7 @@ def build(ctx, views):
                             store.settings.set_setting(home_vibe.SETTING, vibe)
                         else:
                             store.settings.delete_setting(home_vibe.SETTING)
-                        recurring_vibe_selections.record(store, vibe, previous, now)
+                        recurring_vibe_selections.record(store, vibe, previous, now, visible=form.get("visible_vibes"))
                     return adjustment.remaining
                 remaining = ctx.work.command(apply)
                 with home_vibe.authorized(store, vibe):

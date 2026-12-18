@@ -1,4 +1,4 @@
-"""Verify #2611 idle worker backoff, epoch gating, and incomplete Home/TV retry deferral."""
+"""Verify #2611 idle worker backoff, scoped inputs, and incomplete Home/TV retry deferral."""
 import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,7 +11,7 @@ from yt_playlist.rec.worker_dispatch import PendingDispatch
 from yt_playlist.rec.worker_queue import Job
 
 
-def test_rank_recordings_gates_repeated_idle_cycles_by_db_epoch(file_backed_store, monkeypatch):
+def test_rank_recordings_gates_repeated_idle_cycles_by_inputs(file_backed_store, monkeypatch):
     store = file_backed_store
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000.0, logger=logging.getLogger('test')))
     group_calls = []
@@ -25,7 +25,7 @@ def test_rank_recordings_gates_repeated_idle_cycles_by_db_epoch(file_backed_stor
     assert len(group_calls) == 1
     assert len(readiness_calls) == 1
 
-    # Consecutive idle ticks with an unchanged DB epoch skip repeating the cycle and back off to 300s.
+    # Unchanged ranking inputs let the worker back off to 300s.
     assert worker._rank_recordings() == Again(300)
     assert worker._rank_recordings() == Again(300)
     assert len(group_calls) == 1
@@ -55,7 +55,6 @@ def test_rank_recordings_respects_prepare_retry_deadline(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(rec_worker.time, 'monotonic', lambda: clock[0])
     store = SimpleNamespace(
-        db_epoch=lambda: (1, 0),
         settings=SimpleNamespace(get_setting=lambda _k: None),
         prepared_content=SimpleNamespace(has_pending=lambda: True),
         evidence_files=SimpleNamespace(maintenance_state=lambda: {'pending': False}),

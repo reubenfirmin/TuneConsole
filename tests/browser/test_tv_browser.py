@@ -89,7 +89,7 @@ def tv_ui(store, live_app, page, monkeypatch):
               this.state = 1; window.tvCalls.push(['play', this.id]); this.options.events.onStateChange({data:1,target:this});
             }
             pauseVideo() { this.state = 2; window.tvCalls.push(['pause', this.id]); this.options.events.onStateChange({data:2,target:this}); }
-            loadVideoById(id) { this.id = id; this.position = 0; window.tvCalls.push(['load', id]); this.playVideo(); }
+            loadVideoById(id, start = 0) { this.id = id; this.position = start; window.tvCalls.push(['load', id, start]); this.playVideo(); }
             destroy() { window.tvCalls.push(['destroy', this.id]); this.frame.remove(); }
           }};
           window.onYouTubeIframeAPIReady();
@@ -175,6 +175,103 @@ def test_tv_cancels_readiness_when_leaving_the_tab(page, live_app, tv_ui):
     page.get_by_role('tab', name='TV', exact=True).click()
     expect(page.get_by_role('button', name='Play TV')).to_be_visible()
     assert len(reads) == 2
+
+
+@pytest.mark.parametrize('outcome', ['recovers', 'unavailable', 'release', 'pause', 'next'])
+def test_tv_first_video_rejected_before_audio_handoff(page, live_app, tv_ui, outcome):
+    def reject_before_takeover(route):
+        page.evaluate('''outcome => {
+            const p = window.tvPlayer;
+            const reject = () => p.options.events.onError({data:150, target:p});
+            const play = p.playVideo.bind(p);
+            // A bare Play on the rejected embed never reaches Playing.
+            p.playVideo = () => {
+                if (p.id !== "visual00000" || window.tvCalls.some(c => c[0] === 'load')) {
+                    if (p.id === "visual00000" && outcome === "unavailable") reject();
+                    else play();
+                } else window.tvCalls.push(['stalled', p.id]);
+            };
+            reject();
+            reject();
+            if (outcome === "release") window.tvPlaybackControls.release();
+            if (outcome === "pause") window.tvPlaybackControls.command("pause");
+            if (outcome === "next") window.tvPlaybackControls.command("next");
+        }''', outcome)
+        assert not page.evaluate('window.tvPlaybackControls.active()')
+        assert not page.evaluate('window.tvCalls.some(c => ["play", "load", "stalled"].includes(c[0]))')
+        route.fulfill(json={'ok': True})
+
+    page.route('**/home/tv/takeover', reject_before_takeover, times=1)
+    page.goto(live_app + '/#tv')
+    with page.expect_response(live_app + '/home/tv/takeover'):
+        page.get_by_role('button', name='Play TV', exact=True).click()
+    expect(page.locator('.tv-loading')).to_be_hidden()
+    if outcome in ('release', 'pause'):
+        assert page.evaluate('window.tvCalls') == [['pause', 'visual00000']]
+        assert not page.evaluate('window.tvPlaybackControls.active()')
+        return
+    expected = 'visual00000' if outcome == 'recovers' else 'visual00001'
+    loads = [] if outcome == 'next' else [['load', 'visual00000', 0]]
+    if expected == 'visual00001':
+        loads.append(['load', expected, 0])
+    assert page.evaluate('window.tvCalls') == [*loads, ['play', expected]]
+    assert page.evaluate('window.tvPlaybackControls.active() && window.tvPlayer.state === 1')
+    expect(page.locator('.tv-film.is-current')).to_have_count(1)
+
+
+def test_tv_late_error_preserves_progress_and_only_retries_a_stalled_video(page, live_app, tv_ui):
+    page.goto(live_app + '/')
+    page.get_by_role('tab', name='TV', exact=True).click()
+    page.get_by_role('button', name='Play TV', exact=True).click()
+    page.wait_for_function('window.tvPlayer?.state === 1')
+    page.evaluate('''async () => {
+        const p = window.tvPlayer;
+        p.position = 3.157;
+        const recovery = p.options.events.onError({data:150, target:p});
+        p.position = 3.657;
+        await recovery;
+    }''')
+    assert page.evaluate('window.tvCalls') == [['play', 'visual00000']]
+
+    # A stall can also clear while the app waits for audio takeover.
+    def recover_during_takeover(route):
+        page.evaluate('window.tvPlayer.position = 4.3')
+        route.fulfill(json={'ok': True})
+
+    page.route('**/home/tv/takeover', recover_during_takeover, times=1)
+    page.evaluate('window.tvPlayer.options.events.onError({data:150, target:window.tvPlayer})')
+    assert page.evaluate('window.tvPlayer.position') == 4.3
+    assert page.evaluate('window.tvCalls') == [['play', 'visual00000']]
+    page.evaluate('window.tvPlayer.options.events.onError({data:150, target:window.tvPlayer})')
+    assert page.evaluate('window.tvCalls') == [
+        ['play', 'visual00000'], ['load', 'visual00000', 4.3], ['play', 'visual00000']]
+    assert page.evaluate('window.tvPlayer.position') == 4.3
+    page.evaluate('window.tvPlayer.options.events.onError({data:150, target:window.tvPlayer})')
+    page.wait_for_function('window.tvPlayer.id === "visual00001"')
+    assert page.evaluate('window.tvPlayer.position') == 0
+
+
+@pytest.mark.parametrize('action', ['pause', 'release', 'next'])
+def test_tv_late_error_respects_intervening_controls(page, live_app, tv_ui, action):
+    page.goto(live_app + '/')
+    page.get_by_role('tab', name='TV', exact=True).click()
+    page.get_by_role('button', name='Play TV', exact=True).click()
+    page.wait_for_function('window.tvPlayer?.state === 1')
+    page.evaluate('''async action => {
+        const p = window.tvPlayer;
+        p.position = 3.193;
+        const recovery = p.options.events.onError({data:150, target:p});
+        if (action === "pause") p.pauseVideo();
+        if (action === "release") window.tvPlaybackControls.release();
+        if (action === "next") Alpine.$data(document.querySelector(".tv-home")).next();
+        await recovery;
+    }''', action)
+    if action == 'next':
+        page.wait_for_function('window.tvPlayer.id === "visual00001"')
+        assert page.evaluate('window.tvCalls') == [
+            ['play', 'visual00000'], ['load', 'visual00001', 0], ['play', 'visual00001']]
+    else:
+        assert page.evaluate('window.tvCalls') == [['play', 'visual00000'], ['pause', 'visual00000']]
 
 
 @pytest.mark.parametrize('width', [1440])

@@ -260,18 +260,17 @@ def test_background_worker_reads_succeed_without_writer_connection(store):
     def _run():
         with store.read_view() as reader:
             cov = reader.enrichment_reports.scope_coverage(with_unmodeled_keys=True)
-            runs = reader.model_selection.repository.selection_runs(limit=6, offset=0)
             rids = reader.enrichment_reports.run_ids()
             facts = reader.playlists.repository.cleanup_membership_facts('Generated')
             prep = prepare_cleanup(reader)
-            return cov['library']['total'], runs, rids, len(facts['playlists']), len(prep.playlists)
+            return cov['library']['total'], rids, len(facts['playlists']), len(prep.playlists)
 
     coordinator = WorkerCoordinator(store)
     try:
-        total, runs, rids, n_facts, n_prep = coordinator.submit(
+        total, rids, n_facts, n_prep = coordinator.submit(
             _run, name='test-bg-2664-2665', priority=BACKGROUND,
         ).result(5)
     finally:
         coordinator.shutdown()
         assert coordinator.join(5)
-    assert total >= 1 and isinstance(runs, list) and isinstance(rids, list) and n_facts >= 1 and n_prep >= 1
+    assert total >= 1 and isinstance(rids, list) and n_facts >= 1 and n_prep >= 1

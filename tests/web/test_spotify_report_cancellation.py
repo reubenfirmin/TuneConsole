@@ -86,9 +86,9 @@ def test_cancelled_request_keeps_import_worker_until_publication(store, failed):
                 assert not commands(ctx).reports.running and not ctx.spotify_import_lock.locked()
                 ctx.work.open()
                 job = load_job(store)
-                assert job["status"] == "done"
-                assert job["report"]["albums_imported"] == int(not failed)
-                assert job["report"]["albums_unmatched"] == int(failed)
+                assert job["status"] == ("queued" if failed else "done")
+                assert job["report"]["details"]["albums"][0]['reason'] == (
+                    'lookup_or_save_failed' if failed else 'saved')
                 assert remote.album_ratings == ([] if failed else [("OLAK-One", "LIKE")])
-                assert (await web.post("/import/spotify-library/delete-report")).status_code == 303
+                assert (await web.post("/import/spotify-library/delete-report")).status_code == (409 if failed else 303)
         asyncio.run(run())

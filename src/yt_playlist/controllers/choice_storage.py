@@ -4,8 +4,8 @@ from yt_playlist.core.worker_coordinator import finalize
 
 
 class EvidenceProtection:
-    def __init__(self, proposals, radio, selection, *, home):
-        self.proposals, self.radio, self.selection, self.home = proposals, radio, selection, home
+    def __init__(self, proposals, radio, *, home):
+        self.proposals, self.radio, self.home = proposals, radio, home
 
     def capture(self):
         protected, opportunities = set(), set()
@@ -21,13 +21,6 @@ class EvidenceProtection:
                     opportunities.add(direction['menu_id'])
         except (TypeError, ValueError):
             pass
-        runs = self.selection.selection_runs(limit=12)
-        active = self.selection.active_run_id()
-        if active and not any(str(run['id']) == active for run in runs):
-            run = self.selection.selection_run(active)
-            if run:
-                runs.append(run)
-        protected.update(run['serving_vectors'] for run in runs if run.get('serving_vectors'))
         protected.update(note['evidence'] for note in (self.proposals.get_proposals('album_notes') or {}).values()
                          if note.get('evidence'))
         for surface in ('album_prepared',):

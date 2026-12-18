@@ -1,6 +1,7 @@
 """Hourly facts follow real reader/writer grants, including live and resumed work."""
 import threading
 import re
+from contextvars import Context
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from yt_playlist.controllers.worker_timing import hourly_phases
 from yt_playlist.core.activity import Activity, WorkClosing, WorkBudgetExceeded
 from yt_playlist.core.worker_coordinator import EVIDENCE, URGENT, WorkerPublication, dispatch_finalizer, finalize
 from yt_playlist.core.worker_ledger import WorkerLedger
+from yt_playlist.core.worker_phases import waiting_for_publication
 
 
 class Clock:
@@ -36,6 +38,56 @@ def totals(executions):
     return {bar['key']: bar['seconds'] for bar in bars}, jobs
 
 
+@pytest.mark.parametrize('worked', [True, False])
+def test_overlapping_poll_keeps_busy_time_until_outcome_is_known(tmp_path, worked):
+    clock, executions = measured(tmp_path)
+
+    def poll():
+        clock.advance(9)
+        # A separate worker finishes while the catalog poll is still running.
+        Context().run(executions.run, 'radio', clock.advance, 1)
+        bars, jobs = totals(executions)
+        assert bars == dict(idle=0, read=10, finalize=0)
+        assert jobs['catalog_work_evidence']['read'] == 10
+        clock.advance(6)
+        Context().run(executions.run, 'home_followup', lambda: finalize(clock.advance, 2))
+        clock.advance(2)
+        return worked
+
+    executions.run('catalog_work_evidence', poll, skip_empty=True)
+    bars, jobs = totals(executions)
+    assert jobs['radio']['read'] == 1
+    assert jobs['home_followup']['finalize'] == 2
+    if worked:
+        assert bars == dict(idle=0, read=18, finalize=2)
+        assert jobs['catalog_work_evidence']['read'] == 20
+    else:
+        assert bars == dict(idle=17, read=1, finalize=2)
+        assert 'catalog_work_evidence' not in jobs
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    assert totals(restarted) == (bars, jobs)
+
+
+def test_long_poll_clips_concurrent_work_to_the_hour_before_combining_spans(tmp_path):
+    clock, executions = measured(tmp_path)
+
+    def poll():
+        Context().run(executions.run, 'radio', clock.advance, 60)
+        clock.advance(3600)
+        Context().run(executions.run, 'radio', clock.advance, 5)
+        Context().run(executions.run, 'empty', lambda: 0, skip_empty=True)
+        assert totals(executions)[1]['radio']['read'] == 5
+        return True
+
+    executions.run('catalog_work_evidence', poll, skip_empty=True)
+    bars, jobs = totals(executions)
+    assert bars == dict(idle=0, read=3600, finalize=0)
+    assert jobs['catalog_work_evidence']['read'] == 3600
+    assert jobs['radio']['read'] == 5
+    assert 'empty' not in jobs
+
+
 def test_live_nested_finalizers_and_persisted_restart_use_individual_calls(tmp_path):
     clock, executions = measured(tmp_path)
     clock.advance(5)
@@ -59,18 +111,78 @@ def test_live_nested_finalizers_and_persisted_restart_use_individual_calls(tmp_p
     assert len(restarted.records()) == 1
 
 
+def test_hour_cutoff_after_overlapping_writes_preserves_continuous_reading(
+        tmp_path, file_backed_store, monkeypatch):
+    from yt_playlist.composition import updatecheck
+    from yt_playlist.web.app import create_app
+
+    clock, executions = measured(tmp_path)
+
+    def sweep():
+        for _ in range(900):
+            Context().run(executions.run, 'home', lambda: finalize(clock.advance, 1))
+        clock.advance(1424.24)
+        return True
+
+    executions.run('catalog_work_evidence', sweep, skip_empty=True)
+    assert totals(executions)[0] == dict(idle=0, read=1424.24, finalize=900)
+    executions.run('radio_session', clock.advance, 2175.76)
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    for source in (executions, restarted):
+        bars, jobs = totals(source)
+        assert bars == dict(idle=0, read=3600, finalize=0)
+        assert jobs['catalog_work_evidence']['read'] == 1424.24
+        assert jobs['radio_session']['read'] == 2175.76
+        assert 'home' not in jobs
+    monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
+    app = create_app(file_backed_store, lambda: {}, now_fn=clock.now, background_work=False)
+    app.state.ctx.work.executions = restarted
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        response = client.get('/worker-audit')
+        assert response.status_code == 200
+        assert 'data-phase="idle" data-seconds="0.0"' in response.text
+        assert 'data-phase="read" data-seconds="3600.0"' in response.text
+        assert 'data-phase="finalize" data-seconds="0.0"' in response.text
+
+
+def test_hour_cutoff_inside_serial_write_and_after_longest_write(tmp_path):
+    clock, executions = measured(tmp_path)
+
+    def sweep():
+        clock.advance(450)
+        finalize(clock.advance, 900)
+        clock.advance(974.24)
+        return True
+
+    executions.run('catalog_work_evidence', sweep, skip_empty=True)
+    executions.run('radio_session', clock.advance, 2175.76)
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    for source in (executions, restarted):
+        bars, jobs = totals(source)
+        assert bars == dict(idle=0, read=3150, finalize=450)
+        assert jobs['catalog_work_evidence']['read'] == 974.24
+        assert jobs['catalog_work_evidence']['max_finalize'] == 900
+    clock.advance(450)
+    bars, jobs = totals(executions)
+    assert bars == dict(idle=450, read=3150, finalize=0)
+    assert jobs['catalog_work_evidence']['max_finalize'] is None
+
+
 def test_hour_clipping_union_idle_and_unknown_older_history():
-    observed = dict(
-        kind='phases', id='measured', started_at=390, finished_at=4000,
-        read=25.0, finalize=13.0,
-        read_span=[400, 1200], finalize_span=[425, 4000],
-        jobs={
-            'enrichment': dict(read=20.0, finalize=12.0, max_finalize=10.0,
-                               read_span=[400, 1200], finalize_span=[425, 1202]),
-            'home': dict(read=10.0, finalize=1.0, max_finalize=3605.0,
-                         read_span=[410, 430], finalize_span=[3999, 4000]),
-        },
-    )
+    second = 1_000_000_000
+    observed = dict(kind='phases', id='measured', started_at=390, finished_at=4000,
+                    jobs=['enrichment', 'home'], timeline=[
+                        [10 * second, 'read', [1], []],
+                        [15 * second, 'read', [0], []],
+                        [5 * second, 'read', [0, 1], []],
+                        [5 * second, 'read', [1], []],
+                        [10 * second, 'finalize', [], [[0, 10 * second]]],
+                        [2 * second, 'finalize', [], [[0, 2 * second]]],
+                        [3562 * second, 'idle', [], []],
+                        [second, 'finalize', [], [[1, 3605 * second]]],
+                    ])
     # Same observation duplicated after an uncertain append is counted once.
     bars, jobs = hourly_phases([observed, observed], now=4000)
     assert {bar['key']: bar['seconds'] for bar in bars} == dict(idle=3562, read=25, finalize=13)
@@ -272,6 +384,7 @@ def test_scheduled_and_requested_worker_facts_reach_the_normal_audit_route(
     monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
     clock, executions = measured(tmp_path)
     app = create_app(file_backed_store, lambda: {}, now_fn=clock.now, background_work=False)
+    assert app.state.ctx.work.executions.phase_clock is app.state.ctx.work.coordinator.phase_clock
     app.state.ctx.work.executions = executions
     def work():
         clock.advance(3)
@@ -292,8 +405,6 @@ def test_scheduled_and_requested_worker_facts_reach_the_normal_audit_route(
 
 
 def test_rapid_finalizers_coalesce_phase_flushes_while_keeping_live_timings_exact(tmp_path):
-    from yt_playlist.controllers.worker_executions import waiting_for_publication
-
     clock, executions = measured(tmp_path)
     with executions.track('library_sync'):
         for _ in range(20):
@@ -352,10 +463,7 @@ def test_clean_shutdown_flushes_recent_worker_phase_timings(tmp_path):
     assert totals(restarted)[1]['enrichment']['read'] == pytest.approx(3.0)
 
 
-def test_high_frequency_phase_switches_serialize_to_one_compact_summary(tmp_path):
-    import json
-    from yt_playlist.controllers.worker_executions import waiting_for_publication
-
+def test_high_frequency_phase_switches_serialize_to_one_compact_timeline(tmp_path):
     clock, executions = measured(tmp_path)
     with executions.track('retention'):
         for i in range(1000):
@@ -368,29 +476,33 @@ def test_high_frequency_phase_switches_serialize_to_one_compact_summary(tmp_path
     lines = phase_files[0].read_text().splitlines()
     assert len(lines) == 1
     assert len(lines[0]) < 512
-    row = json.loads(lines[0])
-    assert 'phases' not in row
-    assert row['jobs']['retention']['max_finalize'] == pytest.approx(0.015)
-    bars, jobs = totals(executions)
+    # The first batch flushed between calls. Shutdown persists the remaining
+    # few milliseconds before a new session reads the timeline.
+    live = totals(executions)
+    executions.observe(force=True)
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    assert totals(restarted) == live
+    bars, jobs = totals(restarted)
     assert bars['read'] == pytest.approx(2.0)
     assert bars['finalize'] == pytest.approx(3.012)
     assert jobs['retention']['max_finalize'] == pytest.approx(0.015)
 
 
-def test_hourly_phases_combines_multiple_compact_summary_observations():
+def test_hourly_phases_combines_multiple_clock_observations():
+    second = 1_000_000_000
     earlier = dict(
         kind='phases', id='before', started_at=3000, finished_at=3500,
-        read=100.0, finalize=10.0,
-        read_span=[3000, 3100], finalize_span=[3100, 3110],
-        jobs=dict(enrichment=dict(read=100.0, finalize=10.0, max_finalize=10.0,
-                                  read_span=[3000, 3100], finalize_span=[3100, 3110])),
+        jobs=['enrichment'], timeline=[[100 * second, 'read', [0], []],
+                                       [10 * second, 'finalize', [], [[0, 10 * second]]],
+                                       [390 * second, 'idle', [], []]],
     )
     later = dict(
         kind='phases', id='after', started_at=3500, finished_at=4000,
-        read=200.0, finalize=20.0,
-        read_span=[3500, 3700], finalize_span=[3700, 3720],
-        jobs=dict(enrichment=dict(read=200.0, finalize=20.0, max_finalize=15.0,
-                                  read_span=[3500, 3700], finalize_span=[3700, 3720])),
+        jobs=['enrichment'], timeline=[[200 * second, 'read', [0], []],
+                                       [15 * second, 'finalize', [], [[0, 15 * second]]],
+                                       [5 * second, 'finalize', [], [[0, 5 * second]]],
+                                       [280 * second, 'idle', [], []]],
     )
     bars, jobs = hourly_phases([earlier, later], now=4000)
     by_key = {bar['key']: bar['seconds'] for bar in bars}

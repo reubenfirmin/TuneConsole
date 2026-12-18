@@ -25,7 +25,8 @@ const tuneConsole = (() => {
     report: frame => transport.send(frame),
     onReconciled: playlist => { void radio.reconciled(playlist); },
     onSettled: playlist => { void radio.settled(playlist); }});
-  const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
+  const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn,
+    pickTab: playback.pickTab, report: frame => transport.send(frame)});
   const site = createSiteIntegration({appOrigin: TC_CONFIG.appOrigin, connected: () => transport.connected});
   const setup = createSetupIntegration({musicOrigin: TC_CONFIG.musicOrigin,
     connected: () => transport.connected, openPlayer: site.openPlayer});
@@ -42,6 +43,14 @@ const tuneConsole = (() => {
     return execute ? staged.then(execute) : staged;
   }
 
+  // A completed refresh retires the worker retry, but the tab continues
+  // enforcing the saved order. Release both on Stop without pausing Music.
+  async function releaseQueue(disconnected = false) {
+    await radio.cancel();
+    const musicTabs = await tabs.list();
+    await Promise.allSettled(musicTabs.map(tab => radio.cancelTab(tab.id, disconnected)));
+  }
+
   async function dispatch(frame) {
     if (frame?.type === 'ensure-playlist-items' && !('id' in frame)) {
       await serializeControl(() => playlists.ensure(frame));
@@ -53,13 +62,14 @@ const tuneConsole = (() => {
     }
     if (frame && frame.type === "navigate") {
       await serializeControl(async () => {
-        if (frame.continuation !== true) await radio.cancel();
+        if (frame.continuation !== true) await releaseQueue();
         return playback.stageNavigate(frame.url, frame.radioLaunchId, frame.continuation === true,
           frame.generatedSelection === true, frame.playbackId, frame.playlistContext, frame.albumContext);
       }, run => run());
       return;
     }
     if (frame?.type === 'radio-session') {
+      if (frame.stop) return serializeControl(() => releaseQueue());
       // A selected stream is intent, not a handshake. The companion applies
       // its boundary/update locally; independent player events report reality.
       await serializeControl(() => radio.stage(frame),
@@ -77,8 +87,15 @@ const tuneConsole = (() => {
     if (frame?.type === 'next') {
       // Commands and observations are independent. Keep browser validation and
       // execution here; the app follows the resulting media events, not a reply.
+      const desired = frame.targetVideoId && frame.targetPlaylist ? {
+        targetVideoId: frame.targetVideoId,
+        targetPlaylist: frame.targetPlaylist,
+        targetIndex: frame.targetIndex,
+        videoIds: frame.videoIds,
+        videoIdGroups: frame.videoIdGroups,
+      } : null;
       await serializeControl(() => playback.stageNext(frame.videoId, frame.brandId, frame.ratingAdvance,
-        frame.playlist, frame.queueIndex),
+        frame.playlist, frame.queueIndex, desired),
         run => run().catch(error => warn('Next failed', error)));
       return;
     }
@@ -96,11 +113,22 @@ const tuneConsole = (() => {
     return requests.handle(frame);
   }
 
+  let queueReleased = false;
   const transport = createBridgeTransport({url: TC_CONFIG.bridgeUrl, dispatch, warn,
-    onStatus: () => { site.publish(); setup.publish(); },
+    onStatus: () => {
+      // One release per outage, including a worker waking up offline.
+      // An active backend sends its current queue again after reconnect.
+      if (transport.connected) queueReleased = false;
+      else if (!queueReleased) {
+        queueReleased = true;
+        void serializeControl(() => releaseQueue(true)).catch(error => warn('Queue release failed', error));
+      }
+      site.publish(); setup.publish();
+    },
     onOpen: async () => { await sensors.probe(); sensors.resync(); playback.tick(); radio.tick(); playlists.tick(); songRatings.tick(); }});
 
   chrome.runtime.onMessage.addListener(site.receive);
+  chrome.runtime.onMessageExternal?.addListener(site.receivePlayer);
   chrome.runtime.onMessage.addListener(setup.receive);
   chrome.runtime.onMessage.addListener(playback.receive);
   chrome.runtime.onConnectExternal?.addListener(port => {

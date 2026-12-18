@@ -6,6 +6,7 @@ from time import monotonic
 
 from yt_playlist.core.activity import WorkBudgetExceeded, cancellable_work, work_budget
 from yt_playlist.core.worker_coordinator import checkpoint, finalize
+from yt_playlist.library import mix_listening
 from yt_playlist.rec import group_graph, group_grooming, group_names, live_group_seed
 from yt_playlist.repos import (group_neighbor_inputs, live_group_queries,
                               recording_neighbor_edges, worker_settings)
@@ -41,7 +42,9 @@ def seed(store, now):
         published = snapshot.publish(publish)
         if published:
             store.command_hooks.groups_changed(before)
-        return published
+    if published:
+        mix_listening.refresh_group_shares(store, now)
+    return published
 
 
 def _coherent_edges(revisions):
@@ -269,4 +272,6 @@ def _groom_batch(store, now):
                      diagnostics['split_attempts'], diagnostics['supported_splits'],
                      diagnostics['unnamed_splits'],
                      len(pending & {recording_id for recording_id, _artist in library.values()}))
-        return published
+    if published and (fissions or any(old != new for _, old, new, _, _ in updates)):
+        mix_listening.refresh_group_shares(store, now)
+    return published

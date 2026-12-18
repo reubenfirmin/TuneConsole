@@ -1,9 +1,10 @@
 """Durable format of the current recurring NOW fit."""
+from datetime import date
 import math
 
 SURFACE = 'recurring_now'
 DECISIONS = ('mix_card', 'radio_seed', 'radio_switch', 'home_vibe')
-CONTEXT_POLICY = {'hour': 4, 'hour_wide': 6, 'session_stage': 3,
+CONTEXT_POLICY = {'hour': 4, 'hour_wide': 6, 'session_stage': 3, 'visible_vibes': 1,
                   'session_length': [600], 'session_length_detailed': [300, 1200], 'listening_gap': [1800, 14400]}
 DIMENSIONS = ('hour', 'day_type', 'hour_day_type', 'session_stage', 'session_length',
               'previous_genre', 'listening_gap', 'source_genre', 'hour_wide', 'session_length_detailed')
@@ -16,6 +17,10 @@ def validate(value):
     fields = {'at', 'expires_at', 'watermark', 'generation', 'audio_version',
               'taxonomy_version', 'timezone', 'context_policy', 'decisions', 'mix_facets',
               'listening', 'listening_inputs', 'live_checks', 'vibe_selections'}
+    if isinstance(value, dict) and 'retention_days' in value:
+        fields.update(('retention_days', 'half_life'))
+        if any(type(value.get(name)) is not int or value[name] <= 0 for name in ('retention_days', 'half_life')):
+            raise ValueError('Invalid recurring NOW retention')
     if not isinstance(value, dict) or set(value) != fields:
         raise ValueError('Invalid recurring NOW publication')
     times = value['at'], value['expires_at']
@@ -45,7 +50,7 @@ def validate(value):
             or len(vibe['developing']) > MAX_CONTEXTS):
         raise ValueError('Invalid Home Vibe selection report')
     for item in vibe['developing']:
-        if (not isinstance(item, dict) or set(item) != {'preset', 'situation', 'choices', 'days'}
+        if (not isinstance(item, dict) or _pattern_fields(item) != {'preset', 'situation', 'choices', 'days'}
                 or not _token(item['preset']) or not _token(item['situation'])
                 or item['situation'].partition('=')[0] not in DIMENSIONS
                 or any(type(item[key]) is not int or not 2 <= item[key] <= vibe[key]
@@ -54,11 +59,11 @@ def validate(value):
     checks = value['live_checks']
     if not isinstance(checks, dict) or set(checks) != set(DECISIONS):
         raise ValueError('Invalid recurring NOW live checks')
-    for check in checks.values():
+    for decision, check in checks.items():
         ranks = (check.get('ordinary_rank'), check.get('pattern_rank')) if isinstance(check, dict) else ()
         offered = check.get('offered_options') if isinstance(check, dict) else None
         if (not isinstance(check, dict)
-                or set(check) != {'choices', 'days', 'ordinary_rank', 'pattern_rank', 'offered_options'}
+                or set(check) - {'comparisons'} != {'choices', 'days', 'ordinary_rank', 'pattern_rank', 'offered_options'}
                 or any(type(check[key]) is not int or check[key] < 0 for key in ('choices', 'days'))
                 or check['days'] > check['choices']
                 or (any(rank is not None for rank in (*ranks, offered)) if check['choices'] == 0 else
@@ -66,6 +71,12 @@ def validate(value):
                     or any(type(rank) not in (int, float) or not math.isfinite(rank)
                            or not 1 <= rank <= offered for rank in ranks))):
             raise ValueError('Invalid recurring NOW live check')
+        if 'comparisons' in check:
+            pairs = check['comparisons']
+            if decision != 'mix_card' or not isinstance(pairs, list) or len(pairs) > check['choices']:
+                raise ValueError('Invalid Mix Tape comparisons')
+            for pair in pairs:
+                _validate_comparison(pair)
     facets = value['mix_facets']
     if not isinstance(facets, dict) or len(facets) > MAX_GROUP_FACETS or any(
             not _token(group) or not isinstance(cues, dict) or len(cues) > 2 * MAX_DIRECTIONS * MAX_CONTEXTS
@@ -73,6 +84,31 @@ def validate(value):
             for group, cues in facets.items()):
         raise ValueError('Invalid recurring NOW group facets')
     return value
+
+
+def _pattern_fields(estimate):
+    # Earlier reports retain their counts until the worker refreshes them.
+    if 'evidence_dates' in estimate:
+        dates = estimate['evidence_dates']
+        if (not isinstance(dates, list) or len(dates) != estimate.get('days')
+                or not all(_token(day) and date.fromisoformat(day).isoformat() == day for day in dates)
+                or dates != sorted(set(dates))):
+            raise ValueError('Invalid listening pattern dates')
+    return set(estimate) - {'evidence_dates'}
+
+
+def _validate_comparison(pair):
+    positions = pair.get('positions') if isinstance(pair, dict) else None
+    if (not isinstance(positions, dict) or len(positions) < 2
+            or set(pair) != {'day', 'offer_id', 'selected', 'positions', 'source', 'context',
+                             'publication_id', 'ordinary_rank', 'pattern_rank'}
+            or not all(_token(pair[key]) for key in ('day', 'offer_id', 'selected', 'context'))
+            or pair['source'] not in ('mix_card', 'home_vibe', 'listening')
+            or type(pair['publication_id']) is not int or pair['selected'] not in positions
+            or any(not _token(key) or type(p) is not int or p < 1 for key, p in positions.items())
+            or len(set(positions.values())) != len(positions)
+            or any(not _bounded(pair[key], 1, len(positions)) for key in ('ordinary_rank', 'pattern_rank'))):
+        raise ValueError('Invalid listening pattern comparison')
 
 
 def _report(report, counts, *, listening=False):
@@ -88,7 +124,7 @@ def _report(report, counts, *, listening=False):
     for key, estimate in candidates.items():
         fields = support | {'episodes', 'effects', 'aliases'} | ({'direct_days'} if listening else {'started'})
         if (not _token(key) or key.partition('=')[0] not in DIMENSIONS
-                or not isinstance(estimate, dict) or set(estimate) != fields
+                or not isinstance(estimate, dict) or _pattern_fields(estimate) != fields
                 or any(type(estimate[name]) is not int or not 0 <= estimate[name] <= report[name]
                        for name in support)
                 or type(estimate['episodes']) is not int or estimate['episodes'] < 2
@@ -113,7 +149,7 @@ def _report(report, counts, *, listening=False):
         fields = support | {'effects', 'shares', 'aliases', 'gain'}
         if listening:
             fields.update({'direct_days', 'validation_days'})
-        if not isinstance(estimate, dict) or set(estimate) != fields:
+        if not isinstance(estimate, dict) or _pattern_fields(estimate) != fields:
             raise ValueError('Invalid recurring NOW estimate')
         effects, shares, aliases = estimate['effects'], estimate['shares'], estimate['aliases']
         if (not isinstance(effects, dict) or not isinstance(shares, dict)

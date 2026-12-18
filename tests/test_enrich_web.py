@@ -226,25 +226,26 @@ def test_run_history_reuses_one_response_and_refreshes_after_completion_or_scope
         assert reader.enrichment_reports.run_timelines() == runs
         assert summarize.call_count == 1
     summarize.reset_mock()
-    for _ in range(3):
+    for expected in range(1, 4):
         assert 'Checked at least once' in client.get('/enrich/stats').text
-    assert summarize.call_count == 1
+        assert summarize.call_count == expected
+    summarize.reset_mock()
     store.tracks.set_track_genre(first, 'Pop')
     assert 'Checked at least once' in client.get('/enrich/stats').text
-    assert summarize.call_count == 2
+    assert summarize.call_count == 1
     store.enrichment_queue.finish_run()
     store.enrichment_queue.mark_recordings_enriched([recording], now=20.0)
     assert 'Latest run · 1 track' in client.get('/enrich/stats').text
-    assert summarize.call_count == 3
+    assert summarize.call_count == 2
     with store.read_view(pinned=True) as reader:
         runs = reader.enrichment_reports.run_timelines()
         assert len(runs) == 1
         assert reader.enrichment_reports.run_timelines() == runs
-        assert summarize.call_count == 4
+        assert summarize.call_count == 3
     with store.conn:
         store.conn.execute('UPDATE recordings SET has_saved_source=0 WHERE id=?', (recording,))
     assert 'No checks recorded yet' in client.get('/enrich/stats').text
-    assert summarize.call_count == 5
+    assert summarize.call_count == 4
 
 
 def test_queue_distinguishes_first_passes_from_refreshes_without_double_counting(store):

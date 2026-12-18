@@ -291,6 +291,8 @@ def test_application_rotation_refills_once_and_native_status_identifies_the_exac
         # missed earlier observation. Resolution itself does not invent listens.
         assert commands.native_radio_entry({**playing, 'queue_item': {'index': 0}}) == entry
         assert commands.native_radio_entry({**playing, 'video_id': 'autoplay-2'})['videoId'] == 'autoplay-2'
+        assert commands.native_radio_entry({**playing, 'video_id': 'autoplay-2',
+                                            'correcting_queue': True}) is None
         assert radio.session.position == 0 and len(radio.session.heard) == 1
         for _ in range(2):
             assert radio.rotate_recording(started['episode_id'], entry['occurrenceId'])['ok']
@@ -708,7 +710,9 @@ def test_retained_player_recovery_cannot_dispatch_after_a_new_user_action(store,
             assert ctx.work.wait(10)
         assert cancelled and response['ok'] is True
         assert sum(frame['type'] == 'navigate' for frame in sent) == 1
-        assert sent[0]['type'] == 'navigate' and len(sent) == cancelled[0]
+        assert sent[0]['type'] == 'navigate'
+        # Stop can only release the queue. A newer Play owns its own queue.
+        assert sent[cancelled[0]:] == ([{'type': 'radio-session', 'stop': True}] if cancel == 'stop' else [])
         assert remote.creations == 1
         assert [track['videoId'] for track in remote.playlists['PL_MIRROR_1']['tracks']] == [
             'cancel-0', 'cancel-1', 'cancel-2']
@@ -1120,6 +1124,14 @@ def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(s
 
         # Advance tracks 0..5 purely from server-side bridge observations without any /radio/rotate request.
         for pos in range(6):
+            if pos == 1:
+                from yt_playlist.controllers.playback_observations import player_snapshot
+                wrong = player_snapshot(dict(videoId='bg-rotate-02', videoVerified=True, outputReady=True,
+                                             correctingQueue=True, paused=False))
+                bridge.observe_player({**base, **wrong}, seen_at=time.monotonic())
+                assert bridge.now_playing['video_id'] == 'bg-rotate-02'
+                assert not radio._observe_recording_progress(s)
+                assert s.position == 0
             bridge.observe_player({**base, 'video_id': f'bg-rotate-{pos:02d}'}, seen_at=time.monotonic())
             deadline = time.monotonic() + 3.0
             while s.position < pos and time.monotonic() < deadline:

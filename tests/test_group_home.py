@@ -10,7 +10,7 @@ from yt_playlist.repos.base import GENERATED_GROUP
 
 
 def test_directions_open_and_refresh_follow_new_membership_without_prepared_menus(
-        store, unlocked_home_controls):
+        store, unlocked_home_controls, caplog):
     store.accounts.upsert_account('main', None, True)
     returning_listener(store, 'mixes', now=1100)
     store.settings.set_setting('last_sync_at', '1050')
@@ -35,7 +35,11 @@ def test_directions_open_and_refresh_follow_new_membership_without_prepared_menu
         return set(selected)
 
     with prepared_client(store, now=1100, background_work=False) as client:
-        opened = group_cards(client.get('/?panel=directions&fragment=1'))
+        with caplog.at_level('DEBUG', logger='yt_playlist.home'):
+            opened = group_cards(client.get('/?panel=directions&fragment=1'))
+        timings = [record.args[-1] for record in caplog.records if record.name == 'yt_playlist.home'
+                   and record.msg.startswith('Home opening:')]
+        assert timings and {'read_admission', 'reader_acquire', 'reader_pin'} <= timings[-1].keys()
         assert all(store.rec_proposals.get_proposals(name) is None for name in retired)
 
         # Swap the two live partitions while the published candidate ranks stay fixed.
@@ -54,13 +58,14 @@ def test_directions_open_and_refresh_follow_new_membership_without_prepared_menu
         assert all(store.rec_proposals.get_proposals(name) is None for name in retired)
 
 
-def test_current_group_cards_recheck_feedback_without_republishing_ranks(store):
+@pytest.mark.parametrize('by_group', [False, True])
+def test_current_group_cards_recheck_feedback_without_republishing_ranks(store, by_group):
     library(store)
     published = store.recommendations.pool('home', 'all', 'wheelhouse')
 
     def offered():
         context = group_home.inputs(store, 1100)
-        cards = group_home.assemble(store, 1100, 0, context)
+        cards = group_home.assemble(store, 1100, 0, context, by_group=by_group)
         assert cards and all(card['group_id'] for card in cards)
         return {track['key'] for card in cards for track in card['tracks']}
 
@@ -79,18 +84,15 @@ def test_current_group_cards_recheck_feedback_without_republishing_ranks(store):
     assert store.recommendations.pool('home', 'all', 'wheelhouse') == published
 
 
-@pytest.mark.parametrize('batched', [False, True])
-def test_current_group_cards_recheck_artist_credits_without_republishing_ranks(store, batched):
+@pytest.mark.parametrize('by_group', [False, True])
+def test_current_group_cards_recheck_artist_credits_without_republishing_ranks(store, by_group):
     library(store)
     published = store.recommendations.pool('home', 'all', 'wheelhouse')
 
     def offered():
         with store.read_view(pinned=True) as reader:
             context = group_home.inputs(reader, 1100)
-            slots = [('home', 'all', lane)
-                     for lane in ('wheelhouse', 'explore', 'comfort')]
-            batch = reader.recommendations.mix_candidates(slots, ()) if batched else None
-            cards = group_home.assemble(reader, 1100, 0, context, mix_candidates=batch)
+            cards = group_home.assemble(reader, 1100, 0, context, by_group=by_group)
             assert cards and all(len(card['tracks']) == 12 for card in cards)
             return cards
 
@@ -121,6 +123,22 @@ def test_current_group_cards_use_live_genre_evidence_for_explicit_steering(store
     assert cards
     assert all(track['genre'].lower() == 'house' for card in cards for track in card['tracks'])
     assert all(card['group_id'] for card in cards)
+
+
+def test_group_lookup_matches_full_pool_draw_rotation_and_genre_filters(store):
+    library(store)
+    with store.read_view(pinned=True) as reader:
+        data = group_home.inputs(reader, 1100)
+
+        def draw(by_group):
+            cards = group_home.assemble(reader, 1100, epoch, data, include=include, avoid=avoid, by_group=by_group)
+            return [(card['group_id'], card['lane'], card['allocation_evidence'],
+                     [(track['key'], track['score'], track['pool_rank'], track['serving_context'])
+                      for track in card['tracks']]) for card in cards]
+
+        for epoch, include, avoid in [(0, (), ()), (2, ('house',), ()), (7, (), ('house',))]:
+            expected = draw(False)
+            assert expected and draw(True) == expected
 
 
 def test_avoided_genre_never_backfills_a_group_card_or_changes_its_attribution(store):

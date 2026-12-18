@@ -94,7 +94,7 @@ def test_actual_library_slow_sql_parity_and_timings():
         timings_ms['member_sources_top5_playlists_total'] = round(member_total_ms, 3)
         timings_ms['playback_context_entries_top5_playlists_total'] = round(context_total_ms, 3)
 
-        # 4. GenreRepo epoch caches parity & timing.
+        # 4. Genre query parity and timing.
         collected_cold, timings_ms['all_genres_cold'] = _timed(store.genres.all_genres)
         collected_warm, timings_ms['all_genres_warm'] = _timed(store.genres.all_genres)
         assert collected_warm == collected_cold

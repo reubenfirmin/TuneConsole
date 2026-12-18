@@ -150,16 +150,14 @@ def test_activity_schedule_survives_recoverable_pause_and_stops_on_shutdown():
         work.coordinator.join(5)
 
 
-def test_read_snapshot_publish_does_not_double_commit_or_bump_epoch_on_defer(file_backed_store):
+def test_read_snapshot_publish_commits_once_and_skips_deferred_work(file_backed_store):
     store = file_backed_store
     store.settings.set_setting('k', 'v1')
-    epoch_before = store._connection._write_epoch
     with store.read_snapshot() as snap:
         assert snap.store.settings.get_setting('k') == 'v1'
         store.settings.set_setting('k', 'v2')
-        epoch_after_write = store._connection._write_epoch
-        assert snap.publish(lambda: None, validate_inputs=True) is False
-        assert store._connection._write_epoch == epoch_after_write
+        assert snap.publish(lambda: pytest.fail('published stale work'), validate_inputs=True) is False
+        assert store.settings.get_setting('k') == 'v2'
 
     commits = []
     orig_finish = store._connection._finish
@@ -176,7 +174,7 @@ def test_read_snapshot_publish_does_not_double_commit_or_bump_epoch_on_defer(fil
     finally:
         store._connection._finish = orig_finish
     assert commits == ['COMMIT']
-    assert epoch_after_write > epoch_before
+    assert store.settings.get_setting('k') == 'v3'
 
 
 def test_request_read_honors_pinned_memo_and_preparation(file_backed_store):
@@ -207,7 +205,7 @@ def test_file_collection_eviction_prunes_close_callbacks(store, tmp_path):
 
 # --- #2303 ---
 
-def test_group_viz_reading_normalizes_partial_play_weights():
+def test_group_viz_reading_retains_partial_play_confidence():
     probs, matched, total_recent = group_viz.reading(
         now=1000,
         recent={'a': 1000, 'b': 1000},
@@ -216,9 +214,9 @@ def test_group_viz_reading_normalizes_partial_play_weights():
         play_weights={'a': 0.25, 'b': 0.75},
     )
     assert matched == 2 and total_recent == 2
-    assert sum(probs.values()) == pytest.approx(1.0)
-    assert probs['g1'] == pytest.approx(0.25)
-    assert probs['g2'] == pytest.approx(0.75)
+    assert sum(probs.values()) == pytest.approx(0.5)
+    assert probs['g1'] == pytest.approx(0.125)
+    assert probs['g2'] == pytest.approx(0.375)
 
 
 def test_discovery_present_home_tiles_handles_duplicate_album_ids(store):

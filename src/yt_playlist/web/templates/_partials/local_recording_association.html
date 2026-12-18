@@ -46,7 +46,8 @@
   </div>
   <ul class="track-recording-candidates" aria-label="Possible recordings">
     {% for candidate in review.review_candidates %}
-    <li class="recording-choice" {% if candidate.known.video_id %}data-mixed-tracks='{{ [{"source": "youtube", "videoId": candidate.known.video_id, "title": candidate.title, "artist": candidate.artist, "thumbnail": candidate.known.thumbnail}]|tojson }}'{% elif review.file_playback %}data-mixed-tracks='{{ [review.file_playback]|tojson }}'{% endif %}>
+    <li class="recording-choice" data-curve-video="{{ candidate.known.video_id or '' }}"
+        {% if candidate.known.video_id %}data-mixed-tracks='{{ [{"source": "youtube", "videoId": candidate.known.video_id, "title": candidate.title, "artist": candidate.artist, "thumbnail": candidate.known.thumbnail}]|tojson }}'{% elif review.file_playback %}data-mixed-tracks='{{ [review.file_playback]|tojson }}'{% endif %}>
       <div class="recording-candidate-heading">
         {% from '_partials/thumbnails.html' import track_thumbnail %}
         {% call track_thumbnail(candidate.thumbnail or candidate.known.thumbnail, candidate.title, css='recording-candidate-art') %}
@@ -109,7 +110,7 @@
     <ul class="track-recording-candidates" aria-label="Possible catalog versions">
       {% set suggested_references = review.evidence.candidates|default([])|map(attribute='recording_id')|list %}
       {% for candidate in review.catalog_candidates %}
-      <li class="recording-choice catalog-review-version"
+      <li class="recording-choice catalog-review-version" data-curve-video="{{ candidate.video_id }}"
           data-mixed-tracks='{{ [{"source": "youtube", "videoId": candidate.video_id, "title": candidate.title, "artist": candidate.artist, "thumbnail": candidate.thumbnail, "duration": candidate.duration}]|tojson }}'>
         <div class="recording-candidate-heading">
           {% from '_partials/thumbnails.html' import track_thumbnail %}

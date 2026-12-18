@@ -49,6 +49,10 @@ def test_live_ws_pushes_changes_and_skips_routine_heartbeats():
         track = dict(video_id='vid-a', paused=False, position=10, output_ready=True)
         bridge.observe_player(track, seen_at=now[0])
         assert playback(ws)['now_playing']['video_id'] == 'vid-a'
+        bridge.observe_player({**track, 'correcting_queue': True}, seen_at=now[0])
+        assert playback(ws)['now_playing']['correcting_queue']
+        bridge.observe_player(track, seen_at=now[0])
+        assert 'correcting_queue' not in playback(ws)['now_playing']
         now[0] += 5
         bridge.observe_player({**track, 'position': 15}, seen_at=now[0])
         bridge.touch_now_playing(seen_at=now[0])

@@ -159,10 +159,6 @@ def test_evidence_retention_enters_repository_protection_at_final_deletion(no_sq
             reading.pop()
 
     store.read_view = committed_inputs
-    reader.model_selection = Mock(
-        active_run_id=Mock(return_value=None),
-        retained_pair_artifacts=Mock(return_value=([], [])),
-        selection_runs=Mock(return_value=[]))
     ledger = Mock(byte_budget=1024)
     store.rec_ledger = Mock(evidence=Mock(return_value=ledger))
     events = []

@@ -4,7 +4,7 @@ from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.util.version_policy import VersionSelection, capture
 
 
-def ring(body, neighbors, metadata, discovered, genres, axes, existing, *, album_cap=2, ring_size=6,
+def ring(body, neighbors, metadata, axes, existing, *, album_cap=2, ring_size=6,
          version_policy=None, occupied_keys=()):
     seeds = body.get('central_seeds') or []
     artists = [s for s in seeds if s.get('kind') == 'artist' and s.get('keys')]
@@ -28,16 +28,12 @@ def ring(body, neighbors, metadata, discovered, genres, axes, existing, *, album
             rank[key] = score + jitter[token]
     memberships = {key: [i for i, keys in enumerate(artist_keys) if key in keys] for key, _ in neighbors}
     artist_counts = [0] * len(artists)
-    def playable(key):
-        row = metadata.get(key) or discovered.get(key) or {}
-        return row.get('local_id') or row.get('video_id')
-
-    candidates = {key: score for key, score in neighbors if playable(key)}
+    candidates = {key: score for key, score in neighbors if key in metadata}
     selected = []
     while candidates and len(selected) < int(body.get('k') or ring_size):
         check_cancellable_work()
         eligible = [key for key in candidates if selection.permits(key) and
-            (not (album := ((metadata.get(key) or discovered[key]).get('album') or '').strip().lower())
+            (not (album := (metadata[key].get('album') or '').strip().lower())
              or counts.get(album, 0) < album_cap)]
         if not eligible:
             break
@@ -47,25 +43,21 @@ def ring(body, neighbors, metadata, discovered, genres, axes, existing, *, album
         key = max(eligible, key=priority)
         selection.take(key)
         score = candidates.pop(key)
-        new = key not in metadata and key in discovered
-        row = metadata.get(key) or discovered[key]
+        row = metadata[key]
         if album := (row.get('album') or '').strip().lower():
             counts[album] = counts.get(album, 0) + 1
         for index in memberships[key]:
             artist_counts[index] += 1
-        genre = (row.get('genre') if new else genres.get(key, '')) or ''
-        selected.append({'key': key, 'video_id': row['video_id'], 'title': row['title'],
+        genre = row.get('genre') or ''
+        selected.append({'key': key, 'recording_id': row['recording_id'], 'title': row['title'],
             'artist': row['artist'], 'album': row['album'], 'thumbnail': row['thumbnail'],
             'genre': genre, 'family': axes.get(genre, ('', None))[0],
-            'score': round(score, 4), 'out_of_corpus': new})
-        if row.get('local_id'):
-            selected[-1]['local_id'] = row['local_id']
-        if row.get('recording_id') is not None:
-            selected[-1]['recording_id'] = row['recording_id']
+            'score': round(score, 4), 'out_of_corpus': not row['in_library']})
     payload = {'ring': selected}
     if version_policy is not None:
         payload['version_policy'] = capture(version_policy)
         if len(selected) < min(len(neighbors), int(body.get('k') or ring_size)) and any(
                 not selection.permits(key) for key in candidates):
             payload['version_notice'] = 'Some additional versions were left out of this selection.'
-    return payload, [row['key'] for row in selected if row['key'] in discovered]
+    offered = [row['key'] for row in selected if body.get('include_new') and metadata[row['key']]['in_discovery']]
+    return payload, offered

@@ -11,9 +11,9 @@ GENRE_PREFERENCES = {'less': .8, 'usual': 1., 'more': 1.25, 'exclude': 0.}
 
 
 class Taste:
-    def __init__(self, settings, model, *, ranked=None, selection=None, steering=None, adjusting=nullcontext):
+    def __init__(self, settings, model, *, ranked=None, steering=None, adjusting=nullcontext):
         self.settings, self.model = settings, model
-        self.ranked, self.selection = ranked, selection
+        self.ranked = ranked
         self.steering, self.adjusting = steering, adjusting
 
     def checkpoint(self):
@@ -93,21 +93,6 @@ class Taste:
     def reset_album_tuning(self):
         from yt_playlist.core.taste_settings import ALBUM_MENU as SETTING
         self.settings.delete_setting(SETTING)
-
-    def restore_selection(self):
-        run = self.selection.active_run_id()
-        if not run:
-            raise ValueError('There is no model selection to restore.')
-        self.selection.request_restore(run)
-
-    def pause_selection(self):
-        self.selection.request_pause()
-
-    def resume_selection(self):
-        if self.selection.restore_pending():
-            raise ValueError('Wait for the previous model to finish restoring.')
-        self.selection.request_resume()
-
 
 def compact_baseline(rows):
     return [{key: row[key] for key in ('key', 'rank', 'score', 'trace', 'lane', 'lane_weight')}

@@ -170,8 +170,8 @@ def test_merge_collapses_same_recording_and_keeps_reviewed_draft_when_write_is_u
     playlists.get_playlist.side_effect = lambda pid: NS(id=pid, account_id=7,
         title=str(pid), provider_playlist_id='remote-' + str(pid))
     playlists.get_playlist_tracks_with_meta.side_effect = lambda pid: [
-        ('same-recording', 'video-' + str(pid), 'Song', 'Artist', 120, True),
-        ('recording-' + str(pid), 'other-' + str(pid), 'Other ' + str(pid), 'Artist', 120, True),
+        ('same-recording', 'video-' + str(pid), 'Song', 'Artist', 120, True, 10),
+        ('recording-' + str(pid), 'other-' + str(pid), 'Other ' + str(pid), 'Artist', 120, True, pid),
     ]
     accounts = Mock(spec_set=['get_accounts'])
     accounts.get_accounts.return_value = [NS(id=7, label='Owner')]

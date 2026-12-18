@@ -14,7 +14,7 @@
       {{ track_thumbnail(f.thumbnail, f.title, recording_id=f.recording_id, video_id=f.video_id, css='tile-image') }}
       <span class="tile-badge b-teal">Fits here</span>
     </div>
-    <div class="tile-cap">
+    <div class="tile-cap" data-curve-recording="{{ f.recording_id or '' }}" data-curve-video="{{ f.video_id or '' }}">
       <a class="tile-cap-title" href="{{ track_url(f) }}" title="{{ f.title }}">{{ f.title }}</a>
       <span class="tile-cap-sub">{{ f.artist }}{% if f.album %} · {{ f.album }}{% endif %}</span>
       {% if f.reason %}<span class="tile-cap-note">{{ f.reason }}</span>{% endif %}

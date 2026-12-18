@@ -249,9 +249,9 @@ class RadioCatalogRepo(Repo):
             ), intensity AS (
                 SELECT id,score,CASE WHEN energize>=COALESCE(release,-1)
                                     THEN energize_confidence ELSE release_confidence END AS confidence,
-                       CASE WHEN relax_high IS NULL AND (axes=0 OR axes<>known_axes) THEN NULL
-                            ELSE max(COALESCE(relax_high,0),CASE WHEN axes=known_axes
-                                 THEN COALESCE(intensity_low,0) ELSE 0 END) END AS chill
+                       CASE WHEN axes=0 OR axes<>known_axes THEN relax_high
+                            WHEN relax_high IS NULL THEN intensity_low
+                            ELSE (relax_high + intensity_low) / 2.0 END AS chill
                 FROM intensity_axes
             )'''
             fit_join, fit_score, fit_confidence = 'LEFT JOIN intensity i ON i.id=q.id', 'i.score', 'i.confidence'
@@ -301,21 +301,7 @@ class RadioCatalogRepo(Repo):
             )
             {fit_cte} {heard_cte} {offered_cte}
             SELECT k.mode_key,k.purpose,k.pool_id,k.rank,k.score,q.id AS recording_id,
-                   q.identity_key AS key,s.video_id,s.local_id,r.effective_title AS title,r.effective_artist AS artist,
-                   s.effective_album AS album,
-                   CASE WHEN s.effective_thumbnail IS NOT NULL AND s.effective_thumbnail<>''
-                             AND s.effective_thumbnail NOT LIKE '%cover_track_default%'
-                             AND s.effective_thumbnail NOT LIKE '%cover_album_default%'
-                        THEN s.effective_thumbnail
-                        ELSE COALESCE((SELECT s2.effective_thumbnail FROM track_sources s2
-                                       WHERE s2.recording_id=q.id
-                                         AND s2.effective_thumbnail IS NOT NULL
-                                         AND s2.effective_thumbnail<>''
-                                         AND s2.effective_thumbnail NOT LIKE '%cover_track_default%'
-                                         AND s2.effective_thumbnail NOT LIKE '%cover_album_default%'
-                                       ORDER BY (s2.source_type<>'youtube'), s2.id LIMIT 1),
-                                      s.effective_thumbnail) END AS thumbnail,
-                   s.effective_mb_year AS year,
+                   q.identity_key AS key,s.id AS source_id,s.video_id,s.local_id,r.effective_artist AS artist,
                    s.effective_duration_s AS duration,COALESCE(g.name,r.effective_unresolved_genre) AS genre,
                    {fit_score} AS intensity_evidence,
                    {fit_confidence} AS intensity_confidence,

@@ -182,9 +182,10 @@ def test_choice_totals_survive_a_changed_group_publication(store, request, page)
     from yt_playlist.composition import playback_feedback
     while playback_feedback.drain(store):
         pass
-    choice_evidence.compile_report(store, now + 6)
+    report = choice_evidence.compile_report(store, now + 6)
     state = store.rec_proposals.get_proposals('group_choice_bandit')
-    assert state['picked'] == 3
+    assert report['formats']['radio']['choices'] == 2
+    assert state['picked'] == report['formats']['mixes']['choices'] == 1
     store.rec_proposals.put_proposals('group_choice_bandit', {**state, 'generation': 'older-publication'}, now + 6)
 
     live_app = request.getfixturevalue('live_app')

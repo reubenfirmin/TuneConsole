@@ -151,6 +151,17 @@ class RecQueryRepo(Repo):
         return {r["a"] for r in rows if r["a"]}
 
     @synchronized
+    def listener_subjects(self):
+        """One row per Library identity. Do not guess a release across conflicting editions."""
+        return {key: (artist, release) for key, artist, release in self.conn.execute(f"""
+            SELECT r.identity_key, min(nullif(t.artist,'')),
+                   CASE WHEN count(DISTINCT nullif(t.album_browse_id,''))=1 THEN max(t.album_browse_id) END
+            FROM ({recording_library.RECORDINGS_SQL}) r
+            LEFT JOIN catalog_tracks t ON t.recording_id=r.recording_id
+            GROUP BY r.recording_id ORDER BY r.identity_key
+        """)}
+
+    @synchronized
     def library_keys(self) -> set:
         """All track identity_keys in the library, to filter 'fresh' (unowned) discovery."""
         return {r["identity_key"] for r in self.conn.execute(

@@ -1,6 +1,7 @@
 """Store the current serving document for each choice learner."""
 import json
 import math
+from datetime import date
 
 from . import recurring_choice_contract
 from yt_playlist.core.recommendation_content import decode_json
@@ -9,7 +10,7 @@ DESCRIPTOR_SURFACES = frozenset({'choice_bandit', 'group_choice_bandit', 'choice
 SURFACES = DESCRIPTOR_SURFACES | {recurring_choice_contract.SURFACE}
 HEADER = ('schema', 'policy', 'generation', 'state_version', 'at', 'since', 'expires_at',
           'offered', 'picked', 'watermark', 'contexts_total', 'interest_version',
-          'parameters', 'excluded', 'rows', 'contexts', 'album_track_days', 'themes')
+          'parameters', 'excluded', 'rows', 'contexts', 'album_track_days', 'album_dates', 'themes')
 SCALARS = HEADER[:12]
 PARAMETERS = ('choice', 'open', 'start', 'completion', 'promotion', 'early_exit', 'window_d', 'match_threshold')
 EXCLUSIONS = ('unseen', 'unmapped_mode', 'drifted_mode', 'future_context', 'missing_context',
@@ -59,7 +60,7 @@ def validate(surface, value):
     if surface not in SURFACES:
         raise ValueError('Unknown choice learning owner')
     _fields(value, HEADER)
-    allowed = (set(SCALARS) | {'contexts', 'album_track_days'} if surface == 'choice_interests'
+    allowed = (set(SCALARS) | {'contexts', 'album_track_days', 'album_dates'} if surface == 'choice_interests'
                else set(SCALARS) | {'parameters', 'excluded', 'rows'})
     if surface == 'group_choice_bandit':
         allowed.add('themes')
@@ -157,12 +158,22 @@ def validate(surface, value):
     albums = value.get('album_track_days', {})
     if not isinstance(albums, dict) or len(albums) > 2 * INTEREST_CONTEXTS_PER_LAYER:
         raise ValueError('Choice album interest budget exceeded')
+    dates = value.get('album_dates')
+    if 'album_dates' in value and (not isinstance(dates, dict) or dates.keys() != albums.keys()):
+        raise ValueError('Invalid choice album date coverage')
     for browse, tracks in albums.items():
         if not isinstance(browse, str) or not 0 < len(browse.encode()) <= 1024 or not isinstance(tracks, dict) or len(tracks) > 1000:
             raise ValueError('Invalid choice album interest')
+        if dates is not None and (not isinstance(dates[browse], dict) or dates[browse].keys() != tracks.keys()):
+            raise ValueError('Invalid choice recording date coverage')
         for key, days in tracks.items():
             if not isinstance(key, str) or not 0 < len(key.encode()) <= 1024 or type(days) is not int or days < 0:
                 raise ValueError('Invalid choice album listening days')
+            if dates is not None:
+                values = _rows(dates[browse][key], MAX_ROWS)
+                if (len(values) != days or any(not isinstance(day, str) or date.fromisoformat(day).isoformat() != day
+                                               for day in values) or values != sorted(set(values))):
+                    raise ValueError('Invalid choice album dates')
     return value
 
 

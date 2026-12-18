@@ -29,7 +29,7 @@ def spotify_routes_only(monkeypatch):
     monkeypatch.setattr('yt_playlist.providers.spotify.track_metadata', lambda uri: None)
 
 
-def _blocked_job(store, open_client, phase):
+def _blocked_job(store, open_client, phase, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
     class BlockingClient(FakeClient):
@@ -38,21 +38,24 @@ def _blocked_job(store, open_client, phase):
         def block(self):
             self.worker = threading.current_thread()
             entered.set()
-            assert release.wait(10), "The test did not release the Spotify provider"
+            assert release.wait(10), "The test did not release the Spotify worker"
 
         def search(self, query, filter="songs", **options):
             if phase == 'matching':
                 self.block()
             return super().search(query, filter, **options)
 
-        def create_playlist(self, title, description):
-            if phase == 'writing':
-                self.block()
-            return super().create_playlist(title, description)
-
     identity = store.accounts.upsert_account('Main', None, True)
     remote = BlockingClient(search_results=[_track('yt', 'Song', 'Artist')],
                             catalog={'yt': _track('yt', 'Song', 'Artist')})
+    if phase == 'writing':
+        save = store.playlists.save_import_selection
+
+        def blocked_save(*args, **kwargs):
+            remote.block()
+            return save(*args, **kwargs)
+
+        monkeypatch.setattr(store.playlists, 'save_import_selection', blocked_save)
     web = open_client(create_app(store, lambda: {identity: remote}, now_fn=lambda: 1000,
                                  background_work=False), base_url='http://127.0.0.1:8123')
     token, _ = _select_library(web)
@@ -66,7 +69,7 @@ def _blocked_job(store, open_client, phase):
 def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, spotify_clients, monkeypatch, phase):
     from tests.web import test_spotify_data_route as support
 
-    web, remote, entered, release = _blocked_job(store, spotify_clients, phase)
+    web, remote, entered, release = _blocked_job(store, spotify_clients, phase, monkeypatch)
     reads = []
     original = store.settings.get_setting
 
@@ -105,8 +108,8 @@ def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, sp
         assert reads == [()]
         assert waits == [30.] and clock[0] == 2.1
         if phase == 'writing':
-            assert job['report']['playlists_imported'] == 1
-            assert len(remote.created) == 1
+            assert job['report']['playlists_partial'] == 1
+            assert not remote.created and len(store.playlists.get_playlists()) == 1
     finally:
         release.set()
     assert web.app.state.ctx.work.wait(3)
@@ -115,14 +118,14 @@ def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, sp
 
 
 @pytest.mark.parametrize('phase', ['matching', 'writing'])
-def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, phase):
+def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, phase, monkeypatch):
     stop_observer, shutdown_seen = threading.Event(), threading.Event()
     observer = None
     release = None
     try:
         with pytest.raises(AssertionError, match='Controlled route assertion'):
             with _managed_clients() as open_client:
-                web, remote, entered, release = _blocked_job(store, open_client, phase)
+                web, remote, entered, release = _blocked_job(store, open_client, phase, monkeypatch)
 
                 def release_during_shutdown():
                     while web.app.state.ctx.work.accepting:
@@ -148,11 +151,11 @@ def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, pha
     assert web.is_closed
     assert not web.app.state.ctx.work.active
     assert not web.app.state.ctx.spotify_import_lock.locked()
-    # The real preview/import finished its final SQLite write during unwinding.
     job = json.loads(store.settings.get_setting('spotify_library_import_job'))
-    assert job['status'] == 'done'
+    assert job['status'] == ('done' if phase == 'writing' else 'queued')
+    assert job['source']['playlists'][0]['name'] == 'Imported mix'
     if phase == 'writing':
-        assert job['report']['playlists_imported'] == 1
+        assert job['report']['tracks_imported'] == 1 and not remote.created
         assert len(store.playlists.get_playlists()) == 1
 
 

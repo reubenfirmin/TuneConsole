@@ -317,7 +317,7 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     model = "Alpine.$data(document.querySelector('.home-growth'))"
-    page.wait_for_function(f"{model} && !{model}.refreshing")
+    page.wait_for_function(f"window.Alpine && {model} && !{model}.refreshing")
     notice = page.locator('.growth-unlock-notice')
     expect(notice).to_be_hidden()
 
@@ -550,9 +550,7 @@ def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, r
         store.history.record_play_event(account, 'song|artist', 'song',
                                         clock['now'] - first_live_days_ago * 86400)
     assert store.rec_ledger.story_views() == {}
-    from yt_playlist.core.migrations.onboarding_upgrade import prior_story_unlock_at
-    first_live_at = None if first_live_days_ago is None else clock['now'] - first_live_days_ago * 86400
-    candidate = prior_story_unlock_at({}, clock['now'], first_live_at=first_live_at)
+    candidate = clock['now'] if recent else clock['now'] - account_growth.MAIN_UNLOCKS_GRACE_S
     store.onboarding_progress.record(clock['now'], usable=account_growth.MAIN_PATH, complete_at=candidate)
     mock_playback(page, {'connected': True})
     page.set_viewport_size({'width': 1440, 'height': 900})

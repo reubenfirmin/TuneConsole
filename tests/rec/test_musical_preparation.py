@@ -6,7 +6,6 @@ import pytest
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
 from yt_playlist.repos import schema_inspection
-from yt_playlist.core.migrations import metadata_runtime_cutover
 from tests import catalog_write_support as catalog
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.metadata_file_contract import owner_key
@@ -148,7 +147,6 @@ def test_unrelated_metadata_arrival_does_not_discard_a_source_slice(store, monke
 def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_error(store, monkeypatch):
     # The installed current schema already serves native metadata files.
     # Replacing its views here would invalidate this Store's schema admission.
-    assert metadata_runtime_cutover.runtime_active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     observe(store, tid, [{'name': 'Metal'}])
     original = MusicalProfilesRepo.source_dependencies
@@ -174,7 +172,6 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     from yt_playlist.repos import audio_vibe_inputs
     from yt_playlist.core.metadata_file_contract import record_path
 
-    assert metadata_runtime_cutover.runtime_active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     other = store.tracks.upsert_track('other', 'Other', 'Other', '', 200)
     observe(store, tid, .9, field='mood_aggressive', scope='recording')

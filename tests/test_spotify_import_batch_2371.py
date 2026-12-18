@@ -21,7 +21,7 @@ from yt_playlist.library.spotify_library import (
     load_spotify_library,
     prepare_spotify_library,
 )
-from yt_playlist.library.spotify_transfer_policy import failure_rows, report_view
+from yt_playlist.library.spotify_transfer_policy import failure_rows
 from yt_playlist.providers import musicbrainz, spotify
 from yt_playlist.rec import catalog_work_grooming, spotify_source_resolution
 from yt_playlist.repos import catalog_query, recording_library
@@ -113,7 +113,7 @@ def test_2365_deleted_local_playlist_reimports_without_unique_conflict(store):
     assert len(store.playlists.get_playlists()) == 1
 
 
-def test_2366_newly_failed_playlist_additions_report_failure_not_resumed(store):
+def test_2366_newly_failed_playlist_additions_report_failure_not_resumed(store, monkeypatch):
     iid = store.accounts.upsert_account('main', None, True)
     song1 = _track('v1', 'One', 'Artist', dur=180)
     song2 = _track('v2', 'Two', 'Artist', dur=180)
@@ -122,7 +122,6 @@ def test_2366_newly_failed_playlist_additions_report_failure_not_resumed(store):
         def __init__(self):
             super().__init__(catalog={'v1': song1, 'v2': song2})
             self.enable_two = False
-            self.fail_two = False
 
         def search(self, query, filter='songs', **options):
             if filter == 'songs' and 'One' in query:
@@ -130,11 +129,6 @@ def test_2366_newly_failed_playlist_additions_report_failure_not_resumed(store):
             if filter == 'songs' and 'Two' in query:
                 return [song2] if self.enable_two else []
             return []
-
-        def add_playlist_items(self, playlist_id, video_ids, duplicates=False):
-            if self.fail_two and 'v2' in video_ids:
-                raise RuntimeError('write failed on v2')
-            return super().add_playlist_items(playlist_id, video_ids, duplicates=duplicates)
 
     remote = PartialFailureClient()
     raw = _zip({'Playlist1.json': {'playlists': [{
@@ -148,7 +142,10 @@ def test_2366_newly_failed_playlist_additions_report_failure_not_resumed(store):
     assert first['tracks_imported'] == 1 and first['tracks_unmatched'] == 1
 
     remote.enable_two = True
-    remote.fail_two = True
+    def fail_local_addition(*args, **options):
+        raise RuntimeError('local write failed')
+
+    monkeypatch.setattr(store.playlists, 'save_import_selection', fail_local_addition)
     second = import_spotify_library(store, raw, remote, iid, 200)
     assert second['playlists_failed'] == 1
     playlist_entry = second['details']['playlists'][0]
@@ -176,8 +173,8 @@ def test_2367_failed_playlist_in_csv_and_transient_metadata_not_cached(store, mo
     }
     rows = failure_rows(report)
     assert len(rows) == 1 and rows[0]['kind'] == 'Playlist' and rows[0]['title'] == 'Broken'
-    view = report_view(report)
-    assert view['retryable'][0]['missing_label'] == 'Whole playlist'
+    from yt_playlist.library.spotify_transfer_policy import pending
+    assert pending(report)
 
 
 def test_2367_foreground_musicbrainz_ignores_stale_background_cooldown(store, monkeypatch):
@@ -298,18 +295,12 @@ def test_2370_summary_first_report_and_retry_unfinished(store, monkeypatch, home
             if not app.state.ctx._spotify_transfer.reports.running:
                 break
             time.sleep(0.01)
-        page = client.get('/import/spotify-library/report')
-        assert page.status_code == 200
-        assert 'Summary' in page.text and 'Needs retry' in page.text
-        assert 'Not matched on YouTube' in page.text and 'Retry unfinished items' in page.text
-        assert 'Mixed List' in page.text and '<details class="import-track-list">' in page.text
-        assert 'Retry Song' in page.text and 'Missing Forever' in page.text
-        pid = store.playlists.repository.list_device_playlists()[0]['id']
-        assert f'href="/playlist/{pid}"' in page.text
+        page = client.get('/import/spotify-library/report', follow_redirects=False)
+        assert page.status_code == 303 and page.headers['location'] == '/setup?tab=import'
+        assert app.state.ctx._spotify_transfer.reports.current()['status'] == 'queued'
 
         remote.fail_searches = False
-        retry = client.post('/import/spotify-library/retry', follow_redirects=False)
-        assert retry.status_code == 303
+        app.state.ctx._spotify_transfer.resume()
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if not app.state.ctx._spotify_transfer.reports.running:
@@ -317,6 +308,12 @@ def test_2370_summary_first_report_and_retry_unfinished(store, monkeypatch, home
             time.sleep(0.01)
         after = app.state.ctx._spotify_transfer.reports.current()
         assert after['status'] == 'done' and after['report']['albums_imported'] == 1
+        page = client.get('/import/spotify-library/report')
+        assert 'Mixed List' in page.text and 'Missing Forever' in page.text
+        assert 'Retry Song' not in page.text and 'Retry unfinished items' not in page.text
+        assert 'Needs retry' not in page.text and 'import-track-list' not in page.text
+        assert after['report']['playlists_partial'] == 1 and after['report']['playlists_imported'] == 0
+        assert after['report']['tracks_imported'] == 2
 
 
 def test_2378_mbid_dedupe_collapses_select_and_merges_in_grooming(store):
@@ -428,6 +425,15 @@ def test_2353_2377_async_spotify_history_and_home_notice_and_dismiss(store, monk
         assert home_notices.status_code == 200
         assert 'id="spotify-history-notice"' in home_notices.text
         assert 'Spotify history import complete.' in home_notices.text
+        assert '1 track-day and 1 play added.' in home_notices.text
+        for days, plays, expected in (
+            (1, 2, '1 track-day and 2 plays added.'),
+            (2, 1, '2 track-days and 1 play added.'),
+            (0, 0, '0 track-days and 0 plays added.'),
+        ):
+            store.settings.set_document('spotify_import_report', {
+                'status': 'done', 'plays_added': days, 'events_added': plays})
+            assert expected in client.get('/import/spotify/notice').text
         assert client.post('/import/spotify/dismiss').status_code == 200
         assert 'id="spotify-history-notice"' not in client.get('/?panel=notices').text
 

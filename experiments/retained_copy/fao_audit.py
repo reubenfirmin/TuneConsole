@@ -18,8 +18,6 @@ BOUNDARIES = {
  'native SQLite custody': {
   'core/db_checkpoint.py': ('_wal_checkpoint_due',),
   'repos/repair.py': ('_publish_backup',),
-  'core/playback_inbox_upgrade.py': ('_retire',),
-  'core/migrations/repair_compaction_file_paths.py': ('_copy_if_present',),
  },
  'retired storage or lock cleanup': {
   'controllers/managed_file_retention.py': ('ManagedFileRetention._prune_retired',),
@@ -35,9 +33,8 @@ BOUNDARIES = {
  },
  'SQL/code definition, never runtime JSON': {
   # Bundled schema and static package data sources never open account-owned runtime assets.
-  'core/destination_schema.py': ('definition', 'release_definition'),
+  'core/destination_schema.py': ('_read',),
   'core/sqlite_workspaces.py': ('image',),
-  'core/migrations/schema_definition.py': ('_read_statements',),
   'rec/acousticbrainz_vibes.py': ('bundled',),
   'util/genre_catalog.py': ('family_labels', 'catalog', '_parents'),
   'util/genre_family_data.py': ('load',),

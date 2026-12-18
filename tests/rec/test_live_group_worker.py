@@ -6,9 +6,9 @@ import pytest
 
 from tests.test_music_api import song
 from tests.enrichment_support import complete_entries
-from yt_playlist.core.migrations import recording_neighbor_edges as edge_schema
+from yt_playlist.repos.recording_neighbor_edges import install_replay_storage
 from yt_playlist.rec import group_grooming, group_neighbors, group_similarity, live_group_worker
-from yt_playlist.repos import group_neighbor_inputs, recording_neighbor_edges
+from yt_playlist.repos import recording_neighbor_edges
 
 
 def _row(key, artist, version='test'):
@@ -163,7 +163,7 @@ def test_placement_compares_unlinked_group_peers(monkeypatch):
 
 def test_one_endpoint_nomination_survives_other_endpoint_in_same_batch():
     conn = sqlite3.connect(':memory:')
-    edge_schema.install(conn, None)
+    install_replay_storage(conn)
     edge = (1, 2, .398, .35, bytes(32), 5.)
     proposed = live_group_worker._coherent_edges([(1, (edge,)), (2, ())])
 

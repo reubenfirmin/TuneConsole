@@ -10,13 +10,24 @@ from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos import artist_catalog as artists
-from yt_playlist.repos.catalog_query import is_playable_sql, playable_tracks_sql, playable_source_sql
+from yt_playlist.repos.catalog_query import playable_tracks_sql, playable_source_sql
+from yt_playlist.repos.playlist_entry_rules import PLAYLIST_RECORDINGS_SQL
 from yt_playlist.repos.recording_library import IN_LIBRARY_SQL, TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
 from yt_playlist.core.sql import chunked, in_placeholders
 
 _UNIX_EPOCH = dt.date(1970, 1, 1)
 _MIN_DAY_ORD = (dt.date.min - _UNIX_EPOCH).days
 _MAX_DAY_ORD = (dt.date.max - _UNIX_EPOCH).days
+
+# Keep the occurrence's upload for playlist actions. Its credits and album
+# only describe the saved song while the upload still belongs to that song.
+_PLAYLIST_DISPLAY_SQL = f'''{PLAYLIST_RECORDINGS_SQL}
+    LEFT JOIN track_sources display ON display.id=CASE WHEN s.recording_id=saved.id THEN s.id
+        ELSE (SELECT alt.id FROM track_sources alt WHERE alt.recording_id=saved.id
+              ORDER BY alt.playback_preferred DESC,alt.id LIMIT 1) END
+    LEFT JOIN genre_catalog d ON d.key=saved.effective_genre_key
+    LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key,d.key)
+'''
 
 
 def _day_bound(ts):
@@ -499,7 +510,7 @@ class ChartsRepo(Repo):
     def history_bounds(self) -> tuple:
         """(earliest, latest) snapshot taken_at across all sync history, or (None, None) if empty.
         Lets the ticker size its candle periods to how much history actually exists."""
-        from yt_playlist.core.migrations.optimize_eligible_listening_evidence import OBS_ELIGIBLE_SQL
+        from .listening_queries import OBS_ELIGIBLE_SQL
 
         pe_base = (
             'SELECT p.day FROM play_events p INDEXED BY ix_play_event_day '
@@ -904,10 +915,21 @@ class ChartsRepo(Repo):
     @snapshot_read
     def playlist_tracks_detail(self, playlist_id) -> list[dict]:
         """Full per-track detail for our own playlist view (in playlist order)."""
+        return self._playlist_details('i.playlist_id=?', playlist_id)
+
+    def _playlist_details(self, condition, value):
         available = playable_source_sql('source')
-        requested = '''SELECT DISTINCT source.recording_id FROM playlist_items item
-            JOIN track_sources source ON source.id=item.track_source_id WHERE item.playlist_id=?'''
-        ctes = f'''{_page_track_ctes(requested)},
+        requested = 'SELECT DISTINCT recording_id FROM entries'
+        ctes = f'''entries AS MATERIALIZED (
+            SELECT i.id occurrence_id,i.position,display.id,s.video_id,saved.id recording_id,
+                   saved.identity_key,saved.effective_title title,saved.effective_artist artist,
+                   display.effective_orig_title orig_title,display.effective_orig_artist orig_artist,
+                   display.effective_album album,display.effective_album_browse_id album_browse_id,
+                   display.effective_duration_s duration_s,display.effective_thumbnail thumbnail,
+                   display.effective_mb_year mb_year,COALESCE(g.name,saved.effective_unresolved_genre) genre
+            {_PLAYLIST_DISPLAY_SQL}
+            WHERE {condition}
+        ), {_page_track_ctes(requested)},
         playable AS MATERIALIZED (
             SELECT source.recording_id,MAX({available}) available
             FROM requested_recordings requested
@@ -915,21 +937,18 @@ class ChartsRepo(Repo):
             GROUP BY source.recording_id
         )'''
         return self._with_artist_credits(self._tracks_detail(
-            f"""JOIN playlist_items pt ON pt.track_source_id=t.id
-                LEFT JOIN playable ON playable.recording_id=t.recording_id
-                WHERE pt.playlist_id=? ORDER BY pt.position""",
-            (playlist_id, playlist_id), occurrence="pt.id", availability="COALESCE(playable.available,0)",
-            ctes=ctes))
+            'LEFT JOIN playable ON playable.recording_id=t.recording_id ORDER BY t.position',
+            (value,), occurrence='t.occurrence_id', availability='COALESCE(playable.available,0)',
+            ctes=ctes, table='entries'))
 
     @snapshot_read
     def playlist_track_cells(self, playlist_id) -> list[dict]:
         """Minimal track fields for playlist cell polling and feedback version checks."""
         rows = self.conn.execute(
-            """SELECT t.video_id, t.identity_key, t.genre, t.mb_year
-               FROM playlist_items pt
-               JOIN catalog_tracks t ON t.id=pt.track_source_id
-               WHERE pt.playlist_id=?
-               ORDER BY pt.position""",
+            f"""SELECT s.video_id,saved.identity_key,COALESCE(g.name,saved.effective_unresolved_genre) genre,
+                       display.effective_mb_year mb_year
+                {_PLAYLIST_DISPLAY_SQL}
+                WHERE i.playlist_id=? ORDER BY i.position""",
             (playlist_id,),
         ).fetchall()
         return [{
@@ -1019,7 +1038,7 @@ class ChartsRepo(Repo):
     def playlist_track_detail(self, playlist_id, video_id):
         """Single-row playlist detail plus 1-based position index (avoids scanning the full playlist)."""
         match = self.conn.execute(
-            """SELECT pt.id, pt.position, t.recording_id,
+            """SELECT pt.id,
                       (SELECT COUNT(*) FROM playlist_items p2
                        WHERE p2.playlist_id=pt.playlist_id
                          AND (p2.position < pt.position OR (p2.position = pt.position AND p2.id <= pt.id))) AS idx
@@ -1032,21 +1051,7 @@ class ChartsRepo(Repo):
         ).fetchone()
         if match is None:
             return None
-        available = playable_source_sql('source')
-        requested = 'SELECT ? AS recording_id'
-        ctes = f'''{_page_track_ctes(requested)},
-        playable AS MATERIALIZED (
-            SELECT source.recording_id,MAX({available}) available
-            FROM requested_recordings requested
-            CROSS JOIN track_sources source ON source.recording_id=requested.recording_id
-            GROUP BY source.recording_id
-        )'''
-        rows = self._with_artist_credits(self._tracks_detail(
-            """JOIN playlist_items pt ON pt.track_source_id=t.id
-               LEFT JOIN playable ON playable.recording_id=t.recording_id
-               WHERE pt.id=?""",
-            (match['recording_id'], match['id']), occurrence="pt.id",
-            availability="COALESCE(playable.available,0)", ctes=ctes))
+        rows = self._playlist_details('i.id=?', match['id'])
         return (int(match['idx']), rows[0]) if rows else None
 
     def _with_artist_credits(self, rows):
@@ -1107,7 +1112,8 @@ class ChartsRepo(Repo):
                                    availability='chosen.available', ctes=ctes)
         return [{**row, 'requested_local_id': row['occurrence_id']} for row in rows]
 
-    def _tracks_detail(self, selection, params, *, occurrence='NULL', availability='t.available', ctes=None):
+    def _tracks_detail(self, selection, params, *, occurrence='NULL', availability='t.available', ctes=None,
+                       table='catalog_tracks'):
         if ctes is None:
             ctes = f'{RATING_CTE},{_display_play_counts_cte()}'
         rows = self.conn.execute(
@@ -1117,7 +1123,7 @@ class ChartsRepo(Repo):
             "       COALESCE(pc.plays,0) plays, "
             "       COALESCE(rr.status,'INDIFFERENT') rating_status, "
             f"      {LIKED} liked "
-            f"FROM catalog_tracks t {RATING_JOIN} LEFT JOIN play_counts pc ON pc.identity_key=t.identity_key " + selection, params).fetchall()
+            f"FROM {table} t {RATING_JOIN} LEFT JOIN play_counts pc ON pc.identity_key=t.identity_key " + selection, params).fetchall()
         album_browse_ids = track_album_browse_ids(self.conn, self.album_tracks_table,
             [r['tid'] for r in rows if not r['abrowse'] and r['album']])
         return [{"occurrence_id": r['occurrence_id'], "track_id": r["tid"], "video_id": r["vid"], "recording_id": r["recording_id"],

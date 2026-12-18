@@ -86,7 +86,12 @@ class Selection:
     def lane_tracks(self, ranks, lane):
         return lane_candidates(ranks, lane)
 
-    def load_lanes(self, lanes, mix_candidates=None, memberships=None, *, scored_only=True):
+    def group_members(self, version, lane, epoch, include, avoid, seen, meta):
+        ranks = self.reader.recommendations.group_mix_facts(self.sources([lane]), version)
+        return list(self.eligible(self.lane_tracks(ranks, lane), lane, epoch, include, avoid, seen, meta,
+                                  eligibility=self.lane_eligibility(ranks)))
+
+    def load_lanes(self, lanes, memberships=None, *, scored_only=True):
         slots = self.sources(lanes)
         if self.preset:
             mix_candidates = self.reader.recommendations.mix_candidates(
@@ -94,8 +99,9 @@ class Selection:
             self.mix_candidates = mix_candidates
             self.affinities.update((track['key'], track['vibe_fit'])
                                    for track in mix_candidates.facts.values())
-        ranks = (mix_candidates.candidates(slots, facts_only=not self.preset) if mix_candidates is not None
-                 else self.reader.recommendations.complete_candidates(slots)[0])
+            ranks = mix_candidates.candidates(slots)
+        else:
+            ranks = self.reader.recommendations.complete_candidates(slots)[0]
         if memberships is None:
             memberships = group_viz.current_recording_groups(self.reader.conn) if ranks else {}
         return ranks, memberships

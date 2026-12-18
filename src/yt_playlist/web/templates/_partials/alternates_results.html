@@ -12,7 +12,7 @@
 <div class="alt-list">
   {% for r in results %}
   {% if collection_mode|default(false) %}
-  <div class="alt-row" data-video-id="{{ r.videoId }}"{% if not r.duration %} data-missing-duration="true"{% endif %}>
+  <div class="alt-row" data-video-id="{{ r.videoId }}" data-curve-video="{{ r.videoId }}"{% if not r.duration %} data-missing-duration="true"{% endif %}>
     {{ track_thumbnail(r.thumbnail, r.title, video_id=r.videoId) }}
     <span class="alt-meta">
       <a class="alt-title" href="{{ track_url(r) }}" @click.stop>{{ r.title }}</a>
@@ -23,7 +23,7 @@
     {{ song_bookmark({"video_id": r.videoId, "title": r.title, "artist": r.artist, "album": r.album, "album_browse_id": r.album_browse, "duration_s": r.duration, "thumbnail": r.thumbnail, "add_token": r.add_token|default(''), "remove_token": r.remove_token|default(''), "owned": r.owned|default(false), "retained": r.retained|default(false), "can_remove": r.can_remove|default(false)}) }}
   </div>
   {% else %}
-  <label class="alt-row">
+  <label class="alt-row" data-curve-video="{{ r.videoId }}">
     <input type="checkbox" name="track" data-video-id="{{ r.videoId }}" value='{{ r|tojson }}'>
     {{ track_thumbnail(r.thumbnail, r.title, video_id=r.videoId) }}
     <span class="alt-meta">

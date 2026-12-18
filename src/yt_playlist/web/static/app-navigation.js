@@ -333,7 +333,7 @@
     }
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('alpine:initialized', () => {
     if (!document.querySelector('[data-read-recovery]')) return;
     const controller = new AbortController();
     const cancel = () => controller.abort();

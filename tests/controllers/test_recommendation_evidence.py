@@ -30,6 +30,18 @@ def evidence():
     return RecommendationEvidence(repository, eligibility, genres, read_view=Mock(), read_only=True)
 
 
+def test_daily_baskets_keep_accounts_separate_and_preserve_matching_playlist(evidence):
+    evidence.eligibility.catchall_playlist_ids.return_value = set()
+    evidence.repository.playlist_memberships.return_value = [(1, 'a'), (1, 'b')]
+    evidence.repository.session_memberships.return_value = [
+        ('1:2026-12-01', 'a'), ('1:2026-12-01', 'a'), ('1:2026-12-01', 'b'),
+        ('2:2026-12-01', 'b'), ('2:2026-12-01', 'c'), ('1:2026-12-02', 'a')]
+    sources = evidence.relationship_baskets()
+    assert list(map(set, sources.playlists)) == [{'a', 'b'}]
+    assert list(map(set, sources.listening_days)) == [{'a', 'b'}, {'b', 'c'}]
+    assert list(map(set, evidence.rec_baskets())) == [{'a', 'b'}, {'a', 'b'}, {'b', 'c'}]
+
+
 def test_membership_duplicates_and_ineligible_songs_cannot_create_a_basket(evidence):
     def memberships(*, excluded=None, included=None):
         if included is not None:

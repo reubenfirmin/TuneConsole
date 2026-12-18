@@ -1,10 +1,12 @@
 """Ordinary Radio checkpoint queue projection without provider receipts."""
 
 
-def queue(state):
-    return [(track, 'played' if position < state.get('position', -1) else
-             'current' if position == state.get('position', -1) else 'queued')
-            for position, track in enumerate(state.get('tracks', []))]
+def queue(state, started):
+    """Passing a saved position is not evidence of playback."""
+    current = state.get('position', -1)
+    return [(track, 'current' if i == current else 'queued' if i > current else
+             'played' if i in started else 'pending')
+            for i, track in enumerate(state.get('tracks', []))]
 
 
 def project_queue(state, header, rows):

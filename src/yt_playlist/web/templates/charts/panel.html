@@ -9,7 +9,7 @@
       <thead><tr><th class="rank">#</th><th class="col-thumb"></th><th>Song</th><th>Artist</th><th class="barhead">Listening days</th><th class="num">Days heard</th><th class="col-action"></th></tr></thead>
       <tbody>
       {% for s in songs %}
-        <tr>
+        <tr data-curve-recording="{{ s.recording_id or '' }}" data-curve-video="{{ s.video_id or '' }}">
           <td class="rank">{{ loop.index }}</td>
           <td>{{ track_thumbnail(s.thumbnail, s.title, recording_id=s.recording_id, video_id=s.video_id) }}</td>
           <td>{% if s.video_id %}<a class="ptitle" href="{{ track_url(s) }}">{{ s.title }}</a>{% else %}{{ s.title }}{% endif %}</td>

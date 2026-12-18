@@ -42,6 +42,7 @@
         <ul class="cluster-suggest" x-show="results.length" x-cloak @click.outside="results = []">
           <template x-for="(r, idx) in results" :key="r.kind + r.label">
             <li :class="{ sel: seedSel === idx }" @mouseenter="seedSel = idx" @click="addSeed(r)"
+                :data-curve-recording="r.kind === 'song' ? r.recordingId : null"
                 :aria-disabled="seedBusy ? 'true' : 'false'">
               <span class="cs-kind" :class="r.kind" x-text="r.kind"></span>
               <span class="cs-label" x-text="r.label"></span>
@@ -99,7 +100,7 @@
       <p>Search above to add artists, playlists, or songs. Remove a starting point below to update the suggestions.</p>
       <div class="cn-seeds">
         <template x-for="(s, i) in centralSeeds()" :key="s.kind + s.label + JSON.stringify(s.keys)">
-          <span class="cn-seed cse-seed">
+          <span class="cn-seed cse-seed" :data-curve-recording="s.kind === 'song' ? s.recordingId : null">
             <span><small x-text="s.kind"></small><span x-text="s.kind === 'genre' ? genreLabel(s.label) : s.label"></span></span>
             <button type="button" @click="removeSeed(i)" :disabled="seedBusy"
                     :aria-label="'Remove ' + (s.kind === 'genre' ? genreLabel(s.label) : s.label)" title="Remove starting point">✕</button>
@@ -127,7 +128,8 @@
       </div>
       <div class="cn-seeds">
         <template x-for="s in centralSeeds()" :key="s.kind + s.label + JSON.stringify(s.keys)">
-          <span class="cn-seed" :title="s.kind + ': ' + (s.kind === 'genre' ? genreLabel(s.label) : s.label)" x-text="s.kind === 'genre' ? genreLabel(s.label) : s.label"></span>
+          <span class="cn-seed" :data-curve-recording="s.kind === 'song' ? s.recordingId : null"
+                :title="s.kind + ': ' + (s.kind === 'genre' ? genreLabel(s.label) : s.label)" x-text="s.kind === 'genre' ? genreLabel(s.label) : s.label"></span>
         </template>
       </div>
       <span class="cc-status" x-show="seedBusy" role="status">Updating songs…</span>
@@ -140,10 +142,10 @@
          @mouseleave="_overOverlay = false; hovered = null">
       <template x-for="node in [hoveredNode()].filter(Boolean)" :key="node.id">
         <div class="ca-row">
-          <a class="cn-btn" x-show="node.recordingId || node.vid"
-             :href="trackUrl({recording_id: node.recordingId, video_id: node.vid, title: node.label, artist: node.sub})" title="Track details">Details</a>
-          <button type="button" class="cn-btn play" x-show="(node.recordingId || node.vid) && node.state !== 'pruned'"
-                  @click="play(node)" title="Play">▶</button>
+          <a class="cn-btn" x-show="node.recordingId"
+             :href="trackUrl({recording_id: node.recordingId, title: node.label, artist: node.sub})" title="Track details">Details</a>
+          <button type="button" class="cn-btn play" x-show="node.recordingId && node.state !== 'pruned'"
+                  :data-playback-queue="JSON.stringify({kind: 'track', id: node.recordingId})" title="Play">▶</button>
           <button type="button" class="cn-btn boost" x-show="node.kind === 'track' && node.state !== 'pruned'"
                   :class="{ on: isBoosted(node) }" @click="toggleBoost(node)"
                   title="Find more songs like this">🔥</button>

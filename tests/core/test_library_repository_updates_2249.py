@@ -1,13 +1,8 @@
 """Repository publication replaces the 51 implicit Library update triggers."""
-from contextlib import closing
 
 import pytest
 
 from tests.core.test_recording_library import _existing_members, _flags
-from tests.core.predecessor_catalog import seed_entry
-from tests.genre_catalog_support import bound_catalog
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap, remove_library_update_triggers as upgrade
 from yt_playlist.repos import recording_library, content_work
 
 
@@ -18,40 +13,6 @@ def _publish(store, browse, entries):
 
 def _pending(store):
     return [tuple(row) for row in store.conn.execute(content_work.PAGE, (100000,))]
-
-
-def test_upgrade_only_drops_triggers_and_preserves_library_and_queue(tmp_path, monkeypatch):
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade307.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:307])
-            migrate(conn)
-            store.init_schema()
-        store.accounts.upsert_account('main', None, True)
-        entry = seed_entry(conn, 'saved', 'Saved', 'Artist')
-        other = seed_entry(conn, 'album', 'Album song', 'Artist', library=False)
-        _publish(store, 'release', (entry, other))
-        store.collection.add_saved_album({'browse': 'release'}, account_id=1)
-        before = conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
-        history = [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')]
-        flags = [tuple(row) for row in conn.execute(
-            'SELECT id,has_saved_source,has_eligible_listen,in_collection_album FROM recordings ORDER BY id')]
-        pending = _pending(store)
-        with monkeypatch.context() as target:
-            target.setattr(regular, 'CHANGES', regular.CHANGES[:308])
-            migrate(conn)
-        assert before - conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == 51
-        assert [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')][:-1] == history
-        assert [tuple(row) for row in conn.execute(
-            'SELECT id,has_saved_source,has_eligible_listen,in_collection_album FROM recordings ORDER BY id')] == flags
-        assert _pending(store) == pending
-        assert _flags(store, other) == (0, 0, 1)
-        upgrade.validate(conn)
-        migrate(conn)
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def test_playlist_replacement_removal_and_rollback_publish_album_retractions(store):

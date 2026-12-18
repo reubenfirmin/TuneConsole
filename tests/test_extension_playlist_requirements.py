@@ -108,8 +108,8 @@ def test_normal_mirror_dispatch_has_no_provider_acknowledgement(store, loop, rep
         assert coordinator.join(2)
 
 
-@pytest.mark.parametrize('repeated', [False, True])
-def test_known_source_presence_cannot_trigger_a_backend_add(store, monkeypatch, repeated):
+@pytest.mark.parametrize('repeated, missing_repeat', [(False, False), (True, False), (True, True)])
+def test_known_source_presence_cannot_trigger_a_backend_add(store, monkeypatch, repeated, missing_repeat):
     from tests.test_playlist_mirroring import MirrorClient, _video
     from yt_playlist.repos import track_sources
 
@@ -123,9 +123,22 @@ def test_known_source_presence_cannot_trigger_a_backend_add(store, monkeypatch, 
     browser = MirrorClient()
     monkeypatch.setattr(browser, 'ensure_playlist_items', lambda identity, items, *, exact=False: None)
     assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
-    browser.add_playlist_items('PL_MIRROR_1', ['one', 'alternate-two'])
+    expected = (['one', 'one'] if repeated else ['one']) + ['alternate-two']
+    browser.add_playlist_items('PL_MIRROR_1', expected[1:] if missing_repeat else expected)
     writes = browser.writes
+    additions = []
+    add = browser.add_playlist_items
 
-    assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
+    def record_add(identity, videos, *, duplicates=False):
+        additions.append((videos, duplicates))
+        return add(identity, videos, duplicates=duplicates)
+
+    monkeypatch.setattr(browser, 'add_playlist_items', record_add)
+    assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'confirmed'
+    assert additions == ([(['one'], True)] if missing_repeat else [])
+    assert [row['videoId'] for row in browser.playlists['PL_MIRROR_1']['tracks']] == expected
+    if not missing_repeat:
+        assert browser.writes == writes
+    writes = browser.writes
+    assert store.youtube.reconcile_mirror(playlist, {account: browser}) == 'confirmed'
     assert browser.writes == writes
-    assert [row['videoId'] for row in browser.playlists['PL_MIRROR_1']['tracks']] == ['one', 'alternate-two']

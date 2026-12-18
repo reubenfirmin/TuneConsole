@@ -6,13 +6,12 @@ from uuid import UUID
 
 import pytest
 
-from yt_playlist.core.migrations import recheck_untyped_youtube_sources
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
 from yt_playlist.library import observation_projection
 from yt_playlist.providers import musicbrainz
 from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION
 from yt_playlist.rec import catalog_source_grooming, catalog_work_grooming
-from yt_playlist.repos import catalog_grooming, worker_settings
+from yt_playlist.repos import catalog_grooming
 
 
 def _mb_recording(reference, title, artist, album, length_ms, work_id=None, *, attributes=None, disambiguation=''):
@@ -177,34 +176,6 @@ def test_source_grooming_falls_back_to_get_song_when_watch_playlist_omits_video_
         'artist_browse_id': 'UC-sasha',
         'video_type': 'MUSIC_VIDEO_TYPE_ATV',
         'metadata_checked_at': 50.0,
-    }
-
-
-def test_recheck_untyped_youtube_sources_migration_clears_only_available_untyped_youtube_rows(store):
-    store.tracks.upsert_track('vid-untyped', 'Track A', 'Artist', 'Album', 200, True, video_type=None)
-    store.tracks.upsert_track('vid-typed', 'Track B', 'Artist', 'Album', 200, True, video_type='MUSIC_VIDEO_TYPE_ATV')
-    store.tracks.upsert_track('vid-unavail', 'Track C', 'Artist', 'Album', 200, False, video_type=None)
-    with store.conn.atomic():
-        store.conn.execute("UPDATE track_sources SET metadata_checked_at = 500.0")
-        worker_settings.save(
-            store.conn,
-            catalog_grooming.WORK_STATE,
-            json.dumps({'metadata_search': True, 'cursor': 42, 'next_at': 999999, 'retries': {'7': 120}}),
-        )
-        recheck_untyped_youtube_sources.install(store.conn, None)
-        recheck_untyped_youtube_sources.validate(store.conn)
-
-    checked = dict(store.conn.execute(
-        "SELECT video_id, metadata_checked_at FROM track_sources ORDER BY video_id"
-    ).fetchall())
-    assert checked == {
-        'vid-typed': 500.0,
-        'vid-unavail': 500.0,
-        'vid-untyped': None,
-    }
-    assert json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE)) == {
-        'metadata_search': True,
-        'retries': {'7': 120},
     }
 
 

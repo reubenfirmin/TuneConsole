@@ -55,19 +55,13 @@ def _score_candidates(store, pt, keys, V, idx, now, include_traces=False):
 # HOME CARD: "Wheelhouse" ("More in your wheelhouse"). Deeper into what you already love.
 # Internal lanes here are 'neighbourhood' + 'deep_cut'. When naming new code/vars, prefer the home
 # heading "wheelhouse" over the legacy function name "for_you".
-def for_you(store, now, limit=24, include_traces=False, *, mix_listening=None) -> list[ForYouItem]:
-    """Blended local recommendations from your taste model, interleaved and deduped, best-ranked
-    first. Returns a deep, ranked pool; per-card rotation (a random epoch-seeded slice) happens at
-    the surface, not here: for_you itself carries no anti-staleness state.
+def for_you(store, now, limit=24, include_traces=False) -> list[ForYouItem]:
+    """Rank eligible Library songs by listener evidence and blend in artist deep cuts.
 
-    Wheelhouse is your taste/genre model, not play-recency (that's the Comfort Listening card).
-    Sources, strongest-available first:
-      - taste neighbourhood: tracks near what you play most, re-ranked by your per-playlist taste
-        and genre/era weights (falls back to plain rotation co-occurrence until the model is built)
-      - deep cuts: the most-neglected track of each artist you play a lot
+    Card rotation happens after selection. Group allocation is independent of scoring.
     """
     from yt_playlist.composition.surface_composition import queries
-    return queries(store, mix_listening=mix_listening).wheelhouse(now, limit, include_traces)
+    return queries(store).wheelhouse(now, limit, include_traces)
 
 
 _DEFAULT_FOR_YOU = for_you
@@ -182,16 +176,13 @@ def taste_sample(store, now, limit=8, pool_factor=8) -> list[ForYouItem]:
             return taste_sample(reader, now, limit, pool_factor)
     from yt_playlist.library import personal_scores
     from yt_playlist.composition.surface_composition import queries
-    from yt_playlist.rec import score_traces
-
-    scored = personal_scores.collaborative(store, now)
+    scored = personal_scores.listener_ranking(store, now)
     pool = queries(store).wheelhouse(now, limit=limit * pool_factor, include_traces=False, prepared=scored)
     selected = pool if len(pool) <= limit else [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
     if scored is not None and selected:
-        item_traces = score_traces.traces_for_keys(store, scored, [item.key for item in selected])
+        item_traces = scored.traces(store, [item.key for item in selected])
         for item in selected:
             item.trace = item_traces.get(item.key)
-        score_traces.attach_context_contributions(store, scored.taste, selected)
     return selected
 
 
@@ -207,15 +198,11 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
             return taste_comparison(reader, now, keys, limit)
     from yt_playlist.library import personal_scores
     from yt_playlist.composition.surface_composition import queries
-    from yt_playlist.rec import score_traces
-
-    scored = personal_scores.collaborative(store, now)
-    if scored is None:
-        return []
+    scored = personal_scores.listener_ranking(store, now)
     served = queries(store).wheelhouse(now, limit=limit, include_traces=False, prepared=scored)
     current = {item.key: (rank, item) for rank, item in enumerate(served, 1)}
     wanted = list(dict.fromkeys([*(keys or []), *current]))
-    traces = score_traces.traces_for_keys(store, scored, [key for key in wanted if key in scored.index])
+    traces = scored.traces(store, wanted)
     meta = store.rec_query.tracks_by_keys([key for key in wanted if key in traces])
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
@@ -280,7 +267,7 @@ def _cap_per_artist(scored, cap):
     return capped + overflow
 
 
-def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYouItem]:
+def cold_candidates(store, now, limit=None) -> list[ForYouItem]:
     """Rank out-of-corpus (cold) tracks from the discovered pool by taste + the transient tilts (#50).
 
     Projects each pool track into the collaborative embedding via ContentProjection (so per-playlist
@@ -294,7 +281,7 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
     """
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
-            return cold_candidates(reader, now, limit=limit, mix_listening=mix_listening)
+            return cold_candidates(reader, now, limit=limit)
     rows = store.discovery.get_discovered_tracks()
     if not rows:
         return []
@@ -315,14 +302,12 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
         idx = {k: i for i, k in enumerate(keys)}
         # Library plays/mood must remain visible even though none of those keys is a candidate.
         # Keep projected discoveries too, so explicit feedback on a cold track still contributes.
-        evidence_V, evidence_idx = V, idx
         _, warm_V, warm_idx = warm
-        if mix_listening is None:
-            evidence_V = np.vstack((warm_V, V))
-            evidence_idx = {k: len(warm_V) + i for k, i in idx.items()}
-            evidence_idx.update(warm_idx)  # prefer the actual library vector for overlapping keys
+        evidence_V = np.vstack((warm_V, V))
+        evidence_idx = {k: len(warm_V) + i for k, i in idx.items()}
+        evidence_idx.update(warm_idx)  # prefer the actual library vector for overlapping keys
         components = personalized_track_components(store, pt, V, idx, now, content_vecs=discovered,
-            content_snapshot=content_snapshot, evidence_vecs=(evidence_V, evidence_idx), mix_listening=mix_listening)
+            content_snapshot=content_snapshot, evidence_vecs=(evidence_V, evidence_idx))
         scores.update(zip(keys, map(float, components['combined']), strict=True))
 
     candidate_keys = {row['identity_key'] for row in rows}.difference(keys)
@@ -333,22 +318,18 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
             matrix = evidence[[evidence_index[key] for key in content_keys]]
             index = {key: i for i, key in enumerate(content_keys)}
             taste = content_taste(store, snapshot=content_snapshot, now=now)
-            if taste or (mix_listening is not None and
-                         mix_listening.direction('content', now, matrix.shape[1]) is not None):
+            if taste:
                 components = personalized_track_components(store, taste, matrix, index, now, content_only=True,
-                                                           evidence_vecs=(evidence, evidence_index),
-                                                           mix_listening=mix_listening)
+                                                           evidence_vecs=(evidence, evidence_index))
                 scores.update(zip(content_keys, map(float, components['combined']), strict=True))
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
     genre_axes = store.genres.feature_axes(r.get('genre') for r in rows)
     families = {genre_axes[r['genre']][0] if r.get('genre') else None for r in rows}
     if discovery_facet_weight is _scoring_discovery_facet_weight:
-        family_weights = discovery_album_facet_weights(store, families, now,
-                                                       recent={} if mix_listening is not None else None)
+        family_weights = discovery_album_facet_weights(store, families, now)
     else:
-        family_weights = {family: discovery_facet_weight(store, family, now,
-                                                       leans={} if mix_listening is not None else None)
+        family_weights = {family: discovery_facet_weight(store, family, now, leans=None)
                           for family in families}
     return cold_values(rows, scores, suppressed, muted, genre_axes, family_weights,
                        rec_params.get_param(store, 'axis_weight_cap'),
@@ -427,15 +408,10 @@ def _content_only_scores(store, plays, now) -> dict:
 # the source of the naming confusion. Home excludes tracks actually shown in Wheelhouse,
 # leaving the rest of this ranked pool available for Catalog. When naming new
 # code/vars, prefer the home heading "catalog" over "explore".
-def explore_for_you(store, now, limit=24, *, mix_listening=None) -> list[ForYouItem]:
-    """Catalog: your OWN under-played tracks, surfaced primarily by LACK OF PLAYS and *weighted*
-    (never filtered) by the taste model. So a never-played track that fits your taste tops the card,
-    an off-taste never-played track still appears (just lower), and a heavily-played track stays low
-    no matter how well it fits. That's the Wheelhouse's job, not Catalog's. Owned tracks without
-    vectors remain eligible, ranked by novelty after the model-ranked candidates.
-    """
+def explore_for_you(store, now, limit=24) -> list[ForYouItem]:
+    """Rank eligible Library songs with the Explore freshness weight and shared listener evidence."""
     from yt_playlist.composition.surface_composition import queries
-    return queries(store, mix_listening=mix_listening).catalog(now, limit)
+    return queries(store).catalog(now, limit)
 
 
 def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,

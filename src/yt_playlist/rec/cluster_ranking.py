@@ -58,15 +58,22 @@ def _branch_scores(pos_keys, neg_keys, beta, allkeys, M, index, fanout=SEED_FANO
     return {allkeys[i]: float(s[i]) for i in range(len(allkeys))}
 
 
+def cluster_spaces(store, include_new):
+    """Reuse decoded matrices across snapshots while their published inputs are current."""
+    collaborative = store.memoized_read(('collaborative-vectors',), lambda: vectors.load_vectors(store))
+    check_stopping()
+    content = store.memoized_read(('cluster-content', include_new), lambda: vectors.content_space(store, include_new))
+    return collaborative, content
+
+
 def rank_candidates(store, pos_keys, neg_keys=(), exclude=None, topn=12, beta=None, allow=None,
                    include_new=False, seed_groups=None, candidate_seed_keys=(), artist_groups=None):
     """Read existing spaces and saved cluster controls; never fit a model on a request."""
-    collab = vectors.load_vectors(store)
+    collab, content = cluster_spaces(store, include_new)
     w = float(rec_params.get_param(store, "cluster_content_weight"))
     if beta is None:
         beta = float(rec_params.get_param(store, "cluster_beta"))
     fanout = float(rec_params.get_param(store, "cluster_seed_spread"))
-    content = vectors.content_space(store, include_new)
     return expand_spaces(collab, content, pos_keys, neg_keys, exclude, topn, beta, allow,
                          w=w, fanout=fanout, seed_groups=seed_groups,
                          candidate_seed_keys=candidate_seed_keys, artist_groups=artist_groups)

@@ -1,15 +1,9 @@
 """Current recording credits own artist evidence and transactional refreshes."""
-from contextlib import closing
-from dataclasses import replace
 
 import pytest
 
 from tests.audio_model_support import save_measured_vibe
-from tests.core.predecessor_catalog import seed_entry
-from tests.core.test_repository_publication_guards_2249 import install_publication_predecessor
-from yt_playlist.composition.store import Store
 from yt_playlist.core.artist_credits import Credit, Member
-from yt_playlist.core.migrations import migrate, regular, remove_vibe_artist_snapshots as change
 from yt_playlist.repos import artist_catalog, content_work, track_sources, vibe_model_queries
 
 
@@ -27,65 +21,6 @@ def measured(store, entry, vibe='relax'):
         save_measured_vibe(store.conn, rid, vibe, .8)
         store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
     return rid
-
-
-def test_upgrade_discards_json_jobs_and_preserves_scores_with_transactional_rollback(tmp_path, monkeypatch):
-    path = tmp_path / 'artist-upgrade.db'
-    store = Store(path)
-    boundary = next(i for i, entry in enumerate(regular.CHANGES) if entry.name == change.NAME)
-    with closing(store.conn) as conn:
-        install_publication_predecessor(store, boundary)
-        entry = seed_entry(conn, 'credit-migration', 'Song', 'Current')
-        with conn.atomic():
-            rid = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-            old = conn.execute("INSERT INTO artists(name,provisional) VALUES ('Former',1)").lastrowid
-            current = conn.execute("INSERT INTO artists(name,provisional) VALUES ('Current',1)").lastrowid
-            conn.execute("INSERT INTO entry_artists VALUES (?,0,?,'Current','fixture')", (entry, current))
-            save_measured_vibe(conn, rid, 'relax', .8)
-            conn.execute('UPDATE recording_vibes SET artist_key=? WHERE recording_id=?', (f'[{old}]', rid))
-            conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
-            conn.executemany('INSERT INTO rec_vibe_pending(group_key,revision,cursor) VALUES (?,?,?)',
-                [('*', 3, 'keep-progress'), ('*next', 2, ''), ('*acousticbrainz', 4, '7'),
-                 ('@joint-artist:release:777', 5, '17'),
-                 ('["artist","[999999]",null]', 9, 'discard'),
-                 ('["genre",null,"rock"]', 4, 'discard')])
-        pending = list(map(tuple, conn.execute('SELECT * FROM rec_vibe_pending ORDER BY position')))
-        history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        fields = ','.join(row[1] for row in conn.execute('PRAGMA table_info(recording_vibes)') if row[1] != 'artist_key')
-        scores = list(map(tuple, conn.execute('SELECT ' + fields + ' FROM recording_vibes')))
-        measurements = list(map(tuple, conn.execute('SELECT * FROM measurements')))
-        migration = regular.CHANGES[boundary]
-
-        def interrupted(connection, context):
-            migration.apply(connection, context)
-            raise RuntimeError('interrupted artist cutover')
-
-        with monkeypatch.context() as trial:
-            trial.setattr(regular, 'CHANGES', (*regular.CHANGES[:boundary], replace(migration, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted artist cutover'):
-                migrate(conn)
-        assert list(map(tuple, conn.execute('SELECT * FROM rec_vibe_pending ORDER BY position'))) == pending
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
-        with monkeypatch.context() as cutover:
-            cutover.setattr(regular, 'CHANGES', regular.CHANGES[:boundary + 1])
-            store.init_schema()
-            assert list(map(tuple, conn.execute('SELECT ' + fields + ' FROM recording_vibes'))) == scores
-            assert list(map(tuple, conn.execute('SELECT * FROM measurements'))) == measurements
-            assert jobs(conn) == {'*', '*next', '*acousticbrainz', '@joint-artist:release:777',
-                                  f'@joint-artist:relax:{old}', f'@joint-artist:relax:{current}'}
-            assert [tuple(row) for row in conn.execute('SELECT group_key,revision,cursor FROM rec_vibe_pending '
-                'WHERE group_key IN (\'*\',\'*next\',\'*acousticbrainz\',\'@joint-artist:release:777\') ORDER BY position')] == [
-                    ('*', 3, 'keep-progress'), ('*next', 2, ''), ('*acousticbrainz', 4, '7'), ('@joint-artist:release:777', 5, '17')]
-            assert set(triggers) - {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")} == {
-                'vibe_sample_reassociation'}
-            assert 'artist_key' not in {row[1] for row in conn.execute('PRAGMA table_info(recording_vibes)')}
-            assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-        store.init_schema()
-    with closing(Store.open_current(path).conn) as conn:
-        assert list(map(tuple, conn.execute('SELECT ' + fields + ' FROM recording_vibes'))) == scores
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:len(history)] == history
 
 
 @pytest.mark.parametrize('notify', [False, True])

@@ -1,79 +1,11 @@
 """Repository admission and retention after the last five guard cutovers."""
-from contextlib import closing
-from dataclasses import replace
 from yt_playlist.core import sqlite as sqlite3
 
 import pytest
-from tests.core.predecessor_catalog import seed_entry
 
-from yt_playlist.composition.store import Store
 from yt_playlist.core.artist_credits import Credit, Member
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import (
-    remove_album_publication_guards, remove_action_recovery_guards, remove_paid_description_guards,
-    remove_artist_credit_guards, remove_mix_choice_guards,
-)
 from yt_playlist.repos import album_tracklists, artist_credit_storage, mix_choices
 from yt_playlist.repos.album_descriptions import AlbumDescriptionsRepo
-
-CUTOVERS = (remove_album_publication_guards, remove_action_recovery_guards, remove_paid_description_guards,
-            remove_artist_credit_guards, remove_mix_choice_guards)
-TABLES = ('albums', 'album_provider_ids', 'album_tracklists', 'album_track_occurrences', 'album_occurrence_sources',
-          'actions', 'action_targets', 'action_steps', 'album_description_requests', 'artists', 'artist_credits',
-          'artist_credit_observations', 'mix_choice_descriptors', 'mix_choice_menus', 'recordings', 'track_sources', 'settings')
-
-
-def rows(conn):
-    return {table: list(map(tuple, conn.execute(f'SELECT * FROM {table} ORDER BY 1'))) for table in TABLES}
-
-
-def install_publication_predecessor(store, version=329):
-    """Build the historical schema through its real installed upgrade path."""
-    with store.conn.atomic():
-        schema_bootstrap.install_release(store.conn, 1.)
-    with pytest.MonkeyPatch.context() as previous:
-        previous.setattr(regular, 'CHANGES', regular.CHANGES[:version])
-        migrate(store.conn)
-    store._bind_repositories()
-
-
-def test_cutovers_preserve_rows_history_and_each_interrupted_transaction(tmp_path, monkeypatch, request):
-    store = Store(tmp_path / 'publication.db')
-    request.addfinalizer(store.conn.close)
-    install_publication_predecessor(store)
-    entry = seed_entry(store.conn, 'retained', 'Song', 'Artist')
-    store.collection.cache_album_tracklist('retained-album', 'Album', 'Artist', None, [], entries=[{'entry_id': entry}])
-    store.actions.record_action('merge', '{}', '[]', 'executed', '{}', 1.)
-    conn = store.conn
-    before = rows(conn)
-    history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-    changes = regular.CHANGES
-    # This installed history retains the Vibe-label guard until migration 338.
-    counts = [146, 131, 116, 110, 103, 98]
-    for index, cutover in enumerate(CUTOVERS):
-        version = 330 + index
-        change = changes[version-1]
-        assert conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == counts[index]
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted guard cutover')
-        with monkeypatch.context() as trial:
-            trial.setattr(regular, 'CHANGES', (*changes[:version-1], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted guard cutover'):
-                migrate(conn)
-        assert rows(conn) == before
-        assert conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == version-1
-        with monkeypatch.context() as trial:
-            trial.setattr(regular, 'CHANGES', changes[:version])
-            migrate(conn)
-        assert rows(conn) == before
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))[:329] == history
-        assert conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == counts[index+1]
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-    store.init_schema()
-    with closing(Store.open_current(store._db_path).conn) as reopened:
-        assert reopened.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
-
 
 def test_album_admission_head_selection_and_retention(store):
     entry = store.tracks.upsert_track('publication', 'Song', 'Artist')

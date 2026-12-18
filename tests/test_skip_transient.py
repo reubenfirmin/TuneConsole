@@ -90,7 +90,7 @@ def test_centroid_tilt_cosine_to_skipped_track_decreases(consumer_store):
     _track(s_no_skip, "base|artist", genre="jazz")
     iid = s_no_skip.accounts.get_master_account().id
     now = 1000 * DAY
-    s_no_skip.history.record_play_event(iid, "base|artist", "v_base|artist", now, source_timezone="UTC")
+    s_no_skip.history.record_play_event(iid, "base|artist", "v_base|artist", now - DAY, source_timezone="UTC")
     tilt_no_skip = transient.centroid_tilt(s_no_skip, now, V, idx)
     assert tilt_no_skip is not None
     cos_no_skip = float(np.dot(tilt_no_skip, skip_dir))
@@ -99,7 +99,7 @@ def test_centroid_tilt_cosine_to_skipped_track_decreases(consumer_store):
     _track(s_skip, "base|artist", genre="jazz")
     _track(s_skip, "skip|artist", genre="techno")
     iid2 = s_skip.accounts.get_master_account().id
-    s_skip.history.record_play_event(iid2, "base|artist", "v_base|artist", now, source_timezone="UTC")
+    s_skip.history.record_play_event(iid2, "base|artist", "v_base|artist", now - DAY, source_timezone="UTC")
     _skip(s_skip, "skip|artist", now)
     tilt_with_skip = transient.centroid_tilt(s_skip, now, V, idx)
     assert tilt_with_skip is not None
@@ -136,7 +136,7 @@ def test_audio_centroid_tilt_cosine_to_skipped_track_decreases(monkeypatch, cons
     s_no_skip = _store(consumer_store)
     _track(s_no_skip, "base|artist", genre="jazz")
     iid = s_no_skip.accounts.get_master_account().id
-    s_no_skip.history.record_play_event(iid, "base|artist", "v_base|artist", now, source_timezone="UTC")
+    s_no_skip.history.record_play_event(iid, "base|artist", "v_base|artist", now - DAY, source_timezone="UTC")
     tilt_no_skip = transient.audio_centroid_tilt(s_no_skip, now)
     assert tilt_no_skip is not None
     cos_no_skip = float(np.dot(tilt_no_skip, skip_dir))
@@ -145,7 +145,7 @@ def test_audio_centroid_tilt_cosine_to_skipped_track_decreases(monkeypatch, cons
     _track(s_skip, "base|artist", genre="jazz")
     _track(s_skip, "skip|artist", genre="techno")
     iid2 = s_skip.accounts.get_master_account().id
-    s_skip.history.record_play_event(iid2, "base|artist", "v_base|artist", now, source_timezone="UTC")
+    s_skip.history.record_play_event(iid2, "base|artist", "v_base|artist", now - DAY, source_timezone="UTC")
     _skip(s_skip, "skip|artist", now)
     tilt_with_skip = transient.audio_centroid_tilt(s_skip, now)
     assert tilt_with_skip is not None

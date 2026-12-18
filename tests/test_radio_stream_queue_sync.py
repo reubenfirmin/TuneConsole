@@ -524,9 +524,9 @@ def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(sw
     provider_playlist = mirror['provider_playlist_id']
 
     with h.client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        # 1) Wrong playlist is ignored.
+        # 1) An unrelated video is ignored.
         ws.send_json({
-            'type': 'playback_ended', 'videoId': vids[0], 'playlist': 'PL_OTHER',
+            'type': 'playback_ended', 'videoId': 'other-video', 'playlist': 'PL_OTHER',
             'brandId': '', 'brandKnown': True, 'outputEnded': True,
         })
         # 2) Unknown brand is ignored.
@@ -534,9 +534,9 @@ def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(sw
             'type': 'playback_ended', 'videoId': vids[0], 'playlist': provider_playlist,
             'brandId': '', 'brandKnown': False, 'outputEnded': True,
         })
-        # 3) Matching song 1 end triggers a NEW radio-session frame with enforceNext for song 2.
+        # 3) An active queue owns the successor even after Music changes lists.
         ws.send_json({
-            'type': 'playback_ended', 'videoId': vids[0], 'playlist': provider_playlist,
+            'type': 'playback_ended', 'videoId': vids[0], 'playlist': 'PL_OTHER',
             'brandId': '', 'brandKnown': True, 'outputEnded': True,
         })
         enforced = ws.receive_json()
@@ -549,5 +549,6 @@ def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(sw
         }
         # 4) Stopped session ignores playback_ended.
         assert h.radio.stop()['ok']
+        assert ws.receive_json() == {'type': 'radio-session', 'stop': True}
         assert h.radio.handle_playback_ended(
             video_id=vids[1], playlist=provider_playlist, brand_id='', brand_known=True) is False

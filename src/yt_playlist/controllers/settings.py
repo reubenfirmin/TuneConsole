@@ -147,6 +147,9 @@ class Settings:
     def spotify_import_job(self):
         return self._load_job(token=True)
 
+    def spotify_import_id(self):
+        return self.repository.import_job_document()['id']
+
     def spotify_import_status(self):
         return self.repository.import_job_status()
 

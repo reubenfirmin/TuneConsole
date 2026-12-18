@@ -6,7 +6,6 @@ import pytest
 
 from yt_playlist.rec import group_neighbors, group_similarity
 from yt_playlist.repos import graph_gap, recording_neighbor_edges
-from yt_playlist.core.migrations import recording_neighbor_edges as neighbor_schema
 
 
 def row(key, genre='', sound=None, artist=None, albums=(), playlists=()):
@@ -140,7 +139,7 @@ def test_unordered_live_edge_is_visible_from_either_endpoint_and_revised_in_plac
         conn.execute('CREATE TABLE recordings(id INTEGER PRIMARY KEY)')
         conn.executemany('INSERT INTO recordings(id) VALUES (?)', [(1,), (2,)])
         conn.execute('PRAGMA foreign_keys=ON')
-        neighbor_schema.install(conn, None)
+        recording_neighbor_edges.install_replay_storage(conn)
         digest = bytes(32)
         recording_neighbor_edges.update_pairs(conn, put=[(1, 2, .2, .25, digest, 1.)])
         assert recording_neighbor_edges.neighbors(conn, 1) == [(2, .2, .25)]
@@ -165,7 +164,7 @@ def test_remeasurement_keeps_last_link_until_queued_audio_work_settles():
                                                    (3,'audio_measurement');
             INSERT INTO sample_attributes VALUES(1,'ready');
         ''')
-        neighbor_schema.install(conn, None)
+        recording_neighbor_edges.install_replay_storage(conn)
         old = (1, 2, .8, .7, bytes(32), 1.)
         revised = (1, 2, .2, .25, bytes([1]) * 32, 2.)
         recording_neighbor_edges.update_pairs(conn, put=[old])
@@ -195,7 +194,7 @@ def test_live_group_adjacency_uses_supported_members_and_current_membership(monk
             INSERT INTO recordings VALUES(1),(2),(3),(4);
             INSERT INTO group_members VALUES(1,1),(2,1),(3,2),(4,3);
         ''')
-        neighbor_schema.install(conn, None)
+        recording_neighbor_edges.install_replay_storage(conn)
         recording_neighbor_edges.update_pairs(conn, put=[
             (1, 3, .4, .8, bytes(32), 1.),
             (2, 3, .6, .2, bytes(32), 1.),
@@ -212,7 +211,7 @@ def test_local_edge_revision_does_not_rewrite_unrelated_neighborhoods():
     with closing(sqlite3.connect(':memory:')) as conn:
         conn.execute('CREATE TABLE recordings(id INTEGER PRIMARY KEY)')
         conn.executemany('INSERT INTO recordings VALUES (?)', [(1,), (2,), (3,), (4,)])
-        neighbor_schema.install(conn, None)
+        recording_neighbor_edges.install_replay_storage(conn)
         digest = bytes(32)
         recording_neighbor_edges.update_pairs(conn, put=[
             (1, 2, .8, .7, digest, 1.), (2, 3, .4, .3, digest, 1.),

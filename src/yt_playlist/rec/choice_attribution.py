@@ -30,6 +30,7 @@ def by_offer(responses):
 def trace(offer, responses, horizon):
     """Join observed responses to the exact alternative and the choice that started its episode."""
     options = {str(row['id']): row for row in offer['options']}
+    positions = {key: options[key].get('position', index) for index, key in enumerate(options, 1)}
     selected, starts, visible, receipts = {}, {}, set(), set()
     decisions, closed = [], False
     for event in sorted(responses, key=response_order):
@@ -56,10 +57,14 @@ def trace(offer, responses, horizon):
         if (kind == 'choice' or (kind == 'save' and origin is None and 'start_at' not in details and
                 (decision is None or event['at'] - decision['choice']['at'] > horizon))):
             decision = {'offer': offer, 'option': options[option_id], 'choice': event,
+                        'alternatives': [(positions[key], options[key]) for key in options if key in visible],
                         'shown': option_id in visible, 'outcomes': []}
             selected[(option_id, None)] = selected[(option_id, event['id'])] = decision
             decisions.append(decision)
         if kind in OUTCOMES and decision and 0 <= event['at'] - decision['choice']['at'] <= horizon:
+            account = (decision['choice'].get('details') or {}).get('account_id')
+            if account is not None and details.get('account_id') not in (None, account):
+                continue
             if kind == 'start' or (kind == 'experience' and details.get('video_id') and not details.get('kind')):
                 starts[(option_id, event['at'])] = decision
             receipt = details.get('receipt_id')
@@ -72,9 +77,28 @@ def trace(offer, responses, horizon):
 
 
 def actions(offers, responses, horizon):
-    return sorted((decision for identity, events in by_offer(responses).items() if identity in offers
-                   for decision in trace(offers[identity], events, horizon)[2]),
-                  key=lambda row: (row['choice']['at'], row['choice']['id']))
+    decisions = sorted((decision for identity, events in by_offer(responses).items() if identity in offers
+                        for decision in trace(offers[identity], events, horizon)[2]),
+                       key=lambda row: (row['choice']['at'], row['choice']['id']))
+    # One confirmed callback can be present on overlapping menu impressions.
+    receipts = set()
+    def first(event):
+        receipt = (event.get('details') or {}).get('receipt_id')
+        if not isinstance(receipt, str) or not receipt:
+            return True
+        key = event['kind'], receipt
+        if key in receipts:
+            return False
+        receipts.add(key)
+        return True
+
+    unique = []
+    for decision in decisions:
+        choice = decision['choice']
+        if first(choice):
+            decision['outcomes'] = [row for row in decision['outcomes'] if row is choice or first(row)]
+            unique.append(decision)
+    return unique
 
 
 def provenance(decision):

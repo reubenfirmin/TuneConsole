@@ -1,126 +1,90 @@
 """Prepare a durable baseline from independent, dated listening support."""
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.listening_calendar import day_at
-from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
-from yt_playlist.library.listening_evidence import GENERATED_COMPLETION_WEIGHT, generated_play, radio_list_ids, verified_completions
+from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE, PERMANENT_WORK, SESSION_IDLE_S
+from yt_playlist.library.listening_evidence import radio_list_ids
 from yt_playlist.library import steering_learning
-from yt_playlist.rec import layers, rec_params, recommendation_feedback, transient
+from yt_playlist.library import listening_evidence
+from yt_playlist.library.listening_window import listening_window
+from yt_playlist.rec import (listener_affinity, listener_appetite, listener_calibration, listener_familiarity,
+                             listener_forecasts, rec_params, recommendation_feedback, transient)
+from yt_playlist.rec.dated_support import (DEFAULTS, RULE_NAMES, _advance, _available, _first_day,
+                                           add_support, graduate, reading)
 from yt_playlist.repos import live_group_queries
 
-POLICY = 'dated-episode-support-v11'
+POLICY = 'listening-pipeline-v22'
 PAGE_SIZE = 512
-MIN_DAYS = 3
-MAX_DAYS = 16
-PLAY_SUPPORT = .25
-DELIBERATE_SUPPORT = 1.
-MIN_SUPPORT = 1.5
+GROUP_INPUT = 6  # Membership digest in _inputs. None marks an incomplete group replay.
 
 
-def add_support(units, day, episode, amount, evidence=None):
-    """Keep at most one vote per listening day and per episode for each facet."""
-    unit = [episode, amount] if evidence is None else [episode, amount, evidence]
-    for known_day, known in units.items():
-        if known[0] == episode:
-            if _priority(known) < _priority(unit):
-                units[known_day] = unit
-            return
-    if day not in units or _priority(units[day]) < _priority(unit):
-        units[day] = unit
-    if len(units) > MAX_DAYS:
-        # Preserve the range of dated support and prioritize deliberate evidence.
-        oldest, latest = min(units), max(units)
-        remove = min((day for day in units if day not in (oldest, latest)),
-                     key=lambda day: (units[day][1], day))
-        del units[remove]
-
-
-def _priority(unit):
-    event = unit[2] if len(unit) > 2 else {}
-    return unit[1], event['at'] if 'direction' in event else 0.
-
-
-def _direction(unit):
-    return unit[2].get('direction', 1) if len(unit) > 2 else 1
+def choice_rules(store):
+    """Apply the choice-specific day control with the shared net support test."""
+    return {**DEFAULTS, **rec_params.get_params(store, ('permanent_support',)),
+            'permanent_days': rec_params.get_param(store, 'choice_saved_days')}
 
 
 def _evidence_identity(event):
-    return tuple(event.get(key) for key in ('key', 'source', 'at', 'day', 'mix'))
+    return tuple(event.get(key) for key in ('account', 'play_id', 'key', 'source', 'at', 'day', 'mix'))
 
 
-def reading(units):
-    balance = sum(unit[1] * _direction(unit) for unit in units.values())
-    support = abs(balance)
-    direction = (balance > 0.) - (balance < 0.)
-    agreeing = {day: unit for day, unit in units.items() if _direction(unit) == direction}
-    days = len(agreeing)
-    span = (date.fromisoformat(max(agreeing)) - date.fromisoformat(min(agreeing))).days if days else 0
-    deliberate = sum(unit[1] >= DELIBERATE_SUPPORT for unit in agreeing.values())
-    ready = days >= MIN_DAYS and deliberate and support >= MIN_SUPPORT
-    return {'days': days, 'span_days': span, 'support': support, 'deliberate_days': deliberate,
-            'direction': direction, 'opposing_days': len(units) - days,
-            'last_day': max(units) if units else None,
-            'progress': min(1., days / MIN_DAYS, support / MIN_SUPPORT, deliberate),
-            'weight': 1. + direction * .8 * support / (support + 4.) if ready else 1.}
+def _eligibility(reader):
+    """Use the same exclusions for every page and signature in a pinned read."""
+    return reader.memoized_read(('taste-eligibility',), lambda: (
+        set(radio_list_ids(reader)), reader.rec_eligibility.generated_only_keys()))
 
 
 def _collect(reader, work, page_size):
-    from yt_playlist.library.listening_window import advance_playback
-
-    cutoff = work['until']
-    plays = reader.history.taste_replay_page(work['after'], cutoff, limit=page_size)
-    ratings = reader.history.taste_rating_page(work['ratings_after'], cutoff, limit=page_size)
-    page = [(row, False) for row in plays] + [(row, True) for row in ratings]
-    page.sort(key=lambda item: (item[0]['played_at'], item[1], item[0]['id']))
-    # Evidence pages can span months. Read backward only along continuous activity.
-    sessions = {account: layers.PlaybackSession(account, *state)
-                for account, state in work['sessions'].items()}
-    radio = set(radio_list_ids(reader))
-    quarantined = reader.rec_eligibility.generated_only_keys()
-    completed = set(work['completed_plays'])
-    votes = []
-    before = max(work['after'][0], work['ratings_after'][0]) if work.get('sessions_started', True) else -float('inf')
-    for row, deliberate in page[:page_size]:
-        check_cancellable_work()
-        at, account, key = row['played_at'], str(row['account_id']), row['identity_key']
-        if at > before:
-            advance_playback(reader, sessions, before, at)
-        before = at
-        if deliberate:
-            work['ratings_after'] = [at, row['id']]
-            day = day_at(at, row['timezone'])
-            session = sessions.get(account)
-            episode = session.episode if session and at < session.expires_at else f'like:{account}:{day}'
-            votes.append((key, day, episode, DELIBERATE_SUPPORT, 'Like', at))
-        else:
-            work['after'] = [at, row['id']]
-            if row['id'] in completed:
-                session = layers.advance_session(sessions, {'account_id': account, 'at': at})
-                votes.append((key, row['day'], session.episode, PLAY_SUPPORT * GENERATED_COMPLETION_WEIGHT,
-                              'Completed generated play', at))
-            elif not generated_play(row, radio):
-                session = layers.advance_session(sessions, {'account_id': account, 'at': at})
-                if key not in quarantined:
-                    votes.append((key, row['day'], session.episode, PLAY_SUPPORT, 'Play', at))
-    work['sessions'] = {account: [state.started_at, state.last_at] for account, state in sessions.items()}
-    work['sessions_started'] = True
+    """Roll the same episodes into independent daily support for live and historical work."""
+    rules = work['inputs'][0][3]
+    episodes, more = listening_evidence.episode_page(reader, work, page_size, *_eligibility(reader))
     axes_for = {}
-    for axis, keys in transient.facets_for(reader, (key for key, *_ in votes),
+    for axis, keys in transient.facets_for(reader, (row['identity_key'] for row, *_ in episodes),
                                           include_groups=True).items():
         for key in keys:
             axes_for.setdefault(key, []).append(axis)
-    for key, day, episode, amount, source, at in votes:
-        event = {'key': key, 'source': source, 'at': at, 'day': day, 'episode': episode}
+    for row, day, episode in episodes:
+        key = row['identity_key']
+        artist = next((axis.removeprefix('artist:') for axis in axes_for.get(key, ())
+                       if axis.startswith('artist:')), None)
+        listener_affinity.observe(work['subjects'], row, day, episode, artist, rules)
+        if 'measurement' in row:
+            row['measurement'].setdefault('episode', episode)
+            row['measurement']['artist'] = artist
+            if row['played_at'] < work['since']:
+                listener_familiarity.archive_listen(work['familiarity'], row['measurement'], artist)
+            if artist and 'artists' in work:
+                work['artists'][key] = artist
+            account = str(row['account_id'])
+            latest = work.setdefault('listening_days', {})
+            latest[account] = max(latest.get(account, ''), day)
+        if row.get('response_only'):
+            continue
+        event = dict(key=key, at=row['played_at'], day=day, account=str(row['account_id']))
+        if 'status' in row:
+            positive = row['status'] == 'LIKE'
+            event.update(source='Like' if positive else 'Dislike', direction=1 if positive else -1)
+            amount = rules['source_w_like']
+        else:
+            proof = row.get('completed_at')
+            event.update(play_id=row['id'], origin=row['origin'], playback_source=row['playback_source'],
+                         known_at=row['known_at'], source='Completed generated play' if proof is not None else 'Play')
+            amount = rules['permanent_play']
+            if proof is not None:
+                amount *= rules['permanent_generated']
+                known = day_at(proof, row['timezone'])
+                if known > day:
+                    event['known_day'] = known
         if 'episodes' in work:
             work['episodes'][_evidence_identity(event)] = episode
         for axis in axes_for.get(key, ()):
             add_support(work['facets'].setdefault(axis, {}), day, episode, amount,
-                        event)
-    return len(page) >= page_size
+                        event, bounded=False)
+    return more
 
 
 def _inputs(reader, through):
@@ -128,13 +92,19 @@ def _inputs(reader, through):
     # Track exact historical play_events extent/sums through the cutoff so
     # forward listens and unrelated playlist/evidence writes never invalidate an
     # in-progress replay, while historical edits, date moves, and deletions do.
-    play_signature = list(reader.history.taste_play_signature(through))
-    version = [POLICY, play_signature, reader.history.taste_rating_revision(through),
-               (reader.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE) or {}).get('version'),
+    play_signature, audible = listening_evidence.play_inputs(reader, through)
+    rules = rec_params.exit_rules(reader)
+    version = [[POLICY, rec_params.get_param(reader, 'recent_horizon_days'), list(rules),
+                rec_params.get_params(reader, RULE_NAMES), rec_params.get_param(reader, 'now_window_h'),
+                rec_params.get_params(reader, listener_calibration.PARAMETERS),
+                rec_params.get_params(reader, listener_forecasts.PARAMETERS)],
+               play_signature, reader.history.taste_rating_revision(through),
+               listener_affinity.choice_support(reader).get('version'),
                reader.player_events.steering_revision(through),
                reader.player_events.recommendation_feedback_revision(through),
-               _group_input(reader)]
-    return version, next_play
+               _group_input(reader),
+               listening_evidence.stage_inputs(*_eligibility(reader), rules)]
+    return version, next_play, audible
 
 
 def _group_input(reader):
@@ -155,7 +125,7 @@ def _merge_choices(reader, facets, *, since=-float('inf'), until=float('inf'), e
         # than inventing a fresh timestamp when historical support is read.
         return first_day <= day <= last_day
 
-    projection = reader.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE) or {}
+    projection = listener_affinity.choice_support(reader)
     mixes = projection.get('mixes', {})
     for descriptor_id, votes in mixes.items():
         descriptor = reader.rec_ledger.mix_descriptor(int(descriptor_id))
@@ -164,12 +134,14 @@ def _merge_choices(reader, facets, *, since=-float('inf'), until=float('inf'), e
         axes = reader.genres.feature_axes(descriptor['genres'])
         for axis in {f'genre:{axis}' for tokens in axes.values() for axis in tokens if axis}:
             units = facets.setdefault(axis, {})
-            for day, (episode, strength) in votes.items():
+            for day, (episode, strength, *proof) in votes.items():
                 if active(day):
                     event = {'source': 'Mix choice', 'day': day, 'mix': descriptor['label'], 'episode': episode}
+                    if proof:
+                        event.update(proof[0])
                     if episodes is not None:
                         episodes.setdefault(_evidence_identity(event), episode)
-                    add_support(units, day, episode, strength, event)
+                    add_support(units, day, episode, strength, event, bounded=False)
     confirmed_tracks = projection.get('tracks', {})
     keys = list(confirmed_tracks)
     for offset in range(0, len(keys), PAGE_SIZE):
@@ -178,23 +150,26 @@ def _merge_choices(reader, facets, *, since=-float('inf'), until=float('inf'), e
                                                   include_groups=True).items():
             units = facets.setdefault(axis, {})
             for key in matches:
-                for day, (episode, strength) in confirmed_tracks[key].items():
+                for day, (episode, strength, *proof) in confirmed_tracks[key].items():
                     if active(day):
                         event = {'key': key, 'source': 'Track choice', 'day': day, 'episode': episode}
+                        if proof:
+                            event.update(proof[0])
                         if episodes is not None:
                             episodes.setdefault(_evidence_identity(event), episode)
-                        add_support(units, day, episode, strength, event)
+                        add_support(units, day, episode, strength, event, bounded=False)
 
 
 def _current(reader, document, now):
     if document.get('policy') != POLICY:
         return False
-    version, next_play = _inputs(reader, document['through'])
+    version, next_play, audible = _inputs(reader, document['through'])
     next_at = document.get('next_at')
-    upcoming = (next_play, reader.history.next_taste_like(document['through']),
+    upcoming = (next_play, reader.history.next_taste_rating(document['through']),
                 reader.player_events.next_steering_observation(document['through']),
                 reader.player_events.next_recommendation_feedback(document['through']))
-    return (document.get('inputs') == version and (next_at is None or now < next_at)
+    return (document.get('inputs') == version and document.get('audible', audible) == audible
+            and (next_at is None or now < next_at)
             and all(at is None or now < at for at in upcoming)
             and not reader.player_events.activity_added_before(*document['playback'])
             and not _changed_completions(reader, document, document['through'], now))
@@ -202,15 +177,8 @@ def _current(reader, document, now):
 
 def _changed_completions(reader, document, through, now):
     after_id = document.get('completion_after')
-    return after_id is not None and reader.player_events.completion_evidence_added(after_id, through, now)
-
-
-def _playback_proofs(reader, cutoff, *, since=-1):
-    rows = reader.history.listening_window_plays(since, cutoff)
-    radio = set(radio_list_ids(reader))
-    if not any(generated_play(row, radio) for row in rows):
-        return [], None
-    return sorted(verified_completions(reader, rows, cutoff, radio)), reader.player_events.latest_id()
+    return after_id is not None and (reader.player_events.completion_evidence_added(after_id, through, now)
+                                     or reader.history.local_completion_added(through, now))
 
 
 def _checkpoint(work):
@@ -219,14 +187,14 @@ def _checkpoint(work):
 
 def _same_replay_inputs(previous, current):
     # Preserve multi-page replay progress across ongoing metadata enrichment,
-    # group grooming, and end-merged supplements (choices, steering, feedback).
+    # group grooming, and changes to choices, steering or feedback.
     # Restart only when policy or historical plays/ratings within the replay
     # cutoff actually changed.
     return bool(previous and len(previous) == len(current) and previous[:3] == current[:3])
 
 
-def _facet_publication(facets):
-    readings = {axis: reading(units) for axis, units in facets.items()}
+def _facet_publication(facets, rules=DEFAULTS, *, latest=None, horizon=None):
+    readings = {axis: reading(units, rules, latest=latest, horizon=horizon) for axis, units in facets.items()}
     return {
         'facets': readings,
         'weights': {axis: row['weight'] for axis, row in readings.items() if row['weight'] != 1.},
@@ -236,21 +204,27 @@ def _facet_publication(facets):
     }
 
 
-def _supplement(reader, facets, until, *, since=-float('inf'), episodes=None):
-    _merge_choices(reader, facets, since=since, until=until, episodes=episodes)
-    for event in steering_learning.repeated(reader, since, until):
+def _supplement(reader, facets, until, rules, adjustments, *, subjects, episodes=None):
+    _merge_choices(reader, facets, since=adjustments.since, until=until, episodes=episodes)
+    listener_affinity.choices(subjects, listener_affinity.choice_support(reader).get('targets', ()),
+                              adjustments.since, until, rules)
+    for event in steering_learning.repeated_observations(reader, adjustments.steering, until):
+        listener_affinity.command(subjects, event, rules['source_w_vibe'])
         if episodes is not None:
             episodes[_evidence_identity(event)] = event['episode']
         add_support(facets.setdefault(event['axis'], {}), event['day'], event['episode'],
-                    DELIBERATE_SUPPORT, {key: event[key] for key in ('source', 'at', 'day', 'direction', 'episode')})
+                    rules['source_w_vibe'], {key: event[key] for key in ('source', 'at', 'day', 'direction', 'episode')},
+                    bounded=False)
     scoped = {}
-    for event in recommendation_feedback.repeated(reader, until, since=since):
+    for event in recommendation_feedback.repeated_observations(reader, adjustments.feedback, until):
+        listener_affinity.command(subjects, event, rules['source_w_feedback'])
         if episodes is not None:
             episodes[_evidence_identity(event)] = event['episode']
         scope = event['scope']
         target = scoped.setdefault(scope, {}) if scope is not None else facets
         add_support(target.setdefault(event['axis'], {}), event['day'], event['episode'],
-                    DELIBERATE_SUPPORT, {key: event[key] for key in ('source', 'at', 'day', 'direction', 'episode')})
+                    rules['source_w_feedback'], {key: event[key] for key in ('source', 'at', 'day', 'direction', 'episode')},
+                    bounded=False)
     return scoped
 
 
@@ -263,22 +237,64 @@ def _log_changes(store, previous, publication, now):
                 publication['facets'].get(axis, {}).get('support', 0.), new / old, new, now)
 
 
-def _publish_current(previous, facets, episodes):
+def _remap_group_votes(reader, previous, rules):
+    """Reapply earned recording votes to current groups before adding the live window."""
+    retained = {axis: previous['evidence'][axis] for axis in previous['weights']
+                if axis.startswith('group:') and axis in previous.get('evidence', {})}
+    members = live_group_queries.member_keys(reader.conn, {
+        event['key'] for votes in retained.values() for event in votes if event.get('key')})
+    grouped = {}
+    for axis, votes in retained.items():
+        for event in votes:
+            target = axis
+            if key := event.get('key'):
+                if key not in members:
+                    continue
+                target = 'group:' + members[key]
+            episode = event.get('episode') or f"saved:{axis}:{event['vote_day']}"
+            add_support(grouped.setdefault(target, {}), event['vote_day'], episode, event['amount'], event)
+    remapped = _facet_publication(grouped, rules)
+    return {field: {axis: value for axis, value in previous.get(field, {}).items()
+                    if not axis.startswith('group:')} | values for field, values in remapped.items()}
+
+
+def _publish_current(previous, facets, episodes, horizon, through, rules, latest, *,
+                     active_ratings=None, active_choices=None):
     """Join live candidates to earned support, never to expired pending votes."""
     result = {key: deepcopy(previous.get(key, {})) for key in ('facets', 'weights', 'evidence')}
+    for axis in result['facets'].keys() - result['weights'].keys():
+        if axis not in facets:
+            del result['facets'][axis]
+            result['evidence'].pop(axis, None)
     combined = {}
-    for axis, current_units in facets.items():
+    affected = set(facets) | result['weights'].keys()
+    if active_ratings is not None:
+        affected.update(axis for axis, events in result['evidence'].items()
+                        if any(event['source'] in ('Like', 'Dislike') for event in events))
+    if active_choices is not None:
+        affected.update(axis for axis, events in result['evidence'].items()
+                        if any(event['source'] in ('Track choice', 'Mix choice') for event in events))
+    for axis in affected:
+        current_units = {day: unit for day, unit in facets.get(axis, {}).items()
+                         if day >= _first_day(through, horizon)}
         units = combined.setdefault(axis, {})
         if axis in previous.get('weights', {}):
             for event in previous.get('evidence', {}).get(axis, []):
+                if (active_ratings is not None and event['source'] in ('Like', 'Dislike')
+                        and (event.get('account'), event.get('key'), event.get('at')) not in active_ratings):
+                    continue
+                if (active_choices is not None and event['source'] in ('Track choice', 'Mix choice')
+                        and _evidence_identity(event) not in active_choices):
+                    continue
                 # Older publications omitted the episode, but an overlapping
                 # original observation resolves through this live pass. Older
                 # nonoverlapping votes have already passed independence checks.
                 episode = episodes.get(_evidence_identity(event)) or event.get('episode') or f"saved:{axis}:{event['vote_day']}"
                 add_support(units, event['vote_day'], episode, event['amount'], {**event, 'episode': episode})
-        for day, (episode, amount, event) in current_units.items():
-            add_support(units, day, episode, amount, event)
-    publication = _facet_publication(combined)
+        if units and reading(units, rules)['weight'] == 1.:
+            units.clear()
+        combined[axis] = graduate(current_units, horizon, through=through, prior=units, rules=rules)
+    publication = _facet_publication(combined, rules, latest=latest, horizon=horizon)
     for axis, row in publication['facets'].items():
         if row['weight'] != 1. or axis not in result['weights'] or previous.get('evidence', {}).get(axis):
             result['facets'][axis] = row
@@ -295,59 +311,173 @@ def _prepare_current(store, now, *, page_size):
 
     Never merge a replay's unqualified old votes into these candidates: expired
     support must not become permanent just because catch-up finally reaches it.
-    This uses the existing qualification rules; #1694 owns their replacement.
     """
     with store.read_view(pinned=True) as reader:
         previous = reader.rec_proposals.get_proposals(PERMANENT_SURFACE) or {}
         current = previous.get('current', {})
+        current_before = current.get('through', previous.get('through', now))
         horizon = rec_params.get_param(reader, 'recent_horizon_days')
-        if current.get('horizon') == horizon and _current(reader, current, now):
+        radio, quarantined = _eligibility(reader)
+        if (current.get('horizon') == horizon and current['through'] <= now < current.get('expires_at', 0)
+                and _current(reader, current, now)
+                and previous.get('affinity', {}).get('revision') == listener_affinity.direct(reader, now)[1]):
             return
         since = now - horizon * 86400
-        version, next_play = _inputs(reader, now)
-        completed, completion_after = _playback_proofs(reader, now, since=since)
+        version, next_play, audible = _inputs(reader, now)
+        responses = []
+        admitted, eligibility, completion_after = listening_evidence.advance(
+            reader, current, since, now, radio, quarantined, measurements=responses)
+        window = listening_window(reader, now)
+        stages = listening_evidence.handoff(window, admitted)
+        plays = listening_evidence.unpack(stages, since)
+        rules = version[0][3]
         work = {'until': now, 'after': [since, -1], 'ratings_after': [since, -1],
-                'facets': {}, 'sessions': {}, 'sessions_started': False, 'completed_plays': completed, 'episodes': {}}
+                'plays': listening_evidence.worker_plays(plays, responses), 'subjects': {},
+                'since': since, 'inputs': version, 'captured_ratings': [],
+                'facets': {}, 'sessions': {}, 'episodes': {}, 'artists': {}}
         while _collect(reader, work, page_size):
             check_cancellable_work()
-        scoped = _supplement(reader, work['facets'], now, since=since, episodes=work['episodes'])
-        if not work['facets'] and not scoped and not previous:
-            return
+        adjustments = listening_evidence.adjustments(reader, since, now, version[4:6])
+        scoped = _supplement(reader, work['facets'], now, rules, adjustments,
+                             subjects=work['subjects'], episodes=work['episodes'])
         # Until the historical replacement finishes, keep the same usable
         # fallback that was serving before the first dated publication.
         basis = previous or {'weights': {axis: weight for axis, weight in reader.rec_model.baseline_weights(now).items()
                                          if weight != 0.}}
         episodes = work['episodes']
-        publication = _publish_current(basis, work['facets'], episodes)
+        through = day_at(now, None)
+        active_ratings = None
+        if (previous.get('policy') == POLICY and previous['inputs'][2] != version[2]):
+            active_ratings = set(listening_evidence.active_ratings(reader, work, PAGE_SIZE))
+        active_choices = None
+        if previous and (previous.get('policy') != POLICY or previous['inputs'][3] != version[3]):
+            # An earned vote can predate the active window. Check its original identity
+            # against all surviving choices, without redating the remaining votes.
+            active_choices = {}
+            _merge_choices(reader, {}, until=now, episodes=active_choices)
+        latest_day = max((row['day'] for row in plays), default=current.get('latest_day'))
+        regrouped = current.get('policy') == POLICY and current['inputs'][GROUP_INPUT] != version[GROUP_INPUT]
+        standing = _remap_group_votes(reader, basis, rules) if regrouped else basis
+        publication = _publish_current(standing, work['facets'], episodes, horizon, through, rules, latest_day,
+                                       active_ratings=active_ratings, active_choices=active_choices)
+        # Move expired observations across the boundary before replacing the
+        # live window. Corrections to older dates are reconciled by replay.
+        prior = previous.get('calibration', {}) if current.get('since', since) <= since else {}
+        expired = [r for r in current.get('responses', ()) if r['at'] < since]
+        publication['familiarity'] = {}
+        if current.get('policy') == POLICY and current['since'] <= since and current['through'] <= now:
+            publication['familiarity'] = listener_familiarity.advance_history(
+                previous['familiarity'], current, since)
+        older_marks = [r for r in current.get('ratings', ()) if r['played_at'] < since]
+        trials = []
+        publication['calibration'] = listener_calibration.prepare(
+            window, since, expired + responses, older_marks + work['captured_ratings'],
+            version[0][5], history=prior.get('history'), trials=trials)
+        publication['affinity'] = listener_affinity.publish(
+            reader, window, publication['calibration'], work, previous.get('affinity', {}))
         playlist_feedback = deepcopy(previous.get('playlist_feedback', {}))
-        for scope, facets in scoped.items():
-            playlist_feedback[scope] = _publish_current(playlist_feedback.get(scope, {}), facets, episodes)
-        next_at = min((at for at in (next_play, reader.history.next_taste_like(now),
+        for scope in scoped.keys() | playlist_feedback.keys():
+            facets = scoped.get(scope, {})
+            playlist_feedback[scope] = _publish_current(playlist_feedback.get(scope, {}), facets, episodes,
+                                                        horizon, through, rules, latest_day)
+        actions, next_choice = listener_appetite.prepare(reader, work, adjustments, window)
+        next_at = min((at for at in (next_play, next_choice, reader.history.next_taste_rating(now),
                       reader.player_events.next_steering_observation(now),
                       reader.player_events.next_recommendation_feedback(now)) if at is not None), default=None)
         current = {'policy': POLICY, 'inputs': version, 'through': now, 'next_at': next_at,
+                   'listener_actions': actions, 'listener_artists': work['artists'],
                    'playback': [reader.player_events.latest_id(), now], 'completion_after': completion_after,
-                   'horizon': horizon}
+                   'horizon': horizon, 'since': since, 'eligibility': eligibility, 'stages': stages, 'audible': audible,
+                   'ratings': work['captured_ratings'], 'latest_day': latest_day, 'responses': responses,
+                   'expires_at': window.refresh_at(
+                       [row['played_at'] for row in stages['now']] +
+                       [r['at'] for r in responses if window.stage(r['at'], r['account']) == 'now'])}
+        # Forward plays within the retained horizon have already crossed every
+        # stage above. Resume history only for a backlog, late proof or correction.
+        forward = (previous.get('policy') == POLICY and not previous.get('partial')
+                   and since + SESSION_IDLE_S <= previous['through'] <= now
+                   and previous['inputs'][2:] == version[2:]
+                   and previous['inputs'][0] == version[0]
+                   and 0 <= version[1][0] - previous['inputs'][1][0] < page_size
+                   and not reader.rec_proposals.get_proposals(PERMANENT_WORK)
+                   and previous['current'].get('eligibility') == eligibility
+                   and _inputs(reader, previous['through'])[0] == previous['inputs']
+                   and not reader.player_events.activity_added_before(*previous['playback'])
+                   # A new ending or pause can affect only starts still in
+                   # the live window. Backfilled proof still requires replay.
+                   and not _changed_completions(reader, previous, previous['through'], previous['through']))
+        # After a long idle gap the worker can still close return windows
+        # without revisiting history when no evidence has changed.
+        if forward or (not previous.get('partial') and previous.get('inputs') == version
+                       and _current(reader, previous, now)):
+            forecasts = previous['response_forecasts']
+            publication['response_forecasts'] = listener_forecasts.fold_forecasts(
+                trials, version[0], deepcopy(forecasts['archive']), forecasts, through=now)
     @finalizer
     def publish_current():
         with atomic_write(store):
             if (store.rec_proposals.get_proposals(PERMANENT_SURFACE) or {}) != previous:
                 return
             # New evidence belongs to the next pass; a newer destination does not.
+            base = previous or {'partial': True, 'through': now}
+            if forward:
+                base = {key: current[key] for key in
+                        ('policy', 'inputs', 'through', 'next_at', 'playback', 'completion_after')}
+            elif previous.get('policy') == POLICY and (regrouped or version != previous['inputs']):
+                base = {**base, 'qualified': previous.get('qualified', list(previous['weights'])),
+                        'checked_at': previous.get('checked_at', current_before)}
+                if regrouped:
+                    # The live votes now match the new groups, but the complete
+                    # history needs regrouping even if a later move is reversed.
+                    base['inputs'] = previous['inputs'].copy()
+                    base['inputs'][GROUP_INPUT] = None
             store.rec_proposals.put_proposals(PERMANENT_SURFACE, {
-                **({'partial': True, 'through': now} if not previous else previous),
+                **base,
                 **publication, 'playlist_feedback': playlist_feedback, 'current': current}, now)
             _log_changes(store, basis, publication, now)
     publish_current()
+    return adjustments
 
 
 def prepare(store, now, *, page_size=PAGE_SIZE):
     """Current learning owns first use of the worker; history gets one resumable page."""
-    _prepare_current(store, now, page_size=page_size)
-    return _prepare_history(store, now, page_size=page_size)
+    adjustments = _prepare_current(store, now, page_size=page_size)
+    return _prepare_history(store, now, page_size=page_size, adjustments=adjustments)
 
 
-def _prepare_history(store, now, *, page_size):
+def _handoff(work, through, *, final=False):
+    """Close completed listening days in order, retaining the open episode across pages."""
+    horizon = work['inputs'][0][1]
+    earned = work['earned']
+    # The last page may end mid-session or before local midnight in another zone.
+    boundary = (date.fromisoformat(through) - timedelta(days=2)).isoformat()
+    for axis, days in list(work['facets'].items()):
+        closed = {day: vote for day, vote in days.items() if final or _available(day, vote) < boundary}
+        if not closed:
+            continue
+        remaining = {day: vote for day, vote in days.items() if day not in closed}
+        # A correction can remove support. It cannot give a new facet expired
+        # votes that never graduated on that facet before the last checkpoint.
+        # A split can reveal two songs that shared one daily vote. Replay
+        # those dates through the original qualification windows by group.
+        regrouping = work.get('regrouped') and axis.startswith('group:')
+        if work.get('floor') and axis not in work['qualified'] and not regrouping:
+            closed = {day: unit for day, unit in closed.items() if day >= work['floor']}
+        recent, units = _advance(closed, horizon, through if final else boundary, earned.get(axis),
+                                 work['inputs'][0][3])
+        if units:
+            earned[axis] = units
+        else:
+            earned.pop(axis, None)
+        if not final or not units:
+            remaining.update(recent)
+        if remaining:
+            work['facets'][axis] = remaining
+        else:
+            del work['facets'][axis]
+
+
+def _prepare_history(store, now, *, page_size, adjustments):
     """Resume one page, then atomically replace the baseline after a consistent replay."""
     with store.read_view(pinned=True) as reader:
         published = reader.rec_proposals.get_proposals(PERMANENT_SURFACE) or {}
@@ -356,32 +486,83 @@ def _prepare_history(store, now, *, page_size):
         work = reader.rec_proposals.get_proposals(PERMANENT_WORK) or {}
         expected = _checkpoint(work)
         cutoff = work.get('until', now)
-        version, _ = _inputs(reader, cutoff)
+        version, _, _ = _inputs(reader, cutoff)
         if (not _same_replay_inputs(work.get('inputs'), version)
                 or reader.player_events.activity_added_before(*work['playback'])
                 or _changed_completions(reader, work, cutoff, cutoff)):
             if cutoff != now:
-                version, _ = _inputs(reader, now)
-            completed_plays, completion_after = _playback_proofs(reader, now)
-            work = {'inputs': version, 'until': now, 'facets': {}, 'sessions': {},
-                    'completed_plays': completed_plays, 'completion_after': completion_after,
+                version, _, _ = _inputs(reader, now)
+            current = published['current']
+            plays = listening_evidence.unpack(current['stages'], current['since'])
+            work = {'inputs': version, 'until': now, 'facets': {}, 'sessions': {}, 'earned': {},
+                    'subjects': {}, 'standing': {}, 'familiarity': {}, 'listener_artists': current['listener_artists'],
+                    'since': current['since'], 'plays': listening_evidence.worker_plays(plays, current['responses']),
+                    'ratings': current['ratings'], 'completion_after': current['completion_after'],
+                    'older_responses': [], 'older_ratings': [], 'responses': current['responses'],
                     'after': [-1, -1], 'ratings_after': [-1, -1]}
+            if published.get('policy') == POLICY:
+                checked = max(published['through'], published.get('checked_at', published['through']))
+                work['floor'] = _first_day(day_at(checked, None), version[0][1])
+                work['qualified'] = published.get('qualified', list(published['weights']))
+                work['regrouped'] = published['inputs'][GROUP_INPUT] != version[GROUP_INPUT]
+            # Merge choices and steering into the same day buckets before advancing
+            # the replay cursor. Otherwise a late supplement could resurrect a week
+            # whose play evidence has already expired.
+            requests = listening_evidence.adjustments(reader, -float('inf'), now, version[4:6], tail=adjustments)
+            work['scoped'] = _supplement(reader, work['facets'], now, version[0][3], requests,
+                                         subjects=work['subjects'])
+        elif work['inputs'][GROUP_INPUT] != version[GROUP_INPUT]:
+            # A later move can restore the original placement. Remember that
+            # this replay saw more than one partition, even if the last page agrees.
+            work['inputs'] = work['inputs'].copy()
+            work['inputs'][GROUP_INPUT] = None
         player_event_id = reader.player_events.latest_id()
         more = _collect(reader, work, page_size)
         # Only activity at or before the processed evidence can invalidate this page.
         # Later player frames will be visible when a subsequent page reaches their time.
         work['playback'] = [player_event_id, max(work['after'][0], work['ratings_after'][0])]
+        forecasts = published.get('response_forecasts', {})
+        archive = work.setdefault('forecast_archive', {})
+        trials = []
+        if more:
+            listener_calibration.checkpoint(work, work['playback'][1], trials=trials)
+            listener_forecasts.fold_forecasts(trials, version[0], archive, forecasts)
+        through = day_at(work['playback'][1] if more else work['until'], None)
+        _handoff(work, through, final=not more)
+        _handoff({'inputs': work['inputs'], 'facets': work['subjects'], 'earned': work['standing']},
+                 through, final=not more)
         if not more:
-            scoped = _supplement(reader, work['facets'], work['until'])
-            publication = _facet_publication(work['facets'])
-            playlist_feedback = {scope: _facet_publication(facets) for scope, facets in scoped.items()}
-            next_like = reader.history.next_taste_like(work['until'])
+            rules, horizon = version[0][3], version[0][1]
+            latest_day = work.get('latest_day')
+            publication = _facet_publication({**work['facets'], **work['earned']}, rules,
+                                             latest=latest_day, horizon=horizon)
+            current = published['current']
+            since = current['since']
+            # A live handoff may advance the boundary between replay pages.
+            # Keep the latest measurements on the overlapping dates.
+            responses = work['older_responses'] + [r for r in work['responses'] if r['at'] < since]
+            publication['familiarity'] = listener_familiarity.advance_history(work['familiarity'], work, since)
+            ratings = work['older_ratings'] + [r for r in work['ratings'] if r['played_at'] < since]
+            window = listening_window(reader, current['through'])
+            publication['calibration'] = listener_calibration.prepare(
+                window, since, responses + current['responses'],
+                ratings + current['ratings'], current['inputs'][0][5], history=work.get('calibration_history'),
+                trials=trials)
+            publication['response_forecasts'] = listener_forecasts.fold_forecasts(
+                trials, version[0], archive, forecasts, through=window.now)
+            publication['affinity'] = listener_affinity.publish(
+                reader, window, publication['calibration'], work, published['affinity'])
+            playlist_feedback = {
+                scope: _facet_publication({axis: graduate(days, horizon, through=through, rules=rules)
+                                           for axis, days in facets.items()}, rules, latest=latest_day, horizon=horizon)
+                for scope, facets in work['scoped'].items()}
+            next_like = reader.history.next_taste_rating(work['until'])
             next_steering = reader.player_events.next_steering_observation(work['until'])
             next_feedback = reader.player_events.next_recommendation_feedback(work['until'])
     @finalizer
     def publish_history():
         with atomic_write(store):
-            latest_version, next_play = _inputs(store, work['until'])
+            latest_version, next_play, _ = _inputs(store, work['until'])
             if (not _same_replay_inputs(latest_version, version) or store.player_events.activity_added_before(*work['playback'])
                     or _changed_completions(store, work, work['until'], work['until'])):
                 return True
@@ -393,6 +574,11 @@ def _prepare_history(store, now, *, page_size):
                 return True
             if more:
                 store.rec_proposals.put_proposals(PERMANENT_WORK, work, now)
+                return True
+
+            # A withdrawal while replay was running must never restore a removed vote.
+            if work['inputs'][3] != latest_version[3]:
+                store.rec_proposals.put_proposals(PERMANENT_WORK, {}, now)
                 return True
 
             next_at = min((at for at in (next_play, next_like, next_steering, next_feedback) if at is not None),
@@ -407,9 +593,15 @@ def _prepare_history(store, now, *, page_size):
                            for event in prior.get('evidence', {}).get(axis, [])):
                         for key in ('facets', 'weights', 'evidence'):
                             target[key][axis] = prior[key][axis]
-            # Group facets were accumulated across pages. Keep the original
-            # placement so a move during replay remains due for the next pass.
-            published_inputs = [*version[:-1], work['inputs'][-1]]
+            # Pages spanning a move describe two different partitions. Keep
+            # the current group's votes until a complete pass uses one placement.
+            published_inputs = work['inputs']
+            if published_inputs[GROUP_INPUT] != latest_version[GROUP_INPUT]:
+                for field in ('facets', 'weights', 'evidence'):
+                    publication[field] = {axis: row for axis, row in publication[field].items()
+                                          if not axis.startswith('group:')}
+                    publication[field].update((axis, row) for axis, row in previous[field].items()
+                                              if axis.startswith('group:'))
             store.rec_proposals.put_proposals(PERMANENT_SURFACE, {
                 'inputs': published_inputs, 'policy': POLICY, 'through': work['until'], 'next_at': next_at,
                 **publication, 'playlist_feedback': playlist_feedback, 'playback': work['playback'],

@@ -19,6 +19,28 @@ def _alt_song_key(title, artist):
     return (a_key, t_key) if a_key and t_key else None
 
 
+def _nearby_songs(songs):
+    """Group spellings within two edits total, without chaining distant titles."""
+    # Each insertion or deletion consumes one edit. Skip impossible length pairs.
+    offsets = [(da, dt) for da in range(-2, 3) for dt in range(-2, 3)
+               if abs(da) + abs(dt) <= 2]
+    by_length = {}
+    for song in sorted(songs):
+        artist, title = song
+        candidates = (
+            group
+            for da, dt in offsets
+            for group in by_length.get((len(artist) + da, len(title) + dt), ())
+        )
+        for group in candidates:
+            if all(recording_matching.nearby_spelling(song, other) for other in group):
+                group.append(song)
+                yield group[0], song
+                break
+        else:
+            by_length.setdefault((len(artist), len(title)), []).append([song])
+
+
 def _assign_alt_groups(tracks_by_tid, version_groups):
     parent = {tid: tid for tid in tracks_by_tid}
 
@@ -48,6 +70,8 @@ def _assign_alt_groups(tracks_by_tid, version_groups):
         head = bucket[0]
         for tid in bucket[1:]:
             union(head, tid)
+    for left, right in _nearby_songs(by_song):
+        union(by_song[left][0], by_song[right][0])
 
     components = {}
     for tid in tracks_by_tid:
@@ -180,10 +204,10 @@ def member_tracks(playlists, labels, sequences, *, version_groups=None):
                     ytm=p.provider_playlist_id) for n, p in enumerate(playlists)]
     tracks, orders = {}, [[] for _ in playlists]
     for member, rows in enumerate(sequences):
-        for position, (key, video, title, artist, duration, available) in enumerate(rows):
+        for position, (key, video, title, artist, duration, available, recording_id) in enumerate(rows):
             tid = 'k:' + key if key else ('v:' + video if video else '')
             row = tracks.setdefault(tid, dict(tid=tid, title=title, artist=artist, video_id=video,
-                video_ids=[], available=available, duration=duration,
+                recording_id=recording_id, video_ids=[], available=available, duration=duration,
                 present=[False] * len(playlists), pos=[None] * len(playlists)))
             if video and video not in row['video_ids']:
                 row['video_ids'].append(video)

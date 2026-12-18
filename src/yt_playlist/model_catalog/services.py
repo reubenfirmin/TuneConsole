@@ -122,18 +122,6 @@ MODELS = (
          "Versioned thresholds, bounded storyboard acquisition and an inspection cache on the TV preparation publication. Recheck eligible unknown observations after the retry interval. Hidden video playback is never used for inspection.",
          "Within-video visual change and inspection freshness, outside the listener taste stack.",
          ("src/yt_playlist/rec/storyboard_frames.py", "src/yt_playlist/rec/tv_visual.py")),
-    Node("daily-selection", "Daily embedding selection", "Maintenance & evaluation", "Model selection policy",
-         "Choose a supported embedding method and dimension",
-         "A guarded selection among track embedding configurations based on shared historical holdout retrieval evidence. It selects a representation; it does not predict love, skulls or skips.",
-         "Listening before the cutoff sets the context, identifies previously heard tracks and can weight training. "
-         "Listening in the next 30 days identifies first-time plays of tracks already in the training baskets. "
-         "Generated-only playback does not count. Exact organic plays use their timestamps. "
-         "Date-only observations qualify when their entire local day fits within the window and they were captured before it ended. "
-         "All candidates use the same inputs and targets.",
-         "A managed schedule file holds the next comparison time. Run records identify active and displayed comparisons and pending restore requests. Files hold results, forecast series and previous vectors for restoration; SQLite keeps run kind and first forecast time for maintenance queries. Promotion requires comparison evidence and a guarded fit on current inputs.",
-         "Daily maintenance schedule and a 30-day evaluation horizon, outside the listener's four time layers.",
-         ("src/yt_playlist/rec/daily_model_selection.py", "src/yt_playlist/rec/model_setup.py", "src/yt_playlist/rec/model_selection.py"),
-         caution="Retrieval of held-out listening is not calibrated recommendation satisfaction. Historical comparisons depend on reconstructable evidence."),
     Node("choice-response", "Choice outcome attribution", "Maintenance & evaluation", "Shared evidence policy",
          "Connect offers, choices and confirmed outcomes",
          "One attributed episode can inform listener taste. Exposure carries zero preference weight. Missing outcomes remain unknown.",
@@ -201,11 +189,6 @@ EDGES = (
     Edge("tv-provider-evidence", "video-motion", "Compare timed frames cropped from provider storyboard sheets."),
     Edge("tv-provider-evidence", "tv-video-preparation", "Resolve bounded video searches for the worker's recording seeds."),
     Edge("listening-evidence", "provider-radio", "Choose frequently played recordings with eligible provider video IDs as search seeds.", "Radio discovery enabled"),
-    Edge("listening-evidence", "daily-selection", "Use earlier plays for context and optional training weights. "
-         "Use first-time plays in the 30-day holdout as evaluation targets."),
-    Edge("track-svd", "daily-selection", "Compare supported SVD dimensions using shared historical retrieval targets."),
-    Edge("item2vec", "daily-selection", "Compare supported Item2Vec configurations against the incumbent on common evidence."),
-    Edge("daily-selection", "track-cooccurrence", "Update the active method and dimension after publishing a successful current-library fit.", "New configuration promoted"),
     Edge("metadata", "content", "Resolved catalog metadata and available provider audio populate the shared feature space."),
     Edge("metadata", "artist-content", "Canonical credits associate recording metadata and audio with every stored artist."),
     Edge("taxonomy", "content", "Encode the recorded genre's family and specific style."),

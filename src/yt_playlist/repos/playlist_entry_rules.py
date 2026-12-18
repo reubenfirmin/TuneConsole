@@ -10,3 +10,13 @@ def resolved_recording_id_sql(source='s'):
              AND {source}.source_type='local'
         THEN COALESCE(current.redirect_recording_id,current.id)
         ELSE COALESCE(origin.redirect_recording_id,origin.id) END'''
+
+
+# The playlist, Merge and cleanup share the same recording even if the
+# selected upload has since been associated with a different recording.
+PLAYLIST_RECORDINGS_SQL = f'''
+    FROM playlist_items i JOIN track_sources s ON s.id=i.track_source_id
+    JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
+    JOIN recordings current ON current.id=s.recording_id
+    JOIN recordings saved ON saved.id={resolved_recording_id_sql()}
+'''

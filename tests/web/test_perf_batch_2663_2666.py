@@ -132,22 +132,12 @@ def test_charts_lazy_panels_setup_lazy_import_and_report_pagination(store, monke
 
 
 def test_spotify_library_report_pagination_100(store, monkeypatch):
-    from yt_playlist.library import spotify_transfer_policy as policy
-
     iid = store.accounts.upsert_account('main', None, True)
-    fake_job = {'status': 'done', 'report': {'ok': True}}
+    albums = [dict(title=f'Alb {i}', artist='Art', status='unmatched', reason='no_confident_match')
+              for i in range(105)]
+    fake_job = {'status': 'done', 'report': {'details': {'albums': albums}, 'albums_unmatched': len(albums)}}
     from yt_playlist.controllers import spotify_transfer
     monkeypatch.setattr(spotify_transfer.TransferReports, 'current', lambda self: fake_job)
-    monkeypatch.setattr(policy, 'result_rows', lambda r: [])
-    monkeypatch.setattr(policy, 'failure_rows', lambda r: [{'name': 'fail'}])
-    monkeypatch.setattr(policy, 'report_view', lambda r, playlist_links=None: {
-        'summary': {'playlists_imported': 0, 'playlists_partial': 0, 'playlists_failed': 0,
-                    'playlists_skipped': 0, 'tracks_imported': 0, 'tracks_unmatched': 0,
-                    'albums_imported': 0, 'albums_unmatched': 105, 'has_retryable': False},
-        'retryable': [],
-        'unmatched_playlists': [],
-        'unmatched_albums': [{'name': f'Alb {i}', 'artist': 'Art', 'result': 'Missing'} for i in range(105)],
-    })
     c = _client(store, lambda: {iid: SimpleNamespace()})
     p1 = c.get('/import/spotify-library/report?page=1')
     p2 = c.get('/import/spotify-library/report?page=2')

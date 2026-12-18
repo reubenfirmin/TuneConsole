@@ -50,7 +50,7 @@
         <thead><tr><th class="num">#</th><th aria-label="Playback"></th><th>Song</th><th>Artist</th></tr></thead>
         <tbody>
         {% for t in p.tracks %}
-        <tr class="srow"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %}>
+        <tr class="srow" data-curve-recording="{{ t.recording_id or '' }}"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %}>
           <td class="num"><div class="track-cell"><span class="rownum">{{ loop.index }}</span></div></td>
           <td><div class="track-cell">{{ track_thumbnail(t.thumbnail, t.title, url='https://music.youtube.com/watch?v=' ~ (t.video_id|urlencode) ~ '&list=' ~ (p.ytm|urlencode) if t.video_id else '') }}</div></td>
           <td class="t-wrap"><div class="track-cell track-cell--text">{% if t.video_id %}<a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="ptitle">{{ t.title }}</span>{% endif %}</div></td>
@@ -68,7 +68,7 @@
     <header class="redis-song-intro"><h3>A little out of rotation</h3><p>Familiar songs, given room to return.</p></header>
     <div class="redis-song-grid" aria-label="Songs to revisit">
       {% for t in rediscover_tracks %}
-      <div class="redis-song">
+      <div class="redis-song" data-curve-recording="{{ t.recording_id or '' }}" data-curve-video="{{ t.video_id or '' }}">
         {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='redis-song-art') }}
         <a class="redis-song-copy" href="{{ track_url(t) }}"><strong>{{ t.title }}</strong><small>{{ t.artist }}</small></a>
       </div>

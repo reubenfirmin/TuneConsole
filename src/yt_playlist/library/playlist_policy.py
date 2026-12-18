@@ -72,16 +72,6 @@ def placement_moves(tracks, plan):
     return [(handles[video], handles[successor]) for video in videos]
 
 
-def equivalent_siblings(kept, playlists, memberships, system_ids):
-    groups = {}
-    for playlist in playlists:
-        if (playlist.playlist_scope_id != kept.playlist_scope_id
-                and playlist.provider_playlist_id not in system_ids
-                and memberships[playlist.id] == memberships[kept.id]):
-            groups.setdefault(playlist.playlist_scope_id, []).append(playlist)
-    return groups
-
-
 def permission_fallback(status, action_status):
     # Uncertain outcomes never authorize a second account's destructive request.
     return status == 403 and action_status == 'delete_failed'

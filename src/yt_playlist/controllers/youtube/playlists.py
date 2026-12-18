@@ -11,6 +11,7 @@ from yt_playlist.core.domain_lock import DomainLock
 from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION
 from yt_playlist.controllers.youtube.playlist_mutation import restore_playlist_sequence
+from yt_playlist.controllers.youtube.playlist_recordings import PlaylistRecordings, learn_playlist_sources
 from yt_playlist.library.playback_sources import playlist_sources
 from yt_playlist.controllers.youtube.playlist_snapshot import (
     absence_after_missing_detail, http_status, playlist_if_present, validate_playlist, remote_items)
@@ -28,6 +29,16 @@ class YouTubeController:
         self._mirror_locks = defaultdict(lambda: DomainLock('playlist mirror'))
         self._mirroring = set()
         self._creating = {}
+        self._saving_import_keys = set()
+
+    @contextmanager
+    def saving_import_batch(self, creation_keys):
+        """Defer mirror writes for the playlists being assembled locally."""
+        self._saving_import_keys.update(creation_keys)
+        try:
+            yield
+        finally:
+            self._saving_import_keys.difference_update(creation_keys)
 
     def forget(self, playlist_id):
         if playlist_id not in self._mirroring:
@@ -106,14 +117,14 @@ class YouTubeController:
             return {'kind': 'provider', 'provider_id': playlist.provider_playlist_id} if playlist and playlist.provider_playlist_id else {'kind': 'local'}
         baseline = state['mirror_baseline']
         projected = self.projection(state)
+        recordings = PlaylistRecordings(state)
         all_mirrored = len(projected) == len(state['entries'])
         matching = bool(projected and baseline and state['provider_playlist_id'] and all_mirrored
                         and not state['mirror_attempt']
                         and baseline.get('local_revision') == state['local_revision']
-                        and [(item['local_id'], item['video_id']) for item in baseline.get('items', ())]
-                        == [(item['local_id'], item['video_id']) for item in projected])
+                        and recordings.occurrences(baseline['items']) == recordings.occurrences(projected))
         plan = ({'kind': 'provider', 'provider_id': state['provider_playlist_id'],
-                 'first_video_id': projected[0]['video_id']} if matching
+                 'first_video_id': baseline['items'][0]['video_id']} if matching
                 else {'kind': 'local'})
         return plan
 
@@ -130,6 +141,9 @@ class YouTubeController:
         baseline = state['mirror_baseline']
         projected = self.projection(state)
         attempt = state['mirror_attempt']
+        recordings = PlaylistRecordings(state)
+        desired = recordings.occurrences(projected)
+        selected = (occurrence_id, recordings.identity(video_id))
         if not baseline:
             # A just-created seed playlist, a one-way published queue, or an
             # observed prefix is addressable by the provider ID without waiting
@@ -144,15 +158,14 @@ class YouTubeController:
                     prefixes.append(attempt['published_videos'])
             confirmed_prefix = max(
                 (prefix for prefix in prefixes
-                 if [item['video_id'] for item in projected[:len(prefix)]] == prefix),
+                 if recordings.order(projected[:len(prefix)]) == list(map(recordings.identity, prefix))),
                 key=len, default=None)
             if confirmed_prefix:
-                for index, item in enumerate(projected[:len(confirmed_prefix)]):
-                    if item['local_id'] == occurrence_id and item['video_id'] == video_id:
+                for index, occurrence in enumerate(desired[:len(confirmed_prefix)]):
+                    if occurrence == selected:
                         return {'provider_id': state['provider_playlist_id'], 'index': index}
             return None
-        confirmed = [(item['local_id'], item['video_id']) for item in baseline.get('items', ())]
-        desired = [(item['local_id'], item['video_id']) for item in projected]
+        confirmed = recordings.occurrences(baseline['items'])
         matching = (not attempt and baseline.get('local_revision') == state['local_revision']
                     and confirmed == desired)
         # An appended tail cannot move an already confirmed occurrence. Keep
@@ -163,16 +176,17 @@ class YouTubeController:
         published_append = (
             bool(allow_pending_append and published and confirmed == desired[:len(confirmed)]
                  and len(published) >= len(confirmed)
-                 and [item['video_id'] for item in projected[:len(published)]] == published))
+                 and recordings.order(projected[:len(published)]) == list(map(recordings.identity, published))))
         append_only = (allow_pending_append and confirmed == desired[:len(confirmed)]
                        and (not attempt or attempt.get('kind') == 'update'
-                            and attempt.get('videos', [])[:len(confirmed)] == [video for _, video in confirmed]
+                            and list(map(recordings.identity, attempt.get('videos', [])[:len(confirmed)]))
+                            == [recording for _, recording in confirmed]
                             or published_append))
         if not matching and not append_only:
             return None
-        addressable = projected[:len(published)] if published_append else baseline['items']
-        for index, item in enumerate(addressable):
-            if item['local_id'] == occurrence_id and item['video_id'] == video_id:
+        addressable = desired[:len(published)] if published_append else confirmed
+        for index, occurrence in enumerate(addressable):
+            if occurrence == selected:
                 return {'provider_id': state['provider_playlist_id'], 'index': index}
         return None
 
@@ -253,9 +267,13 @@ class YouTubeController:
             raise ValueError('More than one playlist has this mirror creation marker')
         return matches[0] if matches else None
 
-    def reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                         movable_video_ids=None, defer_uncertain=False):
+    def reconcile_mirror(self, playlist_id, clients, *, observe_only=False, defer_uncertain=False):
         """Read remote state before any write; one playlist is one bounded worker unit."""
+        if self._saving_import_keys and not observe_only:
+            saved = self.playlists.device_playlist(playlist_id)
+            if saved and any((item['recording_reference'] or '').rpartition(':')[0] in self._saving_import_keys
+                             for item in saved['entries']):
+                return 'pending_transfer'
         with self._mirror_locks[playlist_id]:
             # A handoff can admit a newer local edit while this mirror awaits
             # YouTube. Keep that edit, but leave its remote repair to the current
@@ -266,7 +284,6 @@ class YouTubeController:
             self._mirroring.add(playlist_id)
         try:
             return self._reconcile_mirror(playlist_id, clients, observe_only=observe_only,
-                                          movable_video_ids=movable_video_ids,
                                           defer_uncertain=defer_uncertain)
         finally:
             with self._mirror_locks[playlist_id]:
@@ -320,11 +337,11 @@ class YouTubeController:
                 if latest is not None and latest['local_revision'] == state['local_revision']:
                     baseline = latest['mirror_baseline']
                     attempt = latest['mirror_attempt']
+                    recordings = PlaylistRecordings(latest)
                     baseline_matches = (
                         baseline is not None and attempt is None
                         and baseline.get('local_revision') == latest['local_revision']
-                        and [(item['local_id'], item['video_id']) for item in baseline.get('items', ())]
-                        == [(item['local_id'], item['video_id']) for item in projected])
+                        and recordings.occurrences(baseline['items']) == recordings.occurrences(projected))
                     if not baseline_matches and (
                             attempt is None
                             or attempt.get('kind') == 'published'
@@ -491,13 +508,14 @@ class YouTubeController:
             with self._mirror_locks[playlist_id]:
                 self._mirroring.remove(playlist_id)
 
-    def _same_mirror_target(self, playlist_id, state):
-        current = self.repository.mirror_state(playlist_id)
-        return current is not None and all(current[key] == state[key] for key in (
-            'account_id', 'provider_playlist_id', 'local_revision', 'mirror_attempt', 'mirror_baseline'))
+    def _current_mirror_target(self, state):
+        current = self.repository.mirror_state(state['id'])
+        if current is None or any(current[key] != state[key] for key in (
+                'account_id', 'provider_playlist_id', 'local_revision', 'mirror_attempt', 'mirror_baseline')):
+            return None
+        return current
 
-    def _reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                          movable_video_ids=None, defer_uncertain=False):
+    def _reconcile_mirror(self, playlist_id, clients, *, observe_only=False, defer_uncertain=False):
         state = self.repository.mirror_state(playlist_id)
         if state is None:
             return 'missing'
@@ -538,7 +556,8 @@ class YouTubeController:
             if attempt is not None:
                 if attempt.get('kind') not in ('create', 'radio_launch'):
                     return 'pending'
-                remote_id = self._adopt_marked_create(client, state['title'], attempt['marker'])
+                remote_id = attempt.get('prior_remote') or self._adopt_marked_create(
+                    client, state['title'], attempt['marker'])
                 if remote_id is None:
                     return 'pending_create'
             else:
@@ -571,22 +590,28 @@ class YouTubeController:
                 return 'pending_create'
             state = self.repository.mirror_state(playlist_id)
             projected = self.projection(state)
-        return self._read_mirror(playlist_id, client, state, projected, attempt,
-                                 observe_only=observe_only, movable_video_ids=movable_video_ids)
+        return self._read_mirror(playlist_id, client, state, projected, attempt, observe_only=observe_only)
 
-    def _read_mirror(self, playlist_id, client, state, projected, attempt, *, observe_only, movable_video_ids):
+    def observe_playlist_sources(self, state, projected, remote, tracks):
+        """Retain verified substitutes from a complete read, including a lost write reply."""
+        if not learn_playlist_sources(self.playlists, state, projected, remote, tracks):
+            return state
+        return self._current_mirror_target(state)
+
+    def _read_mirror(self, playlist_id, client, state, projected, attempt, *, observe_only):
         remote_id = state["provider_playlist_id"]
         detail = with_retry(lambda: playlist_if_present(client, remote_id))
-        if not self._same_mirror_target(playlist_id, state):
+        if self._current_mirror_target(state) is None:
             return 'changed'
         if detail is None:
-            if state['scope_kind'] == 'app' and not state['mirror_baseline']:
+            if (state['scope_kind'] == 'app' and not state['mirror_baseline']
+                    and 'prior_remote' not in (attempt or {})):
                 # A newly created playlist can return 404 until YouTube indexes
                 # it. Its saved ID and create attempt must survive that read;
                 # only a previously confirmed mirror can be treated as removed.
                 return 'pending_create'
             absent, detail = with_retry(lambda: absence_after_missing_detail(client, remote_id))
-            if not self._same_mirror_target(playlist_id, state):
+            if self._current_mirror_target(state) is None:
                 return 'changed'
             if not absent and detail is None:
                 return 'pending_remote'
@@ -600,8 +625,17 @@ class YouTubeController:
                      {'kind': 'conflict', 'reason': 'missing_remote', 'observed_at': time.time()})
             return 'missing_remote'
         remote = remote_items(detail)
+        updated = self.observe_playlist_sources(state, projected, remote, detail['tracks'])
+        if updated is None:
+            return 'changed'
+        if updated is not state:
+            state = updated
+            projected = self.projection(state)
+        recordings = PlaylistRecordings(state)
+        projected = recordings.provider_order(projected, remote)
         if (attempt and attempt.get('kind') == 'create' and attempt.get('videos')
-                and [item['video_id'] for item in remote][:len(attempt['videos'])] != attempt['videos']):
+                and recordings.order(remote[:len(attempt['videos'])]) !=
+                    [recordings.identity(video) for video in attempt['videos']]):
             # Creation already included these songs. An unindexed response is
             # not permission to append them a second time. Songs the extension
             # appended after them are expected and never hold this back.
@@ -610,13 +644,16 @@ class YouTubeController:
             # TuneConsole owns generated queues. A saved interrupted update or
             # remote edit is work to repair from this read, never a conflict to
             # ask the listener to resolve. Always use the current local order.
-            return self._repair_mirror(playlist_id, client, state, projected, detail,
-                observe_only=observe_only, movable_video_ids=movable_video_ids)
+            return self._repair_mirror(playlist_id, client, state, projected, detail, observe_only=observe_only)
         return self._reconcile_user_playlist(playlist_id, client, state, projected, detail, remote, attempt,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+                                             observe_only=observe_only)
 
     def _reconcile_user_playlist(self, playlist_id, client, state, projected, detail, remote, attempt, *,
-                                 observe_only, movable_video_ids):
+                                 observe_only):
+        baseline = state['mirror_baseline']
+        recordings = PlaylistRecordings(state)
+        observed = recordings.order(remote)
+        before = recordings.order(baseline['items']) if baseline else []
         if attempt and attempt.get('kind') == 'conflict':
             # A stale read or a substituted Music video can leave an already
             # correct native queue marked conflicted. Recover by observation;
@@ -625,10 +662,16 @@ class YouTubeController:
                     and (detail.get('title') or state['title']) == state['title']):
                 return ('confirmed' if finalize(self.repository.confirm_mirror, playlist_id,
                     self._confirmed_baseline(state, projected, remote, detail=detail)) else 'changed')
-            return 'conflict'
-        baseline = state['mirror_baseline']
+            # A concurrent edit was detected before dispatch. Once the saved
+            # recordings are intact, resume the pending local change normally.
+            if (attempt.get('reason') != 'concurrent_edits' or not baseline
+                    or observed != before or detail.get('title') != baseline['title']):
+                return 'conflict'
         if baseline is None:
-            if remote:
+            # A previously created import can already contain a prefix. Attach
+            # those occurrences to the same local rows and append only the rest.
+            prefix = projected[:len(remote)]
+            if remote and ('prior_remote' not in (attempt or {}) or observed != recordings.order(prefix)):
                 # An unobserved first state of a user playlist cannot justify
                 # removing songs. Generated queues use their saved order above.
                 finalize(self.repository.set_mirror_attempt, playlist_id, state['local_revision'],
@@ -636,34 +679,34 @@ class YouTubeController:
                 return 'conflict'
             if observe_only:
                 return 'pending_create'
-            baseline = {'title': detail.get('title') or state['title'], 'items': [],
-                        'local_revision': state['local_revision'], 'confirmed_at': time.time()}
+            baseline = self._confirmed_baseline(state, prefix, remote, title=detail.get('title') or state['title'])
+            before = observed
             if not finalize(self.repository.confirm_mirror, playlist_id, baseline,
                     attempt_marker=attempt['marker'] if attempt and attempt['kind'] in ('create', 'radio_launch') else None):
                 return 'changed'
             state = self.repository.mirror_state(playlist_id)
             attempt = None
-        before = [(item['video_id'], item['handle']) for item in baseline['items']]
-        observed = [(item['video_id'], item['handle']) for item in remote]
-        # A later read can fill handles omitted from the first confirmed read.
-        # That alone is not a competing playlist edit.
-        remote_changed = ([video for video, _ in observed] != [video for video, _ in before]
-                          or any(old_handle and old_handle != new_handle
-                                 for (_, old_handle), (_, new_handle) in zip(before, observed)))
-        desired = [item['video_id'] for item in projected]
-        remote_videos = [item['video_id'] for item in remote]
+        # Handles address moves and removals. A regenerated handle alone
+        # changes neither playlist membership nor order.
+        remote_changed = observed != before
+        desired = recordings.order(projected)
+        # Music appends the available songs before restoring their positions.
+        # A partial batch must preserve the old sequence on both sides and
+        # contain only requested additional occurrences.
+        pending_order = iter(desired)
         partial_append = (attempt is not None and attempt.get("kind") in ("update", "published")
             and observed != before and attempt.get("local_revision") == state["local_revision"]
-            and desired[:len(before)] == [item[0] for item in before]
-            and observed[:len(before)] == before and not (Counter(remote_videos) - Counter(desired)))
+            and observed[:len(before)] == before and all(song in pending_order for song in before)
+            and not (Counter(observed) - Counter(desired)))
         retry_order = False
         if attempt and attempt.get('kind') == 'update':
             if attempt['local_revision'] != state['local_revision']:
                 # A newer local edit replaces the browser's remaining positive
                 # requirements; already completed additions remain useful work.
                 return self._repair_mirror(playlist_id, client, state, projected, detail,
-                    observe_only=observe_only, movable_video_ids=movable_video_ids)
-            if remote_videos == attempt['videos'] and detail.get('title') == attempt['title']:
+                                           observe_only=observe_only)
+            if (observed == [recordings.identity(video) for video in attempt['videos']]
+                    and detail.get('title') == attempt['title']):
                 confirmed = self._confirmed_baseline(state, projected, remote, detail=detail)
                 return ('confirmed' if finalize(self.repository.confirm_mirror,
                     playlist_id, confirmed, attempt_marker=attempt['marker']) else 'changed')
@@ -684,13 +727,14 @@ class YouTubeController:
                 return 'pending_update'
         return self._apply_user_edits(playlist_id, client, state, projected, detail, remote, baseline,
             import_edits=remote_changed and not partial_append and not retry_order,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+            observe_only=observe_only)
 
     def _recover_update(self, playlist_id, state, projected, remote, detail, attempt):
         """Distinguish a lagging reorder from new edits after a completed append."""
-        intended = Counter(attempt['videos'])
-        pending_removals = Counter(attempt.get('observed') or ()) - intended
-        observed = Counter(item['video_id'] for item in remote)
+        recordings = PlaylistRecordings(state)
+        intended = Counter(map(recordings.identity, attempt['videos']))
+        pending_removals = Counter(map(recordings.identity, attempt.get('observed') or ())) - intended
+        observed = Counter(recordings.order(remote))
         if not (intended - observed) and not (observed - intended - pending_removals):
             if any(not item['handle'] for item in remote):
                 return 'pending_handles'
@@ -701,8 +745,8 @@ class YouTubeController:
             # first so the ordinary import path can adopt intervening additions.
             cursor = iter(remote)
             matched = []
-            for video in attempt['videos']:
-                hit = next((item for item in cursor if item['video_id'] == video), None)
+            for recording in map(recordings.identity, attempt['videos']):
+                hit = next((item for item in cursor if recordings.identity(item['video_id']) == recording), None)
                 if hit is None:
                     break
                 matched.append(hit)
@@ -718,7 +762,7 @@ class YouTubeController:
         return 'conflict'
 
     def _apply_user_edits(self, playlist_id, client, state, projected, detail, remote, baseline, *,
-                          import_edits, observe_only, movable_video_ids):
+                          import_edits, observe_only):
         remote_id = state["provider_playlist_id"]
         desired = [item["video_id"] for item in projected]
         remote_videos = [item["video_id"] for item in remote]
@@ -743,8 +787,8 @@ class YouTubeController:
                 return 'pending_handles'
             # Only an unchanged projected subsequence is safe to import. A local
             # reorder or replacement overlapping remote edits remains unresolved.
-            if [(item['local_id'], item['video_id']) for item in projected] != [
-                    (item['local_id'], item['video_id']) for item in baseline['items']]:
+            recordings = PlaylistRecordings(state)
+            if recordings.occurrences(projected) != recordings.occurrences(baseline['items']):
                 finalize(self.repository.set_mirror_attempt, playlist_id, state['local_revision'],
                          {'kind': 'conflict', 'reason': 'concurrent_edits', 'observed_at': time.time()})
                 return 'conflict'
@@ -754,9 +798,10 @@ class YouTubeController:
             for item in remote:
                 prior = by_handle.get(item['handle'])
                 if prior is None:
-                    prior = next((old for old in remaining if old['video_id'] == item['video_id']), None)
+                    prior = next((old for old in remaining
+                                  if recordings.identity(old['video_id']) == recordings.identity(item['video_id'])), None)
                 if prior is not None:
-                    if prior['video_id'] != item['video_id'] or prior not in remaining:
+                    if recordings.identity(prior['video_id']) != recordings.identity(item['video_id']) or prior not in remaining:
                         return 'pending_handles'
                     remaining.remove(prior)
                     matched.append({**item, 'local_id': prior['local_id']})
@@ -778,8 +823,7 @@ class YouTubeController:
                     state['mirror_baseline'], [{**item} for item in baseline['items']], title=remote_title):
                 return 'changed'
             return 'imported'
-        return self._repair_mirror(playlist_id, client, state, projected, detail,
-            observe_only=observe_only, movable_video_ids=movable_video_ids)
+        return self._repair_mirror(playlist_id, client, state, projected, detail, observe_only=observe_only)
 
     @staticmethod
     def _baseline_unchanged(state, projected, remote, remote_title):
@@ -795,8 +839,7 @@ class YouTubeController:
                           for item, remote_item in zip(projected, remote)]
         return saved_items == observed_items
 
-    def _repair_mirror(self, playlist_id, client, state, projected, detail, *, observe_only=False,
-                       movable_video_ids=None):
+    def _repair_mirror(self, playlist_id, client, state, projected, detail, *, observe_only=False):
         """Reconcile current provider occurrences to the saved local projection."""
         remote_id = state['provider_playlist_id']
         remote = remote_items(detail)
@@ -880,7 +923,6 @@ class YouTubeController:
             client.edit_playlist(remote_id, title=state['title'])
 
         result = restore_playlist_sequence(client, remote_id, desired, saved_membership=True,
-                                            movable_video_ids=movable_video_ids,
                                             restore_missing=restoring_repeats and set(desired).issubset(observed),
                                             validate_target=validate_target)
         if not result.complete:
@@ -897,7 +939,13 @@ class YouTubeController:
 
     def recover_provider_first_playlist(self, client, account_id, remote_id, title, now):
         """Adopt a stopped older write without creating a second remote playlist."""
-        detail = validate_playlist(with_retry(lambda: client.get_playlist(remote_id, limit=None)))
+        detail = with_retry(lambda: playlist_if_present(client, remote_id))
+        if detail is None:
+            absent, detail = with_retry(lambda: absence_after_missing_detail(client, remote_id))
+            if absent:
+                return None
+            if detail is None:
+                raise ValueError('Playlist still listed but unreadable')
         remote_title = detail.get('title') or title
         tracks = detail['tracks']
         remote_items = [{'video_id': track.get('playlistVideoId') or track['videoId'],

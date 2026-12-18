@@ -3,6 +3,7 @@ import math
 import random
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.rec import musical_character, radio_rotation
@@ -10,6 +11,16 @@ from yt_playlist.rec import musical_character, radio_rotation
 VERSION = 4
 RESOLUTION = 50
 NEUTRAL = .5
+END_WIDTH = .35
+
+
+@lru_cache(maxsize=128)
+def energy_window(share):
+    """Anchor each end at 35% width and open linearly to the full range at Both."""
+    # Round the inclusive boundary so a score exactly on it stays eligible.
+    offset = round((share - NEUTRAL) * (1 - END_WIDTH) / NEUTRAL, 12)
+    return (offset, 1.) if offset > 0 else (0., round(1 + offset, 12))
+
 
 @dataclass(frozen=True)
 class Preference:
@@ -39,7 +50,7 @@ def _band_races(share, full_on, rng):
     toward the requested end keeps moderate bands from dominating directional
     sessions while retaining a chance for every permitted band.
     """
-    lower, upper = max(0., share - NEUTRAL), min(1., share + NEUTRAL)
+    lower, upper = energy_window(share)
     half_band = .5 / RESOLUTION
 
     def race(index):
@@ -66,15 +77,15 @@ def permits(value, share):
     """Limit the opposite extreme, opening the full span at Both.
 
     The slider controls session composition, never a song's target/minimum
-    score (#1346). The neutral half-span is shifted only on the opposite side:
-    8% permits 0..0.58; Both permits 0..1; 85% permits 0.35..1. In particular,
-    85% still admits Full On songs scoring 0.72, not just songs scoring 0.85+.
+    score (#1346). 12% permits 0..0.506, Both permits 0..1, and 88% permits
+    0.494..1. A Full On slot can still select a song below the slider value.
     These are ranges on the specialist engineering scale, not probabilities.
     Unknown evidence cannot establish that a song belongs in a Chill session.
     """
     if value is None:
         return share >= NEUTRAL
-    return max(0., share - NEUTRAL) <= value <= min(1., share + NEUTRAL)
+    lower, upper = energy_window(share)
+    return lower <= value <= upper
 
 
 def evidence(track):
@@ -107,17 +118,15 @@ def allows(track, share):
 def selection_value(track, preference):
     """Rank Chill slots using confidence, preserving Both/Full On composition.
 
-    Calm strength is max(confidence*Relax, min(confidence*(1-Energize),
-    confidence*(1-Release))) over available axes. The raw maximum still
-    controls eligibility, so Relax cannot excuse a strongly energetic song.
-    Weak evidence moves toward the least preferred permitted Chill band; it
-    never creates a separate confidence cutoff or changes the stored score.
+    Spread calm evidence over the whole permitted range. Clipping at the upper
+    bound would collapse distinct Relax and Energize contrasts into one band.
+    Raw intensity still controls eligibility, including scheduled lifts.
     """
     if preference is not None and preference.share < NEUTRAL and not preference.full_on:
         calm = chill_evidence(track)
         if calm is None:
             return None
-        return min(preference.share + NEUTRAL, 1 - calm)
+        return energy_window(preference.share)[1] * (1 - calm)
     return evidence(track)
 
 
@@ -173,7 +182,7 @@ def band_priority(value, preference):
     """Order a band by the slot's role in this mix."""
     if preference is None:
         return 0
-    lower, upper = max(0., preference.share - NEUTRAL), min(1., preference.share + NEUTRAL)
+    lower, upper = energy_window(preference.share)
     left, right = (value - .5) / RESOLUTION, (value + .5) / RESOLUTION
     if right < lower or left > upper:
         return math.inf

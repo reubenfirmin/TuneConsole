@@ -40,6 +40,7 @@
             <h3 class="omni-head" x-text="section.title"></h3>
             <template x-for="item in section.rows" :key="item.video_id || item.browse_id">
               <div :class="section.kind === 'song' ? 'music-search-song' : 'music-search-entity'"
+                   :data-curve-video="section.kind === 'song' ? item.video_id : null"
                    :data-video-id="item.video_id || null" :data-catalog-kind="section.kind !== 'song' ? section.kind : null">
                 <template x-if="section.kind === 'song'">{{ song_art(dynamic='item') }}</template>
                 <template x-if="section.kind === 'artist'">{{ artist_thumbnail('item.thumbnail', 'item.title', dynamic=true) }}</template>

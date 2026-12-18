@@ -28,15 +28,17 @@ def prepare(store, now):
     # listening snapshot must not mark a choice missed by the earlier Vibe
     # read as consumed. Choices after this replay's time belong to a later pass.
     inputs = _listening_inputs(store, now)
+    half_life = rec_params.get_param(store, 'choice_halflife_d')
+    retention = rec_params.get_param(store, 'recent_horizon_days')
     source = {'watermark': watermark, 'generation': None, 'timezone': timezone,
+              'retention_days': retention, 'half_life': half_life,
               'context_policy': CONTEXT_POLICY,
               'audio_version': musical_character.VERSION, 'taxonomy_version': genre_catalog.REVISION}
     if (all(previous.get(key) == value for key, value in source.items())
             and previous['at'] <= now < previous['expires_at']
             and not listening_changed(store, previous, now, inputs=inputs)):
         return
-    half_life = rec_params.get_param(store, 'choice_halflife_d')
-    since = now - 4 * half_life * recurring_choice_fit.DAY
+    since = now - min(retention, 4 * half_life) * recurring_choice_fit.DAY
     horizon = rec_params.get_param(store, 'choice_attribution_h') * 3600
     responses = ledger.records('response')
     if any(row['at'] > now for row in responses):
@@ -55,8 +57,9 @@ def prepare(store, now):
     rows = recurring_choice_fit.observations(offers, responses, now, attribution=horizon, since=since)
     vibe_rows = recurring_vibe_selections.observations(store, since, now)
     rows['home_vibe'] = vibe_rows
-    fits = {decision: recurring_choice_fit.fit(choices, now=now, half_life=half_life)
-            for decision, choices in rows.items()}
+    fits = {decision: dict(choices=len(choices), days=len({row.day for row in choices}), contexts={})
+            for decision, choices in rows.items() if decision in ('radio_seed', 'radio_switch')}
+    fits['mix_card'] = recurring_choice_fit.fit(rows['mix_card'], now=now, half_life=half_life)
     fits['home_vibe'] = recurring_vibe_selections.fit(vibe_rows, now=now, half_life=half_life)
     live_checks = {decision: recurring_choice_fit.live_check(choices)
                    for decision, choices in rows.items()}

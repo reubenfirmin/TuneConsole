@@ -97,7 +97,7 @@ function syncMixTuningExpiry() {
   scheduleMixTuningExpiry(Number(panel?.dataset.tuningRemaining || 0));
 }
 
-document.addEventListener('DOMContentLoaded', syncMixTuningExpiry, {signal: homeTuningEvents.signal});
+document.addEventListener('alpine:initialized', syncMixTuningExpiry, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:beforeCleanupElement', event => {
   if (event.detail.elt !== mixTuningPanel) return;
   clearTimeout(mixTuningTimer);
@@ -205,7 +205,7 @@ function updateHomeGenreSelection() {
     : 'Room for a happy accident.';
   syncMixTuningIndicator();
 }
-document.addEventListener('DOMContentLoaded', syncHomeThemes, {signal: homeTuningEvents.signal});
+document.addEventListener('alpine:initialized', syncHomeThemes, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:afterSettle', syncHomeThemes, {signal: homeTuningEvents.signal});
 document.addEventListener('change', event => {
   if (event.target.matches('#home-genre-options input')) {
@@ -214,7 +214,31 @@ document.addEventListener('change', event => {
     filterHomeGenres();
   }
 }, {signal: homeTuningEvents.signal});
+// Snapshot before Alpine closes the dialog. Keep the original grid positions
+// even after scrolling, including the slot occupied by the neutral control.
+function captureVibeMenu(event) {
+  const radio = event.target;
+  if (!radio.matches('#home-vibe-form input[name="vibe"]')) return;
+  const menu = [];
+  radio.form.querySelectorAll('input[name="vibe"]').forEach((option, index) => {
+    if (!option.value) return;
+    const card = option.closest('label');
+    const title = card.querySelector('strong').getBoundingClientRect();
+    const hit = document.elementFromPoint(title.x + title.width / 2, title.y + title.height / 2);
+    if (card.contains(hit)) menu.push([option.value, index + 1]);
+  });
+  radio.dataset.visibleVibes = JSON.stringify(menu);
+}
+document.addEventListener('click', captureVibeMenu, {capture: true, signal: homeTuningEvents.signal});
 document.addEventListener('htmx:configRequest', event => {
+  if (event.detail.elt?.id === 'home-vibe-form') {
+    const radio = event.detail.elt.querySelector('input[name="vibe"]:checked');
+    if (radio?.dataset.visibleVibes) {
+      event.detail.parameters.visible_vibes = radio.dataset.visibleVibes;
+      delete radio.dataset.visibleVibes;
+    }
+    return;
+  }
   if (event.detail.elt?.id !== 'home-mix-form') return;
   if (!event.detail.elt.querySelector('input[name="genres"]:checked')) {
     event.detail.path = '/home/other-genres';

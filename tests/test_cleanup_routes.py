@@ -1,5 +1,6 @@
 """Duplicate and overlap cleanup, deletion guards and undo routes."""
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +10,11 @@ from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.web_support import _client
 from tests.web_consumer_support import install_routes, route_schema, route_store
+
+
+def keep_form(page, keep):
+    choices = re.findall(r"""hx-post="/dupe/keep-one" hx-vals='([^']+)'""", page)
+    return next(form for form in map(json.loads, choices) if form['keep'] == keep)
 
 
 def test_cleanup_distinguishes_unsynced_from_caught_up(route_store, monkeypatch):
@@ -103,9 +109,8 @@ def test_dupe_keep_one_refuses_when_kept_copy_missing(store, monkeypatch, tmp_pa
     # remote: SURV has the track, GONE no longer exists (deleted) -> cannot serve as the kept copy
     client = FakeClient(tracks={"SURV": [_track("v1", "Song", "X")]})
     c = _client(store, lambda: {iid: client})
-    r = c.post("/dupe/keep-one", data={"keep": gone})  # keep the gone one -> refuses to delete survivor
-    assert r.status_code == 422
-    assert 'Refusing to delete' in r.text
+    assert 'Keep this one' not in c.get('/cleanup').text
+    assert c.post("/dupe/keep-one", data={"keep": gone}).status_code == 422
     assert client.deleted == [] and store.playlists.get_playlist(survivor) is not None  # survivor untouched
 
 
@@ -121,7 +126,8 @@ def test_dupe_keep_one_deletes_whole_cluster(store, monkeypatch, tmp_path):
     keep_id, _ = ids[0]
     client = FakeClient(tracks={ytm: [_track("v1", "Song", "X")] for _, ytm in ids})
     c = _client(store, lambda: {iid: client})
-    r = c.post("/dupe/keep-one", data={"keep": keep_id})
+    form = keep_form(c.get('/cleanup').text, keep_id)
+    r = c.post("/dupe/keep-one", data=form)
     assert r.status_code == 200 and r.headers.get("hx-refresh") == "true"   # success -> recompute page
     remaining = {p.provider_playlist_id for p in store.playlists.get_playlists()}
     assert remaining == {"PLa"}                      # only the kept copy survives
@@ -221,7 +227,7 @@ def test_undo_via_dupe_delete(store, monkeypatch, tmp_path):
     client = FakeClient(tracks={"KEEP": [_track("v1", "Song", "X")], "DEL": [_track("v1", "Song", "X")]},
                         catalog={"v1": _track("v1", "Song", "X")})
     c = _client(store, lambda: {iid: client})
-    assert c.post("/dupe/keep-one", data={"keep": keep}).status_code == 200
+    assert c.post("/dupe/keep-one", data=keep_form(c.get('/cleanup').text, keep)).status_code == 200
     aid = store.actions.get_actions()[0].id
     assert "/undo/" in c.get("/actions").text                       # undo offered for the executed delete
     r = c.post(f"/undo/{aid}", follow_redirects=False)

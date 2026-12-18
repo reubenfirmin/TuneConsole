@@ -27,8 +27,8 @@ def store(tmp_path, _schema):
 
 
 def test_2231_full_embedding_rebuild_waits_for_6h_or_50_evidence_changes():
-    previous = {'at': 1000.0, 'rows': 1000, 'config': ('svd', 64, '0', '1')}
-    config = ('svd', 64, '0', '1')
+    previous = {'at': 1000.0, 'rows': 1000, 'config': ['64', '0']}
+    config = ['64', '0']
 
     # Small listening increments (4, 10, 49 plays) within 6 hours do NOT trigger a full rebuild.
     assert not progressive.full_due_values(previous, config, 'fit-1', 'afit-1', 0, 4, 1000.0 + 900)
@@ -40,7 +40,7 @@ def test_2231_full_embedding_rebuild_waits_for_6h_or_50_evidence_changes():
 
     # Missing fit or config change still rebuilds immediately.
     assert progressive.full_due_values(previous, config, '', 'afit-1', 0, 0, 1000.0)
-    assert progressive.full_due_values(previous, ('svd', 128, '0', '1'), 'fit-1', 'afit-1', 0, 0, 1000.0)
+    assert progressive.full_due_values(previous, ['128', '0'], 'fit-1', 'afit-1', 0, 0, 1000.0)
 
     # Basis aged-evidence threshold is also 6 hours.
     assert progressive.basis_reason({'at': 1000.0, 'rows': 1000}, changed=1, has_model=True,

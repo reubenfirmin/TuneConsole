@@ -40,7 +40,7 @@ class ScorecardFacts(Repo):
     def exits(self, since, until, *, kinds):
         placeholders = in_placeholders(kinds)
         return [dict(row) for row in self.conn.execute(
-            'SELECT video_id,position,duration,at FROM player_events '
+            'SELECT id,video_id,position,duration,at,rating_advance FROM player_events '
             f'WHERE kind IN ({placeholders}) AND at>=? AND at<=?', (*kinds, since, until))]
 
     @synchronized

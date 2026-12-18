@@ -1,11 +1,6 @@
 """Focused regression tests for #2230 (metadata_provider_history, recording_relationships, auto_vacuum)."""
-from contextlib import closing
-import json
-from yt_playlist.core import sqlite as sqlite3
 
-import pytest
 
-from yt_playlist.core.migrations import compact_metadata_and_relationship_history, migrate, regular, schema_bootstrap
 from yt_playlist.composition.store import Store
 from yt_playlist.repos import metadata_history, metadata_writes as metadata, recording_relationships
 
@@ -158,7 +153,7 @@ def test_2230_prune_superseded_youtube_version_groups_preserves_user_undo_and_mu
     assert head_status == 'accepted'
 
 
-def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_pages(tmp_path):
+def test_2230_fresh_database_enables_incremental_auto_vacuum_and_reclaims_pages(tmp_path):
     # 1. Brand-new database gets auto_vacuum=INCREMENTAL immediately without needing VACUUM.
     fresh_path = tmp_path / 'fresh.db'
     fresh = Store(fresh_path)
@@ -204,37 +199,3 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
     finally:
         fresh.conn.close()
 
-    # 2. Legacy database with auto_vacuum=0 switches to INCREMENTAL + compacts on upgrade (Change 289).
-    legacy_path = tmp_path / 'legacy.db'
-    legacy = Store(legacy_path)
-    with closing(legacy.conn) as conn:
-        assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 0
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.0)
-        original_changes = regular.CHANGES
-        try:
-            regular.CHANGES = original_changes[:288]
-            migrate(conn, clock=lambda: 1.0)
-        finally:
-            regular.CHANGES = original_changes
-        assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 0
-        assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == 288
-
-        # Seed bloated history before upgrading through Change 289.
-        with conn.atomic():
-            rec_id = conn.execute(
-                "INSERT INTO recordings(identity_key,title,artist,metadata_provider_history) VALUES ('legacy|a','S','A',?)",
-                (json.dumps([[i, 1, 'album', 'youtube', 'select', 'Same', None, i] for i in range(1, 51)]),)
-            ).lastrowid
-
-        legacy.init_schema()
-        assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
-        assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
-        assert conn.execute('SELECT name FROM schema_changes WHERE version=289').fetchone()[0] == (
-            compact_metadata_and_relationship_history.NAME)
-        # Routine unproven select rows from legacy migrations are now pruned by #2624/#2627.
-        compacted = conn.execute(
-            "SELECT id FROM recording_metadata_events WHERE recording_id=? AND operation='select'",
-            (rec_id,)).fetchall()
-        assert compacted == []
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()

@@ -220,6 +220,7 @@ function playerStatus() {
       const advancing = likeStatus === 'DISLIKE';
       if (advancing) this.skipping = true;
       const task = window.tcRatings.enqueue({recordingId, videoId, likeStatus,
+          playing: window.playbackStatus?.snapshot?.now_playing,
           advance: false, listeningChoice: (entry || matchingQueued)?.listeningChoice || ''})
         .then(ok => {
           if (ok) {

@@ -4,7 +4,7 @@
 // alters, blocks, or reorders requests, and it fails open: any error means a lost observation,
 // never a broken page. Ratings include the fetch outcome; other events are raw request intent.
 (function () {
-  var REVISION = 4;
+  var REVISION = 5;
   var previous = window.__tcFetchHook;
   if (previous && previous.revision >= REVISION && !previous.stopped) return;
   if (previous && typeof previous.stop === "function") previous.stop();
@@ -94,17 +94,47 @@
 
   function emitCuration(observation, bodyReady, outcome) {
     if (!observation || hook.stopped) return;
+    var request = ratingRequests.get(observation);
+    if (request) request.settledAt = Date.now();
     bodyReady.then(function (body) {
       try {
         if (hook.stopped) return;
         var text = typeof body === "string" ? body : "";
         var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
         window.postMessage({__tcCuration: Object.assign({}, observation, outcome,
-          extractTarget(observation.kind, text),
+          observation.kind === "rate" ? {} : extractTarget(observation.kind, text),
           {body: text.slice(0, BODY_CAP)})}, targetOrigin);
       } catch (e) {}
     }).catch(function () {});
   }
+
+  // A matching request owns its outcome, even if Music changes the thumbs
+  // optimistically. Leave changes without an observable request to the player.
+  var ratingRequests = new Map();
+  function watchRating(observation, bodyReady) {
+    if (observation.kind !== "rate") return;
+    var action = observation.url.split("/").filter(Boolean).pop();
+    var status = {like: "LIKE", dislike: "DISLIKE", removelike: "INDIFFERENT"}[action];
+    // Request.clone().text() can still be reading when the buttons change.
+    var target = bodyReady.then(function (body) {
+      Object.assign(observation, extractTarget("rate", body));
+      return observation.videoId;
+    }).catch(function () {});
+    for (var [item, request] of ratingRequests) {
+      if (request.settledAt && Date.now() - request.settledAt >= 1000) ratingRequests.delete(item);
+    }
+    ratingRequests.set(observation, {status: status, target: target});
+  }
+  hook.matchesThumb = async function (video, brand, status) {
+    for (var [item, request] of ratingRequests) {
+      if (!item.brandKnown || item.brandId !== brand || request.status !== status ||
+          (request.settledAt && Date.now() - request.settledAt >= 1000)) continue;
+      if (await request.target !== video) continue;
+      ratingRequests.delete(item);
+      return true;
+    }
+    return false;
+  };
 
   function buildObservation(url) {
     var kind = matchUrl(url);
@@ -121,11 +151,12 @@
     var observation = null;
     var bodyReady = Promise.resolve("");
     try {
-      var url = typeof input === "string" ? input : ((input && input.url) || "");
+      var url = typeof input === "string" ? input : ((input && (input.url || input.href)) || "");
       observation = buildObservation(url);
       if (observation) {
         bodyReady = readBody(init && init.body !== undefined ? init.body : undefined,
           init && init.body !== undefined ? null : input);
+        watchRating(observation, bodyReady);
       }
     } catch (e) {}
     if (observation && observation.kind !== "rate") emitCuration(observation, bodyReady, {phase: "intent"});
@@ -162,6 +193,7 @@
         var observation = buildObservation(url);
         if (observation) {
           var bodyReady = readBody(body, null);
+          watchRating(observation, bodyReady);
           if (observation.kind !== "rate") {
             emitCuration(observation, bodyReady, {phase: "intent"});
           } else if (typeof this.addEventListener === "function") {

@@ -12,7 +12,7 @@
   {% if action_result['copy'].skipped_video_ids %}
   <p>Skipped songs:</p>
   <ul>{% for video in action_result['copy'].skipped_video_ids %}
-    <li><a href="https://music.youtube.com/watch?v={{ video|urlencode }}" target="_blank" rel="noopener">{{ video }}</a></li>
+    <li data-curve-video="{{ video }}"><a href="https://music.youtube.com/watch?v={{ video|urlencode }}" target="_blank" rel="noopener">{{ video }}</a></li>
   {% endfor %}</ul>
   {% endif %}
   {% endif %}

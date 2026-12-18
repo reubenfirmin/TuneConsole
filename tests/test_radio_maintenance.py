@@ -4,7 +4,7 @@ from copy import deepcopy
 from threading import Event, current_thread
 
 from tests.derived_rating_support import seed_dislike, seed_like
-from tests.test_radio_queue_rotation import _start, queue_radio, silent_extension  # noqa: F401
+from tests.test_radio_queue_rotation import _start, queue_radio, rotation_library, silent_extension  # noqa: F401
 
 
 def test_slow_metadata_reader_keeps_writer_and_stop_available(queue_radio, monkeypatch):

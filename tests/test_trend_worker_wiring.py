@@ -5,20 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.rec import model_selection, rec_worker
+from yt_playlist.rec import rec_worker
 from yt_playlist.composition import model_composition, pool_composition
 
 
 @pytest.mark.parametrize("module,method,warning", [
     (model_composition, "preparation", None),
-    (model_selection, "maintain", "automatic model comparison failed"),
     (pool_composition, "scheduled", "rec bundle preparation failed"),
-], ids=["models", "model-selection", "mode-bundles"])
+], ids=["models", "mode-bundles"])
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
 def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, module, method, warning, fail):
     monkeypatch.setattr(model_composition, "preparation", lambda owner:
         SimpleNamespace(rebuild=lambda now, **options: {}))
-    monkeypatch.setattr(model_selection, "maintain", lambda *args, **kwargs: None)
     monkeypatch.setattr(pool_composition, "scheduled", lambda *args, **kwargs: False)
     calls = []
 

@@ -237,8 +237,6 @@ def read_snapshot(source, make_reader, *, dependencies=None, memo=None,
                 generation = getattr(source, '_database_generation', 0)
                 if source._db_path is None:
                     source._copy_memory_to(reader)
-                elif read_transaction and hasattr(source, '_pin_reader'):
-                    source._pin_reader(reader.conn)
                 else:
                     establish_committed_view(reader.conn, pinned=read_transaction)
                 committed = not read_transaction and source._db_path is not None

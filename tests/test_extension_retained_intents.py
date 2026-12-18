@@ -9,7 +9,7 @@ import pytest
 @pytest.mark.parametrize('scenario', [
     'controls_restart', 'navigation_restart', 'navigation_lost_reply', 'queue_restart', 'queue_one_way',
     'queue_enforce_retires_on_confirmation_across_restart', 'next_restart',
-    'next_document_changed', 'superseded', 'expired', 'local_handoff', 'context_restart', 'album_context_restart',
+    'next_document_changed', 'next_pause_restart', 'superseded', 'expired', 'local_handoff', 'context_restart', 'album_context_restart',
 ])
 def test_retained_extension_work(scenario):
     node = shutil.which('node')
@@ -71,7 +71,7 @@ const make = () => {
   const musicTabs={list:async()=>present?[tab]:[],coordinate:fn=>Promise.resolve().then(fn),
     suppressBeforeUnload:async()=>null,navigateLoaded:async()=>false};
   const sensors={ping:async()=>({ok:ready||scenario.startsWith('next'),reply:{receiverRevision:
-    ready||scenario.startsWith('next')?34:0,documentToken,mainRevision:30}}),inject:async()=>{}};
+    ready||scenario.startsWith('next')?38:0,documentToken,mainRevision:35}}),inject:async()=>{}};
   const output=[];
   const playback=vm.runInContext('createPlayback',context)({origin:'https://music.youtube.com',
     appOrigin:'http://127.0.0.1:8765',musicTabs,sensors,send:frame=>{output.push(frame);return true;},warn:()=>{}});
@@ -151,6 +151,11 @@ const observe = async (worker, extra={}) => {
     await worker.playback.next('first','main',false,'PL',2);
     const first=sent.find(frame=>frame.type==='next');assert(first.intentId);
     assert(saved['next-intent']);
+    if(scenario==='next_pause_restart') {
+      await worker.playback.playPause({action:'pause',...guards});
+      assert.equal(saved['next-intent'],null);
+      assert.equal(sent.at(-1).action,'pause');
+    }
     worker=make();ready=true;
     if(scenario==='next_document_changed')documentToken='new-document';
     await worker.playback.tick();

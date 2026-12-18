@@ -54,11 +54,9 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
     native = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps(videos[:3])).replace(
         '__HOLD_REFRESH__', 'false')
     native += '''<script>
-      document.querySelector('ytmusic-player-bar .next-button button').onclick = () => {
-        fixture.nativeClicks = (fixture.nativeClicks || 0) + 1;
-        fixture.nativeNextAt = Date.now();
-        fixture.advanceNative(); void document.querySelector('video').play();
-      };
+      document.querySelector('ytmusic-app').addEventListener('yt-navigate', () => {
+        fixture.navigationAt = Date.now();
+      });
       document.querySelector('video').addEventListener('timeupdate', () => {
         const video = document.querySelector('video');
         if (fixture.videoId === fixture.nativeIds[1] && !video.paused && video.readyState >= 2 &&
@@ -125,17 +123,15 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
         assert skip_frames[0]['videoId'] == videos[0]
         assert skip_frames[0]['playlist'] == 'PL_MIRROR_1' and skip_frames[0]['queueIndex'] == 0
         assert h.bridge.now_playing['playback_id'] == retained_token
-        if not stale_native:
-            assert music.evaluate('fixture.nativeClicks') == 1
-            assert h.bridge.now_playing['playback_id'] == retained_token
+        assert music.evaluate('fixture.watchCommands.map(w => w.videoId)') == [videos[1]]
+        assert music.evaluate('fixture.clicks') == []
         artifacts = Path(pytestconfig.getoption('--output'))
         artifacts.mkdir(parents=True, exist_ok=True)
         (artifacts / f'prepared-skip-{stale_native}.json').write_text(json.dumps({
             'click_to_successor_audio_ms': audio_at - clicked_at,
             'planning_still_blocked': True, 'play_dispatches': len(dispatches),
             'stale_native': stale_native,
-            'click_to_native_next_ms': music.evaluate('fixture.nativeNextAt || null') - clicked_at
-                if not stale_native else None,
+            'click_to_navigation_ms': music.evaluate('fixture.navigationAt') - clicked_at,
         }, indent=2))
         if repeat_skip:
             # The first playing report can still be waiting behind the held
@@ -170,7 +166,8 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
                     return state?.entry.videoId === expected.primary_video_id && !state.paused && state.index === 2 &&
                         state.entry.occurrenceId === expected.id && state.entry.recordingId === expected.recording_id;
                 }''', arg=saved_before_second['entries'][2], timeout=5000)
-                assert music.evaluate('fixture.nativeClicks') == 2 and len(dispatches) == 1
+                assert music.evaluate('fixture.watchCommands.map(w => w.videoId)') == videos[1:3]
+                assert music.evaluate('fixture.clicks') == [] and len(dispatches) == 1
                 assert len(skip_frames) == 2 and all('id' not in frame for frame in skip_frames)
                 assert h.bridge.now_playing['playback_id'] == retained_token
                 assert h.bridge.now_playing['video_id'] == videos[2]
@@ -181,7 +178,7 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
                 finish_write.set()
                 (artifacts / 'second-prepared-skip.json').write_text(json.dumps({
                     'player': page.evaluate('window.playbackController.state()'),
-                    'native': music.evaluate('({video: fixture.videoId, clicks: fixture.nativeClicks})'),
+                    'native': music.evaluate('({video: fixture.videoId, watches: fixture.watchCommands})'),
                     'bridge': h.bridge.now_playing, 'starts': starts,
                     'plays': [event['video_id'] for event in h.store.history.play_events_since(0)],
                     'saved': saved_before_second['entries'],

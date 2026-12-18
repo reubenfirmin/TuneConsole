@@ -23,6 +23,25 @@ from yt_playlist.util.matching import identity_key
 from yt_playlist.util.navigation import track_url
 
 
+def test_related_artist_settings_save_and_reset(live_app, store, page, request):
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.goto(live_app + '/taste#settings/features')
+    page.get_by_role('tab', name='Related artists', exact=True).click()
+    expect(page.locator('#param-artist_provider_scale')).to_be_visible()
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'related-artist-settings.png'))
+    for name in ('artist_content_weight', 'artist_edge_weight', 'artist_youtube_weight', 'artist_provider_scale'):
+        slider = page.locator(f'#param-{name}')
+        expect(slider).to_be_visible()
+        spec = rec_params.PARAMS_BY_NAME[name]
+        with page.expect_response(lambda response: response.url.endswith('/taste/param') and response.ok):
+            slider.press('ArrowRight')
+        assert rec_params.get_param(store, name) == pytest.approx(spec.default + spec.step)
+        with page.expect_response(lambda response: response.url.endswith('/taste/reset-param') and response.ok):
+            page.locator(f'button[data-target="param-{name}"]').click()
+        assert rec_params.get_param(store, name) == spec.default
+    expect(page.locator('#out-param-artist_provider_scale')).to_have_text('65%')
+
+
 def test_profile_explains_the_four_listening_layers(store, page, request):
     rec_params.set_param(store, 'now_min_events', 4)
     rec_params.set_param(store, 'session_halflife_h', 2.5)
@@ -54,7 +73,7 @@ def test_profile_explains_the_four_listening_layers(store, page, request):
     expect(current).to_contain_text('30 minutes of inactivity')
     expect(current).to_contain_text('No active listening yet.')
     expect(current).to_contain_text('at least 4 distinct tracks')
-    expect(current).to_contain_text('On Air')
+    expect(current).to_contain_text('choose music groups')
     today = explanation.get_by_role('region', name='TODAY', exact=True)
     expect(today).to_contain_text('halves every 2.5 hours')
     expect(today).to_contain_text('No listening recorded today.')
@@ -91,11 +110,13 @@ def test_profile_explains_the_four_listening_layers(store, page, request):
 
     for index, key in enumerate(groups[0][1][:3] + groups[1][1][:1]):
         video_id = key.split('|')[0].replace(' ', '-')
+        store.history.record_play_event(account, key, video_id, -86400. + index, source_timezone='UTC')
         store.history.record_play_event(account, key, video_id, (index + 1) / 10, source_timezone='UTC')
 
     page.reload()
+    expect(current).to_contain_text('4 eligible matches for group recommendations (4 required).')
+    expect(today).to_contain_text('0 of 4 eligible matches.')
     for reading in (current, today):
-        expect(reading).to_contain_text('4 eligible matches for group recommendations (4 required).')
         expect(reading).to_contain_text('4 distinct tracks matched.')
         expect(reading.locator('.layer-ribbon .seg')).to_have_count(2)
     for reading in (current, today):
@@ -505,9 +526,8 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     expect(ranking.locator(':scope > thead th')).to_have_text(
         ['Song', 'Higher preferences', 'First capture'])
     held = ranking.locator('td[data-outcome="score"]').first
-    runner_up = ranking.locator(':scope > tbody > tr:not(.taste-experiment-detail-row)').filter(
-        has_text='Score 0.9625').locator(':scope > th a').first.inner_text()
-    assert runner_up in {'A4', 'A5', 'A6', 'A7'}
+    # Same explicit genre preference, no listener evidence distinguishing A4 and A5.
+    runner_up = 'A5'
     expect(held).to_contain_text('Preference strength lowered its score.')
     expect(held).to_contain_text(f'It stayed ahead of {runner_up}.')
     expect(held).not_to_contain_text('Recent genre, era, and artist influence')
@@ -515,10 +535,10 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     factors.locator(':scope > summary').click()
     expect(factors.get_by_text('Applied preference factor')).to_be_visible()
     expect(page.get_by_role('heading', name=re.compile('^Changed results'))).to_be_visible()
-    expect(factors.get_by_text('This song matches your playlists, listening history and preferences.').first).to_be_visible()
+    expect(factors.get_by_text('This song was ranked using listener evidence and your controls.').first).to_be_visible()
     allocation = factors.locator('.taste-experiment-allocation').first
     expect(allocation.locator('p').first).not_to_be_visible()
-    expect(factors.get_by_text(f'It stayed ahead of {runner_up} in Taste matches (1.0500 vs 0.9625).')).to_be_visible()
+    expect(factors.get_by_text(f'It stayed ahead of {runner_up} in Taste matches (both scored 0.3243, so category order broke the tie).')).to_be_visible()
     unchanged = factors.locator('.taste-experiment-unchanged-factors')
     expect(unchanged.get_by_role('table')).not_to_be_visible()
     unchanged.locator('summary').click()

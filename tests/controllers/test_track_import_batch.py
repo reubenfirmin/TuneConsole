@@ -12,6 +12,24 @@ def song(video, **values):
                 credits=[{'name': 'Artist', 'id': 'performer'}], **values)
 
 
+def test_playlist_video_batch_matches_once_and_preserves_occurrences(store, monkeypatch):
+    reads = []
+    local = store.tracks.local_sources
+    monkeypatch.setattr(local, 'has_local_sources', lambda: True)
+    monkeypatch.setattr(local, 'local_youtube_metadata_sources', lambda videos: reads.append(videos) or [])
+    videos = [song(str(i), album='Album', recording_reference=f'slot-{i}') for i in range(7)]
+    videos.append(dict(videos[0], recording_reference='repeat'))
+    entries = store.playlists.video_entries(iter(videos))
+    assert reads == [tuple(str(i) for i in range(7))]
+    assert [ref for _, _, ref in entries] == [v['recording_reference'] for v in videos]
+    assert entries[0][:2] == entries[-1][:2]
+    ids = store.tracks.track_ids_for_videos([v['video_id'] for v in videos])
+    assert [source for source, _, _ in entries] == [ids[v['video_id']] for v in videos]
+    reads.clear()
+    assert store.playlists.video_entries(videos) == entries
+    assert not reads
+
+
 def test_unchanged_playlist_reuses_order_and_only_writes_changed_sources(store, monkeypatch):
     items = [song(video, library=False, album_browse_id='release', album='Album') for video in ('a', 'b', 'a')]
     tracks = store.tracks

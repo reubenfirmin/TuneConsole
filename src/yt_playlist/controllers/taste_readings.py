@@ -105,7 +105,6 @@ class TasteReadings:
             facts = reading[window]
             keys.update(row['key'] for row in facts['songs'])
             keys.update(key for row in facts['mixes']['rows'] for key in row['keys'])
-            keys.update(row['key'] for direction in ('up', 'down') for row in facts['moves'][direction])
         metadata = self.q.query.tracks_by_keys(sorted(keys), include_local=True) if keys else {}
         reading['tracks'] = {key: {'title': key.partition('|')[0], 'artist': key.partition('|')[2],
                                   **metadata.get(key, {})} for key in keys}
@@ -176,8 +175,7 @@ class TasteReadings:
             artist_shares=self._artist_shares(), modes=self.mode_layers(now), activity_sources=self._sources(now))
 
     def engine_panel(self):
-        return display.engine_panel(self.q.model.rec_vectors_count(), self.q.settings.get_setting('rec_dim'),
-            self.q.settings.get_setting('rec_embed_method'), default_dimension=self.configuration.training_dim)
+        return {"dim": int(self.q.settings.get_setting("rec_dim") or self.configuration.training_dim)}
 
     def playlist_influence_panel(self, top=8):
         taste = self.a.playlist_taste()
@@ -209,8 +207,7 @@ class TasteReadings:
         tilts = {'session': None, 'transient': None}
         genres, axes = {}, {}
         if matrix is not None:
-            tilts = {'session': self.a.session_tilt(now, matrix, index),
-                     'transient': self.a.transient_tilt(now, matrix, index, sources, feedback)}
+            tilts['transient'] = self.a.transient_tilt(now, matrix, index, sources, feedback)
         activity_keys = set().union(*(tracks for period in activity.values() for tracks in period.values()))
         if activity_keys:
             lookup_keys = [*keys, *activity_keys] if matrix is not None else list(activity_keys)

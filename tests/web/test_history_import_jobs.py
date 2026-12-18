@@ -177,7 +177,7 @@ def test_slow_import_keeps_requests_and_bridge_replies_responsive_and_serializes
             finally:
                 release.set()
             assert 'Import complete' in first.result(timeout=3).text
-            assert 'Spotify history import is running in the background' in second.result(timeout=3).text
+            assert 'Your Spotify import is underway' in second.result(timeout=3).text
             assert ctx.work.wait(2)
             assert second_entered.is_set()
             assert 'Spotify import complete' in client.get('/import/spotify/status').text
@@ -210,7 +210,7 @@ def test_import_error_is_terminal_visible_and_keeps_retry_form(store, monkeypatc
             progress = client.get('/import/history/status?source=' + source).text
             assert 'Choose the file to try again.' in progress and 'bad' not in progress
         else:
-            assert 'Spotify history import is running in the background' in response.text
+            assert 'Your Spotify import is underway' in response.text
             assert ctx.work.wait(2)
             terminal = client.get('/import/spotify/status').text
             assert 'Spotify history import stopped.' in terminal and 'bad' not in terminal

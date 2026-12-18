@@ -31,7 +31,9 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
       if (!current()) return {ok: false};
       const results = await chrome.scripting.executeScript({
         target: {tabId: tab.id}, world: "MAIN",
-        func: frame => window.__tcRadioSession.update(frame),
+        // A navigation between injections leaves a new document. Returning
+        // no result lets the retained command install the observer again.
+        func: frame => window.__tcRadioSession?.update(frame),
         args: [{playlist: frame.playlist, videoIds: frame.videoIds,
           videoIdGroups: frame.videoIdGroups ?? null,
           refresh: !!frame.refresh && !deferRefresh, forceRefresh,
@@ -62,6 +64,7 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
       nativeIndex: native.selectedIndex ?? null, playerPlaylist: String(result.player?.playlist_ytm_id ?? '').slice(0, 64),
       playerVideo: String(result.player?.video_id ?? '').slice(0, 16), attempts: result.refreshRequest?.attempts ?? null,
       endpoint: String(result.endpointState ?? '').slice(0, 32),
+      mismatch: String(result.mismatch ?? '').slice(0, 120),
       enforce: String(result.enforce?.status ?? '').slice(0, 32),
       refreshError: String(result.refreshRequest?.error ?? '').slice(0, 200)};
     const summary = JSON.stringify([frame.playlist, frame.videoIds?.length, result.ok, result.error,
@@ -77,10 +80,12 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
     return {...result, done: result.playback_synced === true && !result.enforce?.needed};
   }
 
-  async function cancelTab(tabId) {
+  async function cancelTab(tabId, disconnected = false) {
+    if (!chrome.scripting?.executeScript) return;
     await chrome.scripting.executeScript({
       target: {tabId}, world: "MAIN",
-      func: () => window.__tcRadioSession?.cancel(),
+      func: disconnected => window.__tcRadioSession?.cancel({disconnected}),
+      args: [disconnected],
     });
   }
 

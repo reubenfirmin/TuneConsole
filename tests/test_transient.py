@@ -67,7 +67,7 @@ def test_blended_leans_batch_metadata_and_keep_event_denominators_and_artist_rul
     play_b = strength(6, 'play_transient_w', 'play_halflife_d')
     like = strength(7, 'like_transient_w', 'like_halflife_d')
     skip = strength(9, 'skip_transient_w', 'skip_halflife_d')
-    expected = {'genre:jazz': 2*mood+play_a+play_b+like-skip,
+    expected = {'genre:jazz': 2*mood+max(play_a, play_b)+like-skip,
                 'era:1960': mood+play_a, 'era:1970': mood+play_b+like-skip,
                 'artist:A': mood+play_a, 'artist:B': mood+play_b+like}
     assert transient.facet_leans(store, now) == pytest.approx(expected)

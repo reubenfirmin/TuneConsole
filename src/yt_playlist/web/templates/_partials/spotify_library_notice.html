@@ -4,8 +4,8 @@
   <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
        onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
   <div class="alert-body">
-    <span class="alert-title"><strong>Spotify import is running.</strong> You can keep using TuneConsole while it checks your library.</span>
-    <div class="alert-foot"><a class="btn btn-sm alert-go" href="/setup?tab=import&amp;source=spotify-library">View status</a></div>
+    <span class="alert-title"><strong>Spotify playlists and albums</strong></span>
+    <div class="alert-foot"><a class="btn btn-sm alert-go" href="/setup?tab=import">View status</a></div>
   </div>
 </div>
 {% elif job.status == 'done' %}
@@ -16,8 +16,7 @@
   <span class="alert-cover"><img src="/static/nag/spotify-import.webp" alt="" loading="lazy"
        onerror="this.closest('.alert-cover').classList.add('no-art'); this.remove()"></span>
   <div class="alert-body">
-    <span class="alert-title"><strong>Spotify import complete.</strong> Review what was added, skipped, and unmatched.
-      {% if job.report.playlists_failed %}Some playlists need a retry.{% endif %}</span>
+    <span class="alert-title"><strong>Spotify playlists and albums import complete.</strong></span>
     <div class="alert-foot"><a class="btn btn-sm alert-go" href="/import/spotify-library/report">View report</a></div>
   </div>
 </div>

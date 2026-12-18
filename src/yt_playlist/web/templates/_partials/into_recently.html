@@ -39,7 +39,7 @@
   {% if card.songs %}
   <ol class="into-songs" aria-label="Songs for {{ card.display }}">
     {% for song in card.songs %}
-    <li class="into-song">
+    <li class="into-song" data-curve-recording="{{ song.recording_id or '' }}" data-curve-video="{{ song.video_id or '' }}">
       {% from '_partials/thumbnails.html' import track_thumbnail %}
       {{ track_thumbnail(song.thumbnail, song.title, recording_id=song.recording_id, video_id=song.video_id, css='into-song-art') }}
       <a class="into-song-title" href="{{ track_url(song) }}" title="{{ song.title }}">{{ song.title }}</a>

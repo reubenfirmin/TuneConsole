@@ -24,11 +24,12 @@ class _Build:
 
 class RoadTripDrafts:
     def __init__(self, repository, transitions, acquisition, *, now, work, spawn,
-                 artist_genre, served, identity, record, identity_keys=None):
+                 artist_genre, served, identity, record, draft_recordings, identity_keys=None):
         self.repository, self.transitions, self.acquisition = repository, transitions, acquisition
         self.now, self.work, self.spawn = now, work, spawn
         self.artist_genre, self.served, self.identity, self.record = artist_genre, served, identity, record
         self.identity_keys = identity_keys
+        self.draft_recordings = draft_recordings
         self._lock = threading.RLock()
         self._jobs = {}
 
@@ -228,6 +229,12 @@ class RoadTripDrafts:
                             "own_pct": state.get("own_pct"),
                             "familiarity_pct": state.get("familiarity_pct"),
                             "targets": state.get("targets"), "blacklist_genres": state.get("blacklist_genres")})
+        # Drafts retain recording keys. Resolve them together when rendering
+        # so reopening a draft also follows current catalog redirects.
+        keys = {track['key'] for track in tracks if track.get('key')}
+        if keys:
+            ids = self.draft_recordings(keys)
+            tracks = [{**track, 'recording_id': ids.get(track.get('key'))} for track in tracks]
         return {"tracks": tracks, "recipe_id": rid, "state": state}
 
     def delete(self, recipe_id, *, recipe=False):

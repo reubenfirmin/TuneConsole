@@ -14,7 +14,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from starlette.concurrency import run_in_threadpool
 
-from yt_playlist.web.routes.bridge import playback_snapshot
+from yt_playlist.web.routes.bridge import playback_snapshot, record_levels
 from yt_playlist.web.routes.radio_session import radio_snapshot
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ NOW_PLAYING_EXPIRY_S = 8.0
 PAUSED_NOW_PLAYING_EXPIRY_S = 30.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
-    'playlist_ytm_id', 'playlist_context', 'queue_item',
+    'playlist_ytm_id', 'playlist_context', 'queue_item', 'correcting_queue',
     'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail', 'metadata_verified',
     'album_browse_id', 'album_context',
     'duration', 'duration_verified', 'playback_id', 'playback_failure',
@@ -66,6 +66,7 @@ class _LiveClient:
     maintenance: bool = False
     sync: bool = False
     pending: set[str] = field(default_factory=lambda: {'playback'})
+    levels: dict = field(default_factory=dict)
     closed: bool = False
 
 
@@ -161,6 +162,30 @@ class LiveEvents:
                 targets.append((client.loop, client.wake))
         for loop, wake in targets:
             self._wake_client(loop, wake)
+
+    def playback_levels(self, recording, play_id, bucket_count, levels, base):
+        # Slow sockets need the latest value for each heard bucket. A single
+        # latest sample would lose earlier buckets while the socket is busy.
+        targets = []
+        with self._lock:
+            for client in self._clients:
+                update = client.levels.setdefault((recording, play_id, bucket_count), {'levels': {}})
+                if base is not None:
+                    update['base'] = base
+                for level in levels:
+                    update['levels'][level[0]] = level
+                if 'playback-levels' not in client.pending:
+                    client.pending.add('playback-levels')
+                    targets.append((client.loop, client.wake))
+        for loop, wake in targets:
+            self._wake_client(loop, wake)
+
+    def pop_levels(self, client):
+        with self._lock:
+            updates, client.levels = client.levels, {}
+        return [{**update, 'recording_id': recording, 'play_id': play_id, 'bucket_count': count,
+                 'levels': list(update['levels'].values())}
+                for (recording, play_id, count), update in updates.items()]
 
     def bridge_changed(self, kind: str, previous=None, current=None) -> None:
         if kind == 'touch' or (kind == 'observe' and not _is_significant_observation(previous, current)):
@@ -287,6 +312,10 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                     ready = live.pop_ready(client)
                     if ready:
                         for topic in ready:
+                            if topic == 'playback-levels':
+                                if updates := live.pop_levels(client):
+                                    await socket.send_json({'type': topic, 'state': updates})
+                                continue
                             if topic == 'radio' and not client.radio:
                                 continue
                             if topic == 'maintenance' and not client.maintenance:
@@ -341,6 +370,9 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                         live.set_maintenance(client, bool(message.get('maintenance')))
                     if 'sync' in message:
                         live.set_sync(client, bool(message.get('sync')))
+                elif kind == 'playback-levels':
+                    await run_in_threadpool(record_levels, ctx, message.get('localId'),
+                                            message.get('playId'), message.get('bucketCount'), message.get('levels'))
                 elif kind == 'heartbeat':
                     handler = getattr(ctx, 'on_ws_heartbeat', None)
                     if callable(handler):

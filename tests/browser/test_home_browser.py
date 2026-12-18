@@ -13,26 +13,20 @@ def prepare_home(store, now=1):
     prepare_current_home(store, now)
 
 
-def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, page, monkeypatch):
+def test_library_sync_leaves_home_in_place_until_next_visit(live_app, store, page):
     from playwright.sync_api import expect
 
     from tests.onboarding_support import publish_live_mix_inputs, publish_personal_album
-    from yt_playlist.rec import account_growth
 
     returning_listener(store, 'albums')
     publish_personal_album(store, now=1, count=2)
     store.settings.set_setting('last_sync_at', '1')
     store.onboarding_progress.record(1, usable=('discover',))
-    active_job, errors = [], []
+    errors, sync_requests = [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('https://**', lambda route: route.abort())
-    page.route('**/sync/active', lambda route: route.fulfill(json={'job_id': 91} if active_job else {}))
-
-    def complete_sync(route):
-        active_job.clear()
-        route.fulfill(content_type='text/event-stream', body='data: {"type":"end","outcome":"complete"}\n\n')
-
-    page.route('**/sync/events/91', complete_sync)
+    page.on('request', lambda req: sync_requests.append(req.url)
+            if '/sync/' in req.url or 'x-home-refresh' in req.headers else None)
 
     page.goto(live_app + '/')
     expect(page.get_by_role('tab', name='Long play')).to_have_attribute('aria-selected', 'true')
@@ -44,9 +38,15 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
 
     publish_live_mix_inputs(store, now=2)
     store.settings.set_setting('last_sync_at', '2')
-    with page.expect_response(lambda response: response.request.headers.get('x-home-refresh') == 'sync'):
-        active_job.append(91)
-        page.evaluate("window.dispatchEvent(new CustomEvent('sync-status', {detail: {job_id: 91}}))")
+    page.evaluate("""() => {
+        window.originalHome = document.getElementById('home');
+        window.dispatchEvent(new CustomEvent('sync-status', {detail: {job_id: 91}}));
+    }""")
+    expect(page.get_by_role('tab', name='Long play')).to_have_attribute('aria-selected', 'true')
+    expect(page.get_by_role('heading', name='Your next record')).to_be_visible()
+    assert page.evaluate("originalHome.isConnected")
+    assert not sync_requests
+    page.reload()
 
     expect(page.get_by_role('tab', name='Mix tapes')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('region', name='Made for your library')).to_be_visible()

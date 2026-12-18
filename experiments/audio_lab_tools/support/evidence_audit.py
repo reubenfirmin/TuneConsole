@@ -55,7 +55,7 @@ def snapshot(db, output):
         # Use the same relational overlay as the track route, on the already
         # pinned, query-only connection. This facade cannot initialize a Store
         # or run migrations against the account.
-        overlay = VibePredictionsRepo(SimpleNamespace(conn=conn, _lock=RLock()))
+        overlay = VibePredictionsRepo(SimpleNamespace(conn=conn, _lock=RLock(), _read_only=True))
         for row in queries.profiled_recordings(conn):
             profile = json.loads(profile_files.read(conn, 'recording', row['identity_key']))
             overlay_profiles({row['identity_key']: profile}, overlay.overlay_rows([row['identity_key']]))

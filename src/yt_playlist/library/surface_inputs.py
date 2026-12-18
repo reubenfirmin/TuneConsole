@@ -7,16 +7,14 @@ from yt_playlist.rec.taste_context import content_taste
 from yt_playlist.rec.surface_values import _catalog_scores
 
 
-def score_candidates(store, taste, keys, matrix, index, now, include_traces=False, *, mix_listening=None):
+def score_candidates(store, taste, keys, matrix, index, now, include_traces=False):
     if include_traces:
         return score_with_traces(store, taste, keys, matrix, index, now)
-    scores = personalized_track_components(store, taste, matrix, index, now,
-                                           mix_listening=mix_listening)['combined']
-    return _apply_axis_weights(store, {keys[i]: float(scores[i]) for i in range(len(keys))}, now,
-                               recent={} if mix_listening is not None else None)
+    scores = personalized_track_components(store, taste, matrix, index, now)['combined']
+    return _apply_axis_weights(store, {keys[i]: float(scores[i]) for i in range(len(keys))}, now)
 
 
-def content_scores(store, plays, now, *, mix_listening=None):
+def content_scores(store, plays, now):
     snapshot = store.rec_model.content_generation()
     taste = content_taste(store, snapshot=snapshot, now=now)
     if not taste:
@@ -29,8 +27,6 @@ def content_scores(store, plays, now, *, mix_listening=None):
     candidates = [(i, key) for i, key in enumerate(keys) if key in owned and key not in collaborative]
     if not candidates:
         return {}
-    scores = personalized_track_components(store, taste, matrix, index, now, content_only=True,
-                                           mix_listening=mix_listening)['combined']
-    fit = _apply_axis_weights(store, {key: float(scores[i]) for i, key in candidates}, now,
-                              recent={} if mix_listening is not None else None)
+    scores = personalized_track_components(store, taste, matrix, index, now, content_only=True)['combined']
+    fit = _apply_axis_weights(store, {key: float(scores[i]) for i, key in candidates}, now)
     return _catalog_scores(fit, plays)

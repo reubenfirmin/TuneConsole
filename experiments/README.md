@@ -6,6 +6,23 @@ The [audio history](audio_lab/README.md) records the sequence of studies;
 and decisions. Current [storage contracts](../src/yt_playlist/core/storage-contracts.md)
 live with the implementation. `investigations/` contains executable diagnostic checks.
 
+The [intent-based recommendation plan](INTENT_RECOMMENDATIONS.md) starts with
+three replacement experiments. See the [findings and limits](INTENT_RESULTS.md).
+The [follow-up experiments](INTENT_FOLLOWUP.md) test additional choices,
+listening memory, time and session context, and transfer between surfaces.
+The [behavior experiments](BEHAVIOR_RESULTS.md) test listening on generated
+lists and albums, exposure, multiple interests, transfer and fatigue.
+The [calibration checks](CALIBRATION.md) compare per-listener response
+estimates and test how a preference for variety can change across listeners.
+The [selection replay](CALIBRATION.md#selection-replay) checks which songs those estimates
+would pick, actual menu choices and the effect of missing outcomes.
+The [listener dimension tests](LISTENER_DIMENSIONS.md) separate enduring
+responses, recent interest, exposure, confidence and list purpose.
+The earlier
+[recommendation optimization plan](RECOMMENDATION_PLAN.md) covers listening
+memory, ranking comparisons and the four CPU model studies. See the
+[decisions and reproduction steps](RECOMMENDATION_RESULTS.md).
+
 ## Audio research code
 
 `audio_lab_tools/` is a Python package organized by responsibility:

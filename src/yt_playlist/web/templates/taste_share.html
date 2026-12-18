@@ -30,7 +30,7 @@
   </form>
 {% endmacro %}
 {% macro song_row(song, cover, selectable=false) %}
-<li>
+<li data-curve-video="{{ song.video_id }}">
   {% if selectable %}<label class="taste-share-song-choice"><input type="checkbox" name="selected" value="{{ song.video_id }}">{% endif %}
   <span class="taste-share-song-identity">
     {% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}

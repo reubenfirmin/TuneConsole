@@ -34,7 +34,6 @@ def readings(store):
         recent_steering=lambda now: transient.recent_steering(store, now),
         vectors=lambda: embedding_vectors.load_vectors(store),
         today_plays=lambda now: layers.layer_plays(store, now).today,
-        session_tilt=lambda now, matrix, index: layers.session_tilt(store, now, matrix, index),
         transient_tilt=lambda now, matrix, index, sources, feedback: transient.centroid_tilt(
             store, now, matrix, index, sources=sources, feedback=feedback),
         axes=lambda labels: store.genres.feature_axes(labels), family_labels=family_labels)

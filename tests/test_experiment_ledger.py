@@ -49,10 +49,11 @@ def test_repeat_views_do_not_manufacture_independent_samples(store):
     bucket = scorecard.experiment_report(store, 90, 300, 100000)["live"]["c1:cosine"]
     assert bucket["opportunities"] == 101
     assert bucket["clusters"] == 1
-    assert not bucket["powered"]
+    assert "powered" not in bucket
     assert bucket["cluster_ci95"]["played"][1] > .7
-    with pytest.raises(ValueError, match="100 mature"):
-        experiments.decide(store, "promote", "c1", "looks promising", 100000)
+    result = experiments.decide(store, "diversity", "c1", "More variety", 100000, share=.25)
+    assert "no paired" in result["decision"]["basis"]
+    assert experiments.lifecycle(store) == result
 
 
 def test_pending_outcomes_are_not_promotion_evidence(store):
@@ -64,8 +65,8 @@ def test_retirement_is_explicit_and_disables_replay(store):
     assert experiments.lifecycle(store)["state"] == "live"
     result = experiments.decide(store, "retire", "c1", "Stop collecting", 100000)
     assert result["state"] == "retired"
-    assert not result["decision"]["powered"]
-    assert "insufficient" in result["decision"]["basis"]
+    assert result["decision"]["share"] == 0
+    assert "no paired" in result["decision"]["basis"]
     store.rec_proposals.discard_learned_outputs()
     assert experiments.lifecycle(store)["state"] == "retired"
 
@@ -88,8 +89,11 @@ def test_experiment_endpoints_validate_decisions(store):
     client = _client(store)
     response = client.get("/taste/experiments")
     assert response.status_code == 200 and response.json()["state"] == "live"
+    for invalid in ("", "0", "1", "nan", "invalid"):
+        assert client.post("/taste/experiments/decision", data={
+            "decision": "diversity", "share": invalid, "reason": "test"}).status_code == 422
     assert client.post("/taste/experiments/decision", data={
-        "decision": "promote", "cohort": "x", "reason": "test"}).status_code == 422
+        "decision": "diversity", "share": ".25", "reason": "Variety"}).json()["share"] == .25
     assert client.post("/taste/experiments/decision", data={
         "decision": "retire", "reason": ""}).status_code == 422
     assert client.post("/taste/experiments/decision", data={
@@ -148,26 +152,25 @@ def _seed_mature_live_arms(store, *, episodes=range(100), **first_assignment):
 
 @pytest.mark.parametrize('controlled', [_MISSING, None, False, 1, 'true'],
                          ids=['missing', 'null', 'false', 'integer', 'string'])
-def test_powered_outcomes_cannot_promote_with_unknown_or_observational_assignment(
+def test_unknown_or_observational_assignment_is_identified_in_record(
         store, controlled, mature_live_arms_template):
     base = _mature_live_arms(store, mature_live_arms_template, controlled=controlled)
     now = base + 100000
     report = scorecard.experiment_report(store, now - 90 * 86400, now, now)
-    assert all(report['live']['c1:' + arm]['powered'] for arm in ('ppr', 'cosine'))
+    assert all(report['live']['c1:' + arm]['clusters'] == 100 for arm in ('ppr', 'cosine'))
     assert report['live']['c1:ppr']['assignment_provenance'] == {
         'controlled': 99, 'uncontrolled': 1, 'legacy_cache': 0}
-    with pytest.raises(ValueError, match='Affirmative controlled ranker'):
-        experiments.decide(store, 'promote', 'c1', 'Favorable outcomes do not establish assignment', now)
-    assert not experiments.decisions(store)
+    result = experiments.decide(store, 'diversity', 'c1', 'Keep variety', now, share=.5)
+    assert 'observational' in result['decision']['basis']
     assert rec_params.get_param(store, 'ppr_ab_share') == .5
 
 
 @pytest.mark.parametrize('probability', [None, 0, 1, -.1, 1.1, True, '.5'])
-def test_control_marker_without_valid_randomized_probability_cannot_promote(
+def test_control_marker_without_valid_randomized_probability_is_observational(
         store, probability, mature_live_arms_template):
     base = _mature_live_arms(store, mature_live_arms_template, propensity=probability)
-    with pytest.raises(ValueError, match='valid assignment probabilities'):
-        experiments.decide(store, 'promote', 'c1', 'Invalid assignment probability', base + 100000)
+    result = experiments.decide(store, 'promote', 'c1', 'Operator choice', base + 100000)
+    assert 'observational' in result['decision']['basis']
 
 
 def test_decision_provenance_uses_only_actual_mature_report_arms(store, mature_live_arms):
@@ -184,7 +187,7 @@ def test_decision_provenance_uses_only_actual_mature_report_arms(store, mature_l
         'controlled': 100, 'uncontrolled': 0, 'legacy_cache': 0}
 
 
-def test_mature_legacy_cache_in_analyzed_arms_cannot_promote(store, mature_live_arms_template):
+def test_mature_legacy_cache_in_analyzed_arms_is_observational(store, mature_live_arms_template):
     base = _mature_live_arms(store, mature_live_arms_template, ppr_policy={'algorithm': 'unknown-legacy-cache'})
-    with pytest.raises(ValueError, match='Rebuild the legacy ranking cache'):
-        experiments.decide(store, 'promote', 'c1', 'Unknown ranker policy', base + 100000)
+    result = experiments.decide(store, 'promote', 'c1', 'Operator choice', base + 100000)
+    assert 'observational' in result['decision']['basis']

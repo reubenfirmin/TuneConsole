@@ -37,7 +37,11 @@ class BridgeObservations:
                 pass  # The completion callback owns diagnostics.
 
     def connection(self):
-        return self._submit(self.work, self.connected)
+        return self.submit_independent(self.connected)
+
+    def submit_independent(self, target, *args):
+        """Drain background work on disconnect without delaying ordered history."""
+        return self._submit(self.work, target, *args)
 
     def retire(self):
         """Finish admitted observations without changing application playback."""

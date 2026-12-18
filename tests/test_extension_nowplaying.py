@@ -98,12 +98,14 @@ const main = (paused, playlist = "PL1", queueItem = nativeItem) => listeners.mes
   source: window,
   data: { __tcSensorVersion: 4, __tcSensorRevision: 8,
     __tcNow: { title: "Exoskeleton", artist: "GAUPA", videoId: "v1", playlist, paused, queueItem,
+      correctingQueue: true,
       position: video.currentTime, duration: video.duration,
       brandKnown: true, brandId: "brand-A", metadataVerified: true } },
 });
 const nativeItem = {videoId: 'planned', playlist: 'PL1', index: 6};
 main(true, 'PL1', nativeItem);
 assert.equal(messages.at(-1).queueItem, nativeItem, 'presence carries the native queue correspondence');
+assert.equal(messages.at(-1).correctingQueue, true);
 now = 6000;
 intervals[0]();  // DOM fallback after the main sensor was throttled
 assert.equal(messages.at(-1).queueItem, nativeItem, 'a matching fresh fallback keeps the planned slot');
@@ -118,6 +120,7 @@ assert(messages.every(m => m.playlist === "PL1" && m.albumBrowseId === "MPRE_alb
 video.paused = false;
 main(false, 'PL1', nativeItem);
 assert.equal(messages.at(-1).queueItem, nativeItem, 'plays carry the same queue correspondence');
+assert.equal(messages.at(-1).correctingQueue, true);
 assert.equal(messages.at(-1).timeZone, "America/Costa_Rica");
 assert.equal(messages.at(-1).position, 12);
 assert.equal(messages.at(-1).duration, 200);
@@ -495,7 +498,7 @@ const context = {
 const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
 vm.runInNewContext(source, context);
 const checkWindowListeners = () =>
-  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing', 'tc-player-next']);
+  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing']);
 checkWindowListeners();
 const sensorRevision = window.__tcNowPoller.revision;
 const tick = () => [...timers.values()].forEach(fn => fn());
@@ -520,7 +523,13 @@ click(true);
 assert.equal(nextRequests().length, 1, 'a disabled native control is not a request');
 nextControl = null;
 video.currentTime = 12;
+window.__tcRadioSession = {checkAdvance: sample => sample.videoId === 'playing'};
 tick();
+assert.equal(latest().correctingQueue, true);
+window.__tcRadioSession.checkAdvance = () => { throw Error('Music rebuilding queue'); };
+tick();
+assert.equal(latest().correctingQueue, false);
+delete window.__tcRadioSession;
 assert.equal(latest().videoId, 'playing');
 assert.equal(latest().playlist, 'PL_playing');
 assert.equal(latest().position, 12);
@@ -531,8 +540,34 @@ queueState = {selectedItemIndex: 0, items: [{playlistPanelVideoWrapperRenderer: 
 }}]};
 tick();
 assert.equal(latest().queueItem.videoId, 'planned');
+assert.deepEqual([...latest().queueItem.videoIds], ['planned', 'playing']);
 assert.equal(latest().queueItem.playlist, 'PL_playing');
 assert.equal(latest().queueItem.index, 6);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'playing',
+    navigationEndpoint: {watchEndpoint: {videoId: 'playing', playlistId: 'VLPL_playing', index: 6}}}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'NRSAe5IKS2w'}}}]
+};
+tick();
+assert.equal(latest().queueItem.videoId, 'playing');
+assert.deepEqual([...latest().queueItem.videoIds], ['playing', 'NRSAe5IKS2w']);
+assert.equal(latest().queueItem.playlist, 'PL_playing');
+assert.equal(latest().queueItem.index, 6);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'playing'}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'NRSAe5IKS2w',
+    navigationEndpoint: {watchEndpoint: {videoId: 'NRSAe5IKS2w', playlistId: 'RDAMPLPL_playing', index: 7}}}}}]
+};
+tick();
+assert.equal(latest().queueItem.videoId, 'playing');
+assert.deepEqual([...latest().queueItem.videoIds], ['playing', 'NRSAe5IKS2w']);
+assert.equal(latest().queueItem.playlist, 'PL_playing');
+assert.equal(latest().queueItem.index, 7);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'planned',
+    navigationEndpoint: {watchEndpoint: {videoId: 'planned', playlistId: 'PL_playing', index: 6}}}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'playing'}}}]
+};
 queueState.selectedItemIndex = 1;
 tick();
 assert.equal(latest().queueItem, undefined, 'an invalid selected item cannot borrow a neighboring slot');

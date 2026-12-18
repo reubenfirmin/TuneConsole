@@ -2,13 +2,12 @@
 import math
 import random
 from collections import defaultdict
-from contextlib import contextmanager
 from itertools import combinations
 from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.rec import group_fallback, group_home, group_learning, group_viz, home_cards
+from yt_playlist.rec import group_fallback, group_home, group_learning, home_cards
 
 
 def test_choice_support_stays_with_the_displayed_current_group():
@@ -179,29 +178,28 @@ def test_flat_home_inputs_and_completed_card_keep_stable_identity(monkeypatch):
     assert 'group_version' not in proto and 'group_generation' not in proto
 
 
-def test_cached_rank_batch_reads_current_membership_after_a_move(monkeypatch):
-    current = {'groups': [{'id': 2, 'group_id': 'moved', 'size': 4}]}
+def test_comfort_reads_only_the_winning_group_then_borrows_if_needed(store, monkeypatch):
+    from tests.group_support import library
+    from yt_playlist.rec import stored_groups
+    from yt_playlist.repos import live_group_queries
+
+    library(store)
+    data = group_home.inputs(store, 1100)
+    first, second = data['preview']['groups']
+    data['allocation'] = {first['group_id']: 1.}
+    membership = live_group_queries.member_keys(store.conn)
     observed = []
-    monkeypatch.setattr(group_viz, 'current_head', lambda _conn: current)
+    monkeypatch.setattr(group_home, 'library_lanes', lambda *_: ['comfort'])
+    monkeypatch.setattr(live_group_queries, 'adjacent_groups', lambda *_: [(second['id'], 1., 1.)])
 
-    def inputs(_store, _now, preparation):
-        observed.append(preparation['group_head'])
-        return {'preview': preparation['group_head']}
+    def comfort(_reader, tracks, _now):
+        observed.append({membership[track['key']] for track in tracks})
+        return tracks[:limit]
 
-    monkeypatch.setattr(group_home, 'inputs', inputs)
-    source = SimpleNamespace(conn=object())
-
-    @contextmanager
-    def read_view(*, pinned):
-        assert pinned
-        yield source
-
-    source.read_view = read_view
-    cards = home_cards.HomeCards(source, None, None)
-    ranked = object()
-    original = home_cards.MixBatch({'preview': {'groups': []}}, ranked)
-    updated = cards._current_flat_batch(original, 100., {
-        'vibe_rank': SimpleNamespace(preset=None)})
-    assert observed == [current]
-    assert updated.candidates is ranked
-    assert 'memberships' not in updated.groups
+    monkeypatch.setattr(stored_groups, 'comfort_tracks', comfort)
+    for limit in (32, 8):
+        observed.clear()
+        card, = group_home.assemble(store, 1100, 0, data, by_group=True)
+        assert len(card['tracks']) == 12
+        assert observed == ([{first['group_id']}] if limit == 32 else
+                            [{first['group_id']}, {second['group_id']}])

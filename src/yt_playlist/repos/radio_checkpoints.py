@@ -106,8 +106,7 @@ class RadioCheckpointRepo(Repo):
         ''', (occurrence, episode)).fetchone()
         return dict(row) if row else None
 
-    @snapshot_read
-    def journal_observations(self, episode, start, end):
+    def _episode_plays(self, episode, start, end):
         # The same playlist can be reported by its app scope or its YouTube mirror.
         # Local listening captures carry the playlist membership instead.
         scope, mirror = self.conn.execute('''
@@ -121,6 +120,19 @@ class RadioCheckpointRepo(Repo):
                 SELECT id FROM playlists WHERE playlist_scope_id=?))
             ORDER BY played_at,id
         ''', (start, end, scope, mirror, scope))
+        return scope, mirror, [dict(row) for row in plays]
+
+    @snapshot_read
+    def queue_observations(self, episode, playlist, start, end):
+        """Match journal visits to the current playlist, including repeated recordings."""
+        _, _, plays = self._episode_plays(episode, start, end)
+        occurrences = [row[0] for row in self.conn.execute(
+            'SELECT id FROM playlist_items WHERE playlist_id=? ORDER BY position', (playlist,))]
+        return occurrences, plays
+
+    @snapshot_read
+    def journal_observations(self, episode, start, end):
+        scope, mirror, plays = self._episode_plays(episode, start, end)
         feedback = self.conn.execute('''
             SELECT account_id,video_id,kind,at,
                 rating_advance,rating_status AS status
@@ -130,7 +142,7 @@ class RadioCheckpointRepo(Repo):
             AND (playlist_ytm_id IN (?,?) OR (kind='confirmed_rating' AND playlist_ytm_id IS NULL))
             ORDER BY at,id
         ''', (start, end, scope, mirror))
-        return [dict(row) for row in plays], [dict(row) for row in feedback]
+        return plays, [dict(row) for row in feedback]
 
     @snapshot_read
     def save_facts(self, owner):

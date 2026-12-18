@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import time
 
-from .runner import MigrationError, release_version, validate_version
+from .runner import MigrationError
 
 
 @dataclass(frozen=True)
@@ -18,15 +18,14 @@ def audit(conn, *, clock=time.monotonic):
     connection: a full-library audit can be slow, and cancellation must only
     interrupt this reader. A failure leaves data and migration history intact.
     """
-    from . import regular
+    from . import current
 
     if conn.in_transaction:
         raise MigrationError('Cannot audit with an outstanding caller transaction')
     started = clock()
     try:
         conn.execute('BEGIN')
-        changes = regular.validate(conn)
-        validate_version(conn, release_version(conn, changes))
+        changes = current.validate(conn)
         return AuditResult(changes, clock() - started)
     finally:
         conn.rollback()

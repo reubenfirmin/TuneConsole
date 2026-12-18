@@ -9,6 +9,7 @@
 {% endblock %}
 {% block body %}
 <article class="track-detail" x-data='trackDetails({{ video_id|tojson }}, {{ rating|tojson }}, {{ track.recording_id|default(none)|tojson }})'
+         x-init="refreshRating()"
          @track-like-changed.window="ratingChanged($event.detail)"
          @song-metadata-updated.window="if ($event.detail.recordingId === recordingId || $event.detail.videoId === videoId) location.replace(location.href)">
   <header class="artist-head pl-head library-hero release-hero track-release-hero">

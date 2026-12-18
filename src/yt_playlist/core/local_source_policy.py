@@ -1,5 +1,4 @@
 """Pure local-file identity, metadata and saved-association rules."""
-import json
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -62,28 +61,16 @@ def display_metadata(row):
     return {**original_metadata(row), **row.get('metadata', {})}
 
 
+def file_origin(identity):
+    return str(uuid5(NAMESPACE_URL, 'tuneconsole:local-audio:' + identity))
+
+
 def local_recordings(snapshot):
-    """Resolve independent file identities and exact decoded copies together."""
-    registered = {}
-    confirmed_copies = {}
+    """Each file owns its recording reference until independently identified."""
     folders = snapshot.get('folders', {})
-    for collection in ('missing_files', 'files'):
-        for identity, row in snapshot.get(collection, {}).items():
-            if row['root'] not in folders:
-                continue
-            digest = row.get('audio_digest')
-            audio = json.dumps([digest, row.get('audio_layout'), row.get('duration')]) if digest else identity
-            origin = str(uuid5(NAMESPACE_URL, 'tuneconsole:local-audio:' + audio))
-            match = verified_identification(row)
-            if match:
-                confirmed_copies.setdefault(origin, {})[match['recording_id']] = match
-            if collection == 'files':
-                registered[identity] = row, origin, match
-    for identity, (row, origin, match) in registered.items():
-        copies = confirmed_copies.get(origin, {})
-        if match is None and len(copies) == 1 and not copies.keys() & set(row.get('rejected_recordings', ())):
-            match, = copies.values()
-        yield identity, row, origin, match
+    for identity, row in snapshot.get('files', {}).items():
+        if row['root'] in folders:
+            yield identity, row, row.get('recording_origin') or file_origin(identity), verified_identification(row)
 
 
 @dataclass
@@ -95,7 +82,7 @@ class LocalChanges:
 
 
 def local_changes(snapshot, previous):
-    """Resolve exact copies and provider selections before acquiring the writer."""
+    """Resolve file identities and provider selections before acquiring the writer."""
     def recordings(value):
         return {identity: (row, origin, match) for identity, row, origin, match in local_recordings(value)}
 

@@ -31,10 +31,13 @@ def build(ctx):
     async def rate_recording(request: Request, recording_id: int,
                              status: Literal['LIKE', 'DISLIKE', 'INDIFFERENT'] = Form(),
                              advance: bool = Form(True),
+                             player_video: str = Form('', max_length=128),
+                             player_brand: str = Form('', max_length=128),
                              listening_choice: str = Form('', max_length=80)):
         from yt_playlist.web.context import Ctx
         return await Ctx.playback_commands(ctx).rate_recording(
             recording_id, status, advance=advance,
+            player_target=(player_video, player_brand) if player_video else None,
             listening_choice=listening_choice)
 
     def _history_version(history):

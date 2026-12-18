@@ -6,7 +6,9 @@ import time
 from yt_playlist.controllers.youtube.controls import YouTubeControls
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from yt_playlist.util.navigation import album_url, playlist_url
-from yt_playlist.library.playback_context import actual_entry, matching_rows, matching_album, normalize_playlist_id
+from yt_playlist.library.playback_context import (
+    actual_entry, matching_album, matching_occurrence, matching_rows, normalize_playlist_id,
+)
 
 
 class PlaybackCommands:
@@ -104,6 +106,21 @@ class PlaybackCommands:
         return actual_entry({'albumId': match['album_id'], 'recordingId': match['recording_id']},
                             playing, self.tracks)
 
+    def _paused_radio_source(self, session, playing):
+        # Music can omit its playlist while paused. The app's retained context
+        # and the observed song can identify the return link without supplying
+        # a queue entry that could advance playback.
+        context = playing.get('playlist_context')
+        if (not playing.get('paused') or playing.get('playlist_ytm_id') or not context
+                or playing.get('brand_known') is not True):
+            return False
+        account = self.identity(playing.get('brand_id') or '')
+        if account is None:
+            return False
+        playlist = self.playlists.playback_context_playlist(account, normalize_playlist_id(context))
+        return bool(playlist and playlist.id == session.get('local_id')
+                    and matching_rows(session['tracks'], playing, self.tracks))
+
     def status(self, *, reader=None):
         bridge = self.player
         session = self.radio.state(reader=reader) if self.radio is not None else {}
@@ -175,7 +192,7 @@ class PlaybackCommands:
                 (native_entry is not None
                  and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
                 or (source_playlist_id is not None and source_playlist_id == session.get('local_id')))
-            if session.get('active') and radio_matches:
+            if session.get('active') and (radio_matches or self._paused_radio_source(session, playing)):
                 source = dict(kind='radio', title=session['title'], url='/?panel=radio#radio', external=False)
             playing = {**playing, 'source': source, 'snapshot_age': max(0, self.monotonic() - seen) if seen else 0}
         resumable = (resumable_raw if bridge.connected and resumable_raw
@@ -191,7 +208,133 @@ class PlaybackCommands:
             sensor_health=getattr(bridge, 'sensor_health', None), radio=bool(session.get('active')),
             radio_ready=bool(session.get('active') and not session.get('starting')))
 
-    async def rate(self, action, video_id, like_status=None, *, advance=True):
+    def _desired_next_state(self, video_id, playing, *, account_id=None, playlist=None, queue_index=None):
+        if self.playlists is None or not hasattr(self.playlists, 'playback_context_entries'):
+            return None
+        lookup = dict(playing) if playing and playing.get('video_id') == video_id else {'video_id': video_id}
+        if playlist:
+            lookup['playlist_ytm_id'] = playlist
+        if type(queue_index) is int:
+            lookup['queue_item'] = {**(lookup.get('queue_item') or {}), 'index': queue_index}
+        account = account_id
+        if account is None and lookup.get('brand_known') is True and self.identity is not None:
+            account = self.identity(lookup.get('brand_id') or '')
+        norm_playlist = normalize_playlist_id(playlist or lookup.get('playlist_ytm_id') or '')
+        norm_context = normalize_playlist_id(lookup.get('playlist_context') or '')
+        local_id = None
+        provider_playlist_id = ''
+        mirror = None
+        observed = {}
+
+        session = getattr(self.radio, 'session', None)
+        if session is not None and not session.stop.is_set() and not getattr(session, 'stopped_by_user', False):
+            session_mirror = self.youtube.mirror_state(session.local_id) if self.youtube is not None else None
+            recordings = getattr(self.radio, 'recordings', None)
+            owns_output = (account is not None and recordings is not None
+                           and hasattr(recordings, 'owns_output')
+                           and recordings.owns_output(session, lookup, account))
+            mirror_pid = normalize_playlist_id((session_mirror or {}).get('provider_playlist_id') or '')
+            scope_pid = normalize_playlist_id((session_mirror or {}).get('playlist_scope_id') or '')
+            context_match = bool(norm_context and (norm_context == scope_pid or (mirror_pid and norm_context == mirror_pid)))
+            playlist_match = bool(norm_playlist and mirror_pid and norm_playlist == mirror_pid)
+            if owns_output or playlist_match or context_match:
+                local_id = session.local_id
+                mirror = session_mirror
+                provider_playlist_id = mirror_pid or norm_playlist
+                observed = dict(getattr(session, 'observed_slot_videos', None) or {})
+
+        if local_id is None:
+            saved = None
+            ref = norm_playlist or norm_context
+            if account is not None and ref and hasattr(self.playlists, 'playback_context_playlist'):
+                saved = self.playlists.playback_context_playlist(account, ref)
+            if saved is None and norm_playlist:
+                lookup_provider = getattr(self.playlists, 'get_playlist_by_provider_id', None)
+                if callable(lookup_provider):
+                    saved = lookup_provider(norm_playlist)
+            if saved is not None:
+                local_id = saved.id
+                mirror = self.youtube.mirror_state(local_id) if self.youtube is not None else None
+                provider_playlist_id = normalize_playlist_id(
+                    (mirror or {}).get('provider_playlist_id') or getattr(saved, 'provider_playlist_id', None) or norm_playlist
+                )
+
+        if local_id is None or not provider_playlist_id:
+            return None
+        context_entries = self.playlists.playback_context_entries(local_id)
+        if not context_entries:
+            return None
+        matched = matching_occurrence(context_entries, lookup, self.tracks)
+        if matched is None:
+            return None
+        current_idx = next((i for i, item in enumerate(context_entries) if item['id'] == matched['id']), None)
+        if current_idx is None or current_idx + 1 >= len(context_entries):
+            return None
+        next_entry = context_entries[current_idx + 1]
+        if next_entry.get('source') == 'local' or not next_entry.get('youtube_ids'):
+            return None
+        projected = (
+            self.youtube.projection(mirror)
+            if self.youtube is not None and mirror is not None
+            else [{'local_id': item['id'], 'video_id': item['youtube_ids'][0]}
+                  for item in context_entries if item.get('youtube_ids')]
+        )
+        if not projected:
+            return None
+        target_pos = next(
+            ((idx, item) for idx, item in enumerate(projected) if item['local_id'] == next_entry['id']),
+            None,
+        )
+        if target_pos is None:
+            return None
+        target_index, target_item = target_pos
+        video_ids = [item['video_id'] for item in projected]
+        entry_by_id = {entry['id']: entry for entry in (mirror or {}).get('entries', ())}
+        groups = [
+            list(dict.fromkeys([
+                item['video_id'],
+                *(entry_by_id.get(item['local_id'], {}).get('youtube_ids') or ()),
+                *(observed.get(item['local_id']) or ()),
+            ]))
+            for item in projected
+        ]
+        state = {
+            'playlist': provider_playlist_id,
+            'videoIds': video_ids,
+            'targetVideoId': target_item['video_id'],
+            'targetIndex': target_index,
+        }
+        if any(len(group) > 1 for group in groups):
+            state['videoIdGroups'] = groups
+        return state
+
+    async def skip(self, video_id, *, brand_id=None, account_id=None, rating_advance=False,
+                   playlist=None, queue_index=None):
+        playing = dict(self.player.now_playing or {})
+        desired_state = None
+        if self.player.connected and video_id and self.playlists is not None and hasattr(self.playlists, 'playback_context_entries'):
+            try:
+                desired_state = await asyncio.to_thread(
+                    self._desired_next_state,
+                    video_id,
+                    playing,
+                    account_id=account_id,
+                    playlist=playlist,
+                    queue_index=queue_index,
+                )
+            except Exception:
+                self.logger.warning('Desired Next resolution deferred: video=%s', video_id, exc_info=True)
+        return await self.controls.skip(
+            video_id,
+            brand_id=brand_id,
+            account_id=account_id,
+            rating_advance=rating_advance,
+            playlist=playlist,
+            queue_index=queue_index,
+            desired_state=desired_state,
+        )
+
+    async def rate(self, action, video_id, like_status=None, *, advance=True, player_target=None):
         playing = self.player.now_playing or {}
         requested_at = self.now()
         if like_status is None:
@@ -201,20 +344,26 @@ class PlaybackCommands:
             like_status = 'INDIFFERENT' if current == want else want
         recording = await asyncio.to_thread(self.tracks.recording_for_source, video_id) if self.tracks else None
         return await self._save_rating(recording, like_status, playing, requested_at,
-                                          video=video_id, advance=advance)
+                                          video=video_id, advance=advance, player_target=player_target)
 
-    async def rate_recording(self, recording_id, status, *, advance=True, listening_choice=''):
+    async def rate_recording(self, recording_id, status, *, advance=True, listening_choice='', player_target=None):
         playing = self.player.now_playing or {}
         requested_at = self.now()
         return await self._save_rating(recording_id, status, playing, requested_at,
-                                          advance=advance, listening_choice=listening_choice)
+                                          advance=advance, listening_choice=listening_choice, player_target=player_target)
 
-    async def _save_rating(self, recording, status, playing, requested_at, **kwargs):
+    async def _save_rating(self, recording, status, playing, requested_at, *, player_target=None, **kwargs):
         def save():
             playback = None
-            if playing.get('video_id') and playing.get('brand_known') is True:
-                account = self.identity(playing.get('brand_id') or '')
-                if account is not None:
+            current = (playing.get('video_id'), playing.get('brand_id') or '')
+            if player_target or (current[0] and playing.get('brand_known') is True):
+                video, brand = player_target or current
+                account = self.identity(brand)
+                if player_target:
+                    kwargs['player_target'] = (video, account)
+                # The player may have advanced while the rating was queued.
+                # Only a still-matching snapshot can supply listening evidence.
+                if account is not None and current == (video, brand) and playing.get('brand_known') is True:
                     queue_index = (playing.get('queue_item') or {}).get('index')
                     playback = dict(video_id=playing['video_id'], account_id=account,
                                     playlist=playing.get('playlist_ytm_id'),

@@ -28,6 +28,10 @@ def _scope(row):
 
 def repeated(store, through, *, since=-float('inf')):
     rows = store.player_events.recommendation_feedback(since, through)
+    return repeated_observations(store, rows, through)
+
+
+def repeated_observations(store, rows, through):
     if not rows:
         return []
     axes_for = defaultdict(list)
@@ -52,7 +56,8 @@ def repeated(store, through, *, since=-float('inf')):
         day = day_at(at, calendars.get(account, default_timezone))
         axes = {row['axis']} if row['axis'] else {axis for key in row['keys'] for axis in axes_for[key]}
         for axis in axes:
-            votes[scope, axis, episode] = {'axis': axis, 'scope': scope, 'direction': direction,
+            votes[scope, axis, episode] = {'axis': axis, 'scope': scope, 'account_id': account,
+                'inferred': not row['axis'], 'direction': direction,
                 'at': at, 'day': day, 'episode': episode, 'source': LABELS[row['source']]}
 
     agreement = Counter((scope, axis, row['direction']) for (scope, axis, _), row in votes.items())

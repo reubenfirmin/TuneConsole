@@ -45,6 +45,43 @@ def live_merge_app(monkeypatch, tmp_path, store):
                "client": client, "ctx": app.state.ctx, "iid": iid}
 
 
+@pytest.mark.parametrize('width', [1440, 1920])
+def test_merge_groups_misspelled_versions_and_can_keep_both(live_merge_app, page, width):
+    case = live_merge_app
+    page.set_viewport_size({'width': width, 'height': 1000})
+    store = case['store']
+    a, b = map(int, case['ids'].split(','))
+    long = store.tracks.upsert_track('long', 'L&G Psychedelic', 'Almunia', None, 377, 1)
+    short = store.tracks.upsert_track('short', 'L&G Psychedlic', 'Almunia', None, 354, 1)
+    other = store.tracks.upsert_track('other', 'Electro Blues', 'Almunia', None, 289, 1)
+    store.playlists.set_playlist_tracks(a, [other, long])
+    store.playlists.set_playlist_tracks(b, [short, other])
+    page.goto(f"{case['base']}/merge?ids={case['ids']}&return=/cleanup%23near")
+    last = page.locator('#merge-body .alt-group-first + .alt-group-last')
+    expect(last).to_contain_text('6:17')
+    first = page.locator('#merge-body .alt-group-first')
+    expect(first).to_contain_text('5:54')
+    for chosen, other_version in ((first, last), (last, first)):
+        chosen.get_by_role('button', name='Only').click()
+        expect(chosen.get_by_role('checkbox')).to_be_checked()
+        expect(chosen.get_by_role('button', name='Only')).to_be_disabled()
+        expect(other_version.get_by_role('checkbox')).not_to_be_checked()
+        expect(other_version.get_by_role('button', name='Only')).to_be_enabled()
+        # Fading and text decorations on ancestors also affect the working button.
+        expect(other_version).to_have_css('opacity', '1')
+        assert other_version.evaluate("""row => [...row.querySelectorAll('*')].filter(el => {
+            const style = getComputedStyle(el);
+            return style.opacity !== '1' || style.textDecorationLine.includes('line-through');
+        }).map(el => el.outerHTML)""") == []
+        expect(page.get_by_role('row').filter(has_text='Electro Blues').get_by_role('checkbox')).to_be_checked()
+    first.get_by_role('checkbox').check()
+    expect(page.get_by_text('3 / 3')).to_be_visible()
+    page.get_by_role('button', name='Apply', exact=True).click()
+    page.wait_for_url('**/cleanup?**#near')
+    assert [e['primary_video_id'] for e in store.playlists.device_playlist(a)['entries']] == [
+        'short', 'long', 'other']
+
+
 @pytest.mark.parametrize('delivery,width', [('normal', 1440), ('lost-receipt', 1920), ('interrupted-poll', 1440)])
 def test_merge_receipt_waits_visibly_then_renders_the_saved_edit(live_merge_app, page, request, delivery, width):
     case = live_merge_app

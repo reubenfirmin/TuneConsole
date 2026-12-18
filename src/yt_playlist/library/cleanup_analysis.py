@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from collections import Counter, defaultdict
+from functools import cached_property
 from itertools import combinations
 from yt_playlist.repos.models import Playlist, PlaylistMemberships, CleanupPreferences
 
@@ -30,6 +31,7 @@ class OverlapFinding:
 @dataclass
 class DupeFinding(OverlapFinding):
     similarity: float
+    identical: bool
 
     @property
     def only_a(self):
@@ -38,10 +40,6 @@ class DupeFinding(OverlapFinding):
     @property
     def only_b(self):
         return self.keys_b - self.keys_a
-
-    @property
-    def identical(self) -> bool:
-        return self.shared_count == self.count_a == self.count_b
 
 # YouTube system playlists (can't be deleted, not real user playlists): Liked Music, Episodes for Later
 SYSTEM_PLAYLIST_IDS = {"LM", "SE"}
@@ -55,7 +53,7 @@ class CleanupAnalysis:
     Relationships are partitioned once per threshold. Category projections and
     the Home summary reuse them without querying persistence or comparing sets.
     """
-    def __init__(self, memberships: PlaylistMemberships, preferences: CleanupPreferences):
+    def __init__(self, memberships: PlaylistMemberships, preferences: CleanupPreferences, *, confirmed=None):
         self.memberships = memberships
         self.preferences = preferences
         # Accounts can save the same remote playlist. Compare each remote list
@@ -65,7 +63,23 @@ class CleanupAnalysis:
             if _manageable(playlist) and playlist.id not in memberships.excluded:
                 by_scope.setdefault(playlist.playlist_scope_id, playlist)
         self.playlists = list(by_scope.values())
+        # The page restricts exact copies to the playlists confirmed on YouTube.
+        # Background summaries use the saved sequences alone.
+        self._exact = {p.id: memberships.keys[p.id] for p in self.playlists
+                       if confirmed is None or (confirmed.get(p.id) == memberships.keys[p.id]
+                                                and p.track_count == len(memberships.keys[p.id]))}
         self._partitions = {}
+
+    @cached_property
+    def occurrences(self):
+        # Match first plays to first plays, second plays to second plays, etc.
+        # Order affects exact equality but doesn't reduce the amount shared.
+        return {
+            p.id: frozenset((key, i) for key, n in Counter(self.memberships.keys[p.id]).items()
+                            for i in range(n)) for p in self.playlists}
+
+    def exact_sequence(self, playlist):
+        return self._exact.get(playlist.id)
 
     def _candidate_pairs(self, threshold):
         """Count intersections through recording postings, grouping identical sets first.
@@ -74,7 +88,7 @@ class CleanupAnalysis:
         retained per pair. Nonpositive thresholds deliberately include even disjoint/empty
         pairs (their historical similarity is zero), so those requests use all pairs.
         """
-        keys = self.memberships.keys
+        keys = self.occurrences
         if threshold <= 0:
             for a, b in combinations(range(len(self.playlists)), 2):
                 yield a, b, len(keys[self.playlists[a].id] & keys[self.playlists[b].id])
@@ -107,11 +121,13 @@ class CleanupAnalysis:
             dupes, overlaps = [], []
             for a, b, count in self._candidate_pairs(threshold):
                 pa, pb = self.playlists[a], self.playlists[b]
-                ka, kb = self.memberships.keys[pa.id], self.memberships.keys[pb.id]
+                ka, kb = self.occurrences[pa.id], self.occurrences[pb.id]
                 union_size = len(ka) + len(kb) - count
                 sim = count / union_size if union_size else 0.0
                 if sim >= threshold:
-                    dupes.append(DupeFinding(pa, pb, ka, kb, count, sim))
+                    sequence = self.exact_sequence(pa)
+                    identical = bool(sequence) and sequence == self.exact_sequence(pb)
+                    dupes.append(DupeFinding(pa, pb, ka, kb, count, sim, identical))
                 elif count:
                     overlaps.append(OverlapFinding(pa, pb, ka, kb, count))
             positions = {p.id: index for index, p in enumerate(self.playlists)}
@@ -130,7 +146,7 @@ def _analysis(source) -> CleanupAnalysis:
 
 @dataclass
 class IdenticalGroup:
-    playlists: list   # all playlists sharing the exact same track set (2+)
+    playlists: list   # all playlists sharing the exact same track sequence (2+)
     track_count: int  # number of tracks each copy has
 
 def merge_signature(ytms) -> str:
@@ -147,7 +163,7 @@ def _group_sig(playlists) -> str:
 
 
 def find_identical_groups(store, ignored_sigs=None):
-    """Cluster playlists by identical track set so N copies show as one group, not N-choose-2 pairs.
+    """Cluster playlists by identical recording sequence so N copies show as one group.
 
     Empty playlists are excluded (they aren't really "the same playlist", see find_empty_playlists).
     `ignored_sigs`: merge signatures the user dismissed. Those groups are hidden.
@@ -156,7 +172,7 @@ def find_identical_groups(store, ignored_sigs=None):
     state = _analysis(store)
     by_keys = {}
     for p in state.playlists:
-        keys = state.memberships.keys[p.id]
+        keys = state.exact_sequence(p)
         if not keys:            # empty -> not a real duplicate; handled separately
             continue
         by_keys.setdefault(keys, []).append(p)
@@ -269,13 +285,13 @@ def near_duplicate_pairs(store, groups, suppressed=None, ignored_ytm=None, kept=
     for d in find_dupes(state, threshold):
         pa, pb = d.playlist_a, d.playlist_b
         group = membership.get(pa.id)
-        if (group is not None and membership.get(pb.id) == group and d.similarity < 1
+        if (group is not None and membership.get(pb.id) == group and not d.identical
                 and _overlap_visible(pa, pb, suppressed, ignored_ytm, kept)):
             # Groups sort members by id. Preserve their original pair/tie order.
             if pa.id > pb.id:
                 pa, pb = pb, pa
-            ordered[group].append(OverlapFinding(pa, pb, state.memberships.keys[pa.id],
-                state.memberships.keys[pb.id], d.shared_count))
+            ordered[group].append(OverlapFinding(pa, pb, state.occurrences[pa.id],
+                state.occurrences[pb.id], d.shared_count))
     out = [p for bucket in ordered for p in sorted(bucket, key=lambda p: (p.playlist_a.id, p.playlist_b.id))]
     return sorted(out, key=lambda f: f.shared_count, reverse=True)
 

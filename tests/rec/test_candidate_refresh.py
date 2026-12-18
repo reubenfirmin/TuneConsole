@@ -19,7 +19,7 @@ from tests.store_fixture_support import (
 from yt_playlist.composition.store import Store
 from yt_playlist.composition import pool_composition
 from yt_playlist.library import personal_scores
-from yt_playlist.rec import embedding_training as embed, rec_params, score_weights, recording_ranking
+from yt_playlist.rec import embedding_training as embed, listener_affinity, rec_params, recording_ranking
 from yt_playlist.core import personal_score_cache
 from yt_playlist.util import genre_map
 
@@ -80,13 +80,14 @@ def genre_ranking(preference_store, monkeypatch, taste_parameter_inputs):
         for index, genre in enumerate(('Techno', 'Techno', 'Jazz', 'Jazz'))])
     store.rec_model.replace_rec_vectors([
         (f'genre {i}|artist', np.array([1., i / 4], np.float32).tobytes()) for i in range(4)])
-    # Supply equal model scores. Keep the real genre adjustment, global percentiles and ranking.
-    def collaborative(reader, now):
-        keys = reader.rec_query.library_keys()
-        return SimpleNamespace(scores=score_weights._apply_axis_weights(
-            reader, dict.fromkeys(keys, .5), now, recent={}))
+    # Supply equal listener scores. Keep the real genre adjustment and ranking.
+    store.accounts.upsert_account('listener', None, True)
 
-    monkeypatch.setattr(personal_scores, '_compute_collaborative', collaborative)
+    def equal_recording_affinity(reader, account, now, *, publication):
+        return {'recording': {key: {'score': .5} for key in reader.rec_query.library_keys()},
+                'artist': {}, 'release': {}}
+
+    monkeypatch.setattr(listener_affinity, 'for_listener', equal_recording_affinity)
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
     vectors = store.rec_model.get_rec_vectors()
     yield store, 'genre 0|artist', 'genre:' + genre_map.family('Techno')
@@ -161,7 +162,7 @@ def small_taste_ranking(preference_store, monkeypatch, taste_parameter_inputs):
     store.rec_model.replace_rec_vectors([
         (key, np.array([1., i / 4], np.float32).tobytes()) for i, key in enumerate(keys)])
     personal_score_cache.put(store, personal_scores.PersonalScores(
-        (), 1000, 3000, None, {keys[0]: 1., keys[1]: .5}, None,
+        (), 1000, 3000, None, {}, None, recording_scores={keys[0]: 1., keys[1]: .5},
         deep_cuts={keys[2]: .8, keys[3]: .4}))
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
     vectors = store.rec_model.get_rec_vectors()

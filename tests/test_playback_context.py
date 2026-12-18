@@ -181,7 +181,7 @@ def test_unrelated_retained_context_cannot_acquire_playlist_listen_or_exit_attri
     projector = PlaybackObservations(store.accounts, store.tracks, history, store.settings, events,
         capture=Mock(), album_context=lambda *args, **kwargs: None, record_playback=record,
         capture_start=Mock(), observe_exit=exit, rating_observations=Mock(), confirmed_rating=Mock(),
-        observe_like=Mock(), reconcile_ratings=Mock(), attributed=lambda *args: False,
+        observe_rating=Mock(), reconcile_ratings=Mock(), attributed=lambda *args: False,
         context_body=lambda body, owner: validated_body(store, body, owner))
     projector.project(Observation('live', account, actual, 20))
     assert history.record_play_event.call_args.kwargs['playlist_ytm_id'] == 'PL-outside'
@@ -196,6 +196,26 @@ def test_unrelated_retained_context_cannot_acquire_playlist_listen_or_exit_attri
     assert history.record_play_event.call_args.kwargs['playlist_ytm_id'] is None
     snapshot = player_snapshot(actual)
     assert snapshot['playlist_context'] == playlist.playlist_scope_id
+
+
+def test_paused_radio_return_link_requires_active_context_and_matching_song(store):
+    _, playlist, _, recording = saved_queue(store)
+    session = dict(active=True, local_id=playlist.id, title='On Air',
+                   tracks=[dict(video_id='saved', recording_id=recording)])
+    paused = dict(video_id='saved', paused=True, brand_known=True, brand_id='',
+                  playlist_context=playlist.playlist_scope_id, album_browse_id='MPRE_album')
+    player = NS(connected=True, now_playing=paused)
+    commands = command(player, store, radio=NS(state=lambda **_: session))
+    status = commands.status()['now_playing']
+    assert status['source']['url'] == '/?panel=radio#radio'
+    assert 'queue_entry' not in status
+
+    for change in ({'video_id': 'unrelated'}, {'playlist_context': 'PL_OTHER'}, {'brand_known': False}):
+        player.now_playing = {**paused, **change}
+        assert commands.status()['now_playing']['source']['kind'] == 'album'
+    session['active'] = False
+    player.now_playing = paused
+    assert commands.status()['now_playing']['source']['kind'] == 'album'
 
 
 @pytest.mark.parametrize('retained', [False, True])
@@ -354,3 +374,92 @@ def test_radio_observed_entry_matches_alternate_youtube_source_and_vl_prefix(sto
     assert observed['occurrenceId'] == occurrence
     assert observed['recordingId'] == recording_id
     assert observed['videoId'] == 'alt-upload'
+
+
+def test_player_snapshot_and_context_match_wrapper_counterparts_and_upload_titles(store):
+    from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback
+    from yt_playlist.web.radio_state import Session
+
+    account = store.accounts.upsert_account('main', None, True)
+    upload_source = store.tracks.observe_track_entry('NRSAe5IKS2w', 'Plaid - Sincetta', 'concretecorner', now=10)
+    upload_rec = store.tracks.recording_for_source('NRSAe5IKS2w')
+    store.tracks.observe_track_entry('gtL6SDmXhjc', 'Sincetta', 'Plaid', now=11)
+    official_rec = store.tracks.recording_for_source('gtL6SDmXhjc')
+    assert official_rec != upload_rec
+
+    pid = store.playlists.create_device_playlist('On Air', [(upload_source, upload_rec, None)], account_id=account)
+    playlist = store.playlists.get_playlist(pid)
+    occurrence = store.playlists.device_playlist(pid)['entries'][0]['id']
+    with store.conn:
+        store.conn.execute('UPDATE playlist_scopes SET provider_playlist_id=? WHERE id=?',
+                           ('PL_ON_AIR', playlist.playlist_scope_id))
+
+    # 1. player_snapshot retains bounded deduplicated wrapper IDs across VL/RDAMPL playlists.
+    snap = player_snapshot({
+        'videoId': 'gtL6SDmXhjc', 'title': 'Sincetta', 'artist': 'Plaid',
+        'playlist': 'PL_ON_AIR', 'outputReady': True, 'brandKnown': True, 'brandId': '',
+        'queueItem': {
+            'videoId': 'gtL6SDmXhjc',
+            'videoIds': ['gtL6SDmXhjc', 'NRSAe5IKS2w', 'gtL6SDmXhjc', '', 123, *[f'id{i}' for i in range(10)]],
+            'playlist': 'VLPL_ON_AIR',
+            'index': 0,
+        },
+    })
+    assert snap['queue_item']['video_id'] == 'gtL6SDmXhjc'
+    assert snap['queue_item']['video_ids'] == ['gtL6SDmXhjc', 'NRSAe5IKS2w', 'id0', 'id1', 'id2', 'id3', 'id4', 'id5']
+    assert snap['queue_item']['index'] == 0
+
+    rows = store.playlists.playback_context_entries(playlist.id)
+    assert matching_occurrence(rows, snap, store.tracks)['id'] == occurrence
+
+    # 2. Without queue_item, RecordingMatcher matches official audio to queued "Artist - Title" upload.
+    no_queue = {
+        'video_id': 'gtL6SDmXhjc', 'title': 'Sincetta', 'artist': 'Plaid',
+        'playlist_ytm_id': 'PL_ON_AIR', 'output_ready': True, 'brand_known': True, 'brand_id': '',
+    }
+    assert matching_occurrence(rows, no_queue, store.tracks)['id'] == occurrence
+    attributed = validated_body(store, {
+        'videoId': 'gtL6SDmXhjc', 'title': 'Sincetta', 'artist': 'Plaid',
+        'playlist': 'PL_ON_AIR', 'brandKnown': True, 'brandId': '',
+    }, account)
+    assert attributed['playlist'] == 'PL_ON_AIR'
+
+    playback = RecordingRadioPlayback(
+        store,
+        lambda: NS(
+            queue=lambda req: [{'source': 'youtube', 'videoId': 'NRSAe5IKS2w', 'recordingId': upload_rec,
+                                'occurrenceId': occurrence, 'playlistId': pid}],
+            playlist_source=lambda p, occ: {'source': 'youtube', 'videoId': 'NRSAe5IKS2w',
+                                            'recordingId': upload_rec, 'occurrenceId': occ, 'playlistId': p},
+        ),
+        lambda: 100.0,
+    )
+    session = Session(NS(tuning={}), 'On Air', local_id=pid)
+    observed = playback.observed_entry(session, no_queue, account)
+    assert observed is not None
+    assert observed['occurrenceId'] == occurrence
+    assert observed['recordingId'] == upload_rec
+    assert observed['actualRecordingId'] == official_rec
+    assert observed['videoId'] == 'gtL6SDmXhjc'
+
+    # 3. Reverse direction: queued official song matched by playing upload "Artist - Title (Official Video)".
+    official_entries = [{'id': 99, 'recording_id': official_rec, 'title': 'Sincetta',
+                         'artist': 'Plaid', 'youtube_ids': ['gtL6SDmXhjc']}]
+    assert matching_occurrence(official_entries, {
+        'video_id': 'alt-upload', 'title': 'Plaid - Sincetta (Official Video)',
+        'artist': 'concretecorner', 'playlist_ytm_id': 'PL_ON_AIR',
+    }, store.tracks)['id'] == 99
+
+    # 4. Safety checks still fail closed.
+    for bad in (
+        {'title': 'Other - Song', 'artist': 'concretecorner'},
+        {'video_id': 'unknown', 'title': 'Sincetta', 'artist': ''},
+        {'video_id': 'unknown', 'title': 'Sincetta', 'artist': 'Plaid', 'metadata_verified': False},
+        {'title': 'Sincetta - Live', 'artist': 'Wrong Artist'},
+    ):
+        assert matching_occurrence(rows, {**no_queue, **bad}, store.tracks) is None
+
+    # 5. Repeated occurrences of an upload still require queue_item.index.
+    repeated = [rows[0], {**rows[0], 'id': occurrence + 1}]
+    assert matching_occurrence(repeated, no_queue, store.tracks) is None
+    assert matching_occurrence(repeated, {**no_queue, 'queue_item': {'index': 1}}, store.tracks)['id'] == occurrence + 1

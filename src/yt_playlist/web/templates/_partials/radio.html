@@ -29,16 +29,16 @@
         </span>
       </button>
         <span class="radio-seed-info">
-          <a :href="song.href || trackUrl(song)"><strong x-text="song.title" :title="song.title"></strong></a>
+          <a :href="song.href || trackUrl(song)" :data-curve-recording="song.recording_id" :data-curve-video="song.video_id"><strong x-text="song.title" :title="song.title"></strong></a>
           <span x-text="song.artist" :title="song.artist"></span>
         </span>
       </div>
     </template>
   </div>
   <div class="radio-session" x-ref="session" x-show="state.active && state.playlist_id && !sessionStarting" x-cloak
-       :class="{'is-preparing': launching}" :aria-hidden="launching.toString()" :aria-busy="launching.toString()">
+       :class="{'is-preparing': launching, 'is-history-collapsed': historyCollapsed}" :aria-hidden="launching.toString()" :aria-busy="launching.toString()">
     <div class="radio-playlist" x-ref="playlist" @click="playHistory($event)">{% if radio_bootstrap and radio_bootstrap.state.active and radio_bootstrap.state.playlist_id %}{% with session=radio_bootstrap.state, tracks=radio_tracks %}{% include "_partials/radio_playlist.html" %}{% endwith %}{% endif %}</div>
-    <div class="radio-junction-space">
+    <div class="radio-junction-space" x-ref="junction" x-effect="connectStream(connectedSlot, activeSlot)">
       <button class="radio-tune" x-ref="tuningControl" type="button" @click="openTuning()" aria-label="Tune streams"
               :class="{'is-applying': tuningWorking}" :title="tuningWorking ? 'Applying stream tuning…' : 'Tune streams'"
               :style="'--queue-color: ' + queueColor(activeSlot)"
@@ -46,28 +46,6 @@
         <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M3 5h5m6 0h15M3 12h16m6 0h4M3 19h8m6 0h12"/><circle cx="11" cy="5" r="3"/><circle cx="22" cy="12" r="3"/><circle cx="14" cy="19" r="3"/></svg>
       </button>
       <span class="radio-tune-announcement" role="status" x-text="tuningWorking ? 'Applying stream tuning…' : ''"></span>
-      <svg class="radio-junction" x-ref="junction" viewBox="0 0 1000 112" preserveAspectRatio="none" aria-hidden="true"
-         :style="'--queue-color: ' + queueColor(connectedSlot)">
-      <defs>
-        <linearGradient id="radio-junction-wash" x2="0" y2="1"><stop stop-color="var(--queue-color)" stop-opacity=".03"/><stop offset="1" stop-color="var(--queue-color)" stop-opacity=".23"/></linearGradient>
-        <pattern id="radio-junction-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><path d="M0 0V7"/></pattern>
-        <clipPath id="radio-junction-clearance"><path :d="junctionClearance" clip-rule="evenodd"/></clipPath>
-        <clipPath id="radio-junction-weave"><path :style="junctionStyle(connectedSlot)"></path></clipPath>
-      </defs>
-      <g clip-path="url(#radio-junction-clearance)">
-      <path class="radio-junction-rest" x-show="connectedSlot !== activeSlot" :style="junctionStyle(activeSlot) + '; color:' + queueColor(activeSlot)"></path>
-      <path class="radio-junction-backing" :style="junctionStyle(connectedSlot)"></path>
-      <path class="radio-junction-fill" :style="junctionStyle(connectedSlot)"></path>
-      <path class="radio-junction-texture" :style="junctionStyle(connectedSlot)"></path>
-      <path class="radio-junction-line" :style="junctionStyle(connectedSlot)"></path>
-      <path class="radio-junction-flow" :style="junctionStyle(connectedSlot, true)"></path>
-      <g class="radio-junction-weave" clip-path="url(#radio-junction-weave)">
-        <g :transform="landscapeToJunction">
-          {% for i in [8, 10, 12] %}<use href="#radio-landscape-{{ i }}"/>{% endfor %}
-        </g>
-      </g>
-      </g>
-      </svg>
     </div>
     <div class="radio-directions" x-ref="directions" aria-label="Possible radio directions" @scroll.passive="scheduleMeasureQueues()"
          @mouseleave="hoveredSlot = null" @focusout="if (!$el.contains($event.relatedTarget)) focusedSlot = null">
@@ -108,7 +86,7 @@
           <ol class="radio-direction-tracks">
             <template x-for="(song, index) in branch.tracks" :key="song.key">
               <li class="radio-proposed-track" :class="{'is-pending': isPendingSong(branch, song), 'is-skipping': isSkippingSong(branch, song)}"
-                  :data-video-id="song.video_id" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-stream"
+                  :data-video-id="song.video_id" :data-curve-recording="song.recording_id || ''" data-discovery-kind="track" :data-discovery-recording-id="song.recording_id" data-discovery-surface="on-air-stream"
                   :data-discovery-offer="branch.id ? 'on-air-stream:' + branch.id : null"
                   :title="(isSkippingSong(branch, song) ? 'Will be skipped · ' : '') + song.title + ' · ' + song.artist"
                   :aria-description="isSkippingSong(branch, song) ? 'Will be skipped when ' + pendingSong.title + ' starts' : null">

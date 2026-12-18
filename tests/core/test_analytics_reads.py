@@ -263,47 +263,34 @@ def test_pooled_reader_sees_updated_prepared_mix_listening(file_backed_store):
         store.conn.close()
 
 
-def test_top_level_pinned_read_view_tracks_pinned_epoch(file_backed_store):
+def test_top_level_pinned_read_view_keeps_its_snapshot_until_release(file_backed_store):
     store = file_backed_store
     try:
         with store.read_view(pinned=True) as reader:
             assert reader.conn.in_transaction
-            pinned = reader.conn._pinned_epoch
-            assert pinned is not None
-            assert store.db_epoch(reader.conn) == pinned
             store.settings.set_setting('after_pin', '1')
-            # Once a newer write commits, the pinned reader's epoch no longer matches current.
-            assert store.db_epoch(reader.conn) is None
-        assert reader.conn._pinned_epoch is None
+            assert reader.settings.get_setting('after_pin') is None
+        with store.read_view() as current:
+            assert current.conn is reader.conn
+            assert not current.conn.in_transaction
+            assert current.settings.get_setting('after_pin') == '1'
     finally:
         store.conn.close()
 
 
-def test_memory_reader_db_epoch_invalidates_after_concurrent_write(memory_store):
-    """#2428: a :memory: reader copy must not return the writer's newer epoch or poison shared caches."""
+def test_memory_reader_copy_stays_isolated_after_concurrent_write(memory_store):
     store = memory_store
     with store.read_view() as reader:
-        initial = store.db_epoch(reader.conn)
-        assert initial is not None
-        assert initial == store.db_epoch()
-        store.settings.set_setting('after_memory_copy', '1')
-        assert store.db_epoch(reader.conn) is None
-        # Querying a db_epoch-cached repository method on the stale reader must not store stale data
-        # under the writer's newer epoch.
-        store._local_display_metadata = None
-        reader.tracks.local_display_metadata()
-        assert getattr(store, '_local_display_metadata', None) is None
+        store.genres.add_genre('After Memory Copy')
+        assert 'After Memory Copy' not in reader.genres.get_genre_whitelist()
+    assert 'After Memory Copy' in store.genres.get_genre_whitelist()
 
 
-def test_pin_reader_does_not_stamp_stale_wal_snapshot_when_write_races_pin(file_backed_store, monkeypatch):
-    """#2423: if a local commit lands between establish_committed_view and _sync_data_version,
-    _pin_reader must leave _pinned_epoch=None so db_epoch never stamps stale v1 rows with the v2 epoch."""
-    from yt_playlist.core import sqlite_database
-
+def test_wal_snapshot_isolated_when_write_races_pin(file_backed_store, monkeypatch):
     store = file_backed_store
     try:
         store.settings.set_setting('race_key', 'v1')
-        real_establish = sqlite_database.establish_committed_view
+        real_establish = db_reads.establish_committed_view
         raced = []
 
         def establish_with_concurrent_commit(conn, *, pinned):
@@ -312,16 +299,11 @@ def test_pin_reader_does_not_stamp_stale_wal_snapshot_when_write_races_pin(file_
                 raced.append(True)
                 store.settings.set_setting('race_key', 'v2')
 
-        monkeypatch.setattr(sqlite_database, 'establish_committed_view', establish_with_concurrent_commit)
+        monkeypatch.setattr(db_reads, 'establish_committed_view', establish_with_concurrent_commit)
         with store.read_view(pinned=True) as reader:
             assert raced == [True]
             assert reader.settings.get_setting('race_key') == 'v1'
-            assert reader.conn._pinned_epoch is None
-            assert store.db_epoch(reader.conn) is None
-        # Subsequent uncontended pinned read sees v2 and stamps the live epoch cleanly.
         with store.read_view(pinned=True) as reader:
             assert reader.settings.get_setting('race_key') == 'v2'
-            assert reader.conn._pinned_epoch is not None
-            assert store.db_epoch(reader.conn) == reader.conn._pinned_epoch
     finally:
         store.conn.close()

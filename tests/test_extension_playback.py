@@ -24,6 +24,7 @@ import pytest
     "radio_native_wrong_queue", "radio_native_muted",
     "radio_native_behind_relay", "radio_native_verifying", "radio_native_verifying_muted",
     "early_playback_start", "early_playback_stale",
+    "navigate_clears_tab_session", "navigate_continuation_keeps_tab_session",
 ])
 def test_playlist_launch_reuses_and_controls_the_playing_tab(scenario):
     run_playlist_scenario(scenario)
@@ -101,10 +102,10 @@ const chrome = {
         return {playing:true,videoId:'song',playlist:'PL_new',
           playbackId:(scenario==='early_playback_stale'?'b':'a').repeat(32)};
       if (scenario.startsWith('next_account') && msg.type === 'sensor-ping')
-        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?34:14,
-          documentToken:'document'};
+        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?38:37,
+          mainRevision:35,documentToken:'document'};
       if (scenario.startsWith('confirmed_')) {
-        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:34};
+        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:38};
         if (msg.type==='player-control') {
           const attempts = messages.filter(message=>message.type==='player-control').length;
           if (scenario==='confirmed_lost_reply') throw Error('The message port closed before a response was received.');
@@ -114,8 +115,8 @@ const chrome = {
         }
       }
       if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
-        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:34,
-        documentToken:'document',mainVersion:4,mainRevision:30,mainAgeMs:0};
+        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:38,
+        documentToken:'document',mainVersion:4,mainRevision:35,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
       return {ok: true};
     },
@@ -157,6 +158,17 @@ const nativeStart = () => ({
 const reportNativeStart = () => report(browsing.id, nativeStart());
 const next = 'https://music.youtube.com/watch?list=PL_new';
 (async () => {
+  if (scenario === 'navigate_clears_tab_session' || scenario === 'navigate_continuation_keeps_tab_session') {
+    tabs = [app, old];
+    const target = 'https://music.youtube.com/watch?v=chosen&list=PL_list&index=5';
+    await sockets[0].onmessage({data: JSON.stringify({
+      type: 'navigate', url: target,
+      continuation: scenario === 'navigate_continuation_keeps_tab_session',
+    })});
+    await new Promise(setImmediate);
+    assert.equal(pageNavigations.includes(false), scenario === 'navigate_clears_tab_session');
+    return;
+  }
   if (scenario.startsWith('early_playback_')) {
     tabs = [app, old];
     const target = 'https://music.youtube.com/watch?v=song&list=PL_new';
@@ -412,7 +424,9 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
   if (scenario==='native_video') {
     const queueItem = {videoId:'planned',playlist:'PL',index:6};
     await report(2,{type:'play',title:'Video title',videoId:'native-known',
-      metadataVerified:false,videoVerified:true,brandKnown:true,brandId:'brand-A',paused:false,queueItem});
+      metadataVerified:false,videoVerified:true,brandKnown:true,brandId:'brand-A',paused:false,queueItem,
+      correctingQueue:true});
+    assert.equal(frames.at(-1).correctingQueue,true);
     assert.deepEqual(frames.at(-1).queueItem,queueItem);
     assert.equal(frames.at(-1).type,'play');
     assert.equal(frames.at(-1).metadataVerified,false);

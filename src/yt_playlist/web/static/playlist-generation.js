@@ -216,7 +216,7 @@ function generationRestoreReturn() {
     });
   } catch (_) {}
 }
-document.addEventListener('DOMContentLoaded', generationRestoreReturn);
+document.addEventListener('alpine:initialized', generationRestoreReturn);
 // SPA swaps settle before Alpine initializes the new board's focus scope.
 document.addEventListener('htmx:afterSettle', () => Alpine.nextTick(generationRestoreReturn));
 // Browser Back (bfcache) can restore a Home snapshot whose Play button was
@@ -308,7 +308,7 @@ function generationRestoreUnresolved() {
     generationFailure(record);
   });
 }
-document.addEventListener('DOMContentLoaded', generationRestoreUnresolved);
+document.addEventListener('alpine:initialized', generationRestoreUnresolved);
 document.addEventListener('htmx:afterSwap', generationRestoreUnresolved);
 document.addEventListener('htmx:afterSettle', generationRestoreUnresolved);
 

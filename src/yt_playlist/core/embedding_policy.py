@@ -44,7 +44,7 @@ def version(name, settings):
         if not inputs:
             return None
         basis = ['embedding-basis-1', kind, space, inputs,
-                 (settings.get('rec_embed_method') or 'svd') if kind == 'recording' else 'svd',
+                 'svd',
                  (settings.get('rec_dim') or '48') if kind == 'recording' else '48']
     return hashlib.sha256(json.dumps(basis, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 

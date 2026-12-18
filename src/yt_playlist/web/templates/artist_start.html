@@ -40,7 +40,7 @@
     </div>
     <div class="artist-start-songs" x-show="songs.length" x-cloak aria-label="Songs added to your library">
       <template x-for="song in songs" :key="song.video_id">
-        <div class="artist-start-song">{{ song_art(dynamic='song') }}
+        <div class="artist-start-song" :data-curve-recording="song.recording_id" :data-curve-video="song.video_id">{{ song_art(dynamic='song') }}
           <span><strong x-text="song.title"></strong><small x-text="song.artist"></small></span>
           <span class="artist-start-song-saved">In library</span>
         </div>
@@ -70,7 +70,7 @@
     <div class="artist-start-help-actions">
       <button class="btn btn-primary artist-start-primary" type="button" @click="stage = 'artists'">Back to my picks</button>
       <button class="btn-ghost" type="button" @click="spotifySteps = !spotifySteps" :aria-expanded="spotifySteps">How to request my files</button>
-      <a href="/setup?tab=import" target="_blank" rel="noopener">I already have my files</a>
+      <a href="/setup?tab=import">I already have my files</a>
     </div>
     <div class="artist-start-export" x-show="spotifySteps" x-cloak>
       <p>In <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener">Spotify’s privacy settings</a>, request the files you want:</p>

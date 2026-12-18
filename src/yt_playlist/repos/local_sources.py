@@ -486,26 +486,9 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None, changes=No
     if entries_to_save:
         track_sources.save_to_library(conn, tuple(entries_to_save), now, origin=ORIGIN)
 
-    # A shared local-only vote can move with its exact audio when every copy
-    # resolves to the same recording. Conflicting verification stays separate.
-    destinations = {}
-    existing = None
-    for identity, _, origin, match in registered:
+    for identity, _, origin, _ in registered:
         if origin in origins_changed:
-            reference = match['recording_id'] if match else origin
-            if identity in source_targets:
-                target = source_targets[identity]
-            elif reference in targets:
-                target = targets[reference]
-            else:
-                if existing is None:
-                    existing = registered_sources(conn, {row[0] for row in registered if row[2] in origins_changed})
-                target = existing[identity]['recording_id']
-            destinations.setdefault(origin, set()).add(target)
-    for origin, recordings in destinations.items():
-        if len(recordings) == 1:
-            recording, = recordings
-            rating_observations.resolve_device_recording(conn, origin, recording, notify=False)
+            rating_observations.resolve_device_recording(conn, origin, source_targets[identity], notify=False)
 
     # Keep the exact source ID for a returning file or an undone review decision.
     inactive = [row['id'] for row in sources.values() if row['library_origin'] is not None or row['available']]

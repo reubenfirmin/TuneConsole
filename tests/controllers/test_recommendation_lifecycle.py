@@ -3,7 +3,6 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
-import numpy as np
 import pytest
 
 from tests.repository_mock_support import no_database
@@ -39,8 +38,8 @@ def test_model_publication_obeys_snapshot_and_acknowledges_only_captured_revisio
     for name, operation in [('vectors', model.publish_training_generation), ('state', model.publish_model_state),
                             ('ack', refresh.complete_fit)]:
         order.attach_mock(operation, name)
-    result = controller.rebuild(100, keep_collaborative=True)
-    prepare.assert_called_once_with(reader, 100, keep_collaborative=True)
+    result = controller.rebuild(100)
+    prepare.assert_called_once_with(reader, 100)
     read_model.prepare_training_changes.assert_called_once_with(batch['vectors'], recording=recording, artist=None)
     assert snapshot.publish_ordered.call_args.kwargs == {'validate_inputs': False}
     if accepted:
@@ -53,7 +52,6 @@ def test_model_publication_obeys_snapshot_and_acknowledges_only_captured_revisio
 
 @pytest.mark.parametrize('mutation,expected_reason', [
     ({'dim': 32}, 'model-config-changed'),
-    ({'restore_pending': True}, 'model-restore-pending'),
     ({'heads': {'rec_vectors': ('other-version', 'other-id')}}, 'model-basis-changed'),
     ({'recording_generation': 'other-gen'}, 'model-basis-changed'),
 ])
@@ -67,7 +65,7 @@ def test_model_publication_rejects_concrete_destination_drift(mutation, expected
     snapshot = SimpleNamespace(store=reader)
     snapshot.publish_ordered = Mock(side_effect=lambda publish, *, validate_inputs=True: (publish() or True))
     baseline = {
-        'method': 'svd', 'dim': 16, 'cooc_weighting': False, 'restore_pending': False,
+        'dim': 16, 'cooc_weighting': False,
         'heads': {'rec_vectors': ('v1', 'id1')}, 'recording_generation': 'gen1',
         'recording_fit': 'fit1', 'artist_fit': None,
     }
@@ -215,18 +213,13 @@ def test_slider_receipt_and_bounded_nudge_preserve_effective_preference():
     signals.discount_theme.assert_called_once_with('genre:jazz', 1.2)
 
 
-def test_listening_controller_reuses_supplied_evidence_and_deduplicates_tilt_inputs():
+def test_listening_controller_reuses_supplied_evidence():
     captured = layers.RecentEvidence({'one': 100., 'two': 100.}, [], None, {})
     evidence = Mock(side_effect=AssertionError('supplied evidence must be reused'))
-    plays = Mock(return_value=layers.LayerPlays({'one': 100.}, {'one': 100., 'two': 90.}))
     controller = ListeningLayers(parameter={'now_gain': 1, 'now_min_events': 1,
                                             'session_alpha': 1, 'session_halflife_h': 4}.__getitem__,
-                                 evidence=evidence, plays=plays)
+                                 evidence=evidence)
     assert controller.now_mode_mix(100, evidence=captured)[:2] == (None, 0)
     assert controller.session_mode_mix(100, evidence=captured)[:2] == (None, 0)
     assert controller.evidence_coverage(100, evidence=captured)['now']['total'] == 2
     evidence.assert_not_called()
-    current, today = controller.track_tilts(100, np.array([[2., 0.], [0., 2.]]), {'one': 0, 'two': 1})
-    np.testing.assert_allclose(current, [1., 0.])
-    np.testing.assert_allclose(today, [0., 2 ** (-10 / (4 * 3600))])
-    plays.assert_called_once_with(100)

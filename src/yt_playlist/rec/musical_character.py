@@ -72,7 +72,7 @@ def intensity_confidence(item):
 
 
 def chill_evidence(item):
-    """Positive Relax or reliable low activation/force, without hiding either high axis."""
+    """Balance Relax against activation and force, using each signal's confidence."""
     from yt_playlist.core.vibe_confidence import directional_score
 
     vibes = (item.get('musical') or {}).get('vibes') or {}
@@ -86,7 +86,7 @@ def chill_evidence(item):
     # lend certainty to a low score.
     negative = min(lows) if lows and all(value is not None for value in lows) else None
     available = [value for value in (positive, negative) if value is not None]
-    return max(available) if available else None
+    return sum(available) / len(available) if available else None
 
 
 def provenance(item):

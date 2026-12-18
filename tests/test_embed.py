@@ -115,12 +115,13 @@ def test_unmodeled_proxy_does_not_guess_an_unresolved_seeds_credits(store):
     assert embed.neighbors_for_unmodeled(store, "unknown recording|same") == []
 
 
-def test_for_you_uses_taste_neighbourhood_when_built(store):
+def test_for_you_does_not_infer_preference_from_embedding_coverage(store):
     iid, A, _ = _two_clusters(store)
     store.history.record_history_plays(iid, 1.0, ["a0|ab", "a1|ab"], source_timezone="UTC")
     model_support.build_track_model(store, dim=4)
     items = surfaces.for_you(store, now=1000.0)
-    assert any(i.reason == "In your taste neighbourhood" for i in items)
+    assert items
+    assert all(i.score == 0 and i.reason == "From your library" for i in items)
 
 
 def test_complete_playlist_uses_same_artist_and_genre_not_track_embedding(store):

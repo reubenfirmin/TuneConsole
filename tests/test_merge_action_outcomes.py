@@ -27,7 +27,9 @@ def test_playlist_lookup_diagnostic_is_logged_without_changing_draft_or_library(
             response = case['http'].post('/merge/apply?ids=' + ids)
             assert response.content == b'' and response.headers['hx-reswap'] == 'none'
         else:
-            response = case['http'].post('/dupe/keep-one', data={'keep': case['destination']})
+            copies = json.dumps(['SOURCE', 'DEST'])
+            response = case['http'].post('/dupe/keep-one', data={'keep': case['destination'],
+                'copies': copies, 'choice': case['app'].state.ctx.cleanup_choice(copies)})
             assert response.content == b'' and response.headers['hx-reswap'] == 'none'
     assert response.status_code == 503
     assert DIAGNOSTIC not in response.text and 'toast-err' not in response.text

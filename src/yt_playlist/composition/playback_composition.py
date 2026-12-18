@@ -14,7 +14,7 @@ def observations(store, worker=None, *, in_projection=False):
         album_context=choices.album_context, record_playback=choices.record, attributed=choices.attributed,
         context_body=lambda body, account: validated_body(store, body, account),
         capture_start=lambda *args, **kwargs: listening_analytics.capture_start(store, *args, **kwargs),
-        observe_exit=choices.observe, observe_like=choices.observe_like,
+        observe_exit=choices.observe, observe_rating=choices.observe_rating,
         rating_observations=lambda *args, **kwargs: rating_projection.record_observations(store, *args, **kwargs),
         confirmed_rating=lambda *args, **kwargs: rating_projection.record_confirmed(store, *args, **kwargs),
         reconcile_ratings=lambda *args: rating_projection.reconcile_recordings(store, *args),

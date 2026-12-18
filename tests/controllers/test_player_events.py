@@ -39,5 +39,4 @@ def test_blackouts_request_complete_bounded_history_and_collapse_same_playback(e
     ]
     assert events.skip_blackouts(102, keys=['a', 'a']) == {'a': 100 + 86400}
     events.repository.recording_skip_candidates.assert_called_once_with(
-        102 - SKIP_HISTORY_DAYS * 86400, 102, minimum_position=3, maximum_position=120,
-        maximum_ratio=.30, keys=['a'])
+        102 - SKIP_HISTORY_DAYS * 86400, 102, keys=['a'])

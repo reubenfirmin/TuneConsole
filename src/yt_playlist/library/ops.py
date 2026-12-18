@@ -16,7 +16,7 @@ from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library import ratings
 from yt_playlist.library.executor import (
-    MergePlan, apply_result, execute_planned, store_plan)
+    MergePlan, apply_result, delete_verified_copy, execute_planned, store_plan)
 from yt_playlist.library.playlist_commands import (
     add_tracks_to_playlist, copy_or_move_playlist, delete_empty_playlist,
     delete_playlist, forget_empty_playlist, remove_track, rename_playlist, reorder_track)
@@ -27,8 +27,8 @@ from yt_playlist.library.playlist_undo import undo_action
 from yt_playlist.library.liked_music import LikedMusic
 from yt_playlist.controllers.youtube.playlist_positions import retry_insertions
 from yt_playlist.controllers.youtube.playlist_deletion import pending_deletion, reconcile_deletion
-from yt_playlist.controllers.youtube.playlist_snapshot import http_status
-from yt_playlist.library.playlist_policy import equivalent_siblings, permission_fallback
+from yt_playlist.controllers.youtube.playlist_snapshot import http_status, read_playlist
+from yt_playlist.library.playlist_policy import permission_fallback
 
 logger = logging.getLogger("yt_playlist.ops")
 
@@ -65,18 +65,21 @@ class PlaylistOps:
         execute_planned(self.store, aid, self._clients(), self.now_fn())
         return src.title
 
-    def keep_one(self, keep) -> tuple:
-        """Delete every non-system sibling with the same track set as `keep`. Returns (deleted, errors)."""
+    def keep_one(self, keep, copies) -> tuple:
+        """Delete the other remote playlists in the confirmed group shown to the listener."""
         kept = self.store.playlists.get_playlist(keep)
-        if kept is None:
+        if kept is None or kept.provider_playlist_id not in copies:
             raise ActionInputError('playlist_missing')
-        playlists = self.store.playlists.get_playlists()
-        memberships = {p.id: self.store.playlists.get_playlist_track_keys(p.id) for p in playlists}
-        memberships.setdefault(keep, self.store.playlists.get_playlist_track_keys(keep))
-        siblings = equivalent_siblings(kept, playlists, memberships, analysis.SYSTEM_PLAYLIST_IDS)
+        siblings = {remote: [] for remote in copies if remote and remote != kept.provider_playlist_id
+                    and remote not in analysis.SYSTEM_PLAYLIST_IDS}
+        for playlist in self.store.playlists.get_playlists():
+            if playlist.provider_playlist_id in siblings:
+                siblings[playlist.provider_playlist_id].append(playlist)
         deleted, errors = 0, []
         clients = self._clients()
         for memberships in siblings.values():
+            if not memberships:
+                continue
             # A lost receipt through any membership owns the remote object.
             # Never evade that uncertainty by trying another account.
             if any(pending_deletion(self.store, sib) is not None for sib in memberships):
@@ -90,16 +93,19 @@ class PlaylistOps:
             for index, sib in enumerate(candidates):
                 aid = None
                 try:
+                    # Capture the latest source for Undo without comparing it to the keeper again.
+                    client = clients[sib.account_id]
+                    snapshot = read_playlist(client, sib.provider_playlist_id)
                     aid = store_plan(self.store, MergePlan(sib.id, keep, [], []), "delete",
                                      sib.provider_playlist_id, self.now_fn())
-                    execute_planned(self.store, aid, clients, self.now_fn())
+                    delete_verified_copy(self.store, sib, client, snapshot, self.now_fn(), aid)
                     deleted += 1
                     break
                 except Exception as exc:  # noqa: BLE001
                     action = self.store.actions.get_action(aid) if aid is not None else None
                     # Only a definitive permission refusal, durably recorded by
                     # the deletion gate, permits another membership attempt. The
-                    # next account repeats the complete verification and backup.
+                    # next account takes its own backup.
                     if permission_fallback(http_status(exc), action.status if action else None):
                         if index + 1 < len(candidates):
                             continue

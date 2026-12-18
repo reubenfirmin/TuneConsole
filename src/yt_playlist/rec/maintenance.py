@@ -22,16 +22,6 @@ class Projections:
         self.active = set()
         self.retry: dict[str, RetrySchedule] = {}
         self.requested = set()
-        self._clean_poll_key = None
-
-    def _store_epoch(self):
-        read_view = getattr(self.store, 'read_view', None)
-        if callable(read_view):
-            with read_view() as reader:
-                db_epoch = getattr(reader, 'db_epoch', None)
-                return db_epoch() if callable(db_epoch) else None
-        db_epoch = getattr(self.store, 'db_epoch', None)
-        return db_epoch() if callable(db_epoch) else None
 
     def _state(self, kind):
         return self.retry.setdefault(kind, RetrySchedule(base=2, cap=300, exponent_cap=8))
@@ -40,7 +30,6 @@ class Projections:
         with self.lock:
             self.requested.add(kind)
             self._state(kind).bypass_cooldown()
-            self._clean_poll_key = None
         self.poll(kinds=(kind,))
 
     def failed(self, kind):
@@ -57,33 +46,18 @@ class Projections:
             kind for kind in SURFACES
             if (kind != 'analytics' or listening_charts_enabled())
             and (kind != 'model_health' or kind in self.requested))
-        poll_key = None
-        if kinds is None:
-            epoch = self._store_epoch()
-            if epoch is not None:
-                poll_key = (epoch, int(self.now_fn() // 900), resolved_kinds)
-                with self.lock:
-                    if self._clean_poll_key == poll_key:
-                        return
         now = self.monotonic()
-        all_clean = True
         for kind, fingerprint in input_fingerprints(self.store, resolved_kinds, self.now_fn()).items():
             with self.lock:
                 state = self.retry.get(kind)
                 due = state is None or state.due(now)
-                if kind in self.active or fingerprint != self.completed.get(kind):
-                    all_clean = False
                 if kind not in self.active and fingerprint != self.completed.get(kind) and due:
                     self.active.add(kind)
                     pending[kind] = True
-        with self.lock:
-            if kinds is None:
-                self._clean_poll_key = poll_key if (all_clean and not pending and poll_key is not None) else None
         if pending:
             if not self.schedule(pending):
                 with self.lock:
                     self.active.difference_update(pending)
-                    self._clean_poll_key = None
 
     def run(self, kind):
         from yt_playlist.library import eclecticism
@@ -116,13 +90,11 @@ class Projections:
                     state = self._state(kind)
                     if failed:
                         state.failed(now)
-                        self._clean_poll_key = None
                     elif result is None:
                         # Ordinary publication deferral (for example due to a concrete
                         # destination or reset guard) is pending work, not an operational
                         # failure. Keep it discoverable without incrementing failure backoff.
                         state.deferred(now, delay=2)
-                        self._clean_poll_key = None
                     else:
                         # Publication creates the previously missing proposal. Source
                         # revisions remain those captured before calculation, so a

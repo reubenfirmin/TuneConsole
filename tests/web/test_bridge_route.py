@@ -43,6 +43,10 @@ def _ws_barrier(ws, bridge, *, timeout=3):
     worker = threading.Thread(target=probe, daemon=True)
     worker.start()
     request = _receive_json(ws, timeout=timeout)
+    # Queue updates and Stop are one-way controls. They can arrive before
+    # the probe on a joined radio session and need no reply.
+    while request.get('type') == 'radio-session' and 'id' not in request:
+        request = _receive_json(ws, timeout=timeout)
     ws.send_json({'id': request['id'], 'status': 200, 'body': '{}'})
     assert done.wait(timeout), 'WS barrier did not complete'
     assert not errors, errors[0]
@@ -527,17 +531,18 @@ def test_native_radio_only_counts_reports_received_before_stop(
             (videos[0], 1000.), (videos[1], 1050.)]
 
 
-def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatch):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize('on_air', [True, False], ids=['on-air', 'mix-tape'])
+def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatch, on_air):
     from yt_playlist.composition import listening_composition as layers
 
     monkeypatch.setenv('TZ', 'UTC')
     account = store.accounts.upsert_account('main', None, True)
     playlist = 'PL_session'
-    playlist_id = store.playlists.upsert_playlist(account, playlist, 'On Air', 11, 'radio', 10000.)
+    playlist_id = store.playlists.upsert_playlist(account, playlist, 'On Air' if on_air else 'Mix Tape',
+                                                  11, 'queue', 10000.)
     store.playlists.mark_generated_playlist(playlist)
-    store.radio_checkpoints.remember_playlists([playlist], account)
+    if on_air:
+        store.radio_checkpoints.remember_playlists([playlist], account)
 
     frames, members = [], []
     for index in range(11):
@@ -549,7 +554,7 @@ def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatc
         play = {**shared, 'type': 'play', 'title': title, 'artist': 'Artist', 'timeZone': 'UTC'}
         native = {**shared, 'type': 'pevent', 'kind': 'native-playing', 'activePlayback': True,
                   'playingAt': int(at * 1000), 'playingSource': 'media-event'}
-        if index not in (6, 7):
+        if not on_air or index not in (6, 7):
             frames.append((at, play))
         else:
             frames.append((at, native))
@@ -594,8 +599,13 @@ def test_native_radio_starts_fill_gaps_in_continuous_listening(store, monkeypatc
     assert all(row['live'] and row['generated'] for row in history), [
         (row['video_id'], row['playlist_ytm_id'], row['live'], row['generated']) for row in history]
     eligible = layers.layer_plays(store, now)
-    assert len(eligible.current) == len(eligible.today) == 10
-    assert set(eligible.current_weights.values()) == {.5}
+    if on_air:
+        assert eligible.current == eligible.today == {}
+        assert eligible.current_weights == eligible.today_weights == {}
+    else:
+        assert len(eligible.current) == 10
+        assert eligible.today == eligible.today_weights == {}
+        assert set(eligible.current_weights.values()) == {.5}
 
 
 def test_bridge_keeps_two_confirmed_same_song_occurrences_in_now_and_today(store, monkeypatch):
@@ -679,13 +689,15 @@ def test_playback_context_survives_sensor_frames_and_legacy_heartbeats(kind):
     with TestClient(_app(bridge)) as client, client.websocket_connect(
             "/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
         ws.send_json({"type": kind, "title": "Song", "videoId": "v1", "paused": True,
-                      "playlist": "PL_source", "albumBrowseId": "MPRE_album"})
+                      "playlist": "PL_source", "albumBrowseId": "MPRE_album", "correctingQueue": True})
         _ws_barrier(ws, bridge)
+        assert bridge.now_playing['correcting_queue']
         assert bridge.now_playing["playlist_ytm_id"] == "PL_source"
         assert bridge.now_playing["album_browse_id"] == "MPRE_album"
 
         ws.send_json({"type": "now-heartbeat", "title": "Legacy refresh", "videoId": "v1", "paused": True})
         _ws_barrier(ws, bridge)
+        assert 'correcting_queue' not in bridge.now_playing
         assert bridge.now_playing["playlist_ytm_id"] == "PL_source"
         assert client.get("/bridge/status").json()["now_playing"]["source"] is None
 
@@ -1318,3 +1330,55 @@ def test_live_and_unknown_deck_pevent_still_processed():
                       "videoId": "v1", "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
         _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True
+
+
+def test_next_resolves_desired_state_for_on_air_and_saved_playlist(store):
+    account = store.accounts.upsert_account("Main", "main-brand", True)
+    src1 = store.tracks.upsert_track("v_orig_1", "Song One", "Artist One", duration_s=180, available=True)
+    store.tracks.upsert_track("v_alt_1", "Song One (Alt)", "Artist One", duration_s=180, available=True)
+    store.tracks.edit_recording_relationships("v_alt_1", "link", other_video="v_orig_1", now=10)
+    src2 = store.tracks.upsert_track("v_orig_2", "Song Two", "Artist Two", duration_s=200, available=True)
+    playlist_id = store.playlists.upsert_playlist(account, "PL_MIRROR_1", "Saved Mix", 2, "h", account)
+    store.playlists.set_playlist_tracks(playlist_id, [src1, src2])
+    entries = store.playlists.device_playlist(playlist_id)["entries"]
+    occ1, occ2 = entries[0]["id"], entries[1]["id"]
+    # Saved playlist resolution (even when playing a substituted upload for Song One):
+    bridge = Bridge()
+    app = _library_app(store, bridge=bridge)
+    with TestClient(app, base_url="http://localhost") as client, client.websocket_connect(
+            "/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        bridge.now_playing = {
+            "video_id": "v_alt_1",
+            "playlist_ytm_id": "RDAMPLPL_MIRROR_1",
+            "brand_known": True,
+            "brand_id": "main-brand",
+            "queue_item": {"index": 0},
+        }
+        assert client.post("/now-playing/next", json={"videoId": "v_alt_1"}).json() == {"ok": True}
+        frame = _receive_json(ws)
+        assert frame["type"] == "next"
+        assert frame["videoId"] == "v_alt_1"
+        assert frame["targetVideoId"] == "v_orig_2"
+        assert frame["targetPlaylist"] == "PL_MIRROR_1"
+        assert frame["targetIndex"] == 1
+        assert frame["videoIds"] == ["v_orig_1", "v_orig_2"]
+
+        # Active On Air session also resolves desired target & videoIdGroups:
+        session = type("Session", (), {
+            "local_id": playlist_id,
+            "stop": threading.Event(),
+            "stopped_by_user": False,
+            "observed_slot_videos": {occ1: ("v_alt_1",), occ2: ()},
+        })()
+        app.state.ctx.radio = type("RadioStub", (), {
+            "session": session,
+            "state": staticmethod(lambda reader=None: {"active": False}),
+            "recordings": type("RecStub", (), {"owns_output": staticmethod(lambda s, p, a: True)})(),
+        })()
+        assert client.post("/now-playing/next", json={"videoId": "v_alt_1"}).json() == {"ok": True}
+        radio_frame = _receive_json(ws)
+        assert radio_frame["targetVideoId"] == "v_orig_2"
+        assert radio_frame["targetPlaylist"] == "PL_MIRROR_1"
+        assert radio_frame["targetIndex"] == 1
+        assert radio_frame["videoIds"] == ["v_orig_1", "v_orig_2"]
+        assert radio_frame["videoIdGroups"][0] == ["v_orig_1", "v_alt_1"]

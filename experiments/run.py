@@ -97,6 +97,17 @@ MODULES = {
     'release-wheel': 'release_package_check',
 }
 TESTS = (
+    'investigations/test_recommendation_audit.py',
+    'investigations/test_recommendation_cases.py',
+    'investigations/test_recommendation_baseline.py',
+    'investigations/test_recommendation_outcomes.py',
+    'investigations/test_recommendation_components.py',
+    'investigations/test_intent_models.py',
+    'investigations/test_intent_history.py',
+    'investigations/test_listening_behavior.py',
+    'investigations/test_listener_calibration.py',
+    'investigations/test_selection_replay.py',
+    'investigations/test_listener_dimensions.py',
     'retained_copy/test_playback_feedback_backup.py',
     'test_representation_study.py',
     'test_focus_counts.py',
@@ -295,7 +306,7 @@ def main(argv=None):
         command = [executable, 'run', 'pytest', '--confcutdir=' + str(EXPERIMENTS), '-p', 'tests.conftest',
                    '-o', 'cache_dir=experiments/audio_lab/local/pytest-cache',
                    '--basetemp=experiments/audio_lab/local/pytest-checkpoint',
-                   *(str(EXPERIMENTS / name if name.startswith('retained_copy/') else
+                   *(str(EXPERIMENTS / name if name.startswith(('retained_copy/', 'investigations/')) else
                          source_path(name)) for name in (options.test or TESTS))]
     else:
         if args.command == 'reference':

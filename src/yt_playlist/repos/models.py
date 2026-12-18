@@ -30,7 +30,7 @@ class Playlist:
 @dataclass
 class PlaylistMemberships:
     playlists: list[Playlist]
-    keys: dict[int, frozenset[str]]
+    keys: dict[int, tuple[str, ...]]
     kinds: dict[str, str]
     excluded: set[int]
 

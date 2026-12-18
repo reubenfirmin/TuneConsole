@@ -8,6 +8,7 @@ from yt_playlist.core.listening_calendar import zone
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S
 from yt_playlist.rec.transient_math import decay_weight
 
+
 @dataclass(frozen=True)
 class PlaybackSession:
     account: int | None
@@ -81,32 +82,60 @@ class ListeningWindow:
     now: float
     active: PlaybackSession | None
     days: dict
+    window_h: float = float('inf')
 
     def day(self, account=None):
         return self.days.get(account, self.days[None])
+
+    def stage(self, at, account, *, live=True, day_start=None, session_at=None):
+        """The same exclusive handoff for a play, a choice or a replayed observation."""
+        session_at = at if session_at is None else session_at
+        if at > self.now or session_at > self.now:
+            return None
+        if (live and self.active and (account is None or account == self.active.account)
+                and session_at >= self.active.started_at and at > self.now - self.window_h * 3600):
+            return 'now'
+        start = self.day(account)[0] if day_start is None else day_start
+        return 'today' if at >= start else 'recent'
+
+    def refresh_at(self, current):
+        return min(self.expires_at, min(current, default=float('inf')) + self.window_h * 3600)
+
+    def temporary_evidence(self, at, account, horizon_days, *, session_at=None):
+        """One clock and one exclusive layer for appetite and repeat pressure."""
+        end = at + horizon_days * 86400
+        layer = self.stage(at, account, session_at=session_at)
+        if layer is None or self.now >= end:
+            return None
+        boundary = end
+        if layer == 'now':
+            boundary = min(end, self.active.expires_at, at + self.window_h * 3600)
+        elif layer == 'today':
+            boundary = min(end, self.day(account)[1])
+        return dict(layer=layer, layer_until=boundary, expires_at=end)
 
     @property
     def expires_at(self):
         return min(*(end for _, end in self.days.values()),
                    self.active.expires_at if self.active else float('inf'))
 
-    def read(self, plays):
-        current, today, current_weights, today_weights = {}, {}, {}, {}
-        current_count = today_count = 0
+    def read(self, plays, *, observed=False):
+        stages = {'now': [], 'today': []}
         for row in plays:
-            key, at, account = row['identity_key'], row['played_at'], row.get('account_id')
-            if at > self.now:
-                continue
-            weight = row.get('weight', 1.)
-            start, _end = self.day(account)
-            if at >= start:
-                today_count += 1
-                _retain_play(today, today_weights, key, at, weight)
-            if (self.active and account == self.active.account and at >= self.active.started_at
-                    and row.get('live', True)):
-                current_count += 1
-                _retain_play(current, current_weights, key, at, weight)
-        return LayerPlays(current, today, current_weights, today_weights, current_count, today_count)
+            at, account = row['played_at'], row.get('account_id')
+            stage = self.stage(at, account, live=row.get('live', True))
+            if stage in stages:
+                stages[stage].append(row)
+            if observed and stage == 'now' and at >= self.day(account)[0]:
+                stages['today'].append(row)
+        return LayerPlays.from_stages(stages)
+
+
+def _summarize(rows):
+    plays, weights = {}, {}
+    for row in rows:
+        _retain_play(plays, weights, row["identity_key"], row["played_at"], row.get("weight", 1.))
+    return plays, weights
 
 
 def _retain_play(plays, weights, key, at, weight):
@@ -128,8 +157,11 @@ class LayerPlays:
     current_count: int | None = None
     today_count: int | None = None
 
-    def earlier_today(self):
-        return {key: at for key, at in self.today.items() if key not in self.current}
+    @classmethod
+    def from_stages(cls, stages):
+        current, current_weights = _summarize(stages["now"])
+        today, today_weights = _summarize(stages["today"])
+        return cls(current, today, current_weights, today_weights, len(stages["now"]), len(stages["today"]))
 
 
 @dataclass
@@ -225,64 +257,8 @@ def evidence_coverage(evidence, now, *, window_h) -> dict:
     return {"now": one(captured.current), "session": one(captured.today)}
 
 
-def session_tilt(latest, now, V, idx, *, min_events, halflife_h, since=None, play_weights=None) -> np.ndarray | None:
-    """Bounded embedding tilt from plays in the current listening session: plays from the last
-    24 hours (the kernel does the shaping), each wall-clock decayed by `session_halflife_h` (hours).
-    Same transient-model sibling as centroid_tilt: accumulates wall-clock-decayed unit vectors,
-    returns their mean with decay preserved, or None when quiet/below gate.
-
-    Plays are deduped per identity_key (each key's latest timestamp in the window wins). Only plays
-    whose keys exist in idx (the CALLER'S vector index: scoring passes the collaborative V/idx, the
-    same space centroid_tilt tilts) contribute. Returns None when: no recent play is in that index;
-    fewer than `now_min_events` contributing keys (the shared confidence gate); or zero-norm
-    accumulation. Decay is per-event and internal; callers apply no external freshness factor,
-    mirroring centroid_tilt.
-    """
-    lower = now - 24 * 3600 if since is None else since
-    played_keys = [k for k, at in latest.items() if k in idx and lower <= at <= now]
-    if len(played_keys) < min_events:
-        return None
-
-    # Divide by the number of usable directions, independent of age, so quiet hours reduce
-    # magnitude rather than being canceled by normalization (#85/#45).
-    tilt = np.zeros(V.shape[1], dtype=np.float64)
-    contributing = 0
-    play_weights = play_weights or {}
-    for k in played_keys:
-        ts = latest[k]
-        v = V[idx[k]]
-        nrm = np.linalg.norm(v)
-        if nrm == 0:
-            continue
-        # session_halflife_h is in hours; decay_weight expects half_life_d in days.
-        weight = decay_weight(now - ts, halflife_h / 24.0) if halflife_h is not None else 1.
-        tilt += weight * play_weights.get(k, 1.) * (v / nrm)
-        contributing += 1
-
-    if contributing < min_events or not np.any(tilt):
-        return None
-    return tilt / contributing
-
-
 def session_mode_mix(evidence, now, *, min_events, halflife_h):
-    """The SESSION layer's legible companion to `session_tilt`. `session_tilt` blends recent plays
-    into a single bounded tilt in the collaborative embedding space - real signal, but not something
-    that can be honestly labeled (a blend of two unrelated corners of taste is a "free vector" that
-    points at neither, the same reason `now_mode_posterior` classifies rather than averages). This
-    function anchors the same session-scale evidence to the user's real, previously-discovered taste
-    modes instead, exactly like `now_mode_mix` does for the NOW layer: same content-vector space, same
-    nearest-mode-centroid classification, same dedup-latest-per-key, same `now_min_events` confidence
-    gate. The only difference is the window and the weighting - a 24-hour window (vs NOW's
-    `now_window_h`), with each played key's classification contributing
-    `transient.decay_weight(age, session_halflife_h / 24.0)` (fresher plays count for more) instead of
-    a flat 1, so the mix reads as "this session's mode balance", decaying smoothly rather than falling
-    off a window edge.
-
-    Returns (shares, n, modes): `shares` is each mode's weight relative to total decayed plays,
-    with reduced mass for completed generated plays. `n` is the number of distinct played keys that
-    contributed (unweighted, matching `now_mode_mix`'s `n`); `modes` is the active mode list. Below the
-    gate this returns None, never a weak guess, mirroring every other layer in this module.
-    """
+    """Read the decayed distribution of earlier listening today for display."""
     modes = evidence.modes
     latest = evidence.layers.today if evidence.layers else evidence.since(now - 24 * 3600.0)
     classified = _classified_mode_plays(evidence, latest, min_events)

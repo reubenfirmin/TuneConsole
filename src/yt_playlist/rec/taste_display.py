@@ -12,7 +12,7 @@ import math
 import numpy as np
 
 from yt_playlist.core.rec_model_policy import SESSION_IDLE_S, WEIGHT_MIN, WEIGHT_MAX
-from yt_playlist.rec.permanent_taste import MAX_DAYS, MIN_DAYS, MIN_SUPPORT
+from yt_playlist.rec.dated_support import MAX_DAYS, DEFAULTS
 from yt_playlist.rec import transient_math as transient
 from yt_playlist.rec.transient import CompletedPlay, DatedPlay, source_age, source_confidence
 from yt_playlist.util.genre_catalog import canonical_name, family_label
@@ -330,14 +330,14 @@ def learning_progress(*, threshold, entries, choices, weight_sources, changes, d
             # evidence, which can differ from an earlier saved weight.
             row["direction"] = "boost" if tendency > 0 else "reduction" if tendency < 0 else "neutral"
             missing = []
-            if days < MIN_DAYS:
-                remaining = MIN_DAYS - days
+            required_days = entry.get('required_days', DEFAULTS['permanent_days'])
+            required_support = entry.get('required_support', DEFAULTS['permanent_support'])
+            if days < required_days:
+                remaining = required_days - days
                 missing.append(f"listening or choices on {remaining} more separate "
                                + ("day" if remaining == 1 else "days"))
-            if not choice_days:
-                missing.append("a day with a like, confirmed choice, or repeated More/Less request")
-            if score < MIN_SUPPORT:
-                remaining = MIN_SUPPORT - score
+            if score < required_support:
+                remaining = required_support - score
                 missing.append(f"another {remaining:g} from listening or choices")
             # A retained day supplies at most one vote. Explain the weighted total
             # alongside the real days and choices; it is not a count of plays.
@@ -352,10 +352,8 @@ def learning_progress(*, threshold, entries, choices, weight_sources, changes, d
                  f"{'more' if tendency > 0 else 'less'} of this music. "
                  if tendency else "Opposing choices cancel each other out. ")
                 + "The dial shows retained activity, not the size of the change in recommendations. "
-                + f"Recommendations can change after at least {MIN_SUPPORT:g} in total from "
-                f"{MIN_DAYS} separate days, including a like or confirmed choice. "
-                "Only one contribution counts per day: a play adds 0.25, "
-                "a first choice adds 0.5, and a like or confirmed/repeated choice adds 1. "
+                + f"Recommendations can change after at least {required_support:g} in total from "
+                f"{required_days} separate days. Only one contribution counts per day. "
             )
             if weight == 1. and missing:
                 row["reason"] += "To change recommendations, this activity still needs " + ", ".join(missing) + "."
@@ -415,11 +413,11 @@ def model_transparency(*, sources, weights, standing, leans, theme, fparams, gra
             {"layer": "NOW", "timescale": "Active session",
              "evidence": f"Uses what you play during the current session. The session ends when the player closes or "
                          f"after {SESSION_IDLE_S // 60} minutes of inactivity. Temporary controls take effect when set.",
-             "consumers": "Helps choose music groups for Home’s Mix tapes and rank tracks for mixes and On Air."},
+             "consumers": "Helps choose music groups for Home’s Mix tapes."},
             {"layer": "TODAY", "timescale": "Since local midnight",
-             "evidence": f"Uses today’s timestamped plays. Each play’s influence halves every "
+             "evidence": f"Uses earlier listening today. Each play’s influence halves every "
                          f"{modes['session']['halflife_h']:g} hours. The window resets at local midnight.",
-             "consumers": "Favors tracks similar to today’s listening. It also helps choose groups when NOW is quiet."},
+             "consumers": "Helps choose groups when NOW is quiet."},
             {"layer": "RECENT", "timescale": "Days to weeks",
              "evidence": "Uses recent plays, likes, More/less like this requests, and skips. Each type of activity fades on its own schedule.",
              "consumers": "Shifts how strongly similar sounds, genres, eras, and artists rank."},
@@ -435,11 +433,6 @@ def model_transparency(*, sources, weights, standing, leans, theme, fparams, gra
                    for f, s in sorted(theme.items(), key=lambda x: -abs(x[1]))]),
         "facet_mult_min": fparams[1], "facet_mult_max": fparams[2],
     }
-
-
-def engine_panel(count, dimension, method, *, default_dimension) -> dict:
-    """The track similarity model's technical setup, without loading vectors or taste contexts."""
-    return {"vectors": count, 'dim': int(dimension or default_dimension), 'method': method or 'auto'}
 
 
 def playlist_influence_panel(pt, stats, genres_by_pid, axes_by_pid, top=8) -> dict:

@@ -9,15 +9,14 @@ from yt_playlist.rec import rec_params
 
 LIMIT = 24
 SHARED_READS = frozenset({
-    'active-playback-session', 'listener-window', 'listener-layer-plays',
-    'recent-listener-plays', 'recent-recommendation-feedback', 'playlist-centroids',
+    'active-playback-session', 'recent-recommendation-feedback', 'playlist-centroids',
     'taste-album-inputs', 'audio-tilt-vectors', 'track-preference-facts', 'track-audio-coverage',
-    'collaborative-vectors', 'wheelhouse-deep-cuts', 'wheelhouse-rotation',
+    'listener-subjects', 'wheelhouse-deep-cuts',
 })
 SCORE_FACTORS = (
-    ('durable', 'Saved taste match'), ('transient_delta', 'Recent listening'),
-    ('session_delta', 'Today'), ('now_delta', 'Current session'), ('audio_delta', 'Sound match'),
-    ('combined', 'Total before preferences'), ('rank_base', 'Base after ranking'),
+    ('durable', 'Lasting interest'), ('transient_delta', 'Current interest'),
+    ('fatigue', 'Repeat pressure'), ('freshness', 'Prior exposure'), ('predicted', 'Predicted responses'),
+    ('combined', 'Total before controls'), ('rank_base', 'Bounded base score'),
     ('breadth', 'Genre breadth factor'), ('axis_product', 'Preference product'),
     ('axis_cap', 'Preference cap'), ('axis_applied', 'Applied preference factor'),
     ('final', 'Final score'),

@@ -57,7 +57,7 @@ def _local_snapshot(folder, count=4, *, duration_s=4, prefix='restart-local'):
         files[f'{prefix}-{index}'] = {
             'root': str(folder), 'file': path.name, 'revision': file_revision(path.stat()),
             'duration': duration_s, 'title': f'Restart song {index}', 'artist': f'Artist {index}',
-            'album': 'Restart album', 'tagged': True, 'audio_digest': f'{prefix}-{index}',
+            'album': 'Restart album', 'tagged': True,
             'artwork_stream': None,
         }
     return {'folders': {str(folder): {'identity': file_revision(folder.stat())[:2]}}, 'files': files}
@@ -96,9 +96,7 @@ def _radio_ends_after_backend_restart_while_planning_is_blocked(
     started = h.app.state.ctx.radio.start(playlist_id=playlist['playlist_id'])
     page = h.context.new_page()
     page.goto(base + '/artists')
-    for tab in h.context.pages:
-        if tab != page and tab.url.startswith(base):
-            tab.close()
+    page.wait_for_function('!!window.playbackController')
     page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
     page.wait_for_function('window.playbackController.state()?.paused === false', timeout=15000)
     page.wait_for_function('document.querySelector("audio") && !document.querySelector("audio").paused', timeout=15000)
@@ -264,9 +262,7 @@ def test_native_radio_end_while_backend_is_offline_rejoins_saved_successor(insta
     page = h.context.new_page()
     page.goto(base + '/artists')
     try:
-        for tab in h.context.pages:
-            if tab != page and tab.url.startswith(base):
-                tab.close()
+        page.wait_for_function('!!window.playbackController')
         page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
         page.wait_for_function('window.playbackController.state()?.paused === false', timeout=15000)
         page.wait_for_function('document.querySelector("audio")?.duration >= 1', timeout=15000)

@@ -1,7 +1,7 @@
 """#40: alternate placement must survive YouTube indexing lag and failed moves."""
 import json
 from functools import partial
-from unittest.mock import ANY, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -158,7 +158,7 @@ def test_pending_move_survives_restart_and_sync_without_adding_again(tmp_path, c
                 # repository binding and the persisted pending action stay real.
                 startup.setattr(migrations, 'migrate', admitted)
                 store.init_schema()
-            admitted.assert_called_once_with(store.conn, prepare_change=ANY)
+            admitted.assert_called_once_with(store.conn)
             # The same four completed catalog subjects are reconciled on every
             # remote read. Placement owns membership/order, not metadata ingest.
             monkeypatch.setattr(store.tracks, 'upsert_track', partial(keep_known_track, store))

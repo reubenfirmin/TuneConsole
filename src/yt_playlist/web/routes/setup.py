@@ -67,7 +67,6 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     router.get("/import/history/status")(imports.history_import_status)
     router.post("/import/spotify-library")(imports.import_spotify_library_route)
     router.post("/import/spotify-library/start")(imports.spotify_library_start)
-    router.post("/import/spotify-library/retry")(imports.spotify_library_retry)
     router.get("/import/spotify-library/status")(imports.spotify_library_status)
     router.get("/import/spotify-library/notice")(imports.spotify_library_notice)
     router.get("/import/spotify-library/report")(imports.spotify_library_report)
@@ -162,6 +161,7 @@ class SetupHandlers:
             'spotify_history': self.ctx.store.history.spotify_history_stats(),
             'takeout_history': self.ctx.store.history.takeout_history_stats(),
             'spotify_library_job': self.transfer.reports.current(),
+            'spotify_history_job': self.history_imports.current_state('spotify'),
         })
 
     def setup_page(self, request: Request):
@@ -310,8 +310,9 @@ class ImportHandlers:
             existing = await run_in_threadpool(self.history_imports.current_state, 'spotify')
             if existing and existing.get("status") in ACTIVE_STATUSES:
                 return self.ctx.templates.TemplateResponse(
-                    request, "_partials/spotify_history_status.html", {"job": existing},
-                    headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML"})
+                    request, "_partials/spotify_submitted.html", {},
+                    headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
+                             "HX-Trigger-After-Swap": "history-import-updated"})
             raw = await _read_upload(up, SPOTIFY_DATA_UPLOAD_CAP)
             if raw is None:
                 return HTMLResponse('<p class="section-note">The selected file is too large.</p>', status_code=413)
@@ -329,17 +330,10 @@ class ImportHandlers:
             return HTMLResponse('<p class="section-note" role="alert">History import failed. Try again.</p>')
         if job and job.get("status") == "error":
             return HTMLResponse(f'<p class="section-note">{escape(job["error"])}</p>')
-        if job and job.get("status") == "done":
-            spotify_history = await run_in_threadpool(self.ctx.store.history.spotify_history_stats)
-            return self.ctx.templates.TemplateResponse(
-                request, "_partials/spotify_result.html",
-                {"report": job.get("report", job), "seeded": job.get("seeded", 0),
-                 "spotify_history": spotify_history},
-                headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
-                         "HX-Trigger-After-Swap": "history-import-updated"})
         return self.ctx.templates.TemplateResponse(
-            request, "_partials/spotify_history_status.html", {"job": job},
-            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML"})
+            request, "_partials/spotify_submitted.html", {},
+            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
+                     "HX-Trigger-After-Swap": "history-import-updated"})
 
     def spotify_history_status(self, request: Request):
         job = self.history_imports.current_state('spotify')
@@ -387,8 +381,9 @@ class ImportHandlers:
             existing = await run_in_threadpool(self.transfer.reports.current)
             if existing and existing.get("status") in ACTIVE_STATUSES:
                 return self.ctx.templates.TemplateResponse(
-                    request, "_partials/spotify_library_status.html", {"job": existing},
-                    headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
+                    request, "_partials/spotify_submitted.html", {},
+                    headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML",
+                             "HX-Trigger-After-Swap": "history-import-updated"})
             identities = await run_in_threadpool(self.ctx.store.accounts.get_accounts)
             if not identities:
                 return HTMLResponse(
@@ -414,19 +409,12 @@ class ImportHandlers:
         # repeats validation before mutation; it never queues stale UI work
         # behind the provider call currently importing that selection.
         await run_in_threadpool(transfer_command, self.transfer.snapshot, form.get('selection_token'))
-        job = await activity_for(self.ctx).to_thread(transfer_command, self.transfer.start, form.get('selection_token'), form.get('identity_id'),
+        await activity_for(self.ctx).to_thread(transfer_command, self.transfer.start, form.get('selection_token'), form.get('identity_id'),
                       form.getlist('playlist_index'), form.get('include_albums') == 'on')
         return self.ctx.templates.TemplateResponse(
-            request, "_partials/spotify_library_status.html", {"job": job},
-            headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
-
-    async def spotify_library_retry(self, request: Request):
-        job = await activity_for(self.ctx).to_thread(transfer_command, self.transfer.retry_unfinished)
-        if request.headers.get("HX-Request"):
-            return self.ctx.templates.TemplateResponse(
-                request, "_partials/spotify_library_status.html", {"job": job},
-                headers={"HX-Redirect": "/setup?tab=import&source=spotify-library"})
-        return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
+            request, "_partials/spotify_submitted.html", {},
+            headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML",
+                     "HX-Trigger-After-Swap": "history-import-updated"})
 
     def spotify_library_status(self, request: Request):
         job = self.transfer.reports.current()
@@ -447,18 +435,13 @@ class ImportHandlers:
     def spotify_library_report(self, request: Request, page: int = Query(1, ge=1)):
         job = self.transfer.reports.current()
         if not job or job.get("status") != "done" or not isinstance(job.get("report"), dict):
-            return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
-        from yt_playlist.library.spotify_transfer_policy import failure_rows, report_view, result_rows
-        playlist_links = {
-            row['title']: f"/playlist/{row['id']}"
-            for row in self.ctx.store.playlists.repository.list_device_playlists()
-        }
-        view = report_view(job['report'], playlist_links=playlist_links)
+            return RedirectResponse("/setup?tab=import", status_code=303)
+        from yt_playlist.library.spotify_transfer_policy import report_view
+        view = report_view(job['report'])
         per_page = 100
         sections = (
-            ('retryable', list(view.get('retryable') or ())),
-            ('unmatched_playlists', list(view.get('unmatched_playlists') or ())),
-            ('unmatched_albums', list(view.get('unmatched_albums') or ())),
+            ('playlists', view['playlists']),
+            ('albums', view['albums']),
         )
         total = sum(len(items) for _, items in sections)
         pages = max(1, (total + per_page - 1) // per_page)
@@ -476,8 +459,7 @@ class ImportHandlers:
             offset = 0
             remaining -= len(chunk)
         return self.ctx.templates.TemplateResponse(request, "spotify_library_report.html", {
-            "job": job, "report": job["report"], "rows": result_rows(job['report']),
-            "failures": failure_rows(job['report']),
+            "job": job, "report": job["report"],
             "view": view, "page": page, "pages": pages, "total": total,
         })
 

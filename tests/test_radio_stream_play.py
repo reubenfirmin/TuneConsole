@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests.test_radio_queue_rotation import (
-    _rotate, _saved, _settled, _start, queue_radio, silent_extension,  # noqa: F401
+    _rotate, _saved, _settled, _start, queue_radio, rotation_library, silent_extension,  # noqa: F401
 )
 from tests.test_radio_one_way_launch import _wait_for
 from yt_playlist.web import radio_persistence

@@ -81,17 +81,16 @@ def test_catalog_population_bounds_requests_respects_exact_ownership_and_remembe
 
 def test_cluster_query_expands_then_detached_ring_keeps_recording_and_album_limits():
     from yt_playlist.controllers.clusters import ClusterQuery
-    rows = {str(i): dict(video_id=f'v{i}', title=f'Song {i}', artist='Artist',
+    rows = {str(i): dict(recording_id=i+1, in_library=True, genre='Jazz', title=f'Song {i}', artist='Artist',
                          album='Same album' if i < 3 else 'Another album', thumbnail=None) for i in range(5)}
-    query = Mock(spec_set=['tracks_by_keys', 'track_genres'])
-    query.tracks_by_keys.side_effect = lambda keys: {key: rows[key] for key in keys if key in rows}
-    query.track_genres.return_value = {key: 'Jazz' for key in rows}
+    evidence = Mock(spec_set=['playable_recordings'])
+    evidence.playable_recordings.side_effect = lambda keys, **_: {key: rows[key] for key in keys if key in rows}
     genres = Mock(spec_set=['feature_axes'])
     genres.feature_axes.return_value = {'Jazz': ('jazz', None)}
     expand = Mock(return_value=[(key, 1 - int(key)/10) for key in rows])
-    command = ClusterQuery(query, Mock(), genres, Mock(), rank_candidates=expand, geometry=Mock())
+    command = ClusterQuery(Mock(), genres, evidence, rank_candidates=expand, geometry=Mock(), maximum_duration=600)
     payload, offered = command.expansion({'pos_keys': ['seed'], 'k': 6})
-    assert [row['video_id'] for row in payload['ring']] == ['v0', 'v1', 'v3', 'v4']
+    assert [row['recording_id'] for row in payload['ring']] == [1, 2, 4, 5]
     assert offered == []
     assert expand.call_args.kwargs['topn'] == 24
     assert all(row['family'] == 'jazz' for row in payload['ring'])
@@ -227,20 +226,20 @@ def test_discovery_page_reads_each_pool_and_impressions_use_the_existing_owner()
 
 
 def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command():
-    rows = {key: {'video_id': key, 'title': key, 'artist': 'Artist', 'album': '', 'thumbnail': None}
-            for key in ('library', 'cold', 'central')}
-    store = repository_store(query={'tracks_by_keys': {'library': rows['library'], 'central': rows['central']}},
-        discovery={'playable_discoveries_by_keys': {'cold': rows['cold']}}, recipes={}, evidence={}, model={})
+    rows = {key: {'recording_id': i, 'title': key} for i, key in enumerate(('library', 'cold', 'central'), 1)}
+    store = repository_store(query={}, discovery={}, recipes={}, evidence={'playable_recordings': rows}, model={})
     save_playlist = Mock(return_value=9)
     saved_selection = Mock()
     recipe = Mock(return_value=({'model': 'cluster'}, ['cold', 'library', 'central']))
     command = Clusters(store.query, store.discovery, store.recipes, store.evidence, store.model,
-        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, save_playlist=save_playlist,
+        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, save_playlist=save_playlist, maximum_duration=lambda: 600,
         record=Mock(), saved_selection=saved_selection, now=lambda: 1000, logger=Mock())
     result = command.save('Mix', ['library', 'cold'], ['central'], ['Artist'], ['jazz'], 'shuffle', {'nodes': []})
     assert result['added'] == 3 and result['pid'] == 9
     recipe.assert_called_once_with(['library', 'cold', 'central'], ['Artist'], ['jazz'], journey='shuffle')
-    assert [track['video_id'] for track in save_playlist.call_args.args[1]] == ['cold', 'library', 'central']
+    assert save_playlist.call_args.args[1] == [
+        {'key': 'cold', 'recording_id': 2}, {'key': 'library', 'recording_id': 1},
+        {'key': 'central', 'recording_id': 3}]
     assert save_playlist.call_args.kwargs == {'recipe': {'model': 'cluster'},
                                               'canvas': {'nodes': []}, 'now': 1000}
     saved_selection.assert_called_once_with(9, save_playlist.call_args.args[1], {'model': 'cluster'})
@@ -311,7 +310,8 @@ def test_draft_owner_rejects_cancelled_worker_and_keeps_new_revision_with_real_t
     acquisition = Mock(spec_set=['add', 'fill'])
     acquisition.add.side_effect = lambda state, client, item, now: state['done_inputs'].append(item['name'])
     owner = RoadTripDrafts(repository, transitions, acquisition, now=lambda: 1000, work=work,
-        spawn=queued.append, artist_genre=Mock(), served=Mock(), identity=Mock(), record=Mock())
+        spawn=queued.append, artist_genre=Mock(), served=Mock(), identity=Mock(), record=Mock(),
+        draft_recordings=Mock())
     client = object()
     first = owner.build(1, client)
     replacement = owner.shuffle(1, client)
@@ -332,20 +332,21 @@ def test_surface_query_bounds_candidates_and_real_rules_filter_suppressed_and_mu
     from yt_playlist.controllers.surface_queries import SurfaceQueries
     rows = [dict(key=str(i), video_id=f'v{i}', title=f'Song {i}', artist=f'Artist {i}',
                  album='', thumbnail=None, plays=10, last_played=0, shared_playlists=2) for i in range(6)]
-    store = repository_store(query={},
-        candidates={'more_like_rotation': rows, 'deep_cuts': list(reversed(rows)), 'comfort_candidates': rows},
+    store = repository_store(query={'tracks_by_keys': {row['key']: row for row in rows}},
+        candidates={'deep_cuts': list(reversed(rows)), 'comfort_candidates': rows},
         model={'rec_vectors_count': 0, 'get_weights': {}, 'suppressed_keys': {'0'}, 'muted_artists': {'Artist 1'}},
         genres={})
     parameter = lambda name: {'candidate_pool_factor': 3, 'weight_revert_halflife_d': 30,
                              'comfort_recency_full_days': 30, 'comfort_min_plays': 5}[name]
     command = SurfaceQueries(store.query, store.candidates, store.model, store.genres,
-        parameter=parameter, taste=Mock(), vectors=Mock(), score=Mock(), content=Mock())
+        parameter=parameter, ranking=lambda now: SimpleNamespace(
+            scores=dict.fromkeys((row['key'] for row in rows), 0.), top_order=tuple(row['key'] for row in rows)))
     for result, expected in ((command.wheelhouse(1000, limit=2), ['2', '5']),
                              (command.comfort(1000, limit=2), ['2', '3'])):
         assert [row.key for row in result] == expected
         assert len({row.video_id for row in result}) == 2
         assert all(row.key != '0' and row.artist != 'Artist 1' for row in result)
-    store.candidates.more_like_rotation.assert_called_once_with(limit=6)
+    store.query.tracks_by_keys.assert_called_once_with(['1', '2', '3', '4', '5'], include_local=True)
     store.candidates.deep_cuts.assert_called_once_with(limit=6)
     store.candidates.comfort_candidates.assert_called_once_with(1000, min_plays=5, recency_full_days=30, limit=6)
 
@@ -369,7 +370,7 @@ def test_catalog_hydrates_bounded_batches_and_replenishes_after_ineligible_or_mi
     genres.feature_axes.side_effect = lambda values: {value: (value.lower(), None) for value in values}
     command = SurfaceQueries(query, None, model, genres,
         parameter={'candidate_pool_factor': 2, 'weight_revert_halflife_d': 30}.__getitem__,
-        taste=lambda now: None, vectors=lambda: ([], None, {}), score=Mock(), content=lambda plays, now: {})
+        ranking=lambda now: SimpleNamespace(explore=dict.fromkeys(query.library_keys(), 0.), evidence={}))
     result = command.catalog(1000, limit=2)
     assert [row.key for row in result] == ['00004', '00005']
     assert all('Never played, from your library' == row.reason for row in result)

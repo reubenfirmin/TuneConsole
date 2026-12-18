@@ -109,6 +109,37 @@ def test_earned_mix_vibes_do_not_wait_for_growth(live_app, store, page, width):
     assert not checks, 'Earned access should be included in the initial page'
 
 
+@pytest.mark.parametrize('width,height,count', [(1280, 720, 3), (1600, 1000, 6)])
+def test_vibe_choice_records_visible_presets_before_closing(prepared_vibe_app, store, page, width, height, count):
+    from yt_playlist.rec import recurring_vibe_selections as selections
+
+    page.set_viewport_size({'width': width, 'height': height})
+    page.goto(prepared_vibe_app + '/')
+    page.get_by_role('button', name='Tune these mixes', exact=True).click()
+    with page.expect_response('**/home/vibe') as response:
+        page.get_by_role('radio', name='Relax', exact=True).click()
+    assert response.value.ok, response.value.status
+    choice, = selections.observations(store, 0, 10**10)
+    assert choice.options == selections.OPTIONS[:count]
+    assert choice.selected == 0
+
+
+def test_vibe_keyboard_choice_preserves_original_positions(prepared_vibe_app, store, page):
+    from yt_playlist.rec import recurring_vibe_selections as selections
+
+    page.set_viewport_size({'width': 1280, 'height': 720})
+    page.goto(prepared_vibe_app + '/')
+    page.get_by_role('button', name='Tune these mixes', exact=True).click()
+    natural = page.get_by_role('radio', name='Take it as it comes', exact=True)
+    natural.focus()
+    with page.expect_response('**/home/vibe') as response:
+        natural.press('ArrowRight')
+    assert response.value.ok
+    choice, = selections.observations(store, 0, 10**10)
+    assert choice.options == selections.OPTIONS[:3]
+    assert choice.selected == 0
+
+
 def test_mix_controls_show_session_and_idle_reset_times(live_app, store, page):
     prepare_controls(store)
     page.set_viewport_size({'width': 1440, 'height': 920})
@@ -156,6 +187,28 @@ def live_mix_tapes(monkeypatch, published_vibe_controls):
 
     for name in ('load', 'peek', 'cards', 'remember', 'prepare_mixes'):
         assert not hasattr(home_prepared, name)
+
+
+def test_mix_preview_curve_is_visible_behind_the_caption(live_mix_tapes, live_app, store, page):
+    from yt_playlist.core import playback_curves
+    from yt_playlist.web.routes.bridge import _curve_root
+
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.route('https://i.ytimg.com/**', lambda route: route.fulfill(
+        path='tests/browser/fixtures/tiny.png', content_type='image/png'))
+    page.goto(live_app)
+    page.get_by_role('tab', name='Mix tapes', exact=True).click()
+    card = page.locator('#home-mode-cards > .gen-card').first
+    track = card.locator('[data-tracks]').evaluate('body => JSON.parse(body.dataset.tracks)[0]')
+    recording = track['recording_id'] or store.tracks.recording_for_source(track['video_id'])
+    playback_curves.add_levels(_curve_root(store), recording, [(i, .25, .5) for i in range(100)], bucket_count=100)
+    card.locator('.gen-poster-cell').first.click()
+    caption = card.locator('.gen-meta').first
+    expect(caption).to_be_visible()
+    expect(caption).to_have_css('background-image', re.compile('data:image/svg'))
+    painted = caption.screenshot(animations='disabled')
+    caption.evaluate("el => el.style.setProperty('background-image', 'none', 'important')")
+    assert caption.screenshot(animations='disabled') != painted
 
 
 def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(

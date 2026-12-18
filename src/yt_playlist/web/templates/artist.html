@@ -52,7 +52,8 @@
     </tr></thead>
     <tbody x-ref="body">
     {% for s in songs %}
-      <tr class="srow" data-title="{{ s.title|lower }}" data-album="{{ s.album|lower }}"
+      <tr class="srow" data-curve-recording="{{ s.recording_id or '' }}" data-curve-video="{{ s.video_id or '' }}"
+          data-title="{{ s.title|lower }}" data-album="{{ s.album|lower }}"
           data-plays="{{ s.plays }}" data-len="{{ s.duration or 0 }}">
         <td>
           {% from '_partials/thumbnails.html' import track_thumbnail %}

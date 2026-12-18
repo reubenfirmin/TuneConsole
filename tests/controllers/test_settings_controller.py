@@ -55,7 +55,8 @@ def test_file_failure_keeps_settings_and_saved_output_unchanged(settings):
 
 
 @pytest.mark.parametrize('raw', ['[]', '{"menu_id": 3}', '{"comparison": [1]}',
-                                 '{"comparison": {"run_id": true}}', '{"tracks": [{}]}'])
+                                 '{"comparison": {"run_id": true}}', '{"tracks": [{}]}',
+                                 '{"tracks": [], "comparison": {"run_id": 1}}'])
 def test_invalid_seed_is_rejected_before_file_or_sql(settings, raw):
     with pytest.raises(ValueError):
         settings.set_setting('radio_seed_offer', raw)

@@ -1,5 +1,5 @@
 """Artist names nominate candidates; complete credits and provider links decide."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 from yt_playlist.core import sqlite as sqlite3
 from threading import Event, Thread
@@ -24,6 +24,33 @@ CHANNEL = 'UC' + 'A' * 22
 def clients(channel=CHANNEL):
     return {1: SimpleNamespace(get_artist=lambda identity: {'name': 'Artist',
         'channelId': channel if identity == 'artist-one' else CHANNEL})}
+
+
+def test_independent_sweep_checks_provider_only_after_matching_aliases(store, monkeypatch):
+    official(store, 'one', 'First', artist_id='artist-one')
+    official(store, 'two', 'Second', artist_id='artist-two')
+    first = store.artists.repository.provider_id('youtube', 'artist-one')
+    peer = store.artists.repository.provider_id('youtube', 'artist-two')
+    with store.artists.repository.transaction():
+        store.artists.repository.add_provider(peer, 'discogs', '123')
+
+    statements = []
+    with store.read_snapshot() as snapshot:
+        monkeypatch.setattr(store, 'read_snapshot', lambda: nullcontext(snapshot))
+        snapshot.store.conn.set_trace_callback(statements.append)
+        try:
+            subject = store.artists.next_groom_subject(100, independent_only=True)
+        finally:
+            snapshot.store.conn.set_trace_callback(None)
+    assert subject['artist_id'] == first
+    query, = [sql for sql in statements if 'SELECT DISTINCT a.id FROM artists a' in sql]
+    plan = [row[-1] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + query)]
+    # SQLite 3.55 can put a scan of every other artist inside the provider
+    # loop, even when every artist has a unique name.
+    peer_lookup = next(i for i, step in enumerate(plan) if 'SEARCH peer ' in step)
+    provider_lookup = next(i for i, step in enumerate(plan) if 'SEARCH available ' in step)
+    assert peer_lookup < provider_lookup, plan
+    assert 'artist_id=?' in plan[provider_lookup], plan
 
 
 @pytest.mark.parametrize('kind', ['artist', 'work', 'batch'])

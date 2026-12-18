@@ -1,5 +1,10 @@
 """One-way extension commands, separate from playback presentation.
 
+YouTube reports what is actually playing. While TuneConsole is active, its
+saved queue determines what should play next, even if the listener changes
+playlists inside Music. Alternate video IDs identify one recording, not a
+change of queue. Stop releases the extension's control of the Music tab.
+
 Sending a command never requires a completion response or now-playing event.
 Do not use output reports to schedule preparation, mutate queues or retry
 commands. Only the shared YouTube/local transition may monitor player state.
@@ -14,18 +19,6 @@ from yt_playlist.core.bridge import BridgeError
 from yt_playlist.core.worker_coordinator import Again, BACKGROUND, INTERACTIVE
 
 logger = logging.getLogger(__name__)
-
-
-def _store_epoch(store):
-    if store is None:
-        return None
-    read_view = getattr(store, 'read_view', None)
-    if callable(read_view):
-        with read_view() as reader:
-            db_epoch = getattr(reader, 'db_epoch', None)
-            return db_epoch() if callable(db_epoch) else None
-    db_epoch = getattr(store, 'db_epoch', None)
-    return db_epoch() if callable(db_epoch) else None
 
 
 @dataclass(frozen=True)
@@ -50,13 +43,13 @@ class QueueDelivery:
     published: Callable[[], None] | None = None
     require_seed: bool = False
     last_request: PlaybackRequest | None = None
+    last_connection_id: int | None = None
     membership: tuple[str, str] | None = None
     publishing: bool = False
     dirty: bool = False
     retries: int = 0
     projection_number: int = 0
     observed_videos: Callable[[], dict[int, tuple[str, ...]]] | None = None
-    last_sync_key: object = None
     lock: RLock = field(default_factory=RLock, repr=False)
 
 
@@ -76,6 +69,18 @@ class YouTubePlayback:
         if delivery:
             self.work.coordinator.cancel(f'playlist queue {id(delivery)}')
             self.work.coordinator.cancel(f'playlist publish {id(delivery)}')
+
+    def release_queue(self, delivery):
+        if delivery is None or delivery.intent is None:
+            return
+        # Stop has already made this delivery inactive. Serialize with the
+        # last send, and let the bridge protect a newer explicit Play.
+        with delivery.lock:
+            try:
+                self.bridge.send_control({'type': 'radio-session', 'stop': True}, intent=delivery.intent)
+            except BridgeError:
+                # The extension also releases control on backend shutdown.
+                pass
 
     def schedule(self, delivery, *, publish=True):
         if not self.current(delivery):
@@ -106,17 +111,17 @@ class YouTubePlayback:
     def send(self, delivery, mirror=None):
         if not self.current(delivery):
             return False
+        # Disconnect releases Music. Deduplicate only within one connection
+        # so even an unchanged queue reaches a reconnected extension.
+        connection = getattr(self.bridge, 'connection_id', None)
         with delivery.lock:
+            if delivery.last_connection_id != connection:
+                delivery.last_request = None
             delivery.projection_number += 1
             number = delivery.projection_number
         observed = delivery.observed_videos() if delivery.observed_videos else None
-        observed_key = tuple(sorted(observed.items())) if observed else None
-        epoch = _store_epoch(getattr(self.youtube, '_store', None)) if mirror is not None else None
-        sync_key = ((mirror['provider_playlist_id'], mirror['local_revision'], mirror.get('account_id'),
-                     delivery.seed, delivery.require_seed, observed_key, epoch)
-                    if mirror is not None and epoch is not None else None)
-        if sync_key is not None and delivery.last_request is not None and delivery.last_sync_key == sync_key:
-            return False
+        # Alternate videos and local handoffs can change without a playlist edit.
+        # Deduplicate the complete queue we want Music to play on this connection.
         extra = {'observed_videos': observed} if observed else {}
         request = self.request(delivery.playlist_id, mirror=mirror, seed_playback=delivery.seed, **extra)
         if request is None or (delivery.require_seed and (
@@ -125,12 +130,10 @@ class YouTubePlayback:
         with delivery.lock:
             if number == delivery.projection_number and self.current(delivery):
                 if delivery.last_request == request:
-                    if sync_key is not None:
-                        delivery.last_sync_key = sync_key
                     return False
                 if self.dispatch(request, intent=delivery.intent):
                     delivery.last_request = request
-                    delivery.last_sync_key = sync_key
+                    delivery.last_connection_id = connection
                     return True
         return False
 
@@ -208,10 +211,9 @@ class YouTubePlayback:
         observed = delivery.observed_videos() if delivery.observed_videos else None
         extra = {'observed_videos': observed} if observed else {}
         request = self.request(delivery.playlist_id, seed_playback=delivery.seed, **extra)
-        if request is None or (playlist != request.playlist and
-                (playlist or not playback_id or delivery.seed != (video_id, playback_id))):
+        if request is None or request.advance_from is None:
             return False
-        if request.advance_from is not None and (not brand_known or brand_id != request.advance_from[1]):
+        if not brand_known or brand_id != request.advance_from[1]:
             return False
         groups = request.video_id_groups or tuple((vid,) for vid in request.video_ids)
         matches = [i for i, group in enumerate(groups) if video_id in group]
@@ -224,7 +226,6 @@ class YouTubePlayback:
         with delivery.lock:
             if self.current(delivery) and self.dispatch(enforced, intent=delivery.intent):
                 delivery.last_request = enforced
-                delivery.last_sync_key = None
                 return True
         return False
 

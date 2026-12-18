@@ -8,7 +8,7 @@ from collections import defaultdict
 from yt_playlist.core.cluster_models import (
     AlbumNeighbor, ConnectionEvidence, MAX_EVIDENCE_PLAYLIST, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
 )
-from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.catalog_query import ENRICHMENT_RECORDINGS_SQL, LIBRARY_TRACKS_SQL, playable_source_sql
 from yt_playlist.repos.recording_library import library_playback_sources_sql
 from yt_playlist.repos import genre_identity
 from yt_playlist.repos import embedding_file_references
@@ -20,6 +20,24 @@ from yt_playlist.core.sql import in_placeholders
 
 
 class ClusterEvidenceRepo(Repo):
+    @snapshot_read
+    def playable_recordings(self, keys, *, maximum_duration, include_new=False):
+        """One catalog identity and display metadata per eligible recording."""
+        keys = tuple(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        rows = self.conn.execute(f'''
+            SELECT scope.identity_key,scope.recording_id,scope.in_library,scope.in_discovery,
+                   t.title,t.artist,t.genre,MIN(NULLIF(t.album,'')) album,
+                   MIN(NULLIF(t.thumbnail,'')) thumbnail
+            FROM ({ENRICHMENT_RECORDINGS_SQL}) scope
+            JOIN track_sources s ON s.recording_id=scope.recording_id
+            JOIN catalog_tracks t ON t.id=s.id
+            WHERE scope.identity_key IN ({in_placeholders(keys)}) AND (scope.in_library OR ?)
+              AND {playable_source_sql('s')} AND (t.duration_s IS NULL OR t.duration_s<=?)
+            GROUP BY scope.recording_id''', (*keys, include_new, maximum_duration))
+        return {row['identity_key']: dict(row) for row in rows}
+
     @synchronized
     def connection(self, key, path_keys, *, max_playlist=MAX_EVIDENCE_PLAYLIST,
                    exclude_quarantined=True, generated_group=GENERATED_GROUP) -> ConnectionEvidence:

@@ -3,6 +3,11 @@ import time
 
 logger = logging.getLogger(__name__)
 
+
+class NonRetryableError(RuntimeError):
+    """A local stop signal, independent of the remote operation."""
+
+
 def error_summary(exc) -> str:
     """Keep warnings readable; ytmusicapi navigation errors embed the whole response."""
     message = str(exc)
@@ -26,6 +31,8 @@ def with_retry(fn, *, attempts=3, base_delay=0.5, sleep=time.sleep, operation=No
             check_cancelled()
         try:
             return fn()
+        except NonRetryableError:
+            raise
         except Exception as e:  # unofficial API: retry transient failures
             if check_cancelled is not None:
                 check_cancelled()

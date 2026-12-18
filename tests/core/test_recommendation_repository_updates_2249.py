@@ -1,15 +1,8 @@
 """Complete repository batches replace row-level recommendation notifications."""
-from contextlib import closing
-from dataclasses import replace
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from tests.core.predecessor_catalog import seed_entry
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_recommendation_input_triggers as upgrade
-from yt_playlist.repos import album_tracklists, content_work
+from yt_playlist.repos import album_tracklists
 
 
 def revision(store):
@@ -21,52 +14,6 @@ def subjects(store):
     entries = [store.tracks.upsert_track(f'video{i}', f'Song {i}', 'Artist') for i in range(3)]
     rows = [store.tracks.catalog_subject(entry) for entry in entries]
     return account, entries, rows
-
-
-def test_upgrade_preserves_rows_flags_requests_and_history_and_rolls_back(tmp_path, monkeypatch):
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:309])
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade308.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:308])
-            migrate(conn)
-            store.init_schema()
-        account = store.accounts.upsert_account('main', None, True)
-        entries = [seed_entry(conn, f'video{i}', f'Song {i}', 'Artist') for i in range(3)]
-        recording, key = conn.execute('SELECT r.id,r.identity_key FROM recordings r JOIN track_sources s '
-                                     'ON s.recording_id=r.id WHERE s.id=?', (entries[0],)).fetchone()
-        with conn.atomic():
-            conn.execute('INSERT INTO play_events(account_id,raw_identity_key,recording_id,video_id,played_at,day,sources) '
-                         "VALUES (?,?,?,'video0',1700000000,'2023-11-14','[\"takeout\"]')",
-                         (account, key, recording))
-        playlist = store.playlists.create_device_playlist('Saved', [(entries[0], None, None)], account_id=account)
-        before = {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table}')]
-                  for table in ('recordings', 'play_events', 'playlist_items', 'settings', 'schema_changes')}
-        pending = [tuple(row) for row in conn.execute(content_work.PAGE, (10000,))]
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[-1]
-
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted trigger removal')
-
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:-1], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted trigger removal'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        assert set(triggers) - {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")} == set(upgrade.NAMES)
-        for table, values in before.items():
-            after = [tuple(row) for row in conn.execute(f'SELECT * FROM {table}')]
-            assert (after[:-1] if table == 'schema_changes' else after) == values
-        assert [tuple(row) for row in conn.execute(content_work.PAGE, (10000,))] == pending
-        assert store.playlists.get_playlist_track_ids(playlist) == [entries[0]]
-        migrate(conn)
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def test_history_import_signals_once_per_committed_batch_and_source_removal_once(store):

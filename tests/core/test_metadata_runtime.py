@@ -8,7 +8,6 @@ import pytest
 from tests.metadata_provenance_support import metadata_provenance
 
 from yt_playlist.core import fao
-from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import metadata_native
 from tests import catalog_write_support as catalog
 from yt_playlist.repos import metadata_runtime_files as files
@@ -500,29 +499,3 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
         assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'), validate_inputs=True)
 
 
-def test_c385_upgrade_retires_enrichment_conflict_candidates_placeholder(tmp_path, monkeypatch):
-    from yt_playlist.core.migrations import (
-        regular,
-        retire_enrichment_conflict_candidates_placeholder as c385,
-        schema_bootstrap,
-        schema_definition,
-    )
-
-    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path / 'home'))
-    path = tmp_path / 'pre-c385.db'
-    store = Store(path)
-    try:
-        with store.conn.atomic():
-            schema_bootstrap.install_release(store.conn, 1.)
-        idx = next(i for i, change in enumerate(regular.CHANGES) if change.name == c385.NAME)
-        with monkeypatch.context() as previous:
-            previous.setattr(regular, 'CHANGES', regular.CHANGES[:idx])
-            store.init_schema()
-        assert 'candidates' in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
-        schema_definition.validate(store.conn)
-        regular.migrate(store.conn, clock=lambda: 2.0)
-        regular.validate(store.conn)
-        schema_definition.validate(store.conn)
-        assert 'candidates' not in [row[1] for row in store.conn.execute('PRAGMA table_info(enrichment_conflict)')]
-    finally:
-        store.conn.close()

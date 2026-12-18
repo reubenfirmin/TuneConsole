@@ -6,17 +6,37 @@ Failed requests are never cached as successful empty searches.
 """
 from collections import defaultdict
 import logging
+import re
 
 from yt_playlist.core import recording_matching as policy
+from yt_playlist.core.work_budget import WorkClosing, check_stopping
 from yt_playlist.core.recording_evidence import (
     assess_recording, recording_query, required_evidence, select_recording, upload_title,
 )
-from yt_playlist.controllers.recording_evidence import MatchingEvidence
+from yt_playlist.controllers.recording_evidence import MatchingEvidence, lookup_failure
 from yt_playlist.providers import musicbrainz
+from yt_playlist.util.matching import artist_key, normalize
 from yt_playlist.util.recording_names import full_title, title_parts
 from yt_playlist.util.retry import with_retry
+from yt_playlist.util.song_versions import VERSION_LABEL
 
 logger = logging.getLogger(__name__)
+
+
+def _upload_descriptions(row):
+    """Yield raw metadata plus an 'Artist - Title' upload split when present."""
+    yield row
+    title = row.get('title')
+    if not isinstance(title, str):
+        return
+    parts = re.split(r'\s+[-–—]\s+', title, maxsplit=1)
+    if len(parts) != 2:
+        return
+    performer, song = (part.strip() for part in parts)
+    if not performer or not song or VERSION_LABEL.fullmatch(song):
+        return
+    base = {k: v for k, v in row.items() if k not in ('credits', 'performer_ids', 'performer_profiles')}
+    yield {**base, 'title': song, 'artist': performer, 'artists': [{'name': performer}], 'version': ''}
 
 
 class RecordingMatcher:
@@ -35,6 +55,7 @@ class RecordingMatcher:
         self.recordings, self.recording_searches = {}, {}
         self.evidence = MatchingEvidence(metadata)
         self.pending = {}
+        self._by_second = None
         self.retry = retry
 
     def catalog(self, row, *, youtube=False, enrich=True):
@@ -82,6 +103,35 @@ class RecordingMatcher:
         # Comparison stays pure. Acquisition is an explicit preceding stage,
         # shared by catalog selection, importer preparation and playlist checks.
         return self.assessment(wanted, candidate).reason
+
+    def match_context(self, playing, entries):
+        """Match playing metadata locally against queue entries, including 'Artist - Title' uploads."""
+        if not (playing.get('title') and playing.get('artist')):
+            return []
+        playing_descs = tuple(_upload_descriptions(playing))
+        entry_descs = [(entry, tuple(_upload_descriptions(entry))) for entry in entries]
+        strict = [
+            entry for entry, descs in entry_descs
+            if any(self.comparison(left, right) == 'matched'
+                   for left in playing_descs for right in descs)
+        ]
+        if strict:
+            return strict
+        def _loose_pair(left, right):
+            left_title = normalize(full_title(left))
+            right_title = normalize(full_title(right))
+            if not left_title or not right_title or left_title != right_title:
+                return False
+            if policy.performer_comparison(left, right, aliases=self.aliases, supported=False) == 'matched':
+                return True
+            left_artist = artist_key(left.get('artist') or '')
+            right_artist = artist_key(right.get('artist') or '')
+            return bool(left_artist and left_artist == right_artist)
+
+        return [
+            entry for entry, descs in entry_descs
+            if any(_loose_pair(left, right) for left in playing_descs for right in descs)
+        ]
 
     def playlist_equivalent(self, wanted, candidate):
         reason = self.comparison(wanted, candidate)
@@ -131,7 +181,7 @@ class RecordingMatcher:
             if item.request and item.request.query in self.evidence.proofs:
                 proof = self.evidence.proofs[item.request.query]
                 if proof.deferred:
-                    raise proof.error or ValueError('Playlist recording evidence is temporarily unavailable')
+                    raise lookup_failure(proof.error, 'Playlist recording evidence is temporarily unavailable') from proof.error
         self._prepare_remaster_evidence(pairs)
         return policy.same_playlist(source, target, equivalent=self.playlist_equivalent)
 
@@ -164,12 +214,38 @@ class RecordingMatcher:
             self.searches[key] = self.retry(lambda: client.search(query, filter=kind, **options)) or []
         return self.searches[key]
 
-    def _youtube_selection(self, row, client, context):
+    def _spelling_candidates(self, row, candidates):
+        seconds = policy.duration(row)
+        if not seconds:
+            return
+        if self._by_second is None:
+            self._by_second = defaultdict(list)
+            for item in self.by_video.values():
+                if length := policy.duration(item):
+                    self._by_second[int(length)].append(item)
+        for second in range(int(seconds) - 2, int(seconds) + 3):
+            for item in self._by_second.get(second, ()):
+                video = item['video_id']
+                if video not in candidates and policy.import_spelling_agrees(row, item, self.aliases):
+                    candidates[video] = {**item, **policy.youtube_row(item), 'version': ''}
+
+    def _youtube_selection(self, row, client, context, *, spelling=False):
         candidates, rejected, failures = context['candidates'], context['rejected'], context['failures']
         while True:
+            check_stopping()
             result = self.select(row, ({**candidate, 'isAvailable': False}
                 if video in rejected else candidate for video, candidate in candidates.items()),
                 youtube=True, enrich=False)
+            if (spelling and result['status'] in ('unmatched', 'lookup_failed', 'unavailable')
+                    and 'fallback' not in context):
+                self._spelling_candidates(row, candidates)
+                def compare(wanted, candidate):
+                    return ('matched' if policy.import_spelling_agrees(wanted, candidate, self.aliases)
+                            else 'different_title_or_version')
+                corrected = policy.select(row, (c for v, c in candidates.items() if v not in rejected),
+                                          youtube=True, aliases=self.aliases, compare=compare)
+                if corrected['status'] in ('matched', 'ambiguous'):
+                    result = corrected
             if not result['match']:
                 if failures:
                     return {**result, 'status': 'lookup_failed'}
@@ -187,13 +263,15 @@ class RecordingMatcher:
                     self.playability[video] = status == 'OK'
                 if self.playability[video]:
                     return result
+            except WorkClosing:
+                raise
             except Exception as error:
                 failures.append(error)
             # Exclude only this source for this operation, then consider another
             # upload. An alias or title proof does not bypass live playability.
             rejected.add(video)
 
-    def enrich_youtube(self, rows, client):
+    def enrich_youtube(self, rows, client, *, spelling=False):
         """Batch missing facts, then reassess retained candidates without searching."""
         rows = tuple(rows)
         comparisons = []
@@ -210,15 +288,15 @@ class RecordingMatcher:
                 if video not in context['rejected'] and not policy.unavailable_source(candidate))
         self.acquire_evidence(comparisons)
         return {policy.description_key(row): self._youtube_selection(
-            row, client, self.pending[policy.description_key(row)]) for row in rows}
+            row, client, self.pending[policy.description_key(row)], spelling=spelling) for row in rows}
 
-    def youtube(self, row, client, *, enrich=True):
-        candidates = {candidate['video_id']: {**candidate, **policy.youtube_row(candidate)}
+    def youtube(self, row, client, *, enrich=True, spelling=False):
+        candidates = {candidate['video_id']: {**candidate, **policy.youtube_row(candidate), 'version': ''}
             for key in policy.index_keys(row) for candidate in self.by_title.get(key, ())
             if candidate.get('video_id')}
         context = {'candidates': candidates, 'rejected': set(), 'failures': []}
         self.pending[policy.description_key(row)] = context
-        result = self._youtube_selection(row, client, context)
+        result = self._youtube_selection(row, client, context, spelling=spelling)
         if result['match']:
             return result
         if result['status'] == 'ambiguous':
@@ -243,7 +321,7 @@ class RecordingMatcher:
             if result['match']:
                 return result
         if enrich:
-            return self.enrich_youtube((row,), client)[policy.description_key(row)]
+            return self.enrich_youtube((row,), client, spelling=spelling)[policy.description_key(row)]
         return result
 
     def retrieve(self, row, client):
@@ -264,8 +342,11 @@ class RecordingMatcher:
             for query in (f'{supplied} {credit}'.strip(), f'"{supplied}" {credit}'.strip())))
         for query in queries:
             for kind in ('songs', 'videos'):
+                check_stopping()
                 try:
                     results = self.search(client, query, kind)
+                except WorkClosing:
+                    raise
                 except Exception as exc:
                     yield (), exc
                     continue
@@ -277,6 +358,8 @@ class RecordingMatcher:
                 try:
                     results.update((item.get('browseId'), item)
                         for item in self.search(client, query, 'albums') if isinstance(item, dict))
+                except WorkClosing:
+                    raise
                 except Exception as exc:
                     yield (), exc
             try:
@@ -294,5 +377,7 @@ class RecordingMatcher:
                                'album': {'name': album.get('title') or release, 'id': browse}}
                               for track in album.get('tracks', ())]
                     yield tracks, None
+            except WorkClosing:
+                raise
             except Exception as exc:
                 yield (), exc

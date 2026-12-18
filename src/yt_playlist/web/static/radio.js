@@ -20,12 +20,15 @@ function radioHome(initial = {}) {
       tuningIntent = {...saved, status: saved.status === 'rejected' ? 'rejected' : 'unconfirmed'};
     }
   } catch (_) {}
+  let historyCollapsed = false;
+  try { historyCollapsed = sessionStorage.getItem('radio-history-collapsed') === '1'; } catch (_) {}
   // Cached artwork is useful; a cached session is not evidence of playback.
   const state = initial.state || {active: false};
   const seeds = initial.seedMenu && initial.seedMenu !== state.used_seed_menu && initial.seeds?.length
     ? initial.seeds : [];
   return Object.defineProperties({
     state, seeds, visible: false, loading: !seeds.length, busy: false, resolving: !!state.resolving,
+    historyCollapsed,
     playback: globalThis.window?.playbackController?.state?.(),
     bridgeStatus: globalThis.window?.playbackStatus?.snapshot || null,
     loaded: !!seeds.length, seedRequest: null,
@@ -264,17 +267,59 @@ function radioHome(initial = {}) {
       if (!status) return false;
       if (status.connected === false) return true;
       const np = status.now_playing;
-      if (np && (np.paused === true || (np.source?.kind && np.source.kind !== 'radio'))) {
+      if (!np) return false;
+      if (np.paused === true) return true;
+      const track = this.recordTrack;
+      const sameTrack = track && (
+        (np.recording_id != null && (
+          np.recording_id === (track.recordingId ?? track.recording_id) ||
+          np.recording_id === track.actualRecordingId)) ||
+        (np.video_id && np.video_id === (track.videoId ?? track.video_id))
+      );
+      if (np.source?.kind && np.source.kind !== 'radio' && !sameTrack) {
         return true;
       }
       return false;
     },
     /** @returns {RadioArtworkView} */
     get artworkView() {
+      const host = this;
       return {
         playlistId: this.state.active ? this.state.playlist_id : null,
+        get recordingId() {
+          const track = host.recordTrack;
+          return track?.recordingId ?? track?.recording_id;
+        },
+        get liveRecordingId() {
+          const track = host.recordTrack;
+          return track?.actualRecordingId ?? track?.recordingId ?? track?.recording_id;
+        },
+        get timeline() {
+          const {tracks, position, episode_id} = host.state;
+          const track = host.recordTrack;
+          if (!track) return null;
+          // Local progress advances inside the controller between state
+          // publications. Read the current playhead when the queue changes.
+          const player = globalThis.window?.playbackController?.state?.() ?? host.playback;
+          const current = episode_id != null && player?.entry?.radio?.episode_id === episode_id &&
+            player.entry.recordingId === this.recordingId;
+          const local = current && player.entry.source === 'local';
+          const progress = local ? player : globalThis.window?.playbackStatus?.progress?.();
+          const queued = tracks?.[position];
+          const aligned = queued?.recording_id === this.recordingId;
+          const duration = progress?.duration || track.duration || (aligned && queued?.duration);
+          const video = track.videoId ?? track.video_id;
+          if (!(duration > 0) || !Number.isFinite(progress?.position) ||
+              (!local && video && progress.videoId !== video)) return null;
+          // Use the committed order even when a different stream is previewed.
+          const scheduled = aligned && tracks?.[position + 1];
+          const next = current && player.upNext?.[0];
+          const nextId = next?.recordingId ?? scheduled?.recording_id;
+          return {position: progress.position, duration, nextId,
+            nextDuration: next?.duration || (scheduled?.recording_id === nextId ? scheduled?.duration : null)};
+        },
         visible: this.visible,
-        moving: this.visible && this.state.active && !this.sessionStarting && !this.destroyed && !this.playbackPaused,
+        moving: this.state.active && !this.sessionStarting && !this.destroyed && !this.playbackPaused,
         connectedSlot: this.connectedSlot,
         directionCount: this.state.directions?.length || 4,
       };
@@ -434,11 +479,8 @@ function radioHome(initial = {}) {
       // The visible Radio panel refreshes its offer in setVisible(). A hidden
       // panel on the unlock map must not start another preparation request.
     },
-    cacheView() {
-      const playlistHtml = this.$refs.playlist?.innerHTML ?? '';
-      if (this._cachedViewKey === this.playlistKey && this._cachedViewHtml === playlistHtml) return;
-      this._cachedViewKey = this.playlistKey;
-      this._cachedViewHtml = playlistHtml;
+    cacheView(playlistHtml) {
+      // Cache the response once, without live controls, animations or playback curves.
       try { sessionStorage.setItem('radio-view', JSON.stringify({playlistVersion: 2, playlistKey: this.playlistKey,
         playlistHtml})); }
       catch (_) {}
@@ -456,7 +498,6 @@ function radioHome(initial = {}) {
         this.seeds = offer.tracks;
         this.seedMenu = offer.menu_id;
         this.loaded = true;
-        this.cacheView();
         this.$nextTick(() => { this.fitSpace(); document.dispatchEvent(new Event('listening-options')); });
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -496,6 +537,54 @@ function radioHome(initial = {}) {
       if (!response.ok) throw new Error('Could not reach Radio. Try again.');
       return response.json();
     },
+    updateHistory(history, incoming) {
+      const scroller = history.closest('.radio-track-scroll');
+      const follow = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+      // History is ordered by play, including returns to the same song. A recording
+      // or queue position alone cannot identify which occurrence to update.
+      const rows = Array.from(incoming.rows);
+      rows.forEach((next, index) => {
+        const row = history.rows[index];
+        if (!row) {
+          next.classList.add('radio-added');
+          next.addEventListener('transitionend', () => next.classList.remove('radio-added'), {once: true});
+          history.append(next);
+        } else {
+          for (const key of ['recordingKey', 'recordingId', 'vid']) {
+            if (row.dataset[key] !== next.dataset[key]) row.dataset[key] = next.dataset[key];
+          }
+          this.updateHistoryCells(row, next);
+        }
+      });
+      while (history.rows.length > rows.length) history.deleteRow(-1);
+      this.layoutHistory(follow);
+    },
+    updateHistoryCells(row, next) {
+      for (const [index, cell] of Array.from(next.cells).entries()) {
+        const current = row.cells[index];
+        if (current.isEqualNode(cell)) continue;
+        // Ratings and menu visibility also change locally. Preserve those controls
+        // when the server data they were initialized with hasn't changed.
+        if (cell.classList.contains('liked-col')) {
+          if (cell.getAttribute('x-data') !== current.getAttribute('x-data')) current.replaceWith(cell);
+          continue;
+        }
+        // Keep keyboard focus and open menus through title and replay-position edits.
+        const button = current.querySelector('.pl-play, .song-menu-trigger');
+        const fresh = cell.querySelector('.pl-play, .song-menu-trigger');
+        if (!button || !fresh || current.querySelector('img')?.getAttribute('src') !==
+                                 cell.querySelector('img')?.getAttribute('src')) {
+          current.replaceWith(cell);
+          continue;
+        }
+        for (const name of ['data-song', 'data-song-context', 'aria-label', 'title', 'disabled', 'data-radio-position']) {
+          const value = fresh.getAttribute(name);
+          if (button.getAttribute(name) === value) continue;
+          if (value === null) button.removeAttribute(name);
+          else button.setAttribute(name, value);
+        }
+      }
+    },
     async refreshPlaylist(state) {
       const key = this.tableKey(state);
       if (!state.active || !this.sessionId(state) || key === this.playlistKey ||
@@ -510,13 +599,18 @@ function radioHome(initial = {}) {
         if (!response.ok) throw new Error('Could not load the session playlist.');
         const html = await response.text();
         if (this.destroyed || controller.signal.aborted || !this.state.active || key !== this.tableKey(this.state)) return;
-        const content = document.createElement('div');
-        content.innerHTML = html;
-        if (!this.playlistMatches(state, content)) return;
-        htmx.swap(this.$refs.playlist, html, {swapStyle: 'innerHTML'},
-          {eventInfo: {target: this.$refs.playlist}});
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        if (!this.playlistMatches(state, template.content)) return;
+        const history = this.$refs.playlist.querySelector('.radio-history');
+        if (history) {
+          this.updateHistory(history, template.content.querySelector('.radio-history'));
+        } else {
+          htmx.swap(this.$refs.playlist, html, {swapStyle: 'innerHTML'},
+            {eventInfo: {target: this.$refs.playlist}});
+        }
         this.playlistKey = key;
-        this.cacheView();
+        this.cacheView(html);
         this.$nextTick(() => {
           if (this.destroyed) return;
           this.prepareSession();
@@ -529,15 +623,31 @@ function radioHome(initial = {}) {
         if (this.playlistRequest?.controller === controller) this.playlistRequest = null;
       }
     },
+    toggleHistoryCollapsed() {
+      this.historyCollapsed = !this.historyCollapsed;
+      try { sessionStorage.setItem('radio-history-collapsed', this.historyCollapsed ? '1' : '0'); } catch (_) {}
+      this.$nextTick(() => {
+        if (this.destroyed) return;
+        this.fitSpace();
+        if (!this.artworkRunning) this.drawWaves();
+      });
+    },
     markPlayingRow(state) {
       const playlist = this.$refs.playlist;
       if (this.destroyed || !playlist?.isConnected) return;
-      const current = this.currentEntry?.recordingKey;
+      const entry = this.currentEntry;
+      const current = entry?.recordingKey;
+      const liveId = entry?.actualRecordingId;
       const rows = Array.from(playlist.querySelectorAll('tr[data-vid]'));
       const playing = rows.findLast(row => row.dataset.recordingKey === current);
       rows.forEach(row => {
         const on = row === playing;
         row.classList.toggle('radio-playing', on);
+        if (on && liveId && liveId !== Number(row.dataset.recordingId)) {
+          row.dataset.liveRecordingId = String(liveId);
+        } else {
+          delete row.dataset.liveRecordingId;
+        }
         if (on) row.setAttribute('aria-current', 'true');
         else row.removeAttribute('aria-current');
       });
@@ -565,7 +675,6 @@ function radioHome(initial = {}) {
       if (!this.loaded && !state.active) this.loadSeeds();
       this.loading = false;
       this.refreshPlaylist(state);
-      this.cacheView();
       this.$nextTick(() => {
         if (this.destroyed) return;
         this.prepareSession();

@@ -174,6 +174,49 @@ def test_recording_rating_changes_only_main_accounts_exact_copies(store, tmp_pat
         assert unrelated != recording
 
 
+def test_playing_brand_gets_the_active_video_even_with_a_local_copy(store, tmp_path):
+    main = store.accounts.upsert_account('Main', None, True)
+    brand = store.accounts.upsert_account('Band', 'band', False)
+    recording = identified_local(store, tmp_path)
+    associate(store, 'other-copy', recording)
+    associate(store, 'playing-copy', recording)
+    clients = {main: FakeClient()}
+    app = create_app(store, lambda: clients, background_work=False)
+    ctx = app.state.ctx
+    ctx.bridge.now_playing = {'video_id': 'playing-copy', 'brand_known': True, 'brand_id': 'band'}
+    with TestClient(app, base_url='http://localhost') as client:
+        result = client.post(f'/track/recording/{recording}/rating', data={
+            'status': 'DISLIKE', 'advance': 'false', 'player_video': 'playing-copy', 'player_brand': 'band'})
+        assert result.json()['status'] == 'DISLIKE'
+        assert store.tracks.item_rating(brand, 'playing-copy')['status'] == 'DISLIKE'
+        assert store.tracks.item_rating(main, 'playing-copy') is None
+        assert store.tracks.item_rating(brand, 'other-copy') is None
+        ctx.bridge.now_playing = {'video_id': 'other-copy', 'brand_known': True, 'brand_id': ''}
+        clients[brand] = FakeClient()
+        ctx.background_jobs.wake('rating delivery')
+        eventually(lambda: clients[brand].rated == [('playing-copy', 'DISLIKE')])
+        assert clients[main].rated == []
+
+
+@pytest.mark.parametrize(('video', 'brand'), [('other-song', 'band'), ('song', 'unknown')])
+def test_stale_player_target_cannot_redirect_a_rating(store, video, brand):
+    main = store.accounts.upsert_account('Main', None, True)
+    band = store.accounts.upsert_account('Band', 'band', False)
+    _, recording, _ = _video(store, 'song')
+    _video(store, 'other-song')
+    clients = {main: FakeClient(), band: FakeClient()}
+    app = create_app(store, lambda: clients, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        response = client.post(f'/track/recording/{recording}/rating', data={
+            'status': 'LIKE', 'player_video': video, 'player_brand': brand})
+        assert response.json()['status'] == 'LIKE'
+        eventually(lambda: not list(store.choice_capture.file.rows(kind='recording_rating')))
+        for account in clients:
+            assert clients[account].rated == []
+            assert store.tracks.item_rating(account, 'song') is None
+            assert store.tracks.item_rating(account, 'other-song') is None
+
+
 def test_rejected_remote_rating_keeps_local_intent_and_pending_delivery(store, tmp_path):
     main = store.accounts.upsert_account('Main', None, True)
     recording = identified_local(store, tmp_path)

@@ -12,7 +12,7 @@ def unmodeled_cards(store, now, *, card_builder, include=(), avoid=(), preparati
     """Offer bounded cached library selections while the first groups are pending."""
     if batch is not None:
         return (_unmodeled_cards(store, now, include, avoid, preparation,
-                                 card_builder, batch.candidates))
+                                 card_builder, batch))
     if not getattr(store, '_read_only', False):
         with store.read_view() as reader:
             return unmodeled_cards(reader, now, card_builder=card_builder,

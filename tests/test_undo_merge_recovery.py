@@ -7,11 +7,8 @@ import pytest
 
 from tests.conftest import _track
 from tests.test_undo_recovery import RecoveryClient, _journal
-from yt_playlist.core import fao
-from yt_playlist.core.migrations import playback_action_formats
-from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library import playlist_undo, playlist_backups
 from yt_playlist.library.undo_conflicts import playlist_state
-from yt_playlist.repos import collection_documents
 from yt_playlist.util.action_kinds import APPLY_MERGE
 
 
@@ -36,35 +33,16 @@ def merged(store, tmp_path, monkeypatch):
     return client, iid, aid, undo
 
 
-def migrate_partial_journal(store, aid):
-    # The old writer saved keeper-first journals, with SQL positions already
-    # in execution order. Reproduce the installed document directly.
-    facts = store.actions.repository.get_action(aid)
-    value = store.actions.documents.read(facts['row'], 'action', aid)
-    undo = json.loads(value['undo'])
-    journal = undo['recovery']
-    journal['version'] = 1
-    journal['steps'].sort(key=lambda step: step['kind'] != 'keeper')
-    value['undo'] = json.dumps(undo)
-    with store.conn.atomic():
-        reference = collection_documents.publish(store.conn, 'action', aid, value)
-        store.conn.execute('UPDATE actions SET recovery_filename=?,recovery_digest=?,recovery_bytes=? WHERE id=?',
-                           (*reference, aid))
-        playback_action_formats.install(store.conn, None)
-    assert _journal(store, aid)['version'] == 2
-
-
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("failure", ["backup_read", "account", "create", "restore"])
 def test_merge_source_failures_preserve_keeper_and_resume_safely(store, merged, monkeypatch,
-                                                               legacy, failure):
+                                                               resume, failure):
     client, iid, aid, undo = merged
-    if legacy:
+    if resume:
         undo["recovery"] = {"version": 2, "steps": playlist_undo._steps(undo, aid)}
         action = store.actions.claim_undo(aid, 2)
         store.actions.save_undo_progress(aid, undo, 2, failed=True,
                                          claim_token=action.execution_token)
-        migrate_partial_journal(store, aid)
     clients = {iid: client}
     backup = json.loads(store.actions.get_action(aid).undo_json)["backups"][0]
     with monkeypatch.context() as patch:
@@ -148,15 +126,14 @@ def test_retry_reconciles_changed_sources_without_recreating_the_restored_source
     assert store.actions.get_action(aid).status == 'undone'
 
 
-def test_legacy_partial_journal_retains_created_id_and_conflict_baselines(store, merged):
+def test_partial_journal_retains_created_id_and_conflict_baselines(store, merged):
     client, iid, aid, _ = merged
     client.reject_add = True
     with pytest.raises(ValueError, match="Undo incomplete"):
         playlist_undo.undo_action(store, aid, {iid: client}, 3)
     source = _journal(store, aid)["steps"][0]
     assert source["created_id"] == "PL_NEW_0" and source["phase"] == "restoring"
-    migrate_partial_journal(store, aid)
-    # Failure before another restore write lets us inspect the migrated state exactly.
+    # Failure before another restore write lets us inspect the saved state exactly.
     with pytest.raises(ValueError, match="Account .* unavailable"):
         playlist_undo.undo_action(store, aid, {}, 4)
     migrated = _journal(store, aid)

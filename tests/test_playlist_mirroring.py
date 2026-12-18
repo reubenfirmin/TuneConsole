@@ -519,6 +519,113 @@ def test_accepted_batch_survives_a_later_failed_batch(store, monkeypatch, reject
     assert store.youtube.mirror_state(playlist)['mirror_attempt'] is None
 
 
+@pytest.mark.parametrize('replacement,seconds,equivalent', [
+    ('Afterglow (Kasablanca VIP Remix)', 300, True),
+    ('Afterglow (Kasblanca VIP Remix)', 299, True),
+    ('Afterglow (Radio Edit)', 299, False),
+    ('Afterglow (Kasablanca VIP Remix)', 420, False),
+    ('Afterglow (Kasablanca VIP Remix)', None, False),
+])
+def test_playlist_upload_replacement_needs_recording_evidence(store, replacement, seconds, equivalent):
+    account = store.accounts.upsert_account('main', None, True)
+    source = store.tracks.upsert_track('original', 'Afterglow (Kasablanca VIP Remix)', 'Bob Moses',
+                                       duration_s=299, available=True)
+    recording = store.tracks.recording_for_source('original')
+    entry = (source, recording, None)
+    playlist = store.playlists.create_device_playlist('Songs', [entry, _video(store, 'other'), entry],
+                                                      account_id=account)
+    client = MirrorClient()
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
+    remote = client.playlists['PL_MIRROR_1']['tracks']
+    remote[0].update(videoId='alternate', title=replacement, artists=[{'name': 'Bob Moses'}],
+                     duration_seconds=seconds, setVideoId='replacement-row')
+    writes = client.writes
+    result = store.youtube.reconcile_mirror(playlist, {account: client})
+    assert client.writes == writes
+    if not equivalent:
+        assert result == 'imported'
+        assert store.tracks.recording_for_source('alternate') != recording
+        return
+    assert result == 'confirmed'
+    assert store.tracks.recording_for_source('alternate') == recording
+    state = store.youtube.mirror_state(playlist)
+    assert [row['video_id'] for row in state['entries']] == ['original', 'other', 'original']
+    assert [row['video_id'] for row in state['mirror_baseline']['items']] == ['alternate', 'other', 'original']
+    assert state['mirror_baseline']['items'][0]['handle'] == 'replacement-row'
+    assert store.youtube.playback_plan(playlist)['first_video_id'] == 'alternate'
+    assert store.youtube.occurrence_playback_context(playlist, state['entries'][0]['id'], 'original')['index'] == 0
+    assert store.youtube.publish_membership(playlist, {account: client})
+    assert store.youtube.mirror_state(playlist)['mirror_attempt'] is None
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
+    assert client.writes == writes
+
+    saved = store.playlists.device_playlist(playlist)
+    store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append', added=[_video(store, 'next')])
+    assert store.youtube.publish_membership(playlist, {account: client})
+    added = store.playlists.device_playlist(playlist)['entries'][-1]
+    context = store.youtube.occurrence_playback_context
+    assert context(playlist, added['id'], 'next', allow_pending_append=True)['index'] == 3
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
+    assert [row['videoId'] for row in remote] == ['alternate', 'other', 'original', 'next']
+
+
+@pytest.mark.parametrize('status,prior_genre', [
+    ('no_match', False), ('retry', False), ('found', False), ('retry', True),
+])
+def test_replacement_preserves_provider_outcome_without_rewriting_playlist(store, status, prior_genre):
+    account = store.accounts.upsert_account('main', None, True)
+    title = 'Afterglow (Kasablanca VIP Remix)'
+    source = store.tracks.upsert_track('original', title, 'Bob Moses', duration_s=299, available=True)
+    recording = store.tracks.recording_for_source('original')
+    playlist = store.playlists.create_device_playlist('Songs', [(source, recording, None)], account_id=account)
+    client = MirrorClient()
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
+    writes = client.writes
+    alternate = store.tracks.upsert_track('alternate', 'Afterglow (Kasblanca VIP Remix)', 'Bob Moses',
+                                          duration_s=299, available=True)
+    previous = store.tracks.catalog_subject(alternate)
+    assert previous['recording_id'] != recording
+    fields = {'genre': 'House'} if status == 'found' else {}
+    enrichment = store.enrichment_state
+    if prior_genre:
+        enrichment.record_enrichment_attempt(previous['identity_key'], 'deezer', {'genre': 'House'},
+                                             video_id='alternate')
+    enrichment.record_enrichment_attempt(previous['identity_key'], 'deezer', fields,
+                                         video_id='alternate', retry=status == 'retry',
+                                         error='temporary failure' if status == 'retry' else '')
+    before = enrichment.enrichment_provider_state(previous['recording_id'])['deezer']
+    assert before['status'] == status
+    assert before['fields'] == ({'genre': 'House'} if prior_genre else fields)
+    client.playlists['PL_MIRROR_1']['tracks'][0].update(
+        videoId='alternate', title=title, artists=[{'name': 'Bob Moses'}],
+        duration_seconds=299, setVideoId='replacement-row')
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert store.tracks.recording_for_source('alternate') == recording
+    assert client.writes == writes
+    assert enrichment.enrichment_provider_state(recording)['deezer'] == {**before, 'recording_id': recording}
+
+
+@pytest.mark.parametrize('catalog_title', [None, 'Afterglow (Radio Edit)'])
+def test_playable_substitute_respects_saved_id_and_catalog_evidence(store, catalog_title):
+    account = store.accounts.upsert_account('main', None, True)
+    source = store.tracks.upsert_track('original', 'Afterglow (Extended Mix)', 'Bob Moses',
+                                       duration_s=299, available=True)
+    recording = store.tracks.recording_for_source('original')
+    playlist = store.playlists.create_device_playlist('Songs', [(source, recording, None)], account_id=account)
+    client = MirrorClient()
+    assert settle_mirror(store.youtube, playlist, {account: client}) == 'confirmed'
+    if catalog_title:
+        store.tracks.upsert_track('playable', catalog_title, 'Bob Moses', duration_s=299, available=True)
+    remote = client.playlists['PL_MIRROR_1']['tracks']
+    remote[0].update(videoId='playable', playlistVideoId='original', title='Afterglow (Extended Mix)',
+                     artists=[{'name': 'Bob Moses'}], duration_seconds=299)
+    writes = client.writes
+    assert store.youtube.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert (store.tracks.recording_for_source('playable') == recording) == (catalog_title is None)
+    assert store.youtube.playback_plan(playlist)['first_video_id'] == 'original'
+    assert client.writes == writes
+
+
 @pytest.mark.parametrize('remote_type', [SubstitutingMirror, FullySubstitutingMirror])
 def test_substituted_music_video_does_not_rewrite_or_conflict_with_saved_playlist(store, remote_type):
     account = store.accounts.upsert_account('main', None, True)
@@ -559,7 +666,7 @@ def test_previously_conflicted_mirror_recovers_by_readback_without_repeating_the
 @pytest.mark.parametrize('lost_acknowledgement', [False, True])
 def test_spotify_playlist_creation_confirms_substitutions_without_rewriting_sources(
         store, lost_acknowledgement):
-    from yt_playlist.controllers.spotify_library import _transfer_playlist
+    from tests.test_spotify_playlist_order import transfer_prepared_playlist
     from yt_playlist.library.spotify_library import commands
 
     account = store.accounts.upsert_account('main', None, True)
@@ -574,7 +681,7 @@ def test_spotify_playlist_creation_confirms_substitutions_without_rewriting_sour
     importer = commands(store)
     # The extension first ensures membership without failing the import call.
     # Historical repeated occurrences finish on a later observation.
-    remote_id, _, resumed = _transfer_playlist(importer, client, account, playlist, 'substitution', 100, None)
+    remote_id, _, resumed = transfer_prepared_playlist(importer, client, account, playlist, 'substitution', 100)
     assert remote_id == 'PL_MIRROR_1' and not resumed
     receipt = store.settings.spotify_transfer_receipts(account)['substitution']
     assert receipt['complete'] and receipt['order_verified']
@@ -582,7 +689,7 @@ def test_spotify_playlist_creation_confirms_substitutions_without_rewriting_sour
     assert receipt['source_video_ids'] == ['6skzbCSIu0E'] * 2
     saved = store.playlists.device_playlist(receipt['local_playlist_id'])
     assert [row['primary_video_id'] for row in saved['entries']] == ['6skzbCSIu0E'] * 2
-    assert _transfer_playlist(importer, client, account, playlist, 'substitution', 101, 2)[2]
+    assert transfer_prepared_playlist(importer, client, account, playlist, 'substitution', 101)[2]
     assert store.playlists.device_playlist(receipt['local_playlist_id']) == saved
     assert client.creations == 1 and client.writes == 2
 

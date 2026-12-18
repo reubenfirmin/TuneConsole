@@ -1,11 +1,8 @@
 """Verify #2586 eligible_listening_evidence optimization, ChartsRepo parity/plans, and StoryPreparation deduplication."""
 from contextlib import ExitStack, contextmanager
-import datetime as dt
-import json
 from types import SimpleNamespace
 
 from yt_playlist.controllers.story_preparation import StoryPreparation
-from yt_playlist.core.migrations import optimize_eligible_listening_evidence
 from yt_playlist.core.worker_coordinator import WorkerCoordinator
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.repos import listening_writes as listening
@@ -198,12 +195,20 @@ def test_day_bound_matches_sqlite_noon_cutoffs(store):
 def test_eligible_listening_evidence_and_charts_queries_match_legacy_bit_for_bit(store):
     info = _seed_listening_dataset(store)
 
-    new_evidence = [tuple(r) for r in store.conn.execute(
-        'SELECT * FROM eligible_listening_evidence ORDER BY evidence_id, account_id, identity_key, day'
-    )]
-    new_days = [tuple(r) for r in store.conn.execute(
-        'SELECT * FROM listening_days ORDER BY account_id, identity_key, day'
-    )]
+    evidence = store.conn.execute(
+        'SELECT identity_key, source FROM eligible_listening_evidence WHERE account_id=? AND day=?',
+        (info['second'], '2024-01-05'),
+    )
+    assert {tuple(row) for row in evidence} == {
+        (info['k2'], 'independent'), (info['k2'], 'ytm_history'),
+    }
+    days = store.conn.execute(
+        'SELECT identity_key, day FROM listening_days WHERE account_id=? ORDER BY day',
+        (info['second'],),
+    )
+    assert [tuple(row) for row in days] == [
+        (info['k2'], '2023-12-20'), (info['k2'], '2024-01-05'), ('unres|c5', '2024-01-07'),
+    ]
 
     # Cutoffs bracketing noon on 2024-01-02 and 2024-01-05 (plus exact noon equality).
     noon_jan02 = store.conn.execute("SELECT CAST(strftime('%s', '2024-01-02 12:00:00') AS REAL)").fetchone()[0]
@@ -225,7 +230,7 @@ def test_eligible_listening_evidence_and_charts_queries_match_legacy_bit_for_bit
     assert all(row['artist'] != 'Outside Artist' for row in store.charts.top_artists(100))
     assert 'Outside Artist' not in store.charts.story_activity(noon_jan02)['artist']
 
-    # Spot-check album / year / artist distributions + story queries against legacy view before dropping view.
+    # Exercise distributions and story queries against the same evidence.
     all_dims = {d: store.charts.listen_distribution(d, since=noon_jan02, until=noon_jan05)
                 for d in ('album', 'artist', 'year')}
     assert set(all_dims['album']) and set(all_dims['artist']) and set(all_dims['year'])
@@ -238,18 +243,6 @@ def test_eligible_listening_evidence_and_charts_queries_match_legacy_bit_for_bit
     assert [r['key'] for r in story_artist]
     assert info['k_nonlib'] not in {r['key'] for r in story_genre}
     assert genre_rep == {'artist': 'Alpha Artist', 'thumbnail': 'https://thumb/1'}
-
-    # Reinstall legacy pre-C381 eligible_listening_evidence view and verify bit-for-bit parity.
-    store.conn.execute('DROP VIEW eligible_listening_evidence')
-    store.conn.execute(optimize_eligible_listening_evidence.LEGACY_ELIGIBLE_LISTENING_EVIDENCE_SQL)
-    legacy_evidence = [tuple(r) for r in store.conn.execute(
-        'SELECT * FROM eligible_listening_evidence ORDER BY evidence_id, account_id, identity_key, day'
-    )]
-    legacy_days = [tuple(r) for r in store.conn.execute(
-        'SELECT * FROM listening_days ORDER BY account_id, identity_key, day'
-    )]
-    assert new_evidence == legacy_evidence
-    assert new_days == legacy_days
 
 
 def test_c381_and_charts_query_plans_eliminate_unindexed_scans(store):

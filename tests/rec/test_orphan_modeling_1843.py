@@ -104,7 +104,6 @@ def test_oversized_artist_album_and_fine_genre_decade_match_basket_summary(store
 def test_post_svd_places_meaningful_solo_orphans_without_perturbing_core_or_projecting_year_only(store):
     iid = store.accounts.upsert_account('main', None, True)
     store.settings.set_setting('rec_dim', '8')
-    store.settings.set_setting('rec_embed_method', 'svd')
 
     # Core corpus of 24 tracks across two distinct genre clusters in two playlists (enough for dim=8 + margin 5).
     p_elec = store.playlists.upsert_playlist(iid, 'PE', 'Electro Set', 12, 'he', 1.0)

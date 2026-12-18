@@ -2,7 +2,6 @@
 from contextlib import closing
 import json
 import shutil
-import sqlite3
 
 from experiments.audio_lab_tools.support import evidence_audit
 from experiments.audio_lab_tools.training import emotify_input_comparison as comparison
@@ -10,6 +9,7 @@ from tests.audio_model_support import save_measured_vibe
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, fits, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
 from yt_playlist.composition import vibe_models, vibe_provenance
+from yt_playlist.core import sqlite
 from yt_playlist.repos import profile_files
 from experiments.audio_lab_tools.legacy import audio_vibe_model
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
@@ -28,7 +28,7 @@ def test_readonly_reports_preserve_calculations_and_saved_state(
     drain(store)
     expected_scores = {vibe: fit['score'] for vibe, fit in fits(store, original).items()}
     database = tmp_path / 'readonly.db'
-    with closing(sqlite3.connect(database)) as copy:
+    with closing(sqlite.connect(database)) as copy:
         store.conn.backup(copy)
         for owner in (profile_files, vibe_provenance, vibe_models):
             shutil.copytree(owner.directory(store.conn), owner.directory(copy))
@@ -95,7 +95,7 @@ def test_readonly_reports_preserve_calculations_and_saved_state(
         recording = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (original,)).fetchone()[0]
         save_measured_vibe(store.conn, recording, 'relax', 1 - expected_scores['relax'])
     stale = tmp_path / 'stale.db'
-    with closing(sqlite3.connect(stale)) as copy:
+    with closing(sqlite.connect(stale)) as copy:
         store.conn.backup(copy)
     stale_before = stale.read_bytes()
     comparison.summarize(stale)

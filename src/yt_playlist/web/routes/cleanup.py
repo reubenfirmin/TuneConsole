@@ -44,6 +44,7 @@ def build(ctx) -> APIRouter:
                           for m in prefs.merges]
         ignored_merges = [m for m in ignored_merges if len(m["titles"]) > 1]   # need 2+ live members
         return templates.TemplateResponse(request, "cleanup.html", {
+            "cleanup_choice": ctx.cleanup_choice,
             "groups": groups, "near_pairs": near_pairs, "overlaps": overlaps,
             "empties": empties, "tiny": tiny, "kinds": kinds,
             "identities": {i.id: i.label for i in identities},

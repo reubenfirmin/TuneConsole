@@ -78,31 +78,31 @@ def attach_context_contributions(store, taste, items, *, vectors=None, index=Non
 
 
 class LazyTraces(Mapping):
-    """On-demand trace mapping backed by a ScoredSpace so explain callers trace only accessed keys."""
+    """Expand only displayed listener decisions and the alternatives requested by the preview."""
 
-    def __init__(self, store, scored: ScoredSpace, initial=None):
+    def __init__(self, store, scored, initial=None):
         self._store = store
         self._scored = scored
         self._cache = dict(initial or {})
 
     def __getitem__(self, key):
-        if key not in self._scored.index:
+        if key not in self._scored.scores:
             raise KeyError(key)
         trace = self._cache.get(key)
         if trace is None:
-            built = traces_for_keys(self._store, self._scored, (key,))
+            built = self._scored.traces(self._store, (key,))
             trace = built[key]
             self._cache[key] = trace
         return trace
 
     def __contains__(self, key):
-        return key in self._scored.index
+        return key in self._scored.scores
 
     def __iter__(self):
-        return iter(self._scored.index)
+        return iter(self._scored.scores)
 
     def __len__(self):
-        return len(self._scored.index)
+        return len(self._scored.scores)
 
 
 def score_with_traces(store, taste, keys, V, idx, now):

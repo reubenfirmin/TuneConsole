@@ -150,10 +150,7 @@ window.createModelMapLayout = function(data) {
   anchor('acousticbrainz-match', 'vibe-mixes', -350);
   anchor('prepared-vibe-fresh-pool', 'vibe-mixes', -230);
   anchor('track-svd', 'vibe-mixes', -690);
-  anchor('item2vec', 'vibe-mixes', -550);
-  anchor('daily-selection', 'vibe-mixes', -760);
   anchor('relationship-baskets', 'vibe-mixes', -640);
-  anchor('track-cooccurrence', 'vibe-mixes', -585);
   anchor('content', 'vibe-mixes', -425);
   anchor('contexts', 'vibe-mixes', 400);
   anchor('fresh-ranker', 'vibe-mixes', 415);

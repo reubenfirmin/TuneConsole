@@ -16,6 +16,7 @@
     "d3-quadtree": "^3.0.1",
     "d3-timer": "^3.0.1",
     "force-graph": "^1.51.4",
-    "htmx.org": "2.0.4"
+    "htmx.org": "2.0.4",
+    "three": "0.187.0"
   }
 }

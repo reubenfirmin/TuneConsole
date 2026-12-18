@@ -2,7 +2,6 @@
 import bz2
 from contextlib import contextmanager
 import hashlib
-from pathlib import Path
 
 import pytest
 
@@ -20,27 +19,6 @@ def test_exact_round_trip_and_bounded_stream(tmp_path, data):
     assert content.digest == (len(data), hashlib.sha256(data).hexdigest())
     with content as stream:
         assert stream.read(3) + stream.read() == data
-
-
-def test_plain_bodies_require_upgrade_and_preserve_age(tmp_path):
-    from yt_playlist.core.migrations import plain_files
-    path = tmp_path / 'installed.json'
-    data = b'{"original": 1.000001}\n'
-    path.write_bytes(data)
-    before = fao.read_asset(path).info
-    with pytest.raises(fao.CorruptFile):
-        fao.read(path).bytes
-    with pytest.raises(fao.CorruptFile):
-        fao.read_cache(path, max_bytes=1024)
-    plain_files.convert(path)
-    assert fao.read(path).bytes == data
-    after = fao.read(path).info
-    plain_files.convert(path)
-    assert fao.read(path).info == after
-    assert after.compressed and after.logical_bytes == len(data)
-    assert (after.mtime_ns, after.ctime_ns) == (before.mtime_ns, before.ctime_ns)
-    fao.write(path, b'continuing write')
-    assert fao.read(path).bytes == b'continuing write'
 
 
 def test_read_copy_validates_source_before_replacing_target(tmp_path):

@@ -39,7 +39,8 @@ def test_outcome_goes_to_nearest_preceding_impression(store):
     score = scorecard.recommendation_scorecard(store, 90, 200, min_impressions=1)
     assert score["impressions"] == 2
     assert score["played"] == score["organic"] == 1
-    assert score["completion"] == 1
+    assert score["completion"] == 0
+    assert score["skip"] == 1  # Only ten seconds elapsed despite the seek to 190.
     assert score["powered"] is True
 
 
@@ -49,7 +50,7 @@ def test_report_boundaries_do_not_change_play_or_exit_ownership(store, position,
     _shown(store, "first", 100)
     _shown(store, "second", 150, surface="explore")
     store.history.record_play_event(iid, "song|artist", "vid", 160)
-    store.player_events.record_player_event(iid, "track_exit", "vid", position, 200, None, None, 170)
+    store.player_events.record_player_event(iid, "track_exit", "vid", position, 200, None, None, 160 + position)
 
     first = scorecard.recommendation_scorecard(store, 90, 150)
     second = scorecard.recommendation_scorecard(store, 150, 200)

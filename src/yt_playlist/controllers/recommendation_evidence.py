@@ -1,5 +1,16 @@
 """Compose eligibility and relationship evidence into training baskets."""
+from typing import NamedTuple
+
 from yt_playlist.rec import evidence_baskets
+
+
+class RelationshipBaskets(NamedTuple):
+    """Keep provenance when identical sets occur in several sources."""
+    playlists: list
+    albums: list
+    artists: list
+    listening_days: list
+    content: list
 
 
 class RecommendationEvidence:
@@ -71,19 +82,25 @@ class RecommendationEvidence:
         if not self.read_only:
             with self.read_view() as reader:
                 return reader.rec_evidence.rec_baskets(max_album, max_session)
+        return [basket for source in self.relationship_baskets(max_album, max_session) for basket in source]
+
+    def relationship_baskets(self, max_album=30, max_session=120):
+        """Capture one eligible population for fitting and matched retrieval checks."""
+        if not self.read_only:
+            with self.read_view() as reader:
+                return reader.rec_evidence.relationship_baskets(max_album, max_session)
         good = self._eligible()
         facets = self.repository.content_facets()
         years, key_genres = self._facet_maps(facets)
         axes = self.genres.feature_axes({row['genre'] for row in facets if row['genre']})
         excluded = self._excluded_playlists_for_current(good=good, key_genres=key_genres, axes=axes)
-        baskets = evidence_baskets.grouped(
-            self.repository.playlist_memberships(excluded=excluded), good)
-        baskets += evidence_baskets.split_grouped(
-            self.repository.album_memberships(), good, years, cap=max_album)
-        baskets += evidence_baskets.split_grouped(
-            self.repository.artist_memberships(), good, years, cap=evidence_baskets.ARTIST_CAP)
-        baskets += evidence_baskets.grouped(self.repository.session_memberships(), good, cap=max_session)
-        return baskets + evidence_baskets.content(facets, good, axes)
+        return RelationshipBaskets(
+            evidence_baskets.grouped(self.repository.playlist_memberships(excluded=excluded), good),
+            evidence_baskets.split_grouped(self.repository.album_memberships(), good, years, cap=max_album),
+            evidence_baskets.split_grouped(self.repository.artist_memberships(), good, years,
+                                           cap=evidence_baskets.ARTIST_CAP),
+            evidence_baskets.grouped(self.repository.session_memberships(), good, cap=max_session),
+            evidence_baskets.content(facets, good, axes))
 
     def basket_summary(self, unmodeled_keys=(), max_album=30, max_session=120):
         """Count training baskets and classify unmodeled keys without materializing full basket lists."""

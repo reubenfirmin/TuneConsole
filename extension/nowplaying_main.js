@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 30; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 35; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -144,6 +144,9 @@
     // plays. Correlate the selected item with this exact player, never the page
     // URL or a guessed title, and keep playlist positions from its endpoint.
     try {
+      var normalizePlaylist = function (value) {
+        return typeof value === "string" ? value.replace(/^RDAMPL/, "").replace(/^VL/, "") : "";
+      };
       var queueHost = document.querySelector('ytmusic-player-queue');
       var queue = queueHost && (queueHost.queue || queueHost.polymerController?.queue);
       var state = queue?.store?.store?.getState?.()?.queue;
@@ -151,18 +154,42 @@
       var entry = Number.isSafeInteger(index) && index >= 0 ? state?.items?.[index] : null;
       var wrapper = entry?.playlistPanelVideoWrapperRenderer;
       var primary = entry?.playlistPanelVideoRenderer || wrapper?.primaryRenderer?.playlistPanelVideoRenderer;
-      var counterparts = wrapper?.counterpart || [];
-      var correlated = primary?.videoId === info.videoId || counterparts.some(function (item) {
-        return item?.counterpartRenderer?.playlistPanelVideoRenderer?.videoId === info.videoId;
-      });
-      var endpoint = primary?.navigationEndpoint?.watchEndpoint;
+      var counterparts = Array.isArray(wrapper?.counterpart) ? wrapper.counterpart : [];
+      var renderers = [];
+      if (primary) renderers.push(primary);
+      for (var j = 0; j < counterparts.length; j++) {
+        var counterpartRenderer = counterparts[j]?.counterpartRenderer?.playlistPanelVideoRenderer;
+        if (counterpartRenderer) renderers.push(counterpartRenderer);
+      }
+      var videoIds = [];
+      for (var j = 0; j < renderers.length && videoIds.length < 8; j++) {
+        var cid = renderers[j]?.videoId;
+        if (typeof cid === "string" && cid && cid.length <= 128 && videoIds.indexOf(cid) === -1) {
+          videoIds.push(cid);
+        }
+      }
+      var correlated = !!info.videoId && videoIds.indexOf(info.videoId) !== -1;
+      var playingList = normalizePlaylist(info.playlist);
+      var primaryEndpoint = primary?.navigationEndpoint?.watchEndpoint;
+      var primaryList = normalizePlaylist(primaryEndpoint?.playlistId);
+      var endpoint = null;
+      if (playingList && (!primaryList || primaryList === playingList)) {
+        for (var j = 0; j < renderers.length; j++) {
+          var watch = renderers[j]?.navigationEndpoint?.watchEndpoint;
+          if (normalizePlaylist(watch?.playlistId) === playingList) {
+            endpoint = watch;
+            break;
+          }
+        }
+      }
       var current = player && player.getVideoData && player.getVideoData();
       // Queue selection can lag behind the actual player after Next. It may
       // identify an occurrence only when correlated; it cannot veto audio whose
       // identity comes from the player and its matching response.
-      if (info.videoId && info.playlist && correlated && endpoint?.playlistId === info.playlist &&
-          current?.video_id === info.videoId && player.getPlaylistId() === info.playlist) {
-        info.queueItem = {videoId: primary.videoId, playlist: info.playlist};
+      if (info.videoId && playingList && correlated && endpoint &&
+          current?.video_id === info.videoId && normalizePlaylist(player.getPlaylistId()) === playingList) {
+        info.queueItem = {videoId: primary?.videoId || videoIds[0], playlist: info.playlist};
+        if (videoIds.length > 1) info.queueItem.videoIds = videoIds;
         if (Number.isSafeInteger(endpoint.index) && endpoint.index >= 0) info.queueItem.index = endpoint.index;
       }
     } catch (e) {}
@@ -182,7 +209,7 @@
     } catch (e) {}
     return { brandKnown: false, brandId: "" };
   }
-  function playerBarInfo(includeBinding, info) {
+  function playerBarInfo(includeBinding, info, preferButtons) {
     var bar = { videoId: "", ratingVideoId: "", title: "", artist: "", thumbnail: "", likeStatus: "", albumBrowseId: "" };
     // Only correlated probes include diagnostics. Keep field names and candidate IDs bounded;
     // never copy Polymer objects, account config, or arbitrary page data into bridge logs.
@@ -259,11 +286,11 @@
       if (rating && bar.ratingVideoId) {
         var like = rating.querySelector("#button-shape-like button");
         var dislike = rating.querySelector("#button-shape-dislike button");
-        bar.likeStatus = rating.getAttribute("like-status") ||
-          ((like && like.getAttribute("aria-pressed") === "true") ? "LIKE" :
+        var pressed = (like && like.getAttribute("aria-pressed") === "true") ? "LIKE" :
            (dislike && dislike.getAttribute("aria-pressed") === "true") ? "DISLIKE" :
            (like && like.getAttribute("aria-pressed") === "false" &&
-            dislike && dislike.getAttribute("aria-pressed") === "false") ? "INDIFFERENT" : "");
+            dislike && dislike.getAttribute("aria-pressed") === "false") ? "INDIFFERENT" : "";
+        bar.likeStatus = (preferButtons && pressed) || rating.getAttribute("like-status") || pressed;
       }
       if (!bar.videoId) return bar;
       var album = document.querySelector('ytmusic-player-bar a[href*="/browse/MPRE"], ' +
@@ -271,6 +298,78 @@
       if (album) bar.albumBrowseId = decodeURIComponent(new URL(album.href, location.href).pathname.split("/browse/")[1] || "");
     } catch (e) {}
     return bar;
+  }
+
+  var thumbObserver, thumbHost, thumbs;
+  var thumbSelector = "ytmusic-like-button-renderer";
+  function watchThumbs(info, bar, identity) {
+    if (typeof MutationObserver === "undefined") return;
+    var host = document.querySelector("ytmusic-player-bar");
+    if (host !== thumbHost) {
+      thumbObserver?.disconnect();
+      thumbHost = host;
+      if (host) {
+        thumbObserver = new MutationObserver(onThumbs);
+        thumbObserver.observe(host, {subtree: true, childList: true, attributes: true,
+          attributeFilter: ["like-status", "aria-pressed"], attributeOldValue: true});
+      }
+    }
+    var renderer = host?.querySelector(thumbSelector);
+    if (!renderer || !identity.brandKnown || !info.videoId || info.bindingConflict ||
+        info.videoId !== bar.ratingVideoId || adPlaying()) {
+      thumbs = null;
+    } else if (thumbs?.renderer !== renderer || thumbs.video !== info.videoId || thumbs.brand !== identity.brandId) {
+      // Initial paint and rebinding to a different song are snapshots, never clicks.
+      thumbs = {renderer: renderer, video: info.videoId, brand: identity.brandId, status: bar.likeStatus};
+    } else {
+      bar.likeStatus = thumbs.status;
+    }
+  }
+
+  function onThumbs(records) {
+    var renderer = thumbHost.querySelector(thumbSelector);
+    if (!renderer) { thumbs = null; return; }
+    var changes = records.filter(function (record) {
+      return record.type === "attributes" && renderer.contains(record.target) &&
+        record.oldValue !== record.target.getAttribute(record.attributeName) &&
+        (record.target === renderer || record.target.matches("#button-shape-like button, #button-shape-dislike button"));
+    });
+    if (!changes.length && renderer === thumbs?.renderer) return;
+    var info = playerInfo(), identity = account(), previous = thumbs;
+    var buttonsOnly = changes.length && changes.every(function (r) { return r.attributeName === "aria-pressed"; });
+    var bar = playerBarInfo(false, info, buttonsOnly);
+    var status = bar.likeStatus;
+    watchThumbs(info, bar, identity);
+    if (!thumbs || previous !== thumbs || !changes.length || thumbs.status === status ||
+        !["LIKE", "DISLIKE", "INDIFFERENT"].includes(status)) return;
+    var initial = thumbs.status;
+    thumbs.status = status;
+    if (!initial) return;
+    var requestedAt = Date.now();
+    queueMicrotask(async function () {
+      var intercepted = await window.__tcFetchHook?.matchesThumb?.(info.videoId, identity.brandId, status);
+      if (poller.stopped || status !== previous.status || intercepted) return;
+      window.postMessage({__tcCuration: {kind: "rate", phase: "thumb", likeStatus: status,
+        videoId: info.videoId, ratingVideoId: bar.ratingVideoId, playlistId: info.playlist,
+        brandKnown: true, brandId: identity.brandId, requestedAt: requestedAt}}, targetOrigin);
+      sample();
+    });
+  }
+
+  function reflectRating(videoId, brandId, status) {
+    var info = playerInfo(), identity = account(), bar = playerBarInfo(false, info);
+    watchThumbs(info, bar, identity);
+    if (!thumbs || thumbs.video !== videoId || thumbs.brand !== brandId ||
+        !["LIKE", "DISLIKE", "INDIFFERENT"].includes(status)) return;
+    // The API has already saved this value. A click would toggle it or advance twice.
+    var renderer = thumbs.renderer, controller = renderer.polymerController || renderer;
+    thumbs.status = status;
+    if (controller.data && typeof controller.set === "function") controller.set("data.likeStatus", status);
+    if ("likeStatus" in controller) controller.likeStatus = status;
+    renderer.setAttribute("like-status", status);
+    renderer.querySelector("#button-shape-like button")?.setAttribute("aria-pressed", String(status === "LIKE"));
+    renderer.querySelector("#button-shape-dislike button")?.setAttribute("aria-pressed", String(status === "DISLIKE"));
+    sample();
   }
   function metadata(info, bar) {
     var md = navigator.mediaSession && navigator.mediaSession.metadata;
@@ -499,15 +598,25 @@
       }
       var bar = playerBarInfo(probeId !== undefined, info);
       var meta = metadata(info, bar), identity = account();
+      watchThumbs(info, bar, identity);
       // Send account availability even before the player is ready, so DOM fallback can safely
       // attribute a play without borrowing identity from a previous track.
       reportListening();
+      // A missing or changing Music queue must never suppress player presence.
+      var correctingQueue = false;
+      try {
+        correctingQueue = window.__tcRadioSession?.checkAdvance?.({
+          videoId: info.videoId, outputReady, paused: !v || v.paused,
+          brandKnown: identity.brandKnown, brandId: identity.brandId,
+        });
+      } catch (_) {}
       window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcSensorRevision: SENSOR_REVISION,
                            __tcSensorProbeId: probeId,
                            __tcNow: { title: meta.title, artist: meta.artist, thumbnail: meta.thumbnail,
                                       metadataVerified: meta.verified,
                                       videoVerified: !!info.videoId,
                                       outputReady: outputReady,
+                                      correctingQueue: correctingQueue === true,
                                       playbackFailure: playbackFailure,
                                       videoId: info.videoId, playlist: info.playlist, queueItem: info.queueItem,
                                       listeningId: listening.id,
@@ -538,7 +647,10 @@
     if (control.disabled || button.disabled || control.getAttribute("aria-disabled") === "true" ||
         button.getAttribute("aria-disabled") === "true") return;
     var v = nativeVideo();
-    if (observe(v).videoId) post("next", {});
+    if (observe(v).videoId) {
+      post("next", {});
+      window.__tcRadioSession?.nativeNext?.();
+    }
   }
   function periodicSample() {
     if (typeof document !== "undefined" && document.hidden) {
@@ -548,18 +660,6 @@
     }
     sample();
   }
-  function onPlayerNext(ev) {
-    if (poller.stopped) return;
-    try {
-      var host = document.querySelector("ytmusic-player");
-      var player = document.querySelector("#movie_player");
-      if (!player || typeof player.nextVideo !== "function") player = host && host.playerApi;
-      if (player && typeof player.nextVideo === "function") {
-        player.nextVideo();
-        ev.preventDefault();
-      }
-    } catch (e) {}
-  }
   function onVisibility() {
     if (typeof document !== "undefined" && !document.hidden && !poller.stopped) sample();
   }
@@ -567,22 +667,22 @@
   window.addEventListener("message", onProbe);
   window.addEventListener("click", onNext, true);
   window.addEventListener("playing", onPlaying, true);
-  window.addEventListener("tc-player-next", onPlayerNext);
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("visibilitychange", onVisibility);
   }
   // Future updates can replace this sensor without reloading a tab or leaving duplicate listeners.
   // A legacy boolean marker cannot stop its old interval; content.js ignores its unversioned frames.
   var poller = window.__tcNowPoller = { version: SENSOR_VERSION, revision: SENSOR_REVISION,
+    reflectRating: reflectRating,
     listening: listening,
     onEnded: function (nativeEvent) { handleVideoEnded(nativeVideo(), nativeEvent); },
     lastSampleAt: null, stopped: false, stop: function () {
     poller.stopped = true;
+    thumbObserver?.disconnect();
     clearInterval(timer);
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);
     window.removeEventListener("playing", onPlaying, true);
-    window.removeEventListener("tc-player-next", onPlayerNext);
     if (typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", onVisibility);
     }

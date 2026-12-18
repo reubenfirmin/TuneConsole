@@ -113,9 +113,14 @@ def test_2627_skips_routine_selects_and_prunes_unproven_select_rows(store):
         metadata_history.append(store.conn, entry, rid, 'video_type', 'youtube', 'select', 'MUSIC_VIDEO_TYPE_ATV', 51.0,
                                 evidence={'endpoint': 'get_watch_playlist'})
         metadata_history.append(store.conn, entry, rid, 'title', 'user', 'edit', 'Manual Title', 52.0)
+
+    history = store.retention.managed.repository
+    assert history.has_prunable_history(60.0)
+    with atomic_write(store):
         removed, _cursor = metadata_history.prune_routine_selections(store.conn)
 
     assert removed == 1
+    assert not history.has_prunable_history(60.0)
     rows = [(r[0], r[1]) for r in store.conn.execute(
         'SELECT field,operation FROM recording_metadata_events WHERE recording_id=? ORDER BY id', (rid,))]
     assert rows == [('video_type', 'select'), ('title', 'edit')]

@@ -36,6 +36,7 @@ class PreviousOccurrence(BaseModel):
 
 
 class PlaybackRotation(PlaybackOccurrence):
+    forward_only: bool = False
     previous: PreviousOccurrence | None = None
 
 
@@ -159,7 +160,7 @@ def build(ctx):
         ending = (dict(occurrence=data.previous.occurrence_id, **data.previous.exit.model_dump())
                   if data.previous else None)
         return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id,
-                                      ending=ending, sql_only=True)
+                                      forward_only=data.forward_only, ending=ending, sql_only=True)
 
     @router.get("/radio/playlist")
     def playlist(request: Request):

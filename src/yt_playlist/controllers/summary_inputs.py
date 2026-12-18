@@ -44,7 +44,7 @@ for table in ('playlists', 'playlist_scopes'):
 DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, 'next', CONFIRMED_RATING))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
-    'rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))
+    'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))
 DEPENDENCIES['eclecticism'].add(('recordings', 'group:content_profile'))
 DEPENDENCIES['eclecticism'].update(('player_events', 'key:' + kind) for kind in (
     'listen_start', 'track_exit', 'ended', 'bye'))

@@ -88,18 +88,16 @@ def test_diagnostic_connection_exit_runs_finish_once(monkeypatch):
 
         with conn:
             conn.execute('INSERT INTO parent VALUES (1)')
-            epoch_before_commit = conn._write_epoch
         assert finishes == ['COMMIT']
-        assert conn._write_epoch == epoch_before_commit + 2
+        assert not conn.in_transaction
 
         finishes.clear()
         with pytest.raises(RuntimeError, match='abort'):
             with conn:
                 conn.execute('INSERT INTO parent VALUES (2)')
-                epoch_before_rollback = conn._write_epoch
                 raise RuntimeError('abort')
         assert finishes == ['ROLLBACK']
-        assert conn._write_epoch == epoch_before_rollback
+        assert conn.execute('SELECT id FROM parent').fetchall() == [(1,)]
 
         finishes.clear()
         with pytest.raises(pinned_sqlite.IntegrityError):

@@ -42,7 +42,7 @@ def test_taste_page_renders_status_and_controls(store):
     assert "Taste Model" in html
     assert 'name="weight"' not in html
     assert 'name="weight"' in c.get("/taste/panels/settings").text
-    assert "/taste/autotune" in c.get("/taste/panels/health").text
+    assert "/taste/autotune" not in c.get("/taste/panels/health").text
 
 
 @pytest.mark.parametrize('already_rendered', [False, True])
@@ -218,7 +218,7 @@ def test_genre_coverage_counts_tracks_instead_of_weighted_plays(store):
     for day in range(4):
         store.history.record_history_plays(iid, day * 86400.0, ["tagged|artist"], source_timezone="UTC")
 
-    html = c.get("/taste/model-status").text
+    html = c.get("/taste/panels/health").text
 
     assert "Genre coverage" in html
     assert "1 of 2 Library recordings have a genre tag" in html
@@ -229,7 +229,7 @@ def test_model_health_explains_why_a_tagged_singleton_is_not_modeled(store):
     entry = store.tracks.upsert_track("only", "Only song", "Solo artist", None, 180)
     store.tracks.set_track_genre(entry, "Jazz")
 
-    html = _client(store).get("/taste/model-status").text
+    html = _client(store).get("/taste/panels/health").text
 
     assert "1 of 1 Library recordings have a genre tag" in html
     assert "1 is not yet placed in the song similarity map" in html
@@ -237,15 +237,10 @@ def test_model_health_explains_why_a_tagged_singleton_is_not_modeled(store):
     assert "1</strong> qualifies as a song but does not yet have a usable link" in html
 
 
-def test_model_selection_is_automatic_and_old_manual_route_cannot_start_a_sweep(store):
+def test_retired_comparison_routes_are_absent(store):
     c = _client(store)
-    r = c.post("/taste/autotune")
-    assert r.status_code == 409
-    assert "automatically" in r.text
-    assert "HX-Refresh" not in r.headers
-    # Status endpoint is reachable and renders the fragment.
-    s = c.get("/taste/autotune-status")
-    assert s.status_code == 200
+    assert c.post("/taste/autotune").status_code == 404
+    assert c.get("/taste/autotune-status").status_code == 404
 
 
 def test_taste_page_shows_controls_for_current_listener_policy(store):
@@ -256,7 +251,7 @@ def test_taste_page_shows_controls_for_current_listener_policy(store):
     # Each setting has one home, including the formerly nested advanced controls.
     for param in rec_params.PARAMS:
         if param.group in ("transient", "graduation") and param.name not in rec_params.SEMANTIC_PARAMS:
-            expected = int(param.name not in ('now_window_h', 'weight_revert_halflife_d'))
+            expected = int(param.name != 'weight_revert_halflife_d')
             assert html.count(f'id="param-{param.name}"') == expected, param.name
     assert 'id="param-graduation_enabled"' not in html
     assert "Learning paused" not in html
@@ -317,7 +312,7 @@ def test_recent_activity_and_scoring_use_every_eligible_track_in_the_window(stor
     assert 'recent_play_limit' not in experiments.current()
     assert 'recent_play_limit' not in experiments.profiles()['old']['values']
     iid = store.accounts.upsert_account("main", None, True)
-    recent = [(f"recent-{i:02}|artist", f"v{i}", now - 3600 - i * 60) for i in range(50)]
+    recent = [(f"recent-{i:02}|artist", f"v{i}", now - day - 3600 - i * 60) for i in range(50)]
     for key, title, artist in (("boundary-track|play band", "Boundary-track", "Play Band"),
                                 ("boundary-like|like band", "Boundary-like", "Like Band")):
         seed_catalog_track(store, key, title, artist, video_id=key.partition('|')[0])
@@ -376,18 +371,16 @@ def test_model_health_kpis_render_without_loading_listening_models(store, monkey
     monkeypatch.setattr(TasteReadings, "centroid_tilt_panel", unexpected)
     monkeypatch.setattr(TasteReadings, "playlist_influence_panel", unexpected)
     monkeypatch.setattr(embed, "load_vectors", unexpected)
-    store.settings.set_setting("rec_embed_method", "item2vec")
     store.settings.set_setting("rec_dim", "64")
     c = _client(store)
-    for path in ("/taste/panels/health", "/taste/model-status"):
-        r = c.get(path)
-        assert r.status_code == 200
-        assert "Library recordings modeled" in r.text
-        assert "How songs are compared" in r.text and "Listening order" in r.text
-        assert "64<small> numbers per song</small>" in r.text
-        assert "model-health-details" not in r.text
-        assert "Recent sound" not in r.text
-        assert "Playlist influence" not in r.text
+    r = c.get("/taste/panels/health")
+    assert r.status_code == 200
+    assert "Library recordings modeled" in r.text
+    assert "How songs are compared" in r.text and "Shared song patterns" in r.text
+    assert "64<small> numbers per song</small>" in r.text
+    assert "model-health-details" not in r.text
+    assert "Recent sound" not in r.text
+    assert "Playlist influence" not in r.text
 
 
 def test_taste_listening_readings_have_separate_destinations(store, monkeypatch):
@@ -468,10 +461,10 @@ def test_taste_page_shows_now_reading_from_published_groups(store, playlist):
         assert html.count('Too few to guide group recommendations.') == 2
     else:
         assert '3 eligible matches for group recommendations (3 required).' in html
-        assert '4 eligible matches for group recommendations (3 required).' in html
-        assert 'Too few to guide group recommendations.' not in html
+        assert "1 of 3 eligible matches." in html
+        assert html.count("Too few to guide group recommendations.") == 1
     assert set(layer_plays(store, now).current) == (set() if playlist else set(keys[:3]))
-    assert set(layer_plays(store, now).today) == ({keys[3]} if playlist else set(keys[:4]))
+    assert set(layer_plays(store, now).today) == {keys[3]}
 
 
 def test_taste_page_hides_now_and_session_reading_when_quiet(store):

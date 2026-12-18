@@ -4,6 +4,7 @@ YouTube may substitute another upload or performance. This is context matching,
 not recording association: callers retain the observed source for Now Playing
 and listening history, and the saved occurrence for queue position.
 """
+from yt_playlist.controllers.recording_matching import RecordingMatcher
 from yt_playlist.util.matching import artist_key, normalize
 
 
@@ -17,13 +18,20 @@ def normalize_playlist_id(value):
 def observation(body):
     """Use one shape for sensor frames and captured player snapshots."""
     item = body.get('queue_item') or body.get('queueItem') or {}
+    raw_ids = item.get('video_ids') or item.get('videoIds')
+    candidates = [item.get('video_id') or item.get('videoId'), *(raw_ids if isinstance(raw_ids, (list, tuple)) else ())]
+    counterparts = tuple(dict.fromkeys(
+        vid for vid in candidates if isinstance(vid, str) and 0 < len(vid) <= 128
+    ))[:8]
     return {
         'video': body.get('video_id') or body.get('videoId'),
         'playlist': body.get('playlist_ytm_id') or body.get('playlist') or '',
         'context_playlist': body.get('playlist_context') or body.get('playlistContext') or '',
-        'counterpart': item.get('video_id') or item.get('videoId'),
+        'counterpart': counterparts[0] if counterparts else None,
+        'counterparts': counterparts,
         'counterpart_playlist': item.get('playlist') or '', 'index': item.get('index'),
         'title': body.get('title'), 'artist': body.get('artist'),
+        'duration': body.get('duration'), 'album': body.get('album'),
         'metadata_verified': body.get('metadata_verified', body.get('metadataVerified')) is not False,
     }
 
@@ -39,10 +47,10 @@ def matching_rows(entries, playing, tracks):
     if not actual['video']:
         return []
     videos = {actual['video']}
-    if (actual['counterpart'] and actual['playlist']
+    if (actual['counterparts'] and actual['playlist']
             and normalize_playlist_id(actual['counterpart_playlist'])
             == normalize_playlist_id(actual['playlist'])):
-        videos.add(actual['counterpart'])
+        videos.update(actual['counterparts'])
     exact = [item for item in entries if videos.intersection({
         item.get('video_id'), item.get('primary_video_id'), *item.get('youtube_ids', ())})]
     if exact:
@@ -53,13 +61,16 @@ def matching_rows(entries, playing, tracks):
         known = [item for item in entries if item.get('recording_id') in related]
         if known:
             return known
-    # Loose metadata establishes the same song only with both title and artist.
-    # Existing normalization removes performance/mastering qualifiers; it does
-    # not merge the actual recording with the saved one.
-    title, artist = normalize(actual['title']), artist_key(actual['artist'])
-    if actual['metadata_verified'] and title and artist:
-        matches = [item for item in entries if normalize(item.get('title')) == title
-                   and artist_key(item.get('artist')) == artist]
+    # Title/artist fallback runs locally through RecordingMatcher (including
+    # "Artist - Title" uploads) without mutating saved recordings.
+    matcher = RecordingMatcher()
+    if actual['metadata_verified'] and actual['title'] and actual['artist']:
+        matches = matcher.match_context({
+            'title': actual['title'],
+            'artist': actual['artist'],
+            'duration': actual['duration'],
+            'album': actual['album'],
+        }, entries)
         if matches:
             return matches
     if recording is None:
@@ -68,15 +79,19 @@ def matching_rows(entries, playing, tracks):
     detail = detail_fn(recording) if callable(detail_fn) else None
     if not isinstance(detail, dict):
         return []
-    cat_title, cat_artist = normalize(detail.get('title')), artist_key(detail.get('artist'))
-    if not cat_title or not cat_artist:
+    title, cat_title = normalize(actual['title']), normalize(detail.get('title'))
+    if not cat_title or not artist_key(detail.get('artist')):
         return []
     # When verified player metadata explicitly names a different song title,
     # never override it with a catalog fallback.
     if actual['metadata_verified'] and title and title != cat_title:
         return []
-    return [item for item in entries if normalize(item.get('title')) == cat_title
-            and artist_key(item.get('artist')) == cat_artist]
+    return matcher.match_context({
+        'title': detail.get('title'),
+        'artist': detail.get('artist'),
+        'duration': detail.get('duration_s') or detail.get('duration'),
+        'album': detail.get('album'),
+    }, entries)
 
 
 def _is_local_only_entry(entry):

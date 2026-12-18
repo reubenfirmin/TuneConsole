@@ -235,6 +235,9 @@ def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tm
     from tests.home_fixture_support import returning_listener
     from yt_playlist.repos import recording_selection
 
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.on('console', lambda msg: errors.append(msg.text) if 'key on x-for' in msg.text else None)
     music = tmp_path / 'music'
     music.mkdir()
     for index in range(8):
@@ -263,7 +266,7 @@ def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tm
             rows = store.conn.execute(
                 "SELECT id AS source_id, recording_id FROM track_sources WHERE source_type='local' ORDER BY id"
             ).fetchall()
-            assert len(rows) >= 8
+            assert len({row['recording_id'] for row in rows}) == 8
             members = [(row['source_id'], row['recording_id'], None) for row in rows[:8]]
             first_playlist = store.playlists.create_device_playlist('Set One', members[:4])
             second_playlist = store.playlists.create_device_playlist('Set Two', members[4:8])
@@ -312,6 +315,7 @@ def test_playlist_radio_replacement_preserves_interrupted_audible_play(store, tm
             assert [play['occurrence'] for play in plays] == [first_occurrence, second_occurrence]
             assert [play['exit'] for play in plays] == ['skip', 'interrupted']
             assert all(play['audible_s'] and play['audible_s'] > 0 for play in plays), plays
+            assert not errors
 
 
 
@@ -726,9 +730,13 @@ def mixed_app(store, tmp_path, monkeypatch):
 
     @app.middleware('http')
     async def _fast_local_polling(request, call_next):
+        local = request.url.path.startswith('/library/local') or '/recording-review' in request.url.path
+        if local:
+            # The template substitution below needs uncompressed HTML.
+            request.scope['headers'] = [(key, value) for key, value in request.scope['headers']
+                                        if key != b'accept-encoding']
         response = await call_next(request)
-        if ((request.url.path.startswith('/library/local') or '/recording-review' in request.url.path)
-                and 'text/html' in response.headers.get('content-type', '')):
+        if local and 'text/html' in response.headers.get('content-type', ''):
             from starlette.responses import Response
             chunks = [chunk async for chunk in response.body_iterator]
             body = b''.join(chunks).replace(b'every 4s', b'every 150ms')
@@ -1742,34 +1750,18 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
       return advance;
     }''')
     expect(dock.get_by_role('button', name='Pause', exact=True)).to_be_visible()
-    old_source_stopped = []
-
-    def new_audio(route):
-        old_source_stopped.append(page.evaluate('document.querySelector("audio")?.paused ?? true'))
-        route.continue_()
-
-    other.route('**/local-audio/*', new_audio)
-    other.get_by_role('table', name='All local tracks').get_by_role('button', name='Play First local', exact=True).click()
-    other_dock = other.locator('.global-now-playing')
-    expect(other_dock.get_by_role('button', name='Pause', exact=True)).to_be_visible()
-    other.wait_for_function('''() => {
-        const audio = document.querySelector('audio');
-        return audio && !audio.paused && audio.currentTime > 0;
-    }''')
-    assert old_source_stopped and all(old_source_stopped)
-    assert page.evaluate('''() => {
-        const audio = document.querySelector('audio');
-        return audio.paused && !audio.getAttribute('src');
-    }''')
-    position = other_dock.get_by_role('slider', name='Seek track')
+    expect(other.get_by_role('button', name='Use the other tab')).to_be_visible()
+    assert other.evaluate('!window.playbackController && !document.querySelector("audio")')
+    position = dock.get_by_role('slider', name='Seek track')
     position.press('Home')
     position.press('ArrowRight')
-    other.wait_for_function("Math.abs(document.querySelector('audio').currentTime - 1) < 0.05")
-    other.close()
-    # The seek can reach storage while the closing tab still owns playback.
+    page.wait_for_function("Math.abs(document.querySelector('audio').currentTime - 1) < 0.05")
+    page.close()
+    page = other
+    dock = page.locator('.global-now-playing')
     page.wait_for_function('''async () => {
-        const state = window.playbackController.state();
-        if (!state?.restored || Math.abs(state.position - 1) >= 0.05) return false;
+        const state = window.playbackController?.state();
+        if (!state?.restored || state.position < .95) return false;
         return !(await navigator.locks.query()).held.some(lock => lock.name === 'tuneconsole-playback');
     }''', timeout=5000)
     dock.get_by_role('button', name='Play', exact=True).click()
@@ -1787,27 +1779,15 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
 
     expect(dock.get_by_role('button', name='Pause', exact=True)).to_be_visible()
 
-    # A native request without handoff cannot bypass the current audio owner.
     attempt = page.context.new_page()
     try:
         attempt.goto(f'{base}/library/local')
-        native_requests = []
-
-        def deny_native(route):
-            native_requests.append(route.request.post_data_json['url'])
-            route.fulfill(status=503, json={'ok': False})
-
-        attempt.route('**/play', deny_native)
-        assert attempt.evaluate("window.tcPlay('https://music.youtube.com/watch?v=video-a')") is False
-        assert native_requests == []
+        expect(attempt.get_by_role('button', name='Use the other tab')).to_be_visible()
+        assert attempt.evaluate('!window.tcPlay && !window.playbackController')
         assert page.evaluate('!document.querySelector("audio").paused')
-        assert attempt.evaluate('document.querySelector("audio")?.paused ?? true')
-        assert attempt.locator('#playback-error').count() == 0
-        attempt.get_by_role('table', name='All local tracks').get_by_role('button', name='Play First local', exact=True).click()
-        expect(attempt.locator('.global-now-playing').get_by_role('button', name='Pause', exact=True)).to_be_visible()
-        page.wait_for_function('document.querySelector("audio")?.paused ?? true')
     finally:
         attempt.close()
+        other.close()
 
 
 def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_app, page, store, record_property):
@@ -2031,10 +2011,11 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     # The queue repeats this song, so YouTube's native Next stays on the same
     # video. Next is one extension command: no second Play navigation and no
     # acknowledgement is required of the extension.
-    remote.evaluate("(video) => { fixture.nextVideoIds = [video]; }", video)
+    remote.evaluate("video => fixture.prepareNext(video)", video)
     page.evaluate("() => { void window.playbackController.command('next'); }")
     try:
-        harness.eventually(lambda: remote.evaluate('fixture.clicks') == ['next'])
+        harness.eventually(lambda: remote.evaluate('fixture.watchCommands.map(w => w.index)') == [1])
+        assert remote.evaluate('fixture.clicks') == []
     finally:
         evidence = Path(output_path)
         evidence.mkdir(parents=True, exist_ok=True)

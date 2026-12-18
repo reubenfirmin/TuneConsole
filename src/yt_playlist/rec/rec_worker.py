@@ -14,6 +14,7 @@ from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.controllers.recommendation_jobs import (
     CollectionCommands, GroupCommands, MaintenanceCommands,
 )
+from yt_playlist.core import personal_score_cache
 from yt_playlist.core.activity import (activity_for, cancellable_work, check_stopping, step_turn, WorkClosing,
                                        WorkBudgetExceeded)
 from yt_playlist.core.work_diagnostics import work_span
@@ -51,16 +52,6 @@ def _rank_sweep_deps():
     })
 
 
-def _store_epoch(store):
-    read_view = getattr(store, 'read_view', None)
-    if callable(read_view):
-        with read_view() as reader:
-            db_epoch = getattr(reader, 'db_epoch', None)
-            return db_epoch() if callable(db_epoch) else None
-    db_epoch = getattr(store, 'db_epoch', None)
-    return db_epoch() if callable(db_epoch) else None
-
-
 class RecWorker:
     def __init__(self, ctx, discovery_tick_s=1800, gc_tick_s=86400, gc_initial_s=60,
                  *, enabled=True, groom_interval_s=GROOM_INTERVAL_S):
@@ -84,10 +75,10 @@ class RecWorker:
         self._catalog_groom_check = 0.
         self._first_ranking_pass = True
         self._rank_sweep_rev = None
+        self._rank_sweep_scores = {}
         self._rank_sweep_at = 0.0
         self._group_rev = None
         self._readiness_rev = None
-        self._rank_db_epoch = None
         self._rank_day = None
         from yt_playlist.rec.group_ranking import GroupPass
         from yt_playlist.composition.vibe_readiness_pass import ReadinessPass
@@ -99,7 +90,7 @@ class RecWorker:
         self.projections = Projections(ctx.store, ctx.now_fn, ctx.logger, accepting=self._accepting,
                                        schedule=self._schedule_projections, execute=self._stage,
                                        worker_run=self.work.worker_run)
-        self.tasks = ServingTasks(ctx, self._stage, checkpoint=self.work.checkpoint)
+        self.tasks = ServingTasks(ctx, self._stage)
         from yt_playlist.rec.progressive import Preparation
         self.preparation = Preparation(ctx.store)
         from yt_playlist.rec.retention_maintenance import Retention
@@ -201,8 +192,7 @@ class RecWorker:
                 name: (rev_id, gen, {k: v for k, v in captured.items() if k in deps}, external)
                 for name, deps in groups.items()
             }
-        epoch = _store_epoch(store)
-        return dict.fromkeys(groups, epoch)
+        return dict.fromkeys(groups)
 
     def _rank_recordings(self):
         from yt_playlist.rec import recording_ranking
@@ -210,27 +200,8 @@ class RecWorker:
             store = self.ctx.store
             now = self.ctx.now_fn()
             cur_day = int(now // 86400)
-            cur_epoch = _store_epoch(store)
             sweep_fn = getattr(getattr(getattr(store, 'recommendations', None), 'repository', None),
                                'sweep_underway', None)
-            if (not self._first_ranking_pass
-                    and self._rank_sweep_rev is not None
-                    and self._group_rev is not None
-                    and self._readiness_rev is not None
-                    and not self._group_rankings.remaining
-                    and not self._vibe_readiness.pools
-                    and cur_epoch is not None and cur_epoch == self._rank_db_epoch
-                    and cur_day == self._rank_day
-                    and not (callable(sweep_fn) and sweep_fn())):
-                pending = store.prepared_content.has_pending()
-                now_mono = time.monotonic()
-                retry_at = self.jobs.retry[Job.PREPARE].retry_at
-                if pending and now_mono >= retry_at:
-                    self._schedule(full=False, prepare=True)
-                    return Again(5)
-                if pending and now_mono < retry_at:
-                    return Again(max(5.0, min(60.0, retry_at - now_mono)))
-                return Again(300)
 
             now_mono = time.monotonic()
             rank_deps = _rank_sweep_deps()
@@ -241,8 +212,13 @@ class RecWorker:
                 'readiness': readiness_deps,
             })
             cur_rank_rev = revs['rank']
+            # The listener publication and score preparation can finish after
+            # an idle ranking turn has already observed the database writes.
+            cached = personal_score_cache.get(store)
+            scores = cached.sweep_scores if cached else ()
             allow_new_sweep = (
                 self._rank_sweep_rev != cur_rank_rev
+                or (scores is not self._rank_sweep_scores and scores != self._rank_sweep_scores)
                 or (self._rank_day is not None and cur_day != self._rank_day)
             )
             sweep_active = bool(callable(sweep_fn) and sweep_fn())
@@ -251,6 +227,10 @@ class RecWorker:
                                             store, now, skip_empty=True,
                                             catch_up=self._first_ranking_pass,
                                             allow_new_sweep=allow_new_sweep)
+                # Preserve the starting scores until the cursor wraps. A change
+                # mid-sweep must still revisit the earlier batches.
+                if not sweep_active:
+                    self._rank_sweep_scores = scores
             else:
                 busy = False
             ran = bool(busy)
@@ -306,7 +286,6 @@ class RecWorker:
 
             if (not busy and not groups_more and not self._group_rankings.remaining
                     and not self._vibe_readiness.pools):
-                self._rank_db_epoch = _store_epoch(store)
                 self._rank_day = cur_day
 
             pending = store.prepared_content.has_pending()
@@ -761,7 +740,7 @@ class RecWorker:
 
     def _fit_models(self, execution=None):
         from yt_playlist.composition import model_composition
-        from yt_playlist.rec import model_calculations, model_selection
+        from yt_playlist.rec import model_calculations
         with self._lock:
             state = self.jobs.retry[Job.FULL]
             if time.monotonic() < state.retry_at:
@@ -772,18 +751,12 @@ class RecWorker:
                 return
             state.started(time.monotonic())
         store, now_fn = self.ctx.store, self.ctx.now_fn
-        restore = store.settings.get_setting('rec_selection_restore')
-        restored = False
-        if restore:
-            self._stage('model followup', model_selection.update_followup, store, now_fn(), now_fn=now_fn)
-            restored = store.model_selection.restore_model_selection(int(restore), now_fn())
-            store.settings.delete_setting('rec_selection_restore')
         checkpoint = self.preparation.full_checkpoint(now_fn())
         rebuild_model = model_composition.preparation(store).rebuild
 
         def calculate():
             try:
-                return rebuild_model(now_fn(), keep_collaborative=restored,
+                return rebuild_model(now_fn(),
                     memory_bytes=self.preparation.budget.full_memory_bytes, fit_cache=self._fit_cache)
             except model_calculations.MemoryBudgetExceeded:
                 store.maintenance_diagnostics.record('deferred', reasons=('full-fit-memory-budget',))
@@ -805,10 +778,4 @@ class RecWorker:
         with self._lock:
             state.succeeded()
         self.preparation.completed_full(checkpoint)
-        try:
-            self._stage('model selection', model_selection.maintain, store, now_fn(), now_fn=now_fn)
-        except WorkClosing:
-            raise
-        except Exception:
-            self.ctx.logger.warning('automatic model comparison failed; retaining published models', exc_info=True)
         self.work.run_worker(Job.BUNDLES, self._refresh_bundles)

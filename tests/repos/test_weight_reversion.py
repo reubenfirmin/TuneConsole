@@ -70,36 +70,3 @@ def test_manual_unmute_allows_automatic_learning_again(store):
     assert store.rec_model.get_weights(now=DAY)["genre:jazz"] == pytest.approx(0.88)
 
 
-def test_startup_removes_historical_dislikes_even_through_subsequent_likes(store):
-    from yt_playlist.core.migrations.retained_weights import correct_weights
-    axis = 'genre:jazz'
-    model = store.rec_model
-
-    def graduate(source, multiplier, day, halflife):
-        weight = model.nudge_weight(axis, multiplier, lo=0., hi=2., now=day * DAY,
-                                    revert_halflife_d=halflife)
-        store.rec_signals.log_graduation(axis, source, 1., multiplier, weight, day * DAY)
-
-    graduate('like', 1.05, 1, 60.)
-    graduate('dislike', .95, 2, 60.)
-    graduate('dislike', .95, 10, 30.)
-    graduate('like', 1.05, 20, 30.)
-    # The worker's dated audit records do not write the retained weight.
-    store.rec_signals.log_graduation(axis, 'dated-support', 1., 1.01, 1.01, 40 * DAY)
-    model.set_weight('genre:mute', 0., lo=0., now=20 * DAY)
-    model.set_weight('lane:deep_cut', 1.8, now=20 * DAY)
-    retained = model.weight_records()
-    with store.conn:
-        correct_weights(store.conn)
-
-    weights = model.baseline_weights(20 * DAY)
-    clean_expected = (1. + .05 * .5 ** (1. / 60. + 18. / 30.)) * 1.05
-    assert weights[axis] == pytest.approx(clean_expected)
-    assert weights['genre:mute'] == 0.
-    assert weights['lane:deep_cut'] == 1.8
-    assert retained[axis]['weight'] < weights[axis]
-    assert model.weight_records() == {**retained, axis: {**retained[axis], 'weight': weights[axis]}}
-    assert store.rec_signals.graduation_log_counts()['dislike'] == 2
-
-    model.set_weight(axis, .8, now=21 * DAY)
-    assert model.baseline_weights(21 * DAY)[axis] == .8

@@ -5,7 +5,8 @@
 {% from "_partials/song_menu_button.html" import song_menu %}
 {% from '_partials/thumbnails.html' import track_thumbnail %}
 {% from '_partials/track_cells.html' import track_metadata_cells %}
-<tr class="srow{% if show_variants %} track-variant-row track-variant-group--{{ 'even' if t.variant_index is even else 'odd' }}{{ ' track-variant-group-start' if t.variant_first else ' track-variant-group-continued' }}{% endif %}" data-vid="{{ t.video_id or '' }}" data-recording-id="{{ t.recording_id or '' }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
+{% set unavailable_upload = show_variants and t.variant_source == 'YouTube' and t.available == 0 %}
+<tr class="srow{% if show_variants %} track-variant-row track-variant-group--{{ 'even' if t.variant_index is even else 'odd' }}{{ ' track-variant-group-start' if t.variant_first else ' track-variant-group-continued' }}{% if unavailable_upload %} track-variant-unavailable{% endif %}{% endif %}" data-vid="{{ t.video_id or '' }}" data-recording-id="{{ t.recording_id or '' }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
     data-plays="{{ t.plays }}" data-len="{{ t.duration or 0 }}" data-year="{{ t.year or 0 }}"
     data-genre="{{ t.genre|lower }}">
   {% if not show_variants %}<td class="num"><div class="track-cell"><span class="rownum">{{ idx }}</span></div></td>{% endif %}
@@ -30,7 +31,7 @@
     {% set variation_label = (t.variation ~ ' / ' if t.variation else '') ~ t.variant_source %}
     {% if t.source_href %}<a href="{{ t.source_href }}" target="_blank" rel="noopener noreferrer" title="{{ t.source_title or t.source_label }}"><strong>{{ variation_label }}</strong></a>
     {% else %}<strong title="{{ t.source_title or t.source_label }}">{{ variation_label }}</strong>{% endif %}
-    {% if t.available == 0 %}<span class="track-variant-source-status">Unavailable</span>{% endif %}
+    {% if t.available == 0 %}<span class="track-variant-source-status">{{ 'This upload is no longer available on YouTube.' if unavailable_upload else 'Unavailable' }}</span>{% endif %}
   </td>
   <td class="track-variant-musicbrainz">
     {% if t.mb_reference %}<a href="https://musicbrainz.org/recording/{{ t.mb_reference }}" target="_blank" rel="noopener noreferrer" title="MusicBrainz recording {{ t.mb_reference }}">{{ t.mb_reference }}</a>{% endif %}

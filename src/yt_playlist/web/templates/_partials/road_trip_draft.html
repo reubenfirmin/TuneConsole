@@ -81,7 +81,7 @@
   <ol class="rt-list">
     {% for t in draft.tracks %}
     {% set mix_source = t.get('mix_source', 'yours' if t.source == 'mine' else 'theirs') %}
-    <li class="rt-row is-{{ mix_source }}"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %} data-mix-source="{{ mix_source }}"
+    <li class="rt-row is-{{ mix_source }}" data-curve-recording="{{ t.recording_id or '' }}"{% if t.video_id %} data-vid="{{ t.video_id }}"{% endif %} data-mix-source="{{ mix_source }}"
         data-thumb="{{ t.thumbnail or '' }}">
       {% from '_partials/thumbnails.html' import track_thumbnail %}
       {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='rt-c-art') }}

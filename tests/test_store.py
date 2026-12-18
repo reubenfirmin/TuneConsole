@@ -95,7 +95,7 @@ def test_get_playlist_tracks_with_meta_includes_duration(store):
     pid = store.playlists.upsert_playlist(iid, "PL", "p", 1, "h", 1.0)
     store.playlists.set_playlist_tracks(pid, [t])
     rows = store.playlists.get_playlist_tracks_with_meta(pid)
-    assert rows == [("song|artist", "v1", "Song", "Artist", 207, 1)]  # trailing field = available
+    assert rows == [("song|artist", "v1", "Song", "Artist", 207, 1, store.tracks.recording_for_source("v1"))]
 
 
 def _assert_shared_store_sql_owned(statements):

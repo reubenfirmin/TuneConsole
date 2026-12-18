@@ -45,7 +45,8 @@ class WorkflowSettings:
         facts = {**facts, 'next_id': max(facts['next_id'], next_ids.get('receipt', 1))}
         if facts['prior'] is None:
             next_ids['receipt'] = facts['next_id']+1
-        prepared = workflows.prepare_receipt(kind, account, fingerprint, value, facts, legacy=legacy, expected_revision=expected)
+        prepared = workflows.prepare_receipt(kind, account, fingerprint, value, facts, legacy=legacy,
+                                             expected_revision=expected)
         return 'receipt', prepared, None
 
     def _publish(self, plans):

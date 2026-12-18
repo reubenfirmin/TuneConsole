@@ -465,7 +465,8 @@ def test_organic_current_and_session_layers_affect_album_picker_and_expire(store
     current = score(now + 1)
     assert current > baseline
     rec_params.set_param(store, 'now_gain', 0)
-    session = score(now + 1)
+    assert score(now + 1) == pytest.approx(baseline)
+    session = score(now + 3600)
     assert baseline < session < current
     assert baseline < score(now + 8 * 3600) < session
     assert score(now + 25 * 3600) == pytest.approx(baseline)

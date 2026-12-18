@@ -58,45 +58,20 @@ def _seeds(conn):
             if sql.startswith('INSERT INTO ') and not sql.startswith(omitted)]
 
 
-def capture_release_baseline(output):
-    """Run this inside the published 0.1.21 environment before app startup."""
-    with TemporaryDirectory(prefix='tuneconsole-release-schema-') as directory:
-        os.environ['YT_PLAYLIST_HOME'] = directory
-        from yt_playlist.core.migrations import migrate
-
-        with closing(sqlite3.connect(':memory:')) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute('PRAGMA foreign_keys=ON')
-            migrate(conn, clock=lambda: 0.)
-            history = [list(row) for row in conn.execute(
-                'SELECT version,name FROM schema_changes ORDER BY version')]
-            if len(history) != 228 or history[-1][0] != 228:
-                raise RuntimeError('Capture requires the published 0.1.21 schema at change 228')
-            baseline = {
-                'regular_history': history,
-                'numbered_history': [list(row) for row in conn.execute(
-                    'SELECT version,name FROM schema_migrations ORDER BY version')],
-                'statements': _objects(conn),
-                'seeds': [sql for sql in _seeds(conn) if not sql.startswith('INSERT INTO "schema_migrations"')],
-            }
-    output.write_text(json.dumps(baseline, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    print(output)
-
-
 def compile_definition():
     previous_home = os.environ.get('YT_PLAYLIST_HOME')
     try:
         with TemporaryDirectory(prefix='tuneconsole-schema-definition-') as workspace:
             os.environ['YT_PLAYLIST_HOME'] = workspace
             from yt_playlist.core import destination_schema
-            from yt_playlist.core.migrations import rebuild_history, regular, schema_bootstrap
+            from yt_playlist.core.migrations import regular, schema_bootstrap
             from yt_playlist.core.migrations.runner import Context
 
             release = destination_schema.release_definition()
             boundary = destination_schema.RELEASE_CHANGE
             changes = regular.CHANGES[boundary:]
             if release['regular_history'] != [[change.version, change.name] for change in regular.CHANGES[:boundary]]:
-                raise RuntimeError('The release history differs from the frozen v0.1.21 baseline')
+                raise RuntimeError('The release history differs from the frozen v0.1.23 baseline')
             with closing(sqlite3.connect(':memory:')) as conn:
                 conn.row_factory = sqlite3.Row
                 conn.execute('PRAGMA foreign_keys=ON')
@@ -106,12 +81,6 @@ def compile_definition():
                     change.apply(conn, Context(0.))
                     change.validate(conn)
                     conn.execute('INSERT INTO schema_changes VALUES (?,?,?)', (change.version, change.name, 0.))
-                    if change.name == rebuild_history.NUMBERED_RETIREMENT:
-                        # The compiler's synthetic numbered history is not an
-                        # installed user's archive and must never create files.
-                        conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
-                # A new database has no previous installation to archive.
-                conn.execute('DELETE FROM settings WHERE key=?', (rebuild_history.KEY,))
                 if conn.execute('PRAGMA foreign_key_check').fetchone():
                     raise RuntimeError('The compiled destination contains an invalid foreign key')
                 if any(path.is_file() for path in Path(workspace).rglob('*')):
@@ -136,12 +105,7 @@ def main():
                         help='directory for the generated schema resource')
     parser.add_argument('--workspaces-only', action='store_true',
                         help='compile private workspace images in the migration directory')
-    parser.add_argument('--capture-release-baseline', type=Path,
-                        help='capture the frozen 0.1.21 schema with the installed release code')
     args = parser.parse_args()
-    if args.capture_release_baseline:
-        capture_release_baseline(args.capture_release_baseline)
-        return
     if args.workspaces_only:
         target = OUTPUT.parent if args.output_dir == OUTPUT else args.output_dir
         target.mkdir(parents=True, exist_ok=True)

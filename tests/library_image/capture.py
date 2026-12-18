@@ -41,11 +41,9 @@ def copy_database(source, target):
 
 
 def rebase(connection, source, logical):
-    from tests.library_image.file_references import (_ACCESS_BACKUP_PREFIX, action_backup_references,
-                                                     description_access_in_provider_row, description_access_receipts,
-                                                     document_file_references, publication_file_references, quote, setting_file_references)
+    from tests.library_image.file_references import document_file_references, publication_file_references, quote
     from yt_playlist.repos import publication_files
-    from yt_playlist.core.migrations.repair_compaction_file_paths import coordinate_updates
+    from tests.library_image.coordinates import coordinate_updates
 
     fields = [(table, column) for table, column in connection.execute(
         "SELECT s.name,p.name FROM sqlite_schema s JOIN pragma_table_info(s.name) p "
@@ -71,34 +69,6 @@ def rebase(connection, source, logical):
                 f'UPDATE {table} SET {column}=CASE WHEN substr({column},1,length(:database))=:database '
                 f'THEN :logical || substr({column},length(:database)+1) '
                 f'ELSE :new || substr({column},length(:old)+1) END WHERE {condition}', prefixes)
-        provider_row = description_access_in_provider_row(connection)
-        for key, filename, _ in list(description_access_receipts(connection, provider_row=provider_row)):
-            path = Path(filename)
-            if path.is_relative_to(source.parent):
-                paths.add(path)
-                replacement = str(relocate(path, source, logical))
-                if provider_row:
-                    access_key = key.removeprefix(_ACCESS_BACKUP_PREFIX)
-                    connection.execute("""
-                        UPDATE enrichment_provider_config SET description_access=
-                            json_patch(description_access,json_object(:key,json_object('evidence_filename',:filename)))
-                        WHERE provider='deepseek' AND EXISTS (
-                            SELECT 1 FROM json_each(description_access) AS access WHERE access.key=:key
-                        )
-                    """, {'key': access_key, 'filename': replacement})
-                else:
-                    connection.execute("UPDATE settings SET value=json_set(value,'$.evidence_filename',?) "
-                                       "WHERE key=?", (replacement, key))
-        for key, field, path in list(setting_file_references(connection)):
-            if path.is_relative_to(source.parent):
-                paths.add(path)
-                connection.execute('UPDATE settings SET value=json_set(value,?,?) WHERE key=?',
-                                   (field, str(relocate(path, source, logical)), key))
-        for action, position, path in list(action_backup_references(connection)):
-            if path.is_relative_to(source.parent):
-                paths.add(path)
-                connection.execute("UPDATE actions SET backup_inventory=json_set(backup_inventory,?,?) WHERE id=?",
-                                   (f'$[{position}].retained_filename', str(relocate(path, source, logical)), action))
         changed_documents = {}
         for owner, name, document, index, field in document_file_references(connection):
             value = document if index is None else document[index]
@@ -116,35 +86,22 @@ def rebase(connection, source, logical):
 
 
 def expire_superseded_vibe_models(connection):
-    from tests.library_image.file_references import tables
     from yt_playlist.composition import vibe_models
 
     if not vibe_models.available(connection):
         return 0
-    if 'prediction_model_generations' in tables(connection):
-        update = ("UPDATE prediction_provenance SET state='expired' WHERE state='ready' "
-                  "AND prediction_id IN (SELECT prediction_id FROM prediction_model_generations) "
-                  "AND prediction_id NOT IN (SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL)")
-    else:
-        update = ("UPDATE predictions SET provenance_state='expired' "
-                  "WHERE provenance_state='ready' AND model_generation IS NOT NULL "
-                  "AND id NOT IN (SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL)")
-
-    # The expiry triggers look up each updated row by prediction_id. Give those
-    # checks an index for this one bulk update on the private copy.
-    connection.execute('BEGIN')
     with connection:
-        connection.execute('CREATE INDEX capture_selected_predictions ON recording_vibes(prediction_id)')
-        expired = connection.execute(update).rowcount
-        connection.execute('DROP INDEX capture_selected_predictions')
-    return expired
+        return connection.execute(
+            "UPDATE predictions SET provenance_state='expired' "
+            "WHERE provenance_state='ready' AND model_generation IS NOT NULL "
+            "AND id NOT IN (SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL)"
+        ).rowcount
 
 
 def capture(source, target):
     from tests.library_image import file_references as references
     from tests.library_image.schema_coordinates import read_schema
     from yt_playlist.core import fao, playback_inbox_file, wiki_cache
-    from yt_playlist.core.migrations.playback_action_formats import decode_inbox
     from yt_playlist.core.evidence_paths import record_id
 
     started = time.monotonic()
@@ -177,7 +134,7 @@ def capture(source, target):
         if records:
             inbox_rows = len(playback_inbox_file.read(copied_inbox)['captures'])
     else:
-        inbox_rows = len(decode_inbox(fao.read(copied_inbox).bytes)['captures'])
+        inbox_rows = len(json.loads(fao.read(copied_inbox).bytes)['captures'])
 
     copy_database(source, database)
     with closing(sqlite3.connect(database)) as connection:
@@ -196,12 +153,6 @@ def capture(source, target):
                     for path in root.glob('*/*/*.json'):
                         if record_id(path) in item.owned or path.parent.parent.name == 'maintenance':
                             paths.add(path)
-                    if item.before_layout:
-                        from yt_playlist.core.migrations.evidence_file_layout import installed_records
-                        paths.update(path for _, path in installed_records(root))
-                        journal = root / '.retention-retirements'
-                        if journal.exists():
-                            paths.add(journal)
                     paths.update(root.glob('*/*/*.bin'))
                     paths.add(root / '.budget')
                 else:

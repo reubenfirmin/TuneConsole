@@ -240,7 +240,6 @@ class RecommendationModel:
                                    else recording_state.fit_fingerprint),
                 'rec_artist_fit_inputs': (artist.fit_fingerprint if artist and artist.fit_fingerprint is not UNCHANGED
                                           else artist_state.fit_fingerprint),
-                'rec_embed_method': self.settings.get_setting('rec_embed_method'),
                 'rec_dim': self.settings.get_setting('rec_dim'),
             }
 

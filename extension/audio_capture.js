@@ -1,7 +1,7 @@
 // Capture and inference both stay in the YTM tab. Runtime ports carry metadata.
 (() => {
   if (location.origin !== 'https://music.youtube.com') return;
-  const REVISION = 6;
+  const REVISION = 12;
   const previous = window.__tcAudioCapture;
   if (previous?.revision >= REVISION) return;
   previous?.stop();
@@ -28,10 +28,12 @@
     if (event.source !== window || event.origin !== location.origin || data?.__tcSensorVersion !== 4
         || !Number.isSafeInteger(data.__tcSensorRevision) || data.__tcSensorRevision < 8
         || !data.__tcNow) return;
-    const media = readyMedia();
+    const media = document.querySelector?.('#movie_player video') ||
+      document.querySelector?.('ytmusic-player video') || readyMedia();
     playerIdentity = {videoId: data.__tcNow.videoId, position: data.__tcNow.position,
       media, mediaPosition: media?.currentTime, source: media?.currentSrc,
       sourceObject: media?.srcObject, at: Date.now()};
+    followLevels(media, data.__tcNow);
   }
   window.addEventListener('message', playerStatus);
   const differentSong = expected => expected && playerIdentity?.videoId
@@ -50,19 +52,209 @@
         || delta > elapsed * (media.playbackRate || 1) + 1.5) return null;
     return anchor.position + delta;
   }
+
+  // A second captureStream() on the same Chromium player can starve the
+  // first track. Feed both the meter and the excerpt recorder from one track.
+  let meter = null, opening = null;
+  function captureAudio(media, other, waitForMetadata = false) {
+    const shared = other?.tap;
+    if (shared?.track && other.media === media && other.source === media.currentSrc
+        && other.sourceObject === media.srcObject && shared.track.readyState !== 'ended'
+        && shared.stream.getAudioTracks().includes(shared.track)) return shared;
+    const stream = media.captureStream();
+    const tap = {stream, track: stream.getAudioTracks()[0], stopped: false};
+    stream.addEventListener('addtrack', ({track}) => { if (tap.stopped || track.kind === 'video') track.stop(); });
+    stream.getVideoTracks().forEach(track => track.stop());
+    if (!tap.track && !waitForMetadata) {
+      tap.stopped = true;
+      throw Error('The player did not expose an audio track.');
+    }
+    return tap;
+  }
+  function release(run) {
+    const tap = run.tap;
+    run.tap = null;
+    if (!tap || meter?.tap === tap || opening?.tap === tap || current?.tap === tap) return;
+    tap.stopped = true;
+    tap.stream.getTracks().forEach(track => track.stop());
+  }
+
+  function levelReader(run) {
+    const {track} = run.tap;
+    run.reader = new MediaStreamTrackProcessor({track, maxBufferSize: 32}).readable.getReader();
+  }
+  function openMeter(media) {
+    const run = {media, source: media.currentSrc, sourceObject: media.srcObject, start: media.currentTime};
+    try {
+      run.tap = captureAudio(media, current, media.readyState < 1);
+      if (run.tap.track) levelReader(run);
+      else media.addEventListener('loadedmetadata', attachOpening, {once: true});
+      return run;
+    } catch (error) {
+      release(run);
+      return null;
+    }
+  }
+  function discardOpening() {
+    if (!opening) return;
+    const run = opening;
+    opening = null;
+    clearTimeout(run.timeout);
+    run.media.removeEventListener('loadedmetadata', attachOpening);
+    run.reader?.cancel().catch(() => {});
+    release(run);
+  }
+  function attachOpening(event) {
+    if (opening?.media !== event.target) return;
+    // A play request can precede both source selection and the audio track.
+    opening.source = opening.media.currentSrc;
+    opening.tap.track = opening.tap.stream.getAudioTracks()[0];
+    if (!opening.tap.track) return discardOpening();
+    try { levelReader(opening); }
+    catch { discardOpening(); }
+  }
+  // Attach before Chromium renders the first frame. Leave the bounded
+  // processor unread until the player verifies the song and its clock.
+  function prepareOpening(event) {
+    const media = event.target;
+    if (!event.isTrusted || meter || opening || media.paused ||
+        media.muted || !media.volume || media.mediaKeys || !media.captureStream ||
+        typeof MediaStreamTrackProcessor !== 'function' ||
+        media !== (document.querySelector('#movie_player video') || document.querySelector('ytmusic-player video'))) return;
+    opening = openMeter(media);
+    if (opening) opening.timeout = setTimeout(discardOpening, 1000);
+  }
+  function verifyOpening(event) {
+    if (opening && event.target === opening.media && event.isTrusted)
+      window.postMessage({__tcSensorProbe: {version: 4, id: 'curve-start'}}, location.origin);
+  }
+  function cancelOpening(event) {
+    if (opening?.media === event.target) discardOpening();
+  }
+  const openingEvents = ['pause', 'ended', 'seeking', 'emptied', 'error', 'encrypted'];
+  window.addEventListener('play', prepareOpening, true);
+  window.addEventListener('playing', verifyOpening, true);
+  for (const name of openingEvents) window.addEventListener(name, cancelOpening, true);
+
+  // Publish each half-second of power and peak as soon as it finishes.
+  function followLevels(media, now) {
+    const {videoId, duration} = now;
+    const eligible = media && !media.paused && !media.ended && media.readyState >= 2
+      && !media.mediaKeys && !media.seeking && !now.muted && !now.paused
+      && now.videoVerified && now.outputReady && !now.bindingConflict && videoId
+      && Number.isFinite(now.position) && now.position >= 0
+      && now.durationVideoId === videoId && Number.isFinite(duration) && duration > 0
+      && typeof MediaStreamTrackProcessor === 'function' && media.captureStream;
+    if (meter && (!eligible || meter.media !== media || meter.videoId !== videoId
+        || meter.source !== media.currentSrc || meter.sourceObject !== media.srcObject
+        || meter.duration !== duration || meter.listeningId !== now.listeningId
+        || meter.stalled(now.position))) meter.stop();
+    if (!eligible || meter) return;
+    if (opening && (!opening.reader || opening.media !== media || opening.source !== media.currentSrc ||
+        opening.sourceObject !== media.srcObject || opening.tap.track.readyState === 'ended')) discardOpening();
+    const run = opening || openMeter(media);
+    if (!run) return;
+    const {reader} = run;
+    Object.assign(run, {videoId, duration, listeningId: now.listeningId, stop, stalled});
+    // Use the stream origin only for a new timeline starting with the song.
+    // A per-song offset or a seek must keep the verified player position.
+    const fromStart = opening && run.start === 0 && now.position <= media.currentTime;
+    let nextPosition = fromStart ? 0 : now.position;
+    let missing = fromStart ? Infinity : 0;
+    clearTimeout(run.timeout);
+    opening = null;
+    const {track, stream} = run.tap;
+    const playId = now.listeningId || crypto.randomUUID();
+    const bucketCount = Math.ceil(duration * 2);
+    let bucket = -1, samples, power = 0, count = 0, peak = 0;
+    meter = run;
+    let lastFrame = now.position;
+    function stalled(position) {
+      // A replacement audio track may leave the old processor read unresolved.
+      return track.readyState === 'ended' || !stream.getAudioTracks().includes(track) ||
+        (Number.isFinite(lastFrame) && position - lastFrame > 2);
+    }
+    function flush() {
+      if (!count) return;
+      const levels = [[bucket, Math.min(1, power / count), Math.min(1, peak)]];
+      power = count = peak = 0;
+      chrome.runtime.sendMessage({type: 'playback-levels', videoId, playId, bucketCount, levels}).catch(() => {});
+    }
+    function stop() {
+      if (meter !== run) return;
+      meter = null;
+      track.removeEventListener('ended', stop);
+      for (const event of openingEvents) media.removeEventListener(event, stop);
+      reader.cancel().catch(() => {});
+      release(run);
+      flush();
+    }
+    async function readLevels() {
+      try {
+        while (meter === run) {
+          const {value: frame} = await reader.read();
+          if (!frame) break;
+          try {
+            if (meter !== run || media.muted || !media.volume || media.paused || media.seeking ||
+                media.readyState < 2) continue;
+            const heard = songPosition(media, videoId);
+            if (heard == null || heard >= duration) continue;
+            lastFrame = heard;
+            // Count from the verified song clock, even when the element spans
+            // several songs. Frame delivery time can lead the audible position.
+            const rate = frame.sampleRate / media.playbackRate;
+            // Capture may miss whole blocks before the tap opens. A late
+            // callback overstates that gap, so keep the smallest estimate
+            // until the initial output buffer has played.
+            if (missing > 0 && nextPosition < .5) {
+              const stats = track.stats;
+              const position = media.currentTime;
+              if (!stats || stats.minimumLatency * frame.sampleRate / 1000 < frame.numberOfFrames) missing = 0;
+              else {
+                const buffered = stats.latency * frame.sampleRate / 1000;
+                const captured = stats.deliveredFrames - frame.numberOfFrames;
+                missing = Math.min(missing, Math.round((position * rate + buffered - captured) / frame.numberOfFrames));
+                if (missing > 0 && position * rate >= buffered) {
+                  nextPosition += missing * frame.numberOfFrames / rate;
+                  missing = 0;
+                }
+              }
+            }
+            if (Math.abs(heard - nextPosition) >= .5) nextPosition = heard;
+            const start = Math.round(nextPosition * rate);
+            nextPosition = (start + frame.numberOfFrames) / rate;
+            if (samples?.length !== frame.numberOfFrames) samples = new Float32Array(frame.numberOfFrames);
+            for (let offset = 0; offset < frame.numberOfFrames;) {
+              const index = Math.floor(2 * (start + offset) / rate);
+              if (index < bucket || index >= bucketCount) break;
+              if (index !== bucket) flush();
+              bucket = index;
+              const end = Math.min(frame.numberOfFrames, Math.ceil((index + 1) * rate / 2) - start);
+              const length = end - offset;
+              for (let planeIndex = 0; planeIndex < frame.numberOfChannels; planeIndex++) {
+                frame.copyTo(samples, {planeIndex, format: 'f32-planar', frameOffset: offset, frameCount: length});
+                for (let i = 0; i < length; i++) {
+                  const x = samples[i];
+                  power += x * x;
+                  peak = Math.max(peak, Math.abs(x));
+                }
+                count += length;
+              }
+              offset = end;
+            }
+          } finally { frame.close(); }
+        }
+      } catch (error) { console.debug('Playback measurement interrupted', error); }
+      finally { stop(); }
+    }
+    track.addEventListener('ended', stop);
+    for (const event of openingEvents) media.addEventListener(event, stop);
+    readLevels();
+  }
   const MIME = 'audio/webm;codecs=pcm', MAX_BYTES = 16 * 1024 * 1024;
   const erase = pcm => {
     if (pcm) for (let channel = 0; channel < pcm.numberOfChannels; channel++) pcm.getChannelData(channel).fill(0);
   };
-  function guard(stream) {
-    const state = {stopped: false};
-    stream.addEventListener('addtrack', ({track}) => { if (state.stopped) track.stop(); });
-    return state;
-  }
-  function release(run) {
-    if (run.guard) run.guard.stopped = true;
-    run.stream?.getTracks().forEach(track => track.stop());
-  }
   function clean(run) {
     if (current === run) current = null;
     clearInterval(run.poll);
@@ -216,20 +408,16 @@
         if (media.mediaKeys) throw Error('This player uses DRM. Direct audio capture is blocked.');
         if (!media.captureStream || typeof MediaRecorder !== 'function' || !MediaRecorder.isTypeSupported(MIME))
           throw Error('This browser does not support lossless direct audio capture.');
-        const stream = media.captureStream(), trackGuard = guard(stream);
-        const audio = stream.getAudioTracks();
-        stream.getVideoTracks().forEach(track => track.stop());
-        if (!audio.length) { trackGuard.stopped = true; stream.getTracks().forEach(track => track.stop());
-          throw Error('The player did not expose an audio track.'); }
-        run = {id: message.id, videoId: message.video_id, port, media, stream, guard: trackGuard, chunks: [], bytes: 0, listeners: [],
+        const tap = captureAudio(media, meter || opening);
+        run = {id: message.id, videoId: message.video_id, port, media, tap, chunks: [], bytes: 0, listeners: [],
           source: media.currentSrc, sourceObject: media.srcObject, started: performance.now(),
           position: media.currentTime, songPosition: position,
-          inputRate: audio[0].getSettings().sampleRate || null,
+          inputRate: tap.track.getSettings().sampleRate || null,
           activation: {is_active: navigator.userActivation?.isActive ?? null,
             has_been_active: navigator.userActivation?.hasBeenActive ?? null}};
         // Set the run before constructing the recorder so every failure releases tracks.
         current = run;
-        run.recorder = new MediaRecorder(new MediaStream(audio), {mimeType: MIME});
+        run.recorder = new MediaRecorder(new MediaStream([tap.track]), {mimeType: MIME});
         run.recorder.ondataavailable = ({data}) => {
           if (current !== run || !data.size) return;
           run.bytes += data.size;
@@ -255,7 +443,7 @@
           }
           if (media.mediaKeys || !media.isConnected || media.paused || media.ended || media.seeking ||
               media.currentSrc !== run.source || media.srcObject !== run.sourceObject ||
-              (!run.recordedSeconds && audio.some(track => track.readyState === 'ended'))) {
+              (!run.recordedSeconds && tap.track.readyState === 'ended')) {
             fail(run, 'Playback changed during audio capture.'); return;
           }
           const seconds = (performance.now() - run.started) / 1000;
@@ -287,6 +475,11 @@
   const controller = window.__tcAudioCapture = {revision: REVISION,
     inspect() { return {running: !!(current || waiting)}; },
     stop() {
+    meter?.stop();
+    discardOpening();
+    window.removeEventListener('play', prepareOpening, true);
+    window.removeEventListener('playing', verifyOpening, true);
+    for (const name of openingEvents) window.removeEventListener(name, cancelOpening, true);
     clearWaiting();
     if (current) clean(current);
     chrome.runtime.onConnect.removeListener(connect);

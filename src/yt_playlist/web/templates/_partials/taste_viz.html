@@ -176,7 +176,7 @@
       </div>
       <ul class="mode-tracks">
         {% for t in m.tracks[:3] %}
-        <li>
+        <li data-curve-recording="{{ t.recording_id or '' }}" data-curve-video="{{ t.video_id or '' }}">
           {% from '_partials/thumbnails.html' import track_thumbnail %}
           {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='mode-track-art') }}
           <span class="mode-track-copy">{% if t.video_id %}<a class="t-title" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="t-title">{{ t.title }}</span>{% endif %}<span class="t-artist">{{ t.artist }}</span></span>

@@ -240,18 +240,29 @@ def center_known_weights(weights, present):
             for k, v in weights.items()}
 
 
-def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None):
+def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None, controls_only=False):
     """Acquisition: every store-derived input `_compute_axis_weights` needs to score `keys`.
     None when every factor is neutral (permanent weights, leans and breadth all no-op), so the
     caller can skip scoring entirely."""
     now = time.time() if now is None else now
-    facets = facet_preferences(store, now, recent=recent)
-    w = facets.weights
+    if controls_only:
+        # Learned facet weights and recent musical similarity are not listener evidence.
+        from yt_playlist.core.rec_model_policy import effective
+        half = rec_params.get_param(store, 'weight_revert_halflife_d')
+        w = {axis: effective(axis, row, now, half) for axis, row in store.rec_model.weight_records().items()}
+        w.update({axis: value for axis, value in store.rec_model.get_session_weights(now).items()
+                  if w.get(axis) != 0.})
+        standing = {} if mix_tuning.expiry(store, now)['ordinary'] else store.rec_model.get_leans()
+        leans = {}
+        parameters = tuple(rec_params.get_param(store, name)
+                           for name in ('facet_gain', 'facet_mult_min', 'facet_mult_max'))
+    else:
+        facets = facet_preferences(store, now, recent=recent)
+        w, standing, leans, parameters = facets.weights, facets.standing, facets.recent, facets.parameters
     gw = {a[len("genre:"):]: v for a, v in w.items() if a.startswith("genre:")}
     ew = {a[len("era:"):]: v for a, v in w.items() if a.startswith("era:")}
     aw = {a[len("artist:"):]: v for a, v in w.items() if a.startswith("artist:")}
     pw = {a[len("pop:"):]: v for a, v in w.items() if a.startswith("pop:")}
-    leans, standing = facets.recent, facets.standing
     # Breadth steer (#7): a per-family tilt derived from your current genre spread. Only computed when
     # the bias is off-center (the taste_breadth query isn't worth running at the neutral default), and
     # it must keep the overlay alive below even when every genre/era/artist weight is neutral.
@@ -274,7 +285,7 @@ def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None):
     genre_axes = store.genres.feature_axes(genres.values())
     return dict(keys=keys, gw=gw, ew=ew, aw=aw, pw=pw, leans=leans, standing=standing, bfac=bfac,
                genres=genres, decades=decades, artists=artists, pops=pops, pop_min=pop_min,
-               fparams=facets.parameters, genre_axes=genre_axes)
+               fparams=parameters, genre_axes=genre_axes)
 
 
 def _axis_center(values, present):

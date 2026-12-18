@@ -182,16 +182,15 @@ function createClusterRenderer() {
         current.add(n.id);
         let saved = thumbnails.get(n.id);
         // A new canvas can reuse an ID. Replace its widget when the song changes.
-        if (saved?.node !== n || saved?.thumbnail !== n.thumbnail) {
+        if (saved?.node !== n || saved.thumbnail !== n.thumbnail || saved.recordingId !== n.recordingId) {
           saved?.element.remove();
           const element = window.trackThumbnail({title: n.label, recordingId: n.recordingId,
-            video_id: n.vid, thumbnail: n.thumbnail}, 'cluster-thumbnail',
-            n.recordingId || n.vid ? () => events.play(n) : null);
+            thumbnail: n.thumbnail}, 'cluster-thumbnail');
           element.dataset.nodeId = n.id;
           element.addEventListener('pointerenter', () => events.hover(n));
           element.addEventListener('pointerleave', () => events.hover(null));
           artwork.appendChild(element);
-          saved = {node: n, thumbnail: n.thumbnail, element};
+          saved = {node: n, thumbnail: n.thumbnail, recordingId: n.recordingId, element};
           thumbnails.set(n.id, saved);
         }
         const p = fg.graph2ScreenCoords(n.x - (n._dw || CARD_W) / 2 + 6, n.y - THUMB / 3);

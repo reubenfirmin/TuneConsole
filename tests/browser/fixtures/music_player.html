@@ -26,6 +26,29 @@
     videoId: params.get('v') || 'first', title: 'First song', playlist: params.get('list') || 'PL_fixture',
     brand: params.get('brand') || 'brand-A', known: params.get('known') !== 'false',
     clicks: [], requests: [], pageLoads: 1,
+    watchCommands: [],
+    prepareNext(nextId) {
+      const queue = document.createElement('ytmusic-player-queue');
+      const app = document.createElement('ytmusic-app');
+      app.polymerController = {};
+      const items = [this.videoId, nextId].map((videoId, index) => ({
+        playlistPanelVideoRenderer: {videoId, navigationEndpoint: {
+          watchEndpoint: {videoId, playlistId: this.playlist, index}
+        }}
+      }));
+      const state = {items, selectedItemIndex: 0};
+      queue.queue = {store: {store: {getState: () => ({queue: state})}}};
+      app.addEventListener('yt-navigate', event => {
+        const watch = event.detail.endpoint.watchEndpoint;
+        this.watchCommands.push(watch);
+        if (watch.videoId !== nextId || watch.index !== 1) throw Error('Unexpected Next target');
+        state.selectedItemIndex = watch.index;
+        this.videoId = watch.videoId;
+        this.playlist = watch.playlistId;
+        this.setBar(); this.setRating(); this.setMedia(); this.sample();
+      });
+      document.body.append(queue, app);
+    },
     setBar() {
       bar.data = {videoId: this.videoId};
       bar.querySelector('.title').textContent = this.title;
@@ -58,9 +81,7 @@
   };
   document.querySelector('.next-button button').onclick = () => {
     fixture.clicks.push('next');
-    // A native queue that repeats a song stays on that video; tests set
-    // nextVideoIds to model it. The default models an unrelated next song.
-    fixture.videoId = fixture.nextVideoIds?.length ? fixture.nextVideoIds.shift() : fixture.videoId + '-next';
+    fixture.videoId += '-next';
     fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
   };
   for (const action of ['like', 'dislike']) {

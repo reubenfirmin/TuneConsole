@@ -1,15 +1,9 @@
-"""Verify C370 removal of 38 single-owner domain integrity triggers (64 -> 26 persistent triggers)."""
-from contextlib import closing
-from dataclasses import replace
+"""Verify domain constraints enforced by repositories."""
 from yt_playlist.core import sqlite as sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from tests.core.predecessor_catalog import seed_entry
-from tests.core.test_repository_publication_guards_2249 import install_publication_predecessor
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, remove_domain_integrity_guards as change
 from yt_playlist.repos import (
     album_playback_context,
     catalog_keys,
@@ -25,51 +19,6 @@ from yt_playlist.repos import (
     sample_identity,
     track_sources,
 )
-
-
-def test_cutover_drops_38_triggers_preserves_rows_rolls_back_and_reopens(tmp_path, monkeypatch):
-    path = tmp_path / 'domain-guards.db'
-    store = Store(path)
-    boundary = next(i for i, entry in enumerate(regular.CHANGES) if entry.name == change.NAME)
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:boundary + 1])
-
-    with closing(store.conn) as conn:
-        install_publication_predecessor(store, boundary)
-        account = store.accounts.upsert_account('Main', None, True)
-        entry = seed_entry(conn, 'vid-1', 'Song', 'Artist', duration_s=180)
-        playlist = store.playlists.upsert_playlist(account, 'PL1', 'Playlist', 1, 'h1', 10.0)
-        store.playlists.set_playlist_tracks(playlist, [entry])
-
-        triggers_before = conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
-        assert triggers_before == 64
-        history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-
-        migration = regular.CHANGES[boundary]
-
-        def interrupted(connection, context):
-            migration.apply(connection, context)
-            raise RuntimeError('interrupted domain guard cutover')
-
-        with monkeypatch.context() as patch:
-            patch.setattr(regular, 'CHANGES', (*regular.CHANGES[:boundary], replace(migration, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted domain guard cutover'):
-                migrate(conn)
-
-        assert conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == 64
-        assert list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
-
-        store.init_schema()
-        store._bind_repositories()
-
-        triggers_after = conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]
-        assert triggers_after == 26
-        present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert not (set(change.NAMES) & present)
-        assert store.playlists.get_playlist_track_ids(playlist) == [entry]
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-
-    with closing(Store.open_current(path).conn) as conn:
-        assert conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == 26
 
 
 def test_repository_guards_enforce_domain_invariants_without_triggers(store):

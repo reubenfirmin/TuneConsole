@@ -1,8 +1,10 @@
 """Append-only worker ledgers, rotated by UTC completion date."""
+import base64
 import json
 import logging
 import math
 import threading
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,35 +18,36 @@ def _is_finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _valid_span(span, start, end):
-    return (isinstance(span, list) and len(span) == 2
-            and _is_finite_number(span[0]) and _is_finite_number(span[1])
-            and start <= span[0] <= span[1] <= end)
+def _read_timeline(row):
+    jobs, timeline = row['jobs'], row.get('timeline')
+    if isinstance(timeline, str):
+        timeline = json.loads(zlib.decompress(base64.b85decode(timeline)))
+        row['timeline'] = timeline
+    if (not isinstance(jobs, list) or not all(isinstance(name, str) for name in jobs)
+            or not isinstance(timeline, list)):
+        raise ValueError('Invalid worker timeline')
 
+    def valid_job(index):
+        return type(index) is int and 0 <= index < len(jobs)
 
-def _validate_phase_summary(row):
-    start, end = row['started_at'], row['finished_at']
-    read, finalize, jobs = row.get('read'), row.get('finalize'), row.get('jobs')
-    if (not _is_finite_number(read) or read < 0
-            or not _is_finite_number(finalize) or finalize < 0
-            or read + finalize > (end - start) + 1e-6
-            or not isinstance(jobs, dict)):
-        raise ValueError('Invalid worker phase summary')
-    for key in ('read_span', 'finalize_span'):
-        if key in row and row[key] is not None and not _valid_span(row[key], start, end):
-            raise ValueError('Invalid worker phase span')
-    for job_name, stats in jobs.items():
-        if not isinstance(job_name, str) or not isinstance(stats, dict):
-            raise ValueError('Invalid worker job summary')
-        j_read, j_fin = stats.get('read'), stats.get('finalize')
-        max_fin = stats.get('max_finalize')
-        if (not _is_finite_number(j_read) or j_read < 0
-                or not _is_finite_number(j_fin) or j_fin < 0
-                or (max_fin is not None and (not _is_finite_number(max_fin) or max_fin < 0))):
-            raise ValueError('Invalid worker job phase values')
-        for key in ('read_span', 'finalize_span'):
-            if key in stats and stats[key] is not None and not _valid_span(stats[key], start, end):
-                raise ValueError('Invalid worker job phase span')
+    total = 0
+    for interval in timeline:
+        if not isinstance(interval, list) or len(interval) != 4:
+            raise ValueError('Invalid worker interval')
+        duration, state, readers, writers = interval
+        if (type(duration) is not int or duration <= 0
+                or not isinstance(readers, list) or not all(map(valid_job, readers))
+                or not isinstance(writers, list)
+                or state != ('finalize' if writers else 'read' if readers else 'idle')):
+            raise ValueError('Invalid worker grants')
+        for writer in writers:
+            if (not isinstance(writer, list) or len(writer) != 2 or not valid_job(writer[0])
+                    or type(writer[1]) is not int or writer[1] < 0):
+                raise ValueError('Invalid worker write')
+        total += duration
+    # The wall timestamps lose sub-microsecond precision at Unix epoch scale.
+    if abs(total / 1e9 - (row['finished_at'] - row['started_at'])) > 1e-6:
+        raise ValueError('Incomplete worker timeline')
 
 
 class WorkerLedger:
@@ -85,7 +88,13 @@ class WorkerLedger:
         current_day = datetime.fromtimestamp(record['finished_at'], timezone.utc).date()
         day = current_day.isoformat()
         filename = f'{PHASE_PREFIX}{day}.jsonl' if record.get('kind') == 'phases' else f'{day}.jsonl'
-        encoded = json.dumps(record, ensure_ascii=False, allow_nan=False).encode('utf-8') + b'\n'
+        # Rapid grant changes repeat the same small set of jobs. Compress the
+        # batch outside the coordinator lock, keeping short timelines readable.
+        timeline = record.get('timeline')
+        if isinstance(timeline, list) and len(timeline) > 32:
+            data = json.dumps(timeline, separators=(',', ':')).encode()
+            record = dict(record, timeline=base64.b85encode(zlib.compress(data)).decode('ascii'))
+        encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8') + b'\n'
         with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             with (self.directory / filename).open('ab+') as stream:
@@ -213,15 +222,19 @@ class WorkerLedger:
                     if not all(_is_finite_number(row.get(key)) for key in fields):
                         raise ValueError('Invalid worker interval')
                     if row.get('kind') == 'phases':
+                        if 'timeline' not in row:
+                            # Advance the cached file offset past old summaries.
+                            yield offset, None
+                            continue
                         if (not isinstance(row.get('id'), str)
                                 or row['finished_at'] < row['started_at']
                                 or 'jobs' not in row):
                             raise ValueError('Invalid worker phases')
-                        _validate_phase_summary(row)
+                        _read_timeline(row)
                     elif (not isinstance(row.get('job'), str) or not isinstance(row.get('status'), str)
                             or not _is_finite_number(row.get('duration')) or row['duration'] < 0):
                         raise ValueError('Invalid worker execution')
-                except (ValueError, UnicodeError):
+                except (ValueError, OverflowError, zlib.error):
                     log.warning('Ignoring an incomplete worker ledger record in %s', path.name)
                     row = None
                 yield offset, row

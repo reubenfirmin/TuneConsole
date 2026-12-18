@@ -453,11 +453,15 @@ class History:
     def taste_replay_page(self, after, until, *, limit):
         return self.repository.taste_replay_page(after, until, limit=limit)
 
-    def taste_rating_page(self, after, until, *, limit):
-        return self.repository.taste_rating_page(after, until, limit=limit)
+    def taste_rating_page(self, after, until, *, limit, active=False, before=None, timeline=False):
+        return self.repository.taste_rating_page(after, until, limit=limit, active=active, before=before,
+                                                 timeline=timeline)
 
     def taste_rating_revision(self, through):
         return self.repository.taste_rating_revision(through)
+
+    def local_completion_added(self, cutoff, now):
+        return self.repository.local_completion_added(cutoff, now)
 
     def taste_play_extent(self, through):
         return self.repository.taste_play_extent(through)
@@ -465,8 +469,8 @@ class History:
     def taste_play_signature(self, through):
         return self.repository.taste_play_signature(through)
 
-    def next_taste_like(self, after):
-        return self.repository.next_taste_like(after)
+    def next_taste_rating(self, after):
+        return self.repository.next_taste_rating(after)
 
     @finalizer
     def record_takeout_import(self, fingerprint, account_id, imported_at, parsed, unparsed_dates):

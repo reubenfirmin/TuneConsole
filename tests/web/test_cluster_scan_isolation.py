@@ -13,6 +13,7 @@ import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
 from yt_playlist.core.bridge import Bridge
+from yt_playlist.repos.cluster_evidence import ClusterEvidenceRepo
 from yt_playlist.repos.embeddings import EmbeddingRepo
 from yt_playlist.web.routes import bridge, clusters
 from yt_playlist.web.database_reads import DatabaseReadMiddleware
@@ -76,11 +77,92 @@ def slow_vector_loading(store, monkeypatch):
     return entered, release, readers, threads
 
 
+def test_page_preloads_once_and_clicks_use_current_vectors(database, monkeypatch):
+    store, keys = database
+    ctx, app = application(store)
+    ctx.templates = SimpleNamespace(TemplateResponse=lambda request, name, data: data['have_model'])
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+    original = EmbeddingRepo.rows
+
+    def observe(repo, name, keys=None):
+        if keys is None:
+            reads.append(name)
+            if name == 'rec_vectors':
+                entered.set()
+                assert release.wait(5)
+        return original(repo, name, keys)
+
+    monkeypatch.setattr(EmbeddingRepo, 'rows', observe)
+    body = {'pos_keys': [keys[0]], 'include_new': True, 'k': 1}
+    with TestClient(app) as client:
+        try:
+            assert client.get('/clusters').json() is True
+            assert entered.wait(2)
+            assert client.get('/clusters/search?q=Track').json()
+            release.set()
+            assert ctx.work.wait(3)
+            assert reads == ['rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors']
+            reads.clear()
+            store.settings.set_setting('ui-write', 'updated')
+            assert client.post('/clusters/expand', json=body).json()['ring'][0]['key'] == keys[1]
+            assert client.post('/clusters/expand', json=body).json()['ring'][0]['key'] == keys[1]
+            explanation = client.post('/clusters/explain', json={'key': keys[1], 'path_keys': [keys[0]]})
+            assert explanation.json()['score'] is not None
+            assert reads == []
+
+            store.rec_model.replace_rec_vectors([
+                (key, np.asarray(vector, np.float32).tobytes())
+                for key, vector in zip(keys, ([1, 0], [0, 1], [1, 0]))])
+            assert client.post('/clusters/expand', json=body).json()['ring'][0]['key'] == keys[2]
+            assert reads.count('rec_vectors') == 1
+        finally:
+            release.set()
+            ctx.work.coordinator.shutdown()
+            assert ctx.work.coordinator.join(3)
+
+
+def test_cluster_actions_finish_while_maintenance_is_busy(database):
+    store, keys = database
+    ctx, app = application(store)
+    entered, release = threading.Event(), threading.Event()
+
+    def maintenance():
+        entered.set()
+        release.wait(10)
+
+    with ThreadPoolExecutor(1) as callers, TestClient(app) as client:
+        held = ctx.work.start_worker(maintenance)
+        try:
+            assert entered.wait(2)
+            search = callers.submit(client.get, '/clusters/search?q=Track').result(2)
+            assert search.status_code == 200 and search.json()
+            expanded = callers.submit(client.post, '/clusters/expand', json={'pos_keys': [keys[0]]}).result(2)
+            assert expanded.status_code == 200 and expanded.json()['ring']
+            explained = callers.submit(client.post, '/clusters/explain',
+                                       json={'key': keys[1], 'path_keys': [keys[0]]}).result(2)
+            assert explained.status_code == 200 and explained.json()['key'] == keys[1]
+            assert not held.done()
+        finally:
+            release.set()
+            held.result(2)
+            ctx.work.coordinator.shutdown()
+            assert ctx.work.coordinator.join(3)
+
+
 @pytest.mark.parametrize('surface', ['expand', 'explain'])
 def test_slow_scan_keeps_http_and_bridge_live_and_serializes_other_scans(database, monkeypatch, surface):
     store, keys = database
     ctx, app = application(store)
     entered, release, readers, threads = slow_vector_loading(store, monkeypatch)
+    explanations = []
+    connection = ClusterEvidenceRepo.connection
+
+    def observe(repo, *args, **kwargs):
+        explanations.append(repo.conn)
+        return connection(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ClusterEvidenceRepo, 'connection', observe)
     body = {'pos_keys': [keys[0]], 'key': keys[1], 'path_keys': [keys[0]]}
     with ThreadPoolExecutor(5) as callers, TestClient(app) as client:
         with client.websocket_connect('/bridge/ws', headers={'origin': bridge.EXTENSION_ORIGIN}) as ws:
@@ -97,16 +179,18 @@ def test_slow_scan_keeps_http_and_bridge_live_and_serializes_other_scans(databas
                 # A same-loop ping runs after the second request has been submitted.
                 assert callers.submit(client.get, '/responsive').result(2).status_code == 200
                 assert len(readers) == 1
+                assert len(explanations) == int(surface == 'explain')
                 assert not ctx.work.wait(.01)
             finally:
                 release.set()
             assert first.result(3).status_code == 200
             assert second.result(3).status_code == 200
-            # Expansion's existing measurement path may read additional vectors
-            # after scoring; those readers must also be private and released.
-            assert len(readers) >= 2
+            # The second scan reads fresh connection facts and reuses the matrix.
+            assert len(readers) == 1
+            assert len(explanations) == 1 + int(surface == 'explain')
+            assert explanations[-1] is not readers[0]
             assert ctx.work.wait(2)
-            for reader in readers:
+            for reader in readers + explanations:
                 with pytest.raises(sqlite3.ProgrammingError, match='closed'):
                     reader.execute('SELECT 1')
 

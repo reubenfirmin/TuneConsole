@@ -4,6 +4,7 @@ import threading
 
 from yt_playlist.core.activity import cancellable_work, check_stopping
 from yt_playlist.core.numerics import limit_native_threads
+from yt_playlist.core.worker_coordinator import INTERACTIVE
 
 
 class ClusterScans:
@@ -11,15 +12,23 @@ class ClusterScans:
         self.work, self.snapshot = work, snapshot
         self.gate = asyncio.Semaphore(1)
 
+    def preload(self, prepare):
+        # The same interactive slot serializes page preparation with clicks.
+        def load():
+            limit_native_threads()
+            with self.snapshot() as snapshot:
+                prepare(snapshot.store)
+
+        self.work.schedule('cluster preload', load, priority=INTERACTIVE)
+
     async def run(self, calculate, body, publish=None):
         # Wait without admitting another calculation or allocating its matrix.
         await self.gate.acquire()
         cancelled = threading.Event()
         try:
-            # A requested scan is background computation, not an urgent writer
-            # command. Publication alone may receive the coordinator's writer.
+            # A click needs a request reader even while maintenance is running.
             task = asyncio.wrap_future(self.work.start_worker(self._scan,
-                args=(calculate, body, publish, cancelled), worker='cluster_scan'))
+                args=(calculate, body, publish, cancelled), worker='cluster_scan', priority=INTERACTIVE))
         except BaseException:
             self.gate.release()
             raise

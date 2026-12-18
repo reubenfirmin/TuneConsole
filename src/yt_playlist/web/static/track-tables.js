@@ -160,6 +160,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
     if (!matches.length && np.title && np.artist) {
       var nt = norm(np.title);
       rows.forEach(function (r) {
+        if (r.classList.contains('track-variant-unavailable')) return;
         if (nt && norm(r.getAttribute('data-title')) === nt &&
             norm(r.getAttribute('data-artist')) === norm(np.artist)) matches.push(r);
       });
@@ -242,8 +243,14 @@ document.addEventListener('htmx:afterSwap', (e) => {
       var entry = current.entry;
       var matches = entry.occurrenceId ? rows.filter(row =>
         row.dataset.occurrence === String(entry.occurrenceId)) : [];
+      // Versions lists individual uploads of one recording. Prefer the exact
+      // upload here, keeping playlist occurrences and album matches unchanged.
+      if (!matches.length && entry.videoId && document.getElementById('track-variants')) {
+        matches = rows.filter(row => row.dataset.vid === entry.videoId && row.classList.contains('track-variant-row'));
+      }
       if (!matches.length && entry.recordingId) matches = rows.filter(row =>
-        row.dataset.recordingId === String(entry.recordingId));
+        row.dataset.recordingId === String(entry.recordingId) &&
+        !row.classList.contains('track-variant-unavailable'));
       if (!matches.length && entry.videoId) matches = rows.filter(row => row.dataset.vid === entry.videoId);
       matches.forEach(row => row.classList.add('now-playing'));
       return;

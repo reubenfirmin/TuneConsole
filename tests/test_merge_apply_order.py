@@ -117,24 +117,26 @@ def test_merge_undo_preserves_a_later_local_keeper_edit(merge, store):
 
 
 @pytest.mark.parametrize("sort,mode,expected", [
-    ("alpha", "interleaved", ["a", "b", "c"]),
-    ("alpha", "ducks", ["b", "a", "c"]),
-    ("playlist", "interleaved", ["c", "b", "a"]),
-    ("playlist", "ducks", ["b", "c", "a"]),
+    ("alpha", "interleaved", ["alpha", "bravo", "charlie"]),
+    ("alpha", "ducks", ["bravo", "alpha", "charlie"]),
+    ("playlist", "interleaved", ["charlie", "bravo", "alpha"]),
+    ("playlist", "ducks", ["bravo", "charlie", "alpha"]),
 ])
 def test_apply_matches_the_rendered_editor_for_every_ordering_mode(merge, store, sort, mode, expected):
-    iid, keep, other, client = merge(["b", "a"], ["c", "b"])
+    iid, keep, other, client = merge(["bravo", "alpha"], ["charlie", "bravo"])
     app = create_app(store, lambda: {iid: client}, now_fn=lambda: 2, background_work=False)
     with TestClient(app, base_url="http://127.0.0.1") as web:
         ids = f"{keep},{other}"
         assert web.get(f"/merge?ids={ids}").status_code == 200
         for field, value in (("sort", sort), ("mode", mode)):
             preview = complete_merge_update(web, f"/merge/update?ids={ids}", data={"field": field, "value": value})
-        shown = re.findall(r'class="tk-t" href="/track/([^?"/]+)', preview.text)
-        assert shown == expected
+        shown = [int(value) for value in re.findall(r'class="tk-t" href="/track/recording/(\d+)"', preview.text)]
+        assert shown == [store.tracks.recording_for_source(video) for video in expected]
         response = web.post(f"/merge/apply?ids={ids}")
         assert response.status_code == 200 and response.headers.get("HX-Redirect")
-        assert [e["primary_video_id"] for e in store.playlists.device_playlist(keep)["entries"]] == shown
+        entries = store.playlists.device_playlist(keep)["entries"]
+        assert [e["recording_id"] for e in entries] == shown
+        assert [e["primary_video_id"] for e in entries] == expected
         assert store.playlists.get_playlist(other) is None
         assert store.actions.get_draft(ids) is None
 

@@ -57,8 +57,8 @@ def ranking_scores(store, now):
     return {lane: store.recommendations.page('home', 'all', lane) for lane in ('explore', 'fresh')}
 
 
-def _rank(store):
-    return [item.key for item in surfaces.cold_candidates(store, now=1000)]
+def _rank(store, now=1000):
+    return [item.key for item in surfaces.cold_candidates(store, now=now)]
 
 
 def test_discovered_dislike_does_not_trigger_a_projection_without_taste(store, cold_library, monkeypatch):
@@ -278,13 +278,13 @@ def test_real_projection_ranks_genre_only_discoveries_and_preserves_warm_scores(
 
 def test_recent_audio_reranks_real_cold_candidates_and_zero_knob_disables_it(store, cold_library):
     iid, _, _, cold = cold_library
-    assert _rank(store) == [cold["Folk"], cold["Techno"]]
+    assert _rank(store, 87400) == [cold["Folk"], cold["Techno"]]
     _content_only_play(store, iid, "Techno", [1, 0])
-    assert transient.audio_centroid_tilt(store, 1000) is not None
+    assert transient.audio_centroid_tilt(store, 87400) is not None
     rec_params.set_param(store, "audio_transient_w", 1)
-    assert _rank(store) == [cold["Techno"], cold["Folk"]]
+    assert _rank(store, 87400) == [cold["Techno"], cold["Folk"]]
     rec_params.set_param(store, "audio_transient_w", 0)
-    assert _rank(store) == [cold["Folk"], cold["Techno"]]
+    assert _rank(store, 87400) == [cold["Folk"], cold["Techno"]]
 
 
 def test_missing_discovered_audio_vectors_keeps_genre_ranking(store, cold_library):
@@ -294,24 +294,24 @@ def test_missing_discovered_audio_vectors_keeps_genre_ranking(store, cold_librar
     _content_only_play(store, iid, "Folk", [0, 1])
     store.rec_model.replace_rec_discovered_content_vectors([])
     rec_params.set_param(store, "audio_transient_w", 1)
-    assert _rank(store) == [cold["Techno"], cold["Folk"]]
+    assert _rank(store, 87400) == [cold["Techno"], cold["Folk"]]
 
 
 @pytest.mark.parametrize("signal", ["play", "mood"])
 def test_library_collaborative_evidence_reranks_cold_candidates(store, cold_library, signal):
     iid, _, keys, cold = cold_library
-    assert _rank(store) == [cold["Folk"], cold["Techno"]]
+    assert _rank(store, 87400) == [cold["Folk"], cold["Techno"]]
     if signal == "play":
         store.history.record_play_event(iid, keys[0], "Techno0", 999, playlist_ytm_id="PL_owned")
     else:
         store.rec_signals.record_mood([keys[0]], 1, now=999)
     _, vectors, idx = embed.load_vectors(store)
-    tilt = transient.centroid_tilt(store, 1000, vectors, idx)
+    tilt = transient.centroid_tilt(store, 87400, vectors, idx)
     assert tilt is not None and tilt[0] > tilt[1]
-    assert _rank(store) == [cold["Techno"], cold["Folk"]]
+    assert _rank(store, 87400) == [cold["Techno"], cold["Folk"]]
 
 
-def test_library_session_evidence_reranks_cold_candidates(store, cold_library):
+def test_library_session_has_no_separate_vector_boost_for_cold_candidates(store, cold_library):
     iid, _, keys, cold = cold_library
     rec_params.set_param(store, "play_transient_w", 0)
     rec_params.set_param(store, "session_alpha", 1)
@@ -319,7 +319,7 @@ def test_library_session_evidence_reranks_cold_candidates(store, cold_library):
     assert _rank(store) == [cold["Folk"], cold["Techno"]]
     for i in range(2):
         store.history.record_play_event(iid, keys[i], f"Techno{i}", 998 + i, playlist_ytm_id="PL_owned")
-    assert _rank(store) == [cold["Techno"], cold["Folk"]]
+    assert _rank(store) == [cold["Folk"], cold["Techno"]]
 
 
 def test_explicit_cold_mood_still_contributes_with_library_evidence(store, cold_library):

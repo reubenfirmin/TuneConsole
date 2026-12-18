@@ -12,7 +12,7 @@ FIELDS = {
                             'memory_bytes', 'estimated_bytes', 'rows', 'dimensions', 'max_rows'),
 }
 MODES = ('mode_count', 'mode_min_members', 'mode_match_threshold')
-CONFIG = ('embed_method', 'dimensions_setting', 'cooc_weighting', 'restore_run')
+CONFIG = ('dimensions_setting', 'cooc_weighting')
 PHASES = ('encoding', 'clustering', 'publication')
 
 
@@ -76,7 +76,7 @@ def put(conn, values):
         config, modes, phases = (value.get(field) for field in ('config', 'modes', 'phase_bytes'))
         if config is not None and (not isinstance(config, list) or len(config) != len(CONFIG)
                 or any(item is not None and not isinstance(item, str) for item in config)):
-            raise ValueError('Content configuration requires four scalar settings')
+            raise ValueError('Content configuration requires dimensions and co-occurrence weighting')
         if modes is not None and (not isinstance(modes, list) or len(modes) != len(MODES)
                 or any(type(item) is not int or item <= 0 for item in modes[:2])
                 or type(modes[2]) not in (int, float) or not 0 <= modes[2] <= 1):

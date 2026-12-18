@@ -1,9 +1,10 @@
 """Snapshot playback captures together with the library's replay receipts."""
 from contextlib import contextmanager, nullcontext
 import hashlib
+import json
 from pathlib import Path
 
-from yt_playlist.core import fao, playback_inbox_file, playback_inbox_upgrade
+from yt_playlist.core import fao, playback_inbox_file
 from yt_playlist.core.sqlite_lifecycle import database_path, pin_schema_view
 
 
@@ -14,14 +15,34 @@ def _database(conn):
     return Path(path).resolve()
 
 
-def _copy(content, target):
-    data = content.bytes
-    playback_inbox_file.decode(data)
+def _files(inbox):
+    """Include the last allocated sequence even when replay emptied the inbox."""
+    names = inbox.names()
+    if not names and not inbox.sequence.exists():
+        return {}
+    counter = fao.read(inbox.sequence).bytes
+    sequence = int(counter)
+    files = {'sequence': hashlib.sha256(counter).hexdigest()}
+    for name in names:
+        path = inbox.records / name
+        data = fao.read(path).bytes
+        row = json.loads(data)
+        playback_inbox_file.validate_capture(row)
+        if inbox._record(row) != path or row['sequence'] > sequence:
+            raise ValueError('Invalid playback observation sequence')
+        files['records/' + name] = hashlib.sha256(data).hexdigest()
+    return files
+
+
+def _copy(source, target, files):
+    origin, destination = source.path.parent, target.path.parent
+    if origin == destination:
+        raise FileExistsError(destination)
     with target.admission():
-        if target.path.exists():
-            raise FileExistsError(target.path)
-        fao.write(target.path, fao.Content(data, metadata=content.info))
-    return {'format': 2, 'file': str(target.path), 'sha256': hashlib.sha256(data).hexdigest()}
+        if target.sequence.exists() or target.names():
+            raise FileExistsError(destination)
+        for name, digest in files.items():
+            fao.write(destination / name, fao.read(origin / name, digest=digest))
 
 
 @contextmanager
@@ -30,16 +51,17 @@ def pinned(conn, target, *, backup_root=None):
     if conn.in_transaction:
         raise ValueError('Feedback backup requires an unpinned main connection')
     database = _database(conn)
-    source = playback_inbox_file.inbox_path(database)
-    if not source.exists() and playback_inbox_upgrade.legacy_path(database).exists():
-        raise ValueError('Open the installed library to upgrade playback feedback before backup')
+    source = playback_inbox_file.InboxFile(playback_inbox_file.inbox_path(database))
     destination = playback_inbox_file.inbox_path(target) if backup_root is None else Path(
         backup_root).resolve() / 'playback-feedback' / 'inbox.json'
-    fence = source.with_suffix('.lock')
+    fence = source.path.with_suffix('.lock')
     lock = playback_inbox_file.fence(fence, read_only=True) if fence.exists() else nullcontext()
     try:
         with lock:
-            manifest = _copy(fao.read(source), playback_inbox_file.InboxFile(destination)) if source.exists() else None
+            manifest = None
+            if files := _files(source):
+                _copy(source, playback_inbox_file.InboxFile(destination), files)
+                manifest = {'format': 3, 'directory': str(destination.parent), 'sha256': files}
             pin_schema_view(conn)
         yield manifest
     finally:
@@ -48,25 +70,15 @@ def pinned(conn, target, *, backup_root=None):
 
 def restore(conn, manifest):
     """Restore an independently owned queue into this disposable library."""
-    if not isinstance(manifest, dict) or not isinstance(manifest.get('sha256'), str):
+    if (not isinstance(manifest, dict) or manifest.get('format') != 3
+            or not isinstance(manifest.get('directory'), str)
+            or not isinstance(manifest.get('sha256'), dict) or not manifest['sha256']):
         raise ValueError('Invalid playback feedback backup manifest')
     target = playback_inbox_file.InboxFile(playback_inbox_file.inbox_path(_database(conn)))
-    if manifest.get('format') == 1 and isinstance(manifest.get('database'), str):
-        snapshot = Path(manifest['database']).resolve(strict=True)
-        with snapshot.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != manifest['sha256']:
-                raise ValueError('Playback feedback backup does not match its digest')
-        queue = playback_inbox_upgrade._read_installed(snapshot, playback_inbox_file.empty(), read_only=True)
-        with target.admission():
-            if target.path.exists():
-                raise FileExistsError(target.path)
-            target.write(queue)
-        return
-    if manifest.get('format') != 2 or not isinstance(manifest.get('file'), str):
-        raise ValueError('Invalid playback feedback backup manifest')
-    snapshot = Path(manifest['file']).resolve(strict=True)
-    content = fao.read(snapshot, digest=manifest['sha256'])
-    if snapshot == target.path:
-        playback_inbox_file.decode(content.bytes)
-    else:
-        _copy(content, target)
+    snapshot = Path(manifest['directory']).resolve(strict=True)
+    source = playback_inbox_file.InboxFile(snapshot / 'inbox.json')
+    files = _files(source)
+    if files != manifest['sha256']:
+        raise ValueError('Playback feedback backup does not match its manifest')
+    if snapshot != target.path.parent:
+        _copy(source, target, files)

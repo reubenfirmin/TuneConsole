@@ -83,12 +83,8 @@ function setupHistoryImportInProgress(source) {
     [data-history-file="${source}"].htmx-request`));
 }
 
-function setupLibraryImportVisible() {
-  return !document.hidden && Boolean(document.getElementById('spotify-library-import-block')?.getClientRects().length);
-}
-
-function setupHistoryImportVisible() {
-  return !document.hidden && Boolean(document.getElementById('spotify-import-block')?.getClientRects().length);
+function setupSpotifyActive() {
+  return !document.hidden && Boolean(document.querySelector('#setup-import-summary [data-spotify-active]')?.getClientRects().length);
 }
 
 

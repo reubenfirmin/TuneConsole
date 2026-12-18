@@ -33,6 +33,7 @@ def test_initial_and_appended_catalog_times_survive_saved_queue_and_render(poc):
     assert c.start()['ok']
     wait_for_preparation(c)
     assert c.status()['tracks'][0]['duration'] == 363
+    play(c, 'v1')
     play(c, 'v3')
     assert next(track for track in c.status()['tracks'] if track['video_id'] == 'v4')['duration'] == 402
     # GET /radio/playlist reads the catalog, not the in-memory candidate dict.

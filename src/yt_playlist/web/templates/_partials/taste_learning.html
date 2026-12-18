@@ -71,7 +71,7 @@
             {{ event_view.date(event) }}
           </summary>
           <div class="learning-event-detail">
-            {% if recordings %}<ul>{% for key in recordings %}<li>{{ event_view.track(learning.tracks[key]) }}</li>{% endfor %}</ul>{% endif %}
+            {% if recordings %}<ul>{% for key in recordings %}<li data-curve-recording="{{ learning.tracks[key].recording_id or '' }}" data-curve-video="{{ learning.tracks[key].video_id or '' }}">{{ event_view.track(learning.tracks[key]) }}</li>{% endfor %}</ul>{% endif %}
             <p>{% if event.strength %}Favors {{ 'more' if event.direction > 0 else 'less' }} music like this. Its influence on recommendations for similar songs is {{ '%.3g'|format(event.strength) }} now, compared with {{ '%.3g'|format(event.original) }} when recorded. These numbers compare the strength of different activities; {{ '%.0f'|format(event.strength / event.original * 100) }}% of this one's original effect remains.
               {% else %}No effect on recommendations{% endif %}</p>
             {% if event.day %}<p>{{ {'ytm_history': 'YouTube Music history', 'spotify': 'Spotify history', 'spotify_export': 'Spotify history'}[event.source]|default('Imported history') }} · Only the day was recorded. This play affects recommendations {{ '%.0f'|format(event.confidence * 100) }}% as much as a play with an exact time.</p>{% endif %}
@@ -113,7 +113,7 @@
 
   <section class="learning-activity" aria-labelledby="learning-progress-title">
     <div class="learning-section-head"><h2 id="learning-progress-title">Preference activity</h2><span class="learning-context">Most recent activity first</span></div>
-    <p class="learning-note">{% if learning.dated %}The cards list preference activity by the last day you listened or made a choice. Each dial shows retained weighted daily votes as a percentage of the {{ learning.support_capacity }}-vote capacity, with the vote count beneath it. At most one vote counts per day. It measures activity, not recommendation strength. Repeated activity across at least three days, including a like or confirmed/repeated choice, can change recommendations. Finishing an automatically queued song counts half as much as playing one yourself.
+    <p class="learning-note">{% if learning.dated %}The cards list preference activity by the last day you listened or made a choice. Each dial shows retained weighted daily votes as a percentage of the {{ learning.support_capacity }}-vote capacity, with the vote count beneath it. At most one vote counts per day. It measures activity, not recommendation strength.
       {% else %}Earlier listening and choices are shown while lasting preferences are updated.{% endif %}</p>
     <div class="learning-cards learning-progress-cards">
       {% for group in learning.groups %}

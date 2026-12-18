@@ -1,14 +1,7 @@
 """Feedback changes publish once after complete repository writes, without triggers."""
-from contextlib import closing
-from dataclasses import replace
 
 import pytest
 
-from tests.genre_catalog_support import bound_catalog
-from tests.core.predecessor_catalog import seed_entry
-from yt_playlist.composition.store import Store
-from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import remove_feedback_write_triggers as upgrade
 from yt_playlist.core.rating_feedback import Rating
 from tests import catalog_write_support as catalog_writes
 from yt_playlist.repos import artist_catalog, rating_observations
@@ -22,45 +15,6 @@ def recording(store, video='v'):
     store.tracks.upsert_track(video, video, 'Artist')
     key = store.tracks.identity_key_for_video(video)
     return key, store.tracks.recording_for_source(video)
-
-
-def test_upgrade_preserves_feedback_and_pending_work_and_rolls_back(tmp_path, monkeypatch):
-    monkeypatch.setattr(regular, 'CHANGES', regular.CHANGES[:311])
-    bound_catalog(monkeypatch)
-    store = Store(tmp_path / 'upgrade310.db')
-    with closing(store.conn) as conn:
-        with conn.atomic():
-            schema_bootstrap.install_release(conn, 1.)
-        with monkeypatch.context() as old:
-            old.setattr(regular, 'CHANGES', regular.CHANGES[:310])
-            migrate(conn)
-            store.init_schema()
-        seed_entry(conn, 'v', 'v', 'Artist')
-        key = 'v|artist'
-        store.rec_model.record_feedback('suggest', key, 'not_now', reason='vibe', scope='scope', until=30., now=10.)
-        tables = ('rec_feedback', 'recordings', 'settings', 'schema_changes', 'content_refreshes')
-        before = {table: list(map(tuple, conn.execute(f'SELECT * FROM {table}'))) for table in tables}
-        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
-        change = regular.CHANGES[310]
-
-        def interrupted(connection, context):
-            change.apply(connection, context)
-            raise RuntimeError('interrupted removal')
-
-        with monkeypatch.context() as failure:
-            failure.setattr(regular, 'CHANGES', (*regular.CHANGES[:310], replace(change, apply=interrupted)))
-            with pytest.raises(RuntimeError, match='interrupted removal'):
-                migrate(conn)
-        assert dict(conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) == triggers
-        migrate(conn)
-        remaining = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
-        assert set(triggers) - remaining == set(upgrade.NAMES)
-        assert len(remaining) == 301
-        for table, values in before.items():
-            after = list(map(tuple, conn.execute(f'SELECT * FROM {table}')))
-            assert (after[:-1] if table == 'schema_changes' else after) == values
-        store.init_schema()
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 @pytest.mark.parametrize('kind', ['dismiss', 'not_now', 'mute'])
