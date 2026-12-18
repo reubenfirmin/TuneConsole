@@ -323,12 +323,19 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     }).catch(e => warn("Navigate failed", e));
   }
 
-  async function stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex) {
+  async function stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex, desired = null) {
     const message = {type: "next", videoId};
     if (brandId !== undefined) message.brandId = brandId;
     if (ratingAdvance === true) message.ratingAdvance = true;
     if (playlist !== undefined) message.playlist = playlist;
     if (queueIndex !== undefined) message.queueIndex = queueIndex;
+    if (desired?.targetVideoId && desired?.targetPlaylist) {
+      message.targetVideoId = desired.targetVideoId;
+      message.targetPlaylist = desired.targetPlaylist;
+      if (Number.isSafeInteger(desired.targetIndex)) message.targetIndex = desired.targetIndex;
+      if (Array.isArray(desired.videoIds)) message.videoIds = desired.videoIds;
+      if (Array.isArray(desired.videoIdGroups)) message.videoIdGroups = desired.videoIdGroups;
+    }
     // One ID names one navigation, including retries after worker restart.
     message.intentId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await seeking.cancel();
@@ -336,8 +343,8 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     return () => skipping.tick();
   }
 
-  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex) {
-    const run = await stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex);
+  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex, desired = null) {
+    const run = await stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex, desired);
     return run();
   }
 

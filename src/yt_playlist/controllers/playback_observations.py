@@ -5,6 +5,7 @@ import json
 import math
 
 from yt_playlist.core.player_frames import PLAYBACK_KINDS, CURATION_KINDS, _curation_fields, _PAYLOAD_EXTRAS, _RATE_STATUS, _BODY_CAP
+from yt_playlist.library.playback_context import normalize_playlist_id
 from yt_playlist.util.matching import identity_key
 
 
@@ -68,12 +69,22 @@ def player_snapshot(msg, previous=None):
         elif previous and previous.get('video_id') == snapshot['video_id'] and key in previous:
             snapshot[key] = previous[key]
     item = msg.get('queueItem')
+    item_playlist = normalize_playlist_id(item.get('playlist') if isinstance(item, dict) else '')
+    snapshot_playlist = normalize_playlist_id(snapshot.get('playlist_ytm_id') or '')
     if (snapshot['video_id'] and isinstance(item, dict) and isinstance(item.get('videoId'), str)
-            and 0 < len(item['videoId']) <= 128 and item.get('playlist')
-            and item['playlist'] == snapshot.get('playlist_ytm_id')):
-        snapshot['queue_item'] = {'video_id': item['videoId'], 'playlist': item['playlist']}
+            and 0 < len(item['videoId']) <= 128 and item_playlist
+            and item_playlist == snapshot_playlist):
+        queue_item = {'video_id': item['videoId'], 'playlist': item['playlist']}
+        if isinstance(item.get('videoIds'), list):
+            video_ids = list(dict.fromkeys(
+                vid for vid in (item['videoId'], *item['videoIds'])
+                if isinstance(vid, str) and 0 < len(vid) <= 128
+            ))[:8]
+            if len(video_ids) > 1:
+                queue_item['video_ids'] = video_ids
         if type(item.get('index')) is int and 0 <= item['index'] < 100000:
-            snapshot['queue_item']['index'] = item['index']
+            queue_item['index'] = item['index']
+        snapshot['queue_item'] = queue_item
     return snapshot
 
 

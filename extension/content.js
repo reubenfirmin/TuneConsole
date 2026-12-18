@@ -7,7 +7,7 @@
 (() => {
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
-  const RECEIVER_REVISION = 37;
+  const RECEIVER_REVISION = 38;
   const targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
@@ -104,7 +104,8 @@
     return {ok: true};
   };
 
-  const requestNext = ({videoId, intentId, ratingAdvance = false}, snapshot) => {
+  const requestNext = (msg, snapshot) => {
+    const {videoId, intentId, ratingAdvance = false} = msg;
     if (!videoId || !snapshot || snapshot.videoId !== videoId) {
       return {ok: false, error: "The playing song changed. Try again."};
     }
@@ -114,9 +115,17 @@
     const onResult = event => {
       if (event.detail?.intentId === intentId) status = event.detail.status;
     };
+    const detail = {videoId, intentId};
+    if (msg.targetVideoId && msg.targetPlaylist) {
+      detail.targetVideoId = msg.targetVideoId;
+      detail.targetPlaylist = msg.targetPlaylist;
+      if (Number.isSafeInteger(msg.targetIndex)) detail.targetIndex = msg.targetIndex;
+      if (Array.isArray(msg.videoIds)) detail.videoIds = msg.videoIds;
+      if (Array.isArray(msg.videoIdGroups)) detail.videoIdGroups = msg.videoIdGroups;
+    }
     window.addEventListener('tc-next-result', onResult);
     try {
-      window.dispatchEvent(new CustomEvent('tc-next', {detail: {videoId, intentId}}));
+      window.dispatchEvent(new CustomEvent('tc-next', {detail}));
     } finally {
       window.removeEventListener('tc-next-result', onResult);
     }

@@ -47,6 +47,8 @@ import pytest
     "non_selected_counterpart_synced", "player_substituted_slot_matches_and_learns_alias",
     "next_counterpart_uses_saved_video", "force_refresh_bypasses_8s_cooldown",
     "video_id_groups_alias_sync",
+    "backend_target_unowned", "backend_target_substituted", "loaded_queue_preserves_handles",
+    "stale_index_omitted", "playlist_prefix_normalized", "unowned_builtin_next",
 ])
 def test_radio_native_refresh_and_playlist_view(scenario):
     node = shutil.which("node")
@@ -66,6 +68,9 @@ let expected = ['v1', 'v2', 'v3', 'v4'];
 let selected = null, counterpart = null, savedIndex;
 let rowCounterparts = {};
 let rowPlaylists = {};
+let rowSetIds = {};
+let rowParams = {};
+let builtinNextCalls = 0;
 let videoIdGroups = null;
 if (scenario === 'non_selected_counterpart_synced' || scenario === 'next_counterpart_uses_saved_video') {
   expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE'];
@@ -169,6 +174,7 @@ const api = {
   getVideoData: () => ({video_id: current}), getPlaylistId: () => playlist,
   // Deliberately disagree with the native application queue.
   getPlaylist: () => expected,
+  ...(scenario === 'unowned_builtin_next' ? {nextVideo() { builtinNextCalls++; }} : {}),
   playVideo: forbidden, pauseVideo: forbidden, seekTo: forbidden,
   loadPlaylist: forbidden, loadVideoById: forbidden,
 };
@@ -184,7 +190,9 @@ const queue = {queue: {store: {store: {getState: () => ({queue: available ? {
   items: nativeIds.map((id, i) => {
     const item = {playlistPanelVideoRenderer: {videoId: id,
       navigationEndpoint: {watchEndpoint: {playlistId: i in rowPlaylists ? rowPlaylists[i] : nativePlaylist,
-        ...(i === selected ? {index: savedIndex} : {})}}}};
+        ...(rowSetIds[i] ? {videoId: id, playlistSetVideoId: rowSetIds[i]} : {}),
+        ...(rowParams[i] ? {params: rowParams[i]} : {}),
+        ...(i === selected ? {index: savedIndex} : (rowSetIds[i] || rowParams[i]) ? {videoId: id, index: i} : {})}}}};
     if (i === selected) return {playlistPanelVideoWrapperRenderer: {
       primaryRenderer: item, counterpart: scenario === 'malformed_counterpart' ? {contents: []} : [
         ...(counterpart ? [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: counterpart}}}] : []),
@@ -345,12 +353,17 @@ if (scenario.startsWith('omitted_')) {
     paused: false, brandKnown: true, brandId: ''});
   assert.equal(observer.update(frame).mismatch, 'native[46]=Nim2CLdJ-0M saved[46]=9IqCAFk22Kc');
   sample();
-  if (scenario !== 'omitted_sample') {
-    video.ended = true;
-    listeners.find(l => l.type === 'ended').callback({target: video, stopImmediatePropagation() {}});
-    assert.equal(navigations.length, 1);
-    video.ended = false;
+  if (scenario === 'omitted_sample') {
+    current = endpoint.watchEndpoint.videoId = expected[47];
+    selected = savedIndex = 46;
+    assert.equal(sample(), false);
+    assert.equal(navigations.length, 0, 'unprompted song changes must never snap playback back');
+    process.exit(0);
   }
+  video.ended = true;
+  listeners.find(l => l.type === 'ended').callback({target: video, stopImmediatePropagation() {}});
+  assert.equal(navigations.length, 1);
+  video.ended = false;
   current = endpoint.watchEndpoint.videoId = scenario === 'omitted_healthy' ? expected[46] : expected[47];
   selected = savedIndex = 46;
   if (scenario === 'omitted_stop') observer.cancel();
@@ -389,7 +402,7 @@ if (scenario.startsWith('omitted_')) {
     process.exit(0);
   }
   assert.equal(sample(), true);
-  assert.equal(navigations.length, scenario === 'omitted_sample' ? 1 : 2);
+  assert.equal(navigations.length, 2);
   assert(navigations.every(n => n.watchEndpoint.videoId === expected[46]));
   assert.equal(navigations.at(-1).watchEndpoint.index, undefined, 'avoid the stale native index');
   assert.equal(navigations.at(-1).watchEndpoint.playlistId, playlist);
@@ -404,6 +417,77 @@ if (scenario.startsWith('omitted_')) {
   assert.equal(sample(), false);
   observer.update({...frame, enforceNext});
   assert.equal(navigations.length, attempts, 'late recovery must not restart a completed or expired transition');
+  process.exit(0);
+}
+
+if (scenario === 'backend_target_unowned') {
+  listeners.find(l => l.type === 'tc-next').callback({detail: {
+    intentId: 'b1', videoId: current,
+    targetVideoId: 'v3', targetPlaylist: 'PLSESSION', targetIndex: 2, videoIds: expected,
+  }});
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: 'v3', playlistId: 'PLSESSION', index: 2});
+  process.exit(0);
+}
+if (scenario === 'backend_target_substituted') {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  observer.update({playlist: 'PLSESSION', videoIds: expected, advanceFrom: {indices: [0, 1, 2], brandId: ''}});
+  current = 'unmapped-underworld-alt';
+  listeners.find(l => l.type === 'tc-next').callback({detail: {
+    intentId: 'b2', videoId: current,
+    targetVideoId: 'v3', targetPlaylist: 'PLSESSION', targetIndex: 2, videoIds: expected,
+  }});
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.equal(navigations[0].watchEndpoint.videoId, 'v3');
+  process.exit(0);
+}
+if (scenario === 'loaded_queue_preserves_handles') {
+  nativeIds = expected;
+  selected = 1;
+  savedIndex = 1;
+  rowSetIds[2] = 'set-v3';
+  rowParams[2] = 'params-v3';
+  listeners.find(l => l.type === 'tc-next').callback({detail: {
+    intentId: 'h1', videoId: current,
+    targetVideoId: 'v3', targetPlaylist: 'PLSESSION', targetIndex: 2, videoIds: expected,
+  }});
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.deepEqual(navigations[0].watchEndpoint, {
+    videoId: 'v3', playlistId: 'PLSESSION', index: 2,
+    playlistSetVideoId: 'set-v3', params: 'params-v3',
+  });
+  process.exit(0);
+}
+if (scenario === 'stale_index_omitted') {
+  // Loaded queue has 'v2' sitting at target.index 2; omit index rather than restarting 'v2'.
+  nativeIds = ['v1', 'v3', 'v2', 'v4'];
+  selected = 2;
+  savedIndex = 2;
+  listeners.find(l => l.type === 'tc-next').callback({detail: {
+    intentId: 's1', videoId: current,
+    targetVideoId: 'v3', targetPlaylist: 'PLSESSION', targetIndex: 2, videoIds: expected,
+  }});
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: 'v3', playlistId: 'PLSESSION'});
+  process.exit(0);
+}
+if (scenario === 'playlist_prefix_normalized') {
+  playlist = 'RDAMPLPLSESSION';
+  nativePlaylist = 'VLPLSESSION';
+  nativeIds = expected;
+  selected = savedIndex = 1;
+  const result = update();
+  assert.equal(result.playback_synced, true);
+  assert.equal(result.refresh, 'confirmed');
+  process.exit(0);
+}
+if (scenario === 'unowned_builtin_next') {
+  available = false;
+  playlist = '';
+  listeners.find(l => l.type === 'tc-next').callback({detail: {intentId: 'u1', videoId: current}});
+  assert.equal(builtinNextCalls, 1);
+  assert.deepEqual(nextResults, ['accepted']);
+  assert.equal(navigations.length, 0);
   process.exit(0);
 }
 

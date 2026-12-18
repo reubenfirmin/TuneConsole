@@ -181,7 +181,7 @@ class Ctx:
             loop = getattr(self.bridge, '_loop', None)
             if loop is None or loop.is_closed():
                 return
-            future = asyncio.run_coroutine_threadsafe(self.playback_commands().controls.skip(
+            future = asyncio.run_coroutine_threadsafe(self.playback_commands().skip(
                 video, account_id=account, rating_advance=True,
                 playlist=playlist, queue_index=queue_index), loop)
             try:

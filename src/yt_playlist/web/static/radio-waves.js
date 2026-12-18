@@ -7,8 +7,10 @@ const lighting = `
   uniform vec3 hub;
   uniform float radius;
   uniform vec4 beams[2];
+  uniform vec2 beamColor;
   uniform vec3 colors[7];
   uniform float phase;
+  uniform float glow;
   varying vec3 world;
 
   vec3 reflected(vec3 ray, vec3 tint, vec3 n, float polish) {
@@ -20,16 +22,20 @@ const lighting = `
 
   vec3 spot(int side, vec3 tint, vec3 n, float polish) {
     vec4 beam = beams[side];
-    vec3 source = vec3(float(side) * viewport.x, -viewport.y, .36 * viewport.y);
-    vec3 aim = vec3(beam.xy * viewport, -.1 * viewport.y);
+    vec3 source = vec3(float(side) * viewport.x, -viewport.y, .44 * viewport.y);
+    vec3 aim = vec3(beam.xy * viewport, -.32 * viewport.y);
     vec3 ray = normalize(source - world);
     float cone = smoothstep(beam.z, .992, dot(ray, normalize(source - aim)));
     return beam.w * cone * reflected(ray, mix(tint, vec3(1.), .14), n, polish);
   }
 
+  float depthCue(float z) {
+    return mix(.74, 1.12, smoothstep(-.62 * viewport.y, -.06 * viewport.y, z));
+  }
+
   vec3 illuminate(vec3 n, float polish) {
-    vec3 left = mix(colors[2], colors[3], .42);
-    vec3 right = mix(colors[1], colors[4], .42);
+    vec3 left = mix(colors[2], mix(colors[3], colors[5], beamColor.x), .32 + .52 * beamColor.x);
+    vec3 right = mix(colors[1], mix(colors[4], colors[6], glow * beamColor.y), .32 + .52 * beamColor.y);
     return spot(0, left, n, polish) + spot(1, right, n, polish);
   }
 
@@ -81,8 +87,10 @@ const vertexShader = `
     along = point.w;
     vec3 prev = texelFetch(lines, ivec2(left, cell.y), 0).xyz;
     vec3 next = texelFetch(lines, ivec2(right, cell.y), 0).xyz;
-    vec3 tangent = normalize(next - prev);
-    vec3 side = normalize(cross(tangent, vec3(0., 0., 1.)));
+    vec3 seg = next - prev;
+    vec3 tangent = normalize(length(seg) > 1e-4 ? seg : vec3(1., 0., 0.));
+    vec3 planar = cross(tangent, vec3(0., 0., 1.));
+    vec3 side = normalize(length(planar) > 1e-4 ? planar : vec3(0., 1., 0.));
     vec3 face = cross(side, tangent);
     float t = position.x / float(end);
     row = position.y;
@@ -106,7 +114,7 @@ const vertexShader = `
 
 const fragmentShader = lighting + coverShader + `
   uniform float strength;
-  uniform float glow;
+  uniform float strandWeight;
   varying vec3 profile;
   varying vec3 normalWorld;
   varying vec3 widthAxis;
@@ -124,7 +132,7 @@ const fragmentShader = lighting + coverShader + `
     vec3 light = illuminate(normal, 54.);
     float shine = max(light.b, max(light.r, light.g));
     vec3 ink = mix(colors[2], colors[1], smoothstep(.2, .8, x));
-    float opacity = edge * (.105 + .34 * shine);
+    float opacity = edge * (.075 + .39 * shine);
     // Keep one pigment per contour through its twists and crossings.
     // The last four colors dissolve with the cover and its spotlights.
     vec3 pigment = colors[3 + int(mod(row, 4.))];
@@ -147,13 +155,106 @@ const fragmentShader = lighting + coverShader + `
         (.03 + strip.a * .13 + .24 * shine + .085 * bevel + .04 * profile.z);
       opacity = mix(opacity, sheet * mix(1., .09 + 1.28 * threads, profile.y), profile.x);
     }
-    opacity *= alpha * strength;
+    opacity *= alpha * strength * mix(.62, 1., strandWeight);
     if (opacity < .006) discard;
     // Keep the brightest highlights clear of the Home navigation text.
     float top = smoothstep(.0, .13, -world.y / viewport.y);
-    vec3 lit = ink * (.46 + .48 * light) + .22 * light;
-    lit += glow * (ink * (.13 + .08 * light) - .10 * light);
-    gl_FragColor = vec4(lit, min(.72, opacity) * (.24 + .76 * top));
+    float depthMod = depthCue(world.z);
+    vec3 lit = (ink * (.26 + .62 * light) + .26 * light) * depthMod;
+    lit += glow * (ink * (.11 + .12 * light) - .09 * light) * depthMod;
+    gl_FragColor = vec4(lit, min(.78, opacity) * (.24 + .76 * top));
+  }
+`;
+
+const surfaceVertexShader = `
+  uniform sampler2D lines;
+  uniform float surfaceClosed;
+  varying vec3 world;
+  varying vec3 surfaceNormal;
+  varying float vFrac;
+  flat varying float bandIndex;
+  varying float along;
+  varying float uCoord;
+  varying float bandSpan;
+  void main() {
+    int k = int(position.x);
+    int b = int(position.y);
+    int rowsCount = textureSize(lines, 0).y;
+    int end = textureSize(lines, 0).x - 1;
+    int left = k == 0 ? end - 1 : k - 1;
+    int right = k == end ? 1 : k + 1;
+    int rowA = b;
+    int rowB = (b + 1) % rowsCount;
+    vec4 ptA = texelFetch(lines, ivec2(k, rowA), 0);
+    vec4 ptB = texelFetch(lines, ivec2(k, rowB), 0);
+    int activeRow = position.z > .5 ? rowB : rowA;
+    int vDown = activeRow > 0 ? activeRow - 1 : (surfaceClosed > .5 ? rowsCount - 1 : 0);
+    int vUp = activeRow < rowsCount - 1 ? activeRow + 1 : (surfaceClosed > .5 ? 0 : rowsCount - 1);
+    vec3 pL = texelFetch(lines, ivec2(left, activeRow), 0).xyz;
+    vec3 pR = texelFetch(lines, ivec2(right, activeRow), 0).xyz;
+    vec3 pD = texelFetch(lines, ivec2(k, vDown), 0).xyz;
+    vec3 pU = texelFetch(lines, ivec2(k, vUp), 0).xyz;
+    vec3 dPu = pR - pL;
+    vec3 dPv = pU - pD;
+    vec3 rawN = cross(dPu, dPv);
+    surfaceNormal = length(rawN) > 1e-4 ? normalize(rawN) : vec3(0., 0., 1.);
+    world = mix(ptA.xyz, ptB.xyz, position.z);
+    bandSpan = length(ptB.xyz - ptA.xyz);
+    vFrac = position.z;
+    bandIndex = float(b);
+    along = mix(ptA.w, ptB.w, position.z);
+    uCoord = position.x / float(end);
+    gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
+  }
+`;
+
+const surfaceFragmentShader = lighting + coverShader + `
+  uniform float strength;
+  uniform float surfaceBands[14];
+  uniform float surfaceClosed;
+  uniform float surfaceFacet;
+  uniform vec2 surfaceWave;
+  varying vec3 surfaceNormal;
+  varying float vFrac;
+  flat varying float bandIndex;
+  varying float along;
+  varying float uCoord;
+  varying float bandSpan;
+  void main() {
+    if (bandIndex > 12.5 && surfaceClosed < .01) discard;
+    float bandOpen = surfaceBands[int(bandIndex)];
+    if (bandOpen < .008) discard;
+    float spanMask = 1. - smoothstep(.32 * viewport.y, .58 * viewport.y, bandSpan);
+    if (spanMask < .01) discard;
+    float localOpen = clamp(bandOpen * 1.25 -
+      .25 * (.5 + .5 * sin(6.2831853 * uCoord * 3. + bandIndex * 1.3 + surfaceWave.x)) * (1. - bandOpen), 0., 1.);
+    float edgeDist = min(vFrac, 1. - vFrac) * 2.;
+    float bridge = (1. - smoothstep(max(0., localOpen - .18), localOpen + .02, edgeDist)) * spanMask;
+    if (bridge < .008) discard;
+    vec3 n = normalize(surfaceNormal);
+    vec3 viewDir = normalize(cameraPosition - world);
+    if (dot(n, viewDir) < 0.) n = -n;
+    vec3 light = illuminate(n, mix(36., 72., surfaceFacet)) + .32 * recordLight(n, 28.);
+    float fresnel = pow(1. - max(0., dot(n, viewDir)), 2.2);
+    float depthMod = depthCue(world.z);
+    float x = world.x / viewport.x;
+    vec3 baseInk = mix(colors[2], colors[1], smoothstep(.2, .8, x));
+    vec3 pigment = colors[3 + int(mod(bandIndex, 4.))];
+    vec3 ink = mix(baseInk, pigment, .92 * glow);
+    float u = 1. - abs(2. * fract(along * .25) - 1.);
+    float v = (mod(bandIndex, 4.) + vFrac) / 4.;
+    vec4 strip = coverAt(vec2(u, v), .26 * x);
+    float high = max(strip.r, max(strip.g, strip.b));
+    float chroma = high - min(strip.r, min(strip.g, strip.b));
+    vec3 printColor = mix(ink * high, strip.rgb, .10 + .90 * smoothstep(.02, .34, chroma));
+    ink = mix(ink, printColor, strip.a * .78);
+    float ridge = (1. - smoothstep(0., .09, min(vFrac, 1. - vFrac))) * surfaceFacet;
+    float shine = max(light.r, max(light.g, light.b));
+    vec3 lit = (ink * (.28 + .68 * light) + .20 * light +
+      .24 * fresnel * mix(ink, recordTint(), .4) + .20 * ridge * mix(ink, vec3(1.), .4)) * depthMod;
+    float top = smoothstep(.0, .13, -world.y / viewport.y);
+    float alpha = bridge * (.11 + .26 * shine + .22 * fresnel + .08 * glow + .08 * surfaceFacet + .08 * ridge) * strength;
+    gl_FragColor = vec4(lit, min(.64, alpha) * (.24 + .76 * top));
   }
 `;
 
@@ -162,6 +263,7 @@ const vinylShader = lighting + coverShader + `
   uniform float hole;
   uniform float labelRadius;
   uniform vec4 warp;
+  uniform vec4 warpMorph;
   #ifdef SATELLITE
     varying vec2 face;
     varying float faceSide;
@@ -180,7 +282,7 @@ const vinylShader = lighting + coverShader + `
     #ifdef SATELLITE
     float groove = sin(r * 42.);
     #else
-    float groove = sin(r * 119. * .99);
+    float groove = sin(r * 155.);
     #endif
     float glint = sin(atan(p.y, p.x) * 2. + phase * 9.);
     vec3 n = normalize(vec3(radial * (.36 * groove + .17 * glint), 1.));
@@ -203,13 +305,16 @@ const vinylShader = lighting + coverShader + `
     float extent = clamp((r - inner) / (outer - inner), 0., 1.);
     // Slowly turn the distortion through the label. Pin both boundaries
     // so the whole image stays visible as the interior stretches.
-    float theta = atan(p.y,p.x);
-    float bend = sin(3.141593*extent);
-    float turn = warp.z * bend * sin(2.*theta + warp.x);
-    extent += warp.w * bend * sin(3.*theta - warp.y);
-    vec2 dir = vec2(cos(theta+turn),sin(theta+turn));
+    float theta = atan(p.y, p.x);
+    float bend = sin(3.141593 * extent);
+    float angularWave = cos(warpMorph.x) * sin(2.*theta + warp.x) + sin(warpMorph.x) * sin(3.*theta - warp.y);
+    float radialWave = cos(warpMorph.y) * sin(3.*theta - warp.y) + sin(warpMorph.y) * sin(4.*theta + warp.x);
+    float turn = warp.z * bend * angularWave + warpMorph.z * bend;
+    float warpedExtent = clamp((extent > 0. ? pow(extent, 1. + warpMorph.w * .2) : 0.) + warp.w * bend * radialWave, 0., 1.);
+    vec2 dir = vec2(cos(theta + turn), sin(theta + turn));
     vec2 square = dir / max(abs(dir.x), abs(dir.y));
-    vec4 label = coverAt(.5 + .5 * extent * square, .13 + .13 * p.x);
+    vec2 mapped = mix(dir, square, .65 + .35 * cos(warpMorph.x - warpMorph.y));
+    vec4 label = coverAt(.5 + .5 * warpedExtent * mapped, .13 + .13 * p.x);
     float band = smoothstep(inner - .012, inner, r) * (1. - smoothstep(outer-.012, outer, r));
     gl_FragColor = vec4(mix(vinyl, label.rgb, band * label.a * .96), 1.);
     #endif
@@ -217,7 +322,6 @@ const vinylShader = lighting + coverShader + `
 `;
 
 const haloShader = lighting + `
-  uniform float glow;
   void main() {
     vec2 p = (world.xy - hub.xy) / radius;
     float haze = exp(-7. * max(0., length(p) - 1.));
@@ -283,239 +387,423 @@ function accents(image, palette) {
   return colors;
 }
 
-// Each pair winds around one vertical axis. The second pair marks the
-// playing stream while the listener previews another one.
-function createHelix(uniforms) {
-  const vertices = [], indices = [], sides = 12, segments = 240;
-  // A turn spans about two diameters. Offset the strands from opposite
-  // poles so their folds alternate between a narrow and a wide groove.
-  // Ten turns per 720-second artwork cycle rotate the entire pair about Y.
-  const radians = 12*Math.PI, coilRadius = .038;
-  const winding = `
-    float angleAt(float t, float side) {
-      float a = t*${radians};
-      return a + phase*10. + side*(.44 + .21*sin(a/4.));
-    }
-    float slopeAt(float t, float side) {
-      return ${radians}*(1. + side*.0525*cos(t*${radians}/4.));
-    }`;
-  for (let strand = 0; strand < 4; strand++) {
+// Physically modelled 3D double helix, glass cylinder, metallic fittings,
+// real bottom SpotLight casting shadow-map shadows, and real record PointLight.
+function buildHelixGeometry() {
+  const vertices = [], normals = [], matUs = [], strandSides = [], indices = [];
+  const coilRadius = .040, halfWidth = .0105, thickness = .0032;
+  const pitch = 1 / 6, radians = 12 * Math.PI;
+  const dMin = -0.06, dMax = 8.5, segments = 1280, sides = 12;
+  for (const side of [1, -1]) {
+    const baseVertex = vertices.length / 3;
     for (let k = 0; k <= segments; k++) {
+      const d = dMin + (dMax - dMin) * (k / segments);
+      const a = d * radians;
+      const dAngle = 1 + side * .04 * Math.cos(a / 4);
+      const angle = a + side * (.52 + .16 * Math.sin(a / 4));
+      const rx = side * Math.cos(angle), rz = side * Math.sin(angle);
+      const cx = coilRadius * rx, cy = -d, cz = coilRadius * rz;
+      // Tangent in the direction of increasing k (downward along -Y, spiraling by dAngle):
+      let tx = -coilRadius * side * Math.sin(angle) * dAngle;
+      let ty = -1 / radians;
+      let tz = coilRadius * side * Math.cos(angle) * dAngle;
+      const tLen = Math.hypot(tx, ty, tz) || 1;
+      tx /= tLen; ty /= tLen; tz /= tLen;
+      // lateral = cross(radial, tangent)
+      const lx = -rz * ty;
+      const ly = rz * tx - rx * tz;
+      const lz = rx * ty;
       for (let j = 0; j < sides; j++) {
-        const a = vertices.length/3, b = j === sides-1 ? a+1-sides : a+1;
-        vertices.push(k/segments, strand, j*2*Math.PI/sides);
-        if (k < segments) indices.push(a,b,a+sides, b,b+sides,a+sides);
+        const theta = j * 2 * Math.PI / sides;
+        const c = Math.cos(theta), s = Math.sin(theta);
+        vertices.push(
+          cx + rx * (thickness * s) + lx * (halfWidth * c),
+          cy + ly * (halfWidth * c),
+          cz + rz * (thickness * s) + lz * (halfWidth * c),
+        );
+        let nx = rx * (halfWidth * s) + lx * (thickness * c);
+        let ny = ly * (thickness * c);
+        let nz = rz * (halfWidth * s) + lz * (thickness * c);
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        normals.push(nx / nLen, ny / nLen, nz / nLen);
+        matUs.push(a);
+        strandSides.push(side);
+        if (k < segments) {
+          const cur = baseVertex + k * sides + j;
+          const nxtJ = baseVertex + k * sides + ((j + 1) % sides);
+          const below = cur + sides;
+          const belowNxtJ = nxtJ + sides;
+          // Outward CCW winding: (pos(k, j+1) - pos(k, j)) x (pos(k+1, j) - pos(k, j))
+          indices.push(cur, nxtJ, below, nxtJ, belowNxtJ, below);
+        }
       }
     }
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setIndex(indices);
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
-  // The ribbon and glass use the same moving light positions.
-  const lamps = winding + `
-    uniform vec4 helix;
-    uniform float drift;
-    // In tube coordinates t=1 is the lower fitting. Illuminate a widening
-    // cone along the axis, attenuating with distance from that fitting.
-    float beam(float radial, float t) {
-      float rise = 1.-t;
-      float width = helix.w*(.015 + .014*rise);
-      return exp(-1.6*radial*radial/(width*width))/(1.+.68*rise*rise);
+  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setAttribute('matU', new THREE.Float32BufferAttribute(matUs, 1));
+  geometry.setAttribute('strandSide', new THREE.Float32BufferAttribute(strandSides, 1));
+  return {geometry, pitch, radians};
+}
+
+function createPoolAlphaTexture() {
+  const w = 128, h = 128;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  const img = g.createImageData(w, h);
+  for (let py = 0; py < h; py++) {
+    const v = 1 - py / (h - 1); // 0 at bottom lip, 1 at top
+    const vy = Math.max(0, (v - .05) / .95);
+    const fadeY = Math.exp(-3.4 * vy * vy) * (1 - THREE.MathUtils.smoothstep(vy, .72, 1));
+    for (let px = 0; px < w; px++) {
+      const u = (px / (w - 1)) * 2 - 1;
+      const fadeX = 1 - THREE.MathUtils.smoothstep(Math.abs(u), .32, 1);
+      const a = Math.round(255 * Math.min(1, 1.05 * fadeY * fadeX));
+      const off = 4 * (py * w + px);
+      img.data[off] = img.data[off + 1] = img.data[off + 2] = a;
+      img.data[off + 3] = 255;
     }
-    float lightFromWire(vec3 p, float side) {
-      float delta = mod(p.y*helix.w - side*drift + 2.5, 5.) - 2.5;
-      float t = p.y - delta/helix.w;
-      float angle = angleAt(t,side);
-      vec2 source = side*${coilRadius}*helix.w*vec2(cos(angle), sin(angle));
-      vec2 gap = p.xz-source;
-      float fade = smoothstep(0., 5., min(t, 1.-t)*helix.w);
-      return fade*exp(-.13*(dot(gap,gap) + delta*delta));
+  }
+  g.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createGlassFrostMaps() {
+  const w = 8, h = 128;
+  const makeMap = sample => {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const g = c.getContext('2d');
+    const img = g.createImageData(w, h);
+    for (let py = 0; py < h; py++) {
+      const v = 1 - py / (h - 1);
+      const frost = Math.pow(Math.max(0, 1 - v / .38), 1.8);
+      const val = Math.round(255 * sample(frost));
+      for (let px = 0; px < w; px++) {
+        const off = 4 * (py * w + px);
+        img.data[off] = img.data[off + 1] = img.data[off + 2] = val;
+        img.data[off + 3] = 255;
+      }
     }
-    float spill(vec3 p) {
-      return lightFromWire(p, 1.) + lightFromWire(p, -1.);
-    }`;
-  const vertexShader = 'uniform float phase;\n' + winding + `
-    uniform vec4 helix;
-    uniform float glassRadius;
-    uniform float radius;
-    varying vec3 world;
-    varying vec3 surface;
-    varying vec3 toLamp;
-    varying float across;
-    varying float flow;
-    varying float facing;
-    flat varying float ghost;
-    void main() {
-      ghost = step(1.5, position.y);
-      float side = 1. - 2.*mod(position.y, 2.);
-      float t = position.x;
-      float angle = angleAt(t,side);
-      vec3 radial = side*vec3(cos(angle), 0., sin(angle));
-      float coil = ${coilRadius}*helix.w;
-      // Flatten the cross-section against the cylinder. Its wide face
-      // rolls away at the sides, exposing the unlit back of the ribbon.
-      float pitch = coil*slopeAt(t,side);
-      vec3 tangent = normalize(vec3(-radial.z*pitch, -helix.w, radial.x*pitch));
-      vec3 lateral = cross(radial,tangent);
-      float halfWidth = helix.w*mix(.0085,.005,ghost);
-      float thickness = .43;
-      across = halfWidth*cos(position.z);
-      vec3 local = (coil+thickness*sin(position.z))*radial + across*lateral;
-      toLamp = vec3(0.,(t-1.025)*helix.w,0.) - local;
-      surface = normalize(radial*halfWidth*sin(position.z) + lateral*thickness*cos(position.z));
-      if (ghost < .5) {
-        // Trace the view ray through the cylindrical wall back to this
-        // vertex. The rear strand receives more magnification at the rim.
-        vec2 inside = local.xz/glassRadius;
-        float x = inside.x;
-        for (int i = 0; i < 3; ++i) {
-          vec2 wall = vec2(x, sqrt(1.-x*x));
-          vec2 ray = refract(vec2(0., -1.), wall, 1./1.10);
-          x = clamp(inside.x - ray.x*(inside.y-wall.y)/ray.y, -.99, .99);
-        }
-        local.x = x*glassRadius;
+    g.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  };
+  return {
+    alpha: makeMap(frost => .06 + .14 * frost),
+    roughness: makeMap(frost => .08 + .50 * frost),
+  };
+}
+
+function createEmitterTexture() {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(size / 2, size * .56, 1, size / 2, size * .56, size * .48);
+  grad.addColorStop(0, 'rgba(255,255,255,0.78)');
+  grad.addColorStop(.42, 'rgba(255,255,255,0.28)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createHelix(scene) {
+  const {geometry, pitch, radians} = buildHelixGeometry();
+  const topClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
+  const botClip = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const spinSpeed = 30, cycleTurns = 4; // 1:1 screw ratio: 1 pitch upward per 1 full rotation
+  const MAX_CARRIES = 16, CARRY_BIN_SPAN = 5 * Math.PI;
+  const white = new THREE.Color(1, 1, 1);
+  const fract = x => x - Math.floor(x);
+  const capturedBins = new Map();
+
+  const carryUniforms = {
+    carryOffset: {value: 0},
+    carryPos: {value: Array.from({length: MAX_CARRIES}, () => new THREE.Vector3())},
+    carryRgb: {value: Array.from({length: MAX_CARRIES}, () => new THREE.Color())},
+  };
+  const coilMat = new THREE.MeshStandardMaterial({
+    color: 0xdce4ef,
+    metalness: .38,
+    roughness: .30,
+    clippingPlanes: [topClip, botClip],
+  });
+  // Glue intermittent carried stream highlight directly to the physical strand vertices.
+  coilMat.onBeforeCompile = shader => {
+    shader.uniforms.carryOffset = carryUniforms.carryOffset;
+    shader.uniforms.carryPos = carryUniforms.carryPos;
+    shader.uniforms.carryRgb = carryUniforms.carryRgb;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float matU;\nattribute float strandSide;\nvarying float vMatU;\nvarying float vStrandSide;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvMatU = matU;\nvStrandSide = strandSide;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+uniform float carryOffset;
+uniform vec3 carryPos[16];
+uniform vec3 carryRgb[16];
+varying float vMatU;
+varying float vStrandSide;`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+float carryS = vMatU - carryOffset;
+vec3 carried = vec3(0.0);
+for (int i = 0; i < 16; i++) {
+  if (carryPos[i].z > 0.5 && abs(vStrandSide - carryPos[i].y) < 0.5) {
+    float w = 1.0 - smoothstep(0.38 * 3.14159265, 0.62 * 3.14159265, abs(carryS - carryPos[i].x));
+    carried += w * carryRgb[i];
+  }
+}
+totalEmissiveRadiance += carried * .55;`);
+  };
+  const ghostMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: .24,
+    clippingPlanes: [topClip, botClip],
+  });
+  const coilMesh = new THREE.Mesh(geometry, coilMat);
+  coilMesh.castShadow = true;
+  coilMesh.receiveShadow = true;
+  coilMesh.customDepthMaterial = new THREE.MeshDepthMaterial({
+    depthPacking: THREE.RGBADepthPacking,
+    clippingPlanes: [topClip, botClip],
+  });
+  coilMesh.frustumCulled = false;
+
+  const ghostMesh = new THREE.Mesh(geometry, ghostMat);
+  ghostMesh.frustumCulled = false;
+
+  const capGeo = new THREE.CylinderGeometry(1.06, 1.06, 1, 32, 1, false);
+  const capMat = new THREE.MeshStandardMaterial({
+    color: 0xaab8c8,
+    metalness: .82,
+    roughness: .28,
+    emissive: 0x0d141c,
+  });
+  const topCap = new THREE.Mesh(capGeo, capMat);
+  const botCap = new THREE.Mesh(capGeo, capMat);
+  topCap.renderOrder = botCap.renderOrder = 2;
+
+  const glassGeo = new THREE.CylinderGeometry(1, 1, 1, 32, 1, true);
+  const glassFrost = createGlassFrostMaps();
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x8fb0d0,
+    roughness: 1,
+    roughnessMap: glassFrost.roughness,
+    metalness: .02,
+    clearcoat: .35,
+    clearcoatRoughness: .22,
+    transparent: true,
+    opacity: 1,
+    alphaMap: glassFrost.alpha,
+    side: THREE.FrontSide,
+    depthWrite: false,
+  });
+  const glassMesh = new THREE.Mesh(glassGeo, glassMat);
+  glassMesh.receiveShadow = true;
+  glassMesh.renderOrder = 2;
+
+  const poolAlpha = createPoolAlphaTexture();
+  const poolGeo = new THREE.PlaneGeometry(1.45, .36);
+  poolGeo.translate(0, .18, 0);
+  const poolMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: .72,
+    metalness: .02,
+    alphaMap: poolAlpha,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const poolMesh = new THREE.Mesh(poolGeo, poolMat);
+  poolMesh.rotation.x = .45;
+  poolMesh.receiveShadow = true;
+  poolMesh.renderOrder = 2;
+
+  const emitterTex = createEmitterTexture();
+  const emitterGeo = new THREE.PlaneGeometry(.078, .085);
+  const emitterMat = new THREE.MeshBasicMaterial({
+    map: emitterTex,
+    color: 0xffffff,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  const emitterMesh = new THREE.Mesh(emitterGeo, emitterMat);
+  emitterMesh.renderOrder = 2;
+
+  const spotLight = new THREE.SpotLight(0xffffff, 1, 0, .36, .62, 2);
+  spotLight.castShadow = true;
+  spotLight.shadow.mapSize.set(512, 512);
+  spotLight.shadow.bias = -0.0005;
+
+  const recordLight = new THREE.PointLight(0xffffff, 0, 0, 2);
+
+  const root = new THREE.Group();
+  root.add(coilMesh, ghostMesh, glassMesh, topCap, botCap, emitterMesh, poolMesh);
+  scene.add(root, spotLight, spotLight.target, recordLight);
+
+  const tmpRec = new THREE.Color();
+  let lastUnit = 0;
+
+  function update({connector, phase, viewport, camZ, discPos, radius, slotInk, activeInk, spotRgb, recordRgb}) {
+    const unit = Math.max(1, connector.unit ?? connector.height);
+    const H = connector.height / unit;
+    const glassR = .052;
+    const glassWorldR = glassR * unit;
+    const cz = Math.max(glassWorldR + 6, radius * .15 + glassWorldR);
+    const s = Math.max(.2, 1 - cz / camZ);
+
+    const cx = viewport.x / 2, cy = -viewport.y / 2;
+    const botY2D = -connector.top - connector.height;
+    const topY2D = -connector.top;
+    root.position.set(cx + (connector.x - cx) * s, cy + (botY2D - cy) * s, cz);
+    root.scale.setScalar(s * unit);
+
+    const topWorldY = cy + (topY2D - cy) * s;
+    const botWorldY = root.position.y;
+    const capH = Math.min(7, connector.height * .048) / unit;
+    topClip.constant = topWorldY - .2 * capH * s * unit;
+    botClip.constant = -(botWorldY + .2 * capH * s * unit);
+
+    // True 1:1 screw motion: helix spins around Y AND physically climbs 1 pitch per turn.
+    const screwAngle = phase * spinSpeed;
+    const totalTurns = screwAngle / (2 * Math.PI);
+    const wrappedTurns = ((totalTurns % cycleTurns) + cycleTurns) % cycleTurns;
+    const wrappedCycles = Math.floor(totalTurns / cycleTurns);
+    carryUniforms.carryOffset.value = -wrappedCycles * cycleTurns * 2 * Math.PI;
+
+    const sTop = screwAngle, sBot = H * radians + screwAngle;
+    const minBin = Math.floor((sTop - .65 * Math.PI) / CARRY_BIN_SPAN);
+    const maxBin = Math.floor((sBot + .65 * Math.PI) / CARRY_BIN_SPAN);
+    for (const bin of capturedBins.keys()) {
+      if (bin < minBin - 1 || bin > maxBin + 2) capturedBins.delete(bin);
+    }
+    for (let bin = minBin; bin <= maxBin; bin++) {
+      if (capturedBins.has(bin)) continue;
+      const h1 = fract(Math.sin(bin * 127.1 + 311.7) * 43758.5453);
+      if (h1 <= .45) {
+        capturedBins.set(bin, null);
+      } else {
+        const h2 = fract(Math.sin(bin * 269.5 + 183.3) * 43758.5453);
+        const h3 = fract(Math.sin(bin * 419.2 + 371.9) * 43758.5453);
+        capturedBins.set(bin, {
+          center: (bin + .18 + .64 * h2) * CARRY_BIN_SPAN,
+          side: h3 < .5 ? 1 : -1,
+          color: slotInk.clone().lerp(white, .18).convertSRGBToLinear(),
+        });
       }
-      vec3 point = vec3(mix(helix.x, helix.y, ghost), -helix.z - t*helix.w, .45*radius + 20. - 30.*ghost)
-        + local;
-      point.y = clamp(point.y, -helix.z-helix.w, -helix.z);
-      facing = radial.z;
-      flow = side*t*helix.w;
-      world = vec3(mix(point.xy, cameraPosition.xy, point.z/cameraPosition.z), point.z);
-      gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
-    }`;
-  const fragmentShader = lighting + `
-    uniform float drift;
-    uniform vec4 helix;
-    uniform vec3 streamInk;
-    uniform vec3 activeInk;
-    varying vec3 surface;
-    varying vec3 toLamp;
-    varying float across;
-    varying float flow;
-    varying float facing;
-    flat varying float ghost;
-    void main() {
-      if (ghost > .5) {
-        gl_FragColor = vec4(activeInk, .24);
-        return;
-      }
-      vec3 n = normalize(surface);
-      // The lower lamp grazes the ribbon edges. Thin vinyl transmits
-      // some of the light hitting the opposite face through to the LEDs.
-      vec3 ray = normalize(toLamp);
-      float incidence = dot(n,ray);
-      float through = max(0., -incidence);
-      float direct = max(0., incidence);
-      float falloff = 1./(1.+.8*length(toLamp)/helix.w);
-      float front = smoothstep(-.14,.24,facing);
-      float d = length(vec2((mod(flow-drift+2.5,5.)-2.5)*1.25, across));
-      float led = 1.-smoothstep(.52,1.25,d);
-      vec3 pearl = vec3(.82,.96,1.);
-      vec3 lamp = mix(streamInk,recordTint(),.3);
-      vec3 ribbon = lamp*falloff*(1.35*direct + .6*through);
-      ribbon += .16*recordLight(n, 28.);
-      ribbon += .13*streamInk*exp(-.19*d*d)*front;
-      ribbon = mix(ribbon,pearl+.16*streamInk,led*front);
-      gl_FragColor = vec4(ribbon, 1.);
-    }`;
-  const coil = new THREE.Mesh(geometry, new THREE.ShaderMaterial({uniforms, vertexShader, fragmentShader}));
-  coil.frustumCulled = false;
-  const glass = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 32, 1, true), new THREE.ShaderMaterial({
-    uniforms, transparent: true, depthWrite: false,
-    vertexShader: `
-      uniform vec4 helix;
-      uniform float glassRadius;
-      uniform float radius;
-      varying vec3 world;
-      varying vec2 wall;
-      varying float t;
-      void main() {
-        wall = position.xz;
-        t = .5-position.y;
-        float z = .45*radius + 20. + glassRadius*wall.y;
-        vec2 xy = vec2(helix.x + glassRadius*wall.x, -helix.z - t*helix.w);
-        world = vec3(mix(xy, cameraPosition.xy, z/cameraPosition.z), z);
-        gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
-      }`,
-    fragmentShader: lighting + lamps + `
-      uniform vec3 streamInk;
-      uniform float glassRadius;
-      varying vec2 wall;
-      varying float t;
-      void main() {
-        vec2 n = normalize(wall);
-        float rim = pow(1.-n.y, 1.4);
-        vec3 normal = vec3(n.x, 0., n.y);
-        vec3 light = recordLight(normal, 18.) + .16*illuminate(normal, 24.);
-        float shine = max(light.r, max(light.g, light.b));
-        vec3 silver = vec3(.80,.90,1.);
-        float endDistance = min(t,1.-t)*helix.w;
-        if (endDistance < 4.5) {
-          float seal = 1.-smoothstep(.35,1.,min(abs(endDistance-1.),abs(endDistance-3.5)));
-          float fluting = pow(max(0.,cos(n.x*10.)),3.);
-          vec3 cap = mix(streamInk,silver,.75)*(.2+.6*fluting) + .32*light;
-          gl_FragColor = vec4(cap*(.5+.55*seal),.94);
-          return;
-        }
-        float glow = spill(vec3(n.x*glassRadius, t, n.y*glassRadius));
-        vec3 film = .56*light + glow*mix(streamInk, silver, .45);
-        // The lamp sits behind the forward ribbon. Leave the frosted
-        // surface and the LEDs' own scattered light in front of it.
-        float transmission = 1.;
-        for (int i = 0; i < 2; ++i) {
-          float side = 1.-2.*float(i);
-          float angle = angleAt(t,side);
-          float dx = n.x*glassRadius/helix.w - side*cos(angle)*${coilRadius};
-          transmission *= 1.-smoothstep(0.,.32,side*sin(angle))*(1.-smoothstep(.009,.019,abs(dx)));
-        }
-        float shaft = beam(n.x*glassRadius,t)*transmission;
-        vec3 lamp = mix(streamInk, recordTint(), .55);
-        film += (streamInk + .84*lamp)*sqrt(shaft);
-        // The flare fans out from the lower fitting. Keep the grain fixed
-        // to the glass so that only the highlights travel with the wires.
-        float rise = 1.-t;
-        float spread = .18+3.8*rise;
-        float flare = exp(-n.x*n.x/(spread*spread)-6.*rise)*transmission;
-        vec2 grain = floor(vec2(n.x*glassRadius,t*helix.w)*1.5);
-        float frost = .09+.14*fract(sin(dot(grain,vec2(12.9898,78.233)))*43758.5453);
-        film = mix(film,silver,frost*sqrt(shaft)+.55*flare);
-        film += .36*silver*flare;
-        float alpha = .025+.18*rim+.08*pow(abs(n.x),3.)+.45*frost+.32*flare;
-        gl_FragColor = vec4(film, min(1., alpha+.26*shine+.19*glow+.76*sqrt(shaft)));
-      }`,
-  }));
-  glass.frustumCulled = false;
-  // Light spilling from the upper fitting falls across the lower lip
-  // of the smoked glass panel. Use the same center during a stream change.
-  const pool = new THREE.Mesh(new THREE.PlaneGeometry(1,1), new THREE.ShaderMaterial({
-    uniforms, transparent: true, depthWrite: false,
-    vertexShader: `
-      uniform vec4 helix;
-      varying vec3 world;
-      varying vec2 offset;
-      void main() {
-        offset = vec2(position.x*.88, (position.y+.5)*.18);
-        world = vec3(vec2(helix.x,-helix.z) + helix.w*offset,0.);
-        gl_Position = projectionMatrix * viewMatrix * vec4(world,1.);
-      }`,
-    fragmentShader: lighting + `
-      uniform vec3 streamInk;
-      varying vec2 offset;
-      void main() {
-        vec3 lamp = mix(streamInk,recordTint(),.55);
-        float edge = exp(-21.*offset.x*offset.x - 26.*offset.y);
-        float hot = exp(-140.*offset.x*offset.x - 84.*offset.y);
-        gl_FragColor = vec4(lamp*(1.+.6*edge)+.35*hot,min(1.,1.12*edge+.7*hot));
-      }`,
-  }));
-  pool.frustumCulled = false;
-  return {coil, glass, pool};
+    }
+    let idx = 0;
+    for (const entry of capturedBins.values()) {
+      if (!entry) continue;
+      if (idx >= MAX_CARRIES) break;
+      carryUniforms.carryPos.value[idx].set(entry.center, entry.side, 1);
+      carryUniforms.carryRgb.value[idx].copy(entry.color);
+      idx++;
+    }
+    for (let k = idx; k < MAX_CARRIES; k++) carryUniforms.carryPos.value[k].set(0, 0, 0);
+
+    coilMesh.position.set(0, H + wrappedTurns * pitch, 0);
+    coilMesh.rotation.y = -screwAngle;
+
+    if (connector.activeX != null) {
+      ghostMesh.visible = true;
+      ghostMesh.position.set((connector.activeX - connector.x) / unit, H + wrappedTurns * pitch, 0);
+      ghostMesh.rotation.y = -screwAngle;
+      ghostMat.color.copy(activeInk).convertSRGBToLinear();
+    } else {
+      ghostMesh.visible = false;
+    }
+
+    glassMesh.scale.set(glassR, Math.max(.05, H - 1.5 * capH), glassR);
+    glassMesh.position.set(0, H / 2, 0);
+    glassMesh.visible = H > 1.6 * capH;
+
+    topCap.scale.set(glassR, capH, glassR);
+    topCap.position.set(0, H - .5 * capH, 0);
+    botCap.scale.set(glassR, capH, glassR);
+    botCap.position.set(0, .5 * capH, 0);
+
+    emitterMesh.scale.set(1, Math.min(1, H), 1);
+    emitterMesh.position.set(0, Math.max(capH + .014, .06 * Math.min(1, H)), .028);
+    emitterMat.color.copy(spotRgb).convertSRGBToLinear();
+
+    poolMesh.position.set(0, H - .010, .056);
+
+    const worldScale = s * unit;
+    root.updateMatrixWorld(true);
+    spotLight.position.set(
+      root.position.x - .048 * worldScale,
+      root.position.y - .42 * worldScale,
+      root.position.z + .165 * worldScale,
+    );
+    spotLight.target.position.set(
+      root.position.x + .012 * worldScale,
+      root.position.y + 1.24 * worldScale,
+      root.position.z + .025 * worldScale,
+    );
+    spotLight.target.updateMatrixWorld();
+    spotLight.color.copy(spotRgb).convertSRGBToLinear();
+    spotLight.distance = 10 * worldScale;
+    spotLight.intensity = 12.6 * worldScale * worldScale;
+    if (Math.abs(worldScale - lastUnit) > .5) {
+      lastUnit = worldScale;
+      spotLight.shadow.camera.near = Math.max(1, .28 * worldScale);
+      spotLight.shadow.camera.far = spotLight.distance;
+      spotLight.shadow.normalBias = Math.max(.2, .002 * worldScale);
+      spotLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    tmpRec.copy(recordRgb).convertSRGBToLinear();
+    recordLight.color.copy(tmpRec);
+    recordLight.position.set(discPos.x, discPos.y, Math.max(12, radius * .22));
+    recordLight.distance = 4.2 * worldScale;
+    recordLight.intensity = .16 * worldScale * worldScale;
+  }
+
+  function dispose() {
+    geometry.dispose();
+    coilMat.dispose();
+    coilMesh.customDepthMaterial.dispose();
+    ghostMat.dispose();
+    capGeo.dispose();
+    capMat.dispose();
+    glassGeo.dispose();
+    glassMat.dispose();
+    glassFrost.alpha.dispose();
+    glassFrost.roughness.dispose();
+    poolGeo.dispose();
+    poolMat.dispose();
+    poolAlpha.dispose();
+    emitterGeo.dispose();
+    emitterMat.dispose();
+    emitterTex.dispose();
+    spotLight.shadow.map?.dispose();
+  }
+
+  return {update, dispose};
 }
 
 export function createWaves(canvas, steps, repaint) {
   const renderer = new THREE.WebGLRenderer({
     canvas, alpha: true, premultipliedAlpha: false,
   });
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.localClippingEnabled = true;
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(26, 1, 1, 10000);
   const geometry = new THREE.BufferGeometry();
   const vertices = [], indices = [], rows = 14, columns = steps + 1;
@@ -543,20 +831,39 @@ export function createWaves(canvas, steps, repaint) {
     ink: {value: new Float32Array(rows)}, colors: {value: palette.map(c => c.clone())},
     hub: {value: new THREE.Vector3()}, radius: {value: 0}, hole: {value: 0},
     beams: {value: [new THREE.Vector4(), new THREE.Vector4()]},
-    warp: {value: new THREE.Vector4()}, labelRadius: {value: 0},
+    beamColor: {value: new THREE.Vector2(.5, .5)},
+    warp: {value: new THREE.Vector4()}, warpMorph: {value: new THREE.Vector4()}, labelRadius: {value: 0},
     ground: {value: color('--canvas').convertLinearToSRGB()},
     art: {value: null}, previousArt: {value: null}, progress: {value: 1},
     strength: {value: 1}, glow: {value: 0},
     widths: {value: new Float32Array(rows)}, radii: {value: radii}, accent: {value: new THREE.Vector2()},
-    helix: {value: new THREE.Vector4()}, glassRadius: {value: 0}, drift: {value: 0},
-    streamInk: {value: new THREE.Color()}, activeInk: {value: new THREE.Color()},
+    surfaceBands: {value: new Float32Array(rows)}, surfaceClosed: {value: 0},
+    surfaceFacet: {value: 0}, surfaceWave: {value: new THREE.Vector2()}, strandWeight: {value: 1},
   };
+  const surfaceGeometry = new THREE.BufferGeometry();
+  const sVerts = [], sIndices = [];
+  for (let b = 0; b < rows; b++) {
+    for (let k = 0; k <= steps; k++) {
+      const v = (b * columns + k) * 2;
+      sVerts.push(k, b, 0, k, b, 1);
+      if (k < steps) sIndices.push(v, v + 1, v + 2, v + 2, v + 1, v + 3);
+    }
+  }
+  surfaceGeometry.setIndex(sIndices);
+  surfaceGeometry.setAttribute('position', new THREE.Float32BufferAttribute(sVerts, 3));
+  const surfaceMesh = new THREE.Mesh(surfaceGeometry, new THREE.ShaderMaterial({
+    uniforms, vertexShader: surfaceVertexShader, fragmentShader: surfaceFragmentShader,
+    transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,
+  }));
+  surfaceMesh.frustumCulled = false;
+  surfaceMesh.renderOrder = 0;
   // Write coverage to the transparent canvas. The depth buffer picks the
   // front surface at crossings, independent of the order of the strips.
   const mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
     uniforms, vertexShader, fragmentShader, side: THREE.DoubleSide,
   }));
   mesh.frustumCulled = false;
+  mesh.renderOrder = 1;
   const discVertex = `
       varying vec3 world;
       void main() {
@@ -585,7 +892,7 @@ export function createWaves(canvas, steps, repaint) {
         world.xy = mix(world.xy, cameraPosition.xy, world.z/cameraPosition.z);
         gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
       }`,
-  }), 6);
+  }), 20);
   copies.frustumCulled = false;
   const pose = new THREE.Matrix4(), tint = new THREE.Color();
   const rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
@@ -594,8 +901,10 @@ export function createWaves(canvas, steps, repaint) {
     uniforms, fragmentShader: haloShader, vertexShader: discVertex, depthWrite: false,
   }));
   halo.renderOrder = -1;
-  const {coil, glass, pool} = createHelix(uniforms);
-  scene.add(halo, mesh, disc, copies, coil, glass, pool);
+  scene.add(halo, surfaceMesh, mesh, disc, copies);
+  const helix = createHelix(scene);
+  const streamInk = new THREE.Color(), activeInk = new THREE.Color();
+  const spotTint = new THREE.Color(), recTint = new THREE.Color();
   // Let the driver compile in parallel while the cover is loading. A first
   // draw before linking completes would block input and the Home panel.
   let ready = false, disposed = false;
@@ -631,6 +940,7 @@ export function createWaves(canvas, steps, repaint) {
     uniforms.previousArt.value.needsUpdate = uniforms.art.value.needsUpdate = true;
     hasCover = !!next;
     start = fromGlow > 0 ? performance.now() : 0;
+    uniforms.progress.value = start ? 0 : 1;
     repaint();
   }
   canvas.addEventListener('webglcontextrestored', repaint);
@@ -650,7 +960,7 @@ export function createWaves(canvas, steps, repaint) {
       image.onerror = () => changeCover(null);
       image.src = url;
     },
-    render({width, height}, {x, y, radius, label, hole}, phase, {hue, beams, warp, strength, widths, braid, facet}, fill, moving, connector, echoes) {
+    render({width, height}, {x, y, radius, label, hole}, phase, {hue, beams, beamColor, warp, warpMorph, strength, widths, braid, facet, surfaceBands, surfaceClosed, surfaceFacet, surfaceWave, strandWeight}, fill, moving, connector, echoes) {
       if (!ready) return false;
       const size = uniforms.viewport.value;
       const ratio = Math.min(1.5, window.devicePixelRatio);
@@ -675,7 +985,11 @@ export function createWaves(canvas, steps, repaint) {
       uniforms.hole.value = hole;
       uniforms.labelRadius.value = label;
       uniforms.warp.value.fromArray(warp);
+      if (warpMorph) uniforms.warpMorph.value.fromArray(warpMorph);
+      else uniforms.warpMorph.value.set(0, 0, 0, 0);
       beams.forEach((beam, i) => uniforms.beams.value[i].fromArray(beam));
+      if (beamColor) uniforms.beamColor.value.fromArray(beamColor);
+      else uniforms.beamColor.value.set(.5, .5);
       for (let i = 0; i < rows; ++i) {
         uniforms.ink.value[i] = fill(i, points, depth);
         const w = widths[i];
@@ -687,13 +1001,13 @@ export function createWaves(canvas, steps, repaint) {
           centers[j+2] = depth[k];
         }
       }
-      // Contacts move both the records and the projected strand centers.
+      // Contacts move the records as well as projected strands and mesh surfaces.
       // Restore world coordinates before computing texture lengths and normals.
-      const records = echoes(centers, radii);
+      const records = typeof echoes === 'function' ? echoes(centers, radii, surfaceBands, surfaceClosed) : echoes;
       for (let i = 0; i < rows; ++i) {
         let distance = 0;
         for (let k = 0, j = i * columns * 4; k < columns; ++k, j += 4) {
-          const scale = 1-centers[j+2]/camera.position.z;
+          const scale = 1 - centers[j+2]/camera.position.z;
           centers[j] = width/2 + (centers[j]-width/2)*scale;
           centers[j+1] = -height/2 - (centers[j+1]-height/2)*scale;
           if (k) {
@@ -718,20 +1032,15 @@ export function createWaves(canvas, steps, repaint) {
         copies.setColorAt(copies.count++, tint.setScalar(body.opacity));
       }
       copies.instanceMatrix.needsUpdate = copies.instanceColor.needsUpdate = true;
-      const {slot, active, activeX} = connector;
-      uniforms.helix.value.set(connector.x, activeX ?? connector.x, connector.top, connector.height);
-      uniforms.glassRadius.value = connector.height*.052;
-      // One artwork revolution takes 720 seconds. Move 1.75 CSS pixels per second.
-      uniforms.drift.value = (phase * 720 / (2*Math.PI) * 1.75) % 30;
-      coil.geometry.setDrawRange(0, coil.geometry.index.count * (activeX == null ? .5 : 1));
+      const {slot, active} = connector;
       const now = performance.now();
       if (slot !== streamSlot) {
-        fromStream.copy(streamSlot == null ? streams[slot] : uniforms.streamInk.value);
+        fromStream.copy(streamSlot == null ? streams[slot] : streamInk);
         streamSlot = slot;
         streamChanged = now;
       }
-      uniforms.streamInk.value.lerpColors(fromStream, streams[slot], THREE.MathUtils.smoothstep(now-streamChanged, 0, 450));
-      uniforms.activeInk.value.copy(streams[active]);
+      streamInk.lerpColors(fromStream, streams[slot], THREE.MathUtils.smoothstep(now - streamChanged, 0, 450));
+      activeInk.copy(streams[active]);
       lines.needsUpdate = true;
       const progress = start && moving ? Math.min(1, (performance.now() - start) / 3600) : 1;
       if (progress === 1) start = 0;
@@ -740,10 +1049,31 @@ export function createWaves(canvas, steps, repaint) {
       uniforms.glow.value = THREE.MathUtils.lerp(fromGlow, Number(hasCover), mix);
       toColors.forEach((c, i) => uniforms.colors.value[i].lerpColors(fromColors[i], c, mix)
         .offsetHSL(hue / 360, 0, 0));
+      spotTint.copy(streamInk).lerp(uniforms.colors.value[3], .88 * uniforms.glow.value);
+      recTint.copy(uniforms.colors.value[1]).lerp(uniforms.colors.value[2], .5);
+      helix.update({
+        connector,
+        phase,
+        viewport: size,
+        camZ: camera.position.z,
+        discPos: disc.position,
+        radius,
+        slotInk: streams[slot],
+        activeInk,
+        spotRgb: spotTint,
+        recordRgb: recTint,
+      });
       uniforms.phase.value = phase;
       uniforms.widths.value.set(widths);
       uniforms.accent.value.set(Number(braid), Number(facet));
       uniforms.strength.value = strength;
+      if (surfaceBands) uniforms.surfaceBands.value.set(surfaceBands);
+      else uniforms.surfaceBands.value.fill(0);
+      uniforms.surfaceClosed.value = surfaceClosed ?? 0;
+      uniforms.surfaceFacet.value = surfaceFacet ?? 0;
+      if (surfaceWave) uniforms.surfaceWave.value.fromArray(surfaceWave);
+      else uniforms.surfaceWave.value.set(0, 0);
+      uniforms.strandWeight.value = strandWeight ?? 1;
       renderer.render(scene, camera);
       return hasCover || uniforms.glow.value > 0;
     },
@@ -755,7 +1085,8 @@ export function createWaves(canvas, steps, repaint) {
       uniforms.art.value.dispose();
       lines.dispose();
       copies.dispose();
-      for (const object of [mesh, disc, copies, halo, coil, glass, pool]) {
+      helix.dispose();
+      for (const object of [surfaceMesh, mesh, disc, copies, halo]) {
         object.geometry.dispose();
         object.material.dispose();
       }

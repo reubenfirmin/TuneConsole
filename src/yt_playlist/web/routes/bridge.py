@@ -265,7 +265,7 @@ class PlaybackHTTP:
             video_id = body.get("videoId")
             if not isinstance(video_id, str) or not video_id:
                 return {"ok": False, "error": "displayed video ID is required"}
-            result = await Ctx.playback_commands(self.ctx).controls.skip(video_id, rating_advance=body.get('ratingAdvance') is True)
+            result = await Ctx.playback_commands(self.ctx).skip(video_id, rating_advance=body.get('ratingAdvance') is True)
             if not result.get("ok"):
                 logger.warning("skip dispatch failed: video=%s reason=%s", video_id, result.get("error"))
             return result

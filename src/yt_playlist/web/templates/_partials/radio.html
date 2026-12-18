@@ -36,7 +36,7 @@
     </template>
   </div>
   <div class="radio-session" x-ref="session" x-show="state.active && state.playlist_id && !sessionStarting" x-cloak
-       :class="{'is-preparing': launching}" :aria-hidden="launching.toString()" :aria-busy="launching.toString()">
+       :class="{'is-preparing': launching, 'is-history-collapsed': historyCollapsed}" :aria-hidden="launching.toString()" :aria-busy="launching.toString()">
     <div class="radio-playlist" x-ref="playlist" @click="playHistory($event)">{% if radio_bootstrap and radio_bootstrap.state.active and radio_bootstrap.state.playlist_id %}{% with session=radio_bootstrap.state, tracks=radio_tracks %}{% include "_partials/radio_playlist.html" %}{% endwith %}{% endif %}</div>
     <div class="radio-junction-space" x-ref="junction" x-effect="connectStream(connectedSlot, activeSlot)">
       <button class="radio-tune" x-ref="tuningControl" type="button" @click="openTuning()" aria-label="Tune streams"

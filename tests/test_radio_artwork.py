@@ -172,6 +172,10 @@ const fall = draw([packet(1, rise.slice().reverse())]);
 assert(!sameDrawing(swell.paths, fall.paths));
 assert(!sameDrawing(swell.ink, fall.ink));
 assert(!sameDrawing(swell.ink.warp, fall.ink.warp), 'the label follows the order of the audio samples');
+assert(swell.ink.warpMorph.length === 4 && swell.ink.warpMorph.every(Number.isFinite));
+assert(!sameDrawing(swell.ink.warpMorph, fall.ink.warpMorph), 'the label morph parameters follow the audio seed');
+assert(swell.ink.beamColor.length === 2 && swell.ink.beamColor.every(v => Number.isFinite(v) && v >= 0 && v <= 1));
+assert(!sameDrawing(swell.ink.beamColor, fall.ink.beamColor), 'the corner spotlight colors follow the audio sequence');
 for (let i=0;i<2;i++) {
   const beam = swell.ink.beams[i];
   assert(beam.every(Number.isFinite));
@@ -276,7 +280,7 @@ math.random = () => 0;
 assert.equal(select(4), 1);
 const draw = () => { for (let i = 0; i < 14; i++) radio.waveLine(i); };
 for (let t = 0; t < 180; t++) { advance(1); draw(); }
-math.random = () => 1.3/20;
+math.random = () => 1.5/40;
 assert.equal(select(5), 2);
 for (let t = 0; t < 180; t++) { advance(1); draw(); }
 radio.pauseArtworkMotion();
@@ -630,7 +634,7 @@ const context=vm.createContext({sessionStorage:{
 }});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js','utf8'),context);
 const outlines=new Set();
-for(seed=0;seed<24;seed++){
+for(seed=0;seed<48;seed++){
   const model=context.radioArtwork();
   model.artworkView={playlistId:'air'};
   model.waveBounds={width:1800,height:1080};
@@ -646,26 +650,34 @@ for(seed=0;seed<24;seed++){
     far=Math.min(far,...depth);
     samples.push(points[0],points[1],points[512],points[513]);
   }
-  assert(near<0 && near-far>20,'each drawing occupies depth behind the record');
+  assert(near<0 && near-far>80,'each 3D sculpture occupies true depth behind the record: '+(near-far));
   outlines.add(samples.join(','));
   model.pauseArtworkMotion();
 }
+assert.equal(saved.families,48);
 assert.equal(outlines.size,saved.families);
+const counts={mesh:0,nested:0,strands:0};
+for(const k of saved.familyKinds) counts[k]++;
+assert.deepEqual(counts,{mesh:16,nested:16,strands:16},'even 33% split across mesh, nested, and strands');
 """
     subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1], check=True, timeout=15)
 
 
-def test_strand_profiles_and_record_impacts():
+def test_strand_profiles_and_projected_record_formations():
     node = shutil.which('node')
     if node is None:
         pytest.skip('Node.js is required to exercise radio artwork')
     script = r"""
 const assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm');
-const context=vm.createContext({});
+const window = new EventTarget(), document = new EventTarget();
+let frame, now = 0;
+const context=vm.createContext({window, document, performance: {now: () => now},
+  requestAnimationFrame(cb) { frame = cb; return 1; }, cancelAnimationFrame() { frame = null; }});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js','utf8'),context);
 const art=context.radioArtwork();
-art.artworkView={playlistId:'one'};
-art.syncArtworkSession();
+art.artworkView={playlistId:'one', recordingId:1, visible:true, moving:true, connectedSlot:0};
+art.initArtwork();
+art.syncArtworkMotion();
 art.drawingSpace={width:1120,historyHeight:340,gapHeight:112};
 art.waveBounds={width:1800,height:1080};
 art.fieldHub={x:900,y:550,r:32};
@@ -678,14 +690,52 @@ for(let tick=0;tick<500;tick++){
   if(widths.some(w=>w>.9)) profiles.add(braid?'braid':facet?'facet':'sheet');
 }
 assert.equal(profiles.size,3);
+
+art.artworkPhase=0;
+const initial=art.recordEchoes;
+assert.equal(initial.length, 20);
+const initialVisible=initial.filter(b=>b.opacity>.05).length;
+assert(initialVisible>=2 && initialVisible<=6, 'neutral audio keeps visible count small: '+initialVisible);
+for(const b of initial) {
+  assert(b.x>=b.r && b.x<=1800-b.r && b.y>=b.r && b.y<=1080-b.r);
+  assert.deepStrictEqual([...b.rotation],[0,0,0,1],'satellites start with zero spin before any physical impact');
+}
+
+// High-energy, high-variation crests rarely surge up toward 20 records, projecting outward from the hub.
+document.hasFocus = () => false;
+window.dispatchEvent(Object.assign(new Event('playback-levels'), {detail: [{
+  recording_id: 1, play_id: 'crest',
+  levels: [200, 252, 198, 254, 202, 250, 196, 254, 204, 252].map((v, i) => [i, v, Math.min(254, v + 2)]),
+}]}));
+let peakCount = 0;
+let prevDist10 = Math.hypot(initial[10].x - 900, initial[10].y - 550);
+let emergedOutward = false;
+for (let tick = 1; tick <= 6000; tick++) {
+  frame(now += 50);
+  if (tick % 10) continue;
+  const bodies = art.recordEchoes;
+  const vis = bodies.filter(b => b.opacity > .05).length;
+  peakCount = Math.max(peakCount, vis);
+  const d10 = Math.hypot(bodies[10].x - 900, bodies[10].y - 550);
+  if (bodies[10].opacity > .05 && d10 > prevDist10) emergedOutward = true;
+  prevDist10 = d10;
+}
+assert(peakCount >= 14 && peakCount <= 20, 'high-energy crests can reveal up to 20 records: ' + peakCount);
+assert(emergedOutward, 'emerging records project outward from the hub');
+
+// Restored solid contacts (hub, disc pair, strands, 3D mesh) and free spin through back face.
 const hub=art.recordHub;
-const disc=()=>({x:100,y:90,vx:3,vy:10,r:10,opacity:1,rotation:[0,0,0,1]});
-const loop=new Float32Array([60,100,0,0, 140,100,0,0, 140,170,0,0, 60,170,0,0, 60,100,0,0]);
-const solve=(bodies,path=loop.slice(),flex=new Float32Array(10))=>
-    context.resolveRecordContacts(bodies,hub,path,[2],flex,4);
+const disc=()=>({x:100,y:90,z:-80,vx:3,vy:10,vz:0,r:10,opacity:1,rotation:[0,0,0,1]});
+const loop=new Float32Array([60,100,-80,0, 140,100,-80,0, 140,170,-80,0, 60,170,-80,0, 60,100,-80,0]);
+const solve=(bodies,path=loop.slice(),flex=new Float32Array(10),radii=[2],bands=null)=>
+    context.resolveRecordContacts(bodies,hub,path,radii,flex,4,bands,0,1080);
 const free={...disc(),y:87};
 solve([free]);
 assert.deepEqual(free,{...disc(),y:87},'no attraction or steering before contact');
+const deep={...disc(),z:-240};
+solve([deep]);
+assert.equal(deep.z,-240,'strands at a different 3D depth do not trigger phantom XY collisions');
+assert.equal(deep.vy,10,'different Z depth preserves velocity');
 const edge={...disc(),rotation:[Math.SQRT1_2,0,0,Math.SQRT1_2]};
 solve([edge]);
 assert.equal(edge.vy,10,'a tilted record clears the cord until the edge touches');
@@ -703,43 +753,70 @@ const pair=[disc(),{...disc(),y:73,vy:15}];
 solve(pair);
 assert(pair[0].y-pair[1].y>=19.99 && pair[0].vy>pair[1].vy);
 
-// Approach a diagonal cord in the live integration, then let it recoil.
-art.artworkPhase=0;
-void art.recordEchoes;
-art.artworkPhase=Math.PI/360;
-const body=art.recordEchoes[0];
-const speed=Math.hypot(body.vx,body.vy);
-const nx=body.vx/speed, ny=body.vy/speed;
-const paths=new Float32Array(14*513*4), radii=new Float32Array(14);
-const strand=()=>{
-  for(let k=0;k<=512;k++){
-    const t=k*Math.PI/256;
-    paths[4*k]=body.x+nx*(body.r+100-100*Math.cos(t))+ny*100*Math.sin(t);
-    paths[4*k+1]=body.y+ny*(body.r+100-100*Math.cos(t))-nx*100*Math.sin(t);
+// Solid 3D mesh surface prevents a satellite from passing through an active mesh band.
+const meshSteps = 4;
+const meshPaths = new Float32Array(2 * (meshSteps + 1) * 4);
+for (let k = 0; k <= meshSteps; k++) {
+  const x = k * 50;
+  meshPaths[4 * k] = x; meshPaths[4 * k + 1] = 80; meshPaths[4 * k + 2] = -100;
+  meshPaths[4 * (meshSteps + 1 + k)] = x; meshPaths[4 * (meshSteps + 1 + k) + 1] = 200; meshPaths[4 * (meshSteps + 1 + k) + 2] = -100;
+}
+const surfer = {x: 100, y: 140, z: -96, vx: 0, vy: 0, vz: -12, r: 16, opacity: 1, rotation: [0, 0, 0, 1]};
+solve([surfer], meshPaths, new Float32Array(2 * (meshSteps + 1) * 2), [0, 0], [1, 0]);
+assert(surfer.z > -93 && surfer.vz > 0, 'active mesh surface blocks and rebounds satellite: ' + JSON.stringify(surfer));
+
+// Approach a diagonal cord in the live integration, verify bounce, spring-back, and free 3D spin.
+const live = context.radioArtwork();
+live.artworkView = {playlistId: 'spin', recordingId: 1, visible: true, moving: true, connectedSlot: 0};
+live.drawingSpace = {width: 1120, historyHeight: 340, gapHeight: 112};
+live.waveBounds = {width: 1800, height: 1080};
+live.fieldHub = {x: 900, y: 550, r: 32};
+live.syncArtworkSession();
+live.artworkPhase = 0;
+const body0 = live.recordEchoes[0];
+live.artworkPhase = Math.PI / 360;
+const body = live.recordEchoes[0];
+assert.deepStrictEqual([...body.rotation], [0, 0, 0, 1], 'free travel imparts no spin without a collision');
+live.artworkPhase = 2 * Math.PI / 360;
+const body2 = live.recordEchoes[0];
+assert(Math.abs((body2.x - body.x) - (body.x - body0.x)) < 1e-6 &&
+       Math.abs((body2.y - body.y) - (body.y - body0.y)) < 1e-6,
+  'free satellites travel along straight inertial lines in 3D until a collision');
+assert.deepStrictEqual([...body2.rotation], [0, 0, 0, 1], 'unhit satellite continues with zero spin');
+const speed = Math.hypot(body2.vx, body2.vy);
+const nx = body2.vx / speed, ny = body2.vy / speed;
+const paths = new Float32Array(14 * 513 * 4), radii = new Float32Array(14);
+const strand = (zAt = body2.z) => {
+  for (let k = 0; k <= 512; k++) {
+    const t = k * Math.PI / 256;
+    paths[4 * k] = body2.x + nx * (body2.r + 100 - 100 * Math.cos(t)) + ny * 100 * Math.sin(t);
+    paths[4 * k + 1] = body2.y + ny * (body2.r + 100 - 100 * Math.cos(t)) - nx * 100 * Math.sin(t);
+    paths[4 * k + 2] = zAt;
   }
 };
-strand();
-radii[0]=2;
-const bounced=art.contactRecords(paths,radii)[0];
-assert(bounced.vx*nx+bounced.vy*ny<0);
-const atHit=paths.slice(0,2);
-radii[0]=0;
-strand();
-const home=paths.slice(0,2);
-art.artworkPhase+=Math.PI/720;
-const tilted=art.contactRecords(paths,radii)[0];
-const [qx,qy,,qw]=tilted.rotation;
-assert(qx && qy && qw<1);
-const delta=p=>Math.hypot(p[0]-home[0],p[1]-home[1]);
-assert(delta(paths)>0 && delta(paths)<delta(atHit),'cord springs back after release');
-const rate=4*Math.atan2(Math.hypot(qx,qy),qw);
-assert(rate>0 && rate<=.36,'the impact starts a gentle spin');
-for(const angle of [Math.PI/2,Math.PI,Math.PI*1.5,Math.PI*2]){
-  art.artworkPhase=(1+angle/rate)*Math.PI/360;
-  const q=art.recordEchoes[0].rotation;
-  assert(Math.abs(Math.hypot(...q)-1)<1e-9);
-  assert(Math.abs(q[3]-Math.cos(angle/2))<1e-8,'spin continues through the back face without a spring');
+strand(body2.z);
+radii[0] = 2;
+const bounced = live.contactRecords(paths, radii)[0];
+assert(bounced.vx * nx + bounced.vy * ny < 0, 'satellite rebounds off strand');
+const atHit = paths.slice(0, 2);
+radii[0] = 0;
+strand(body2.z);
+const home = paths.slice(0, 2);
+live.artworkPhase += Math.PI / 720;
+const tilted = live.contactRecords(paths, radii)[0];
+const [qx, qy, , qw] = tilted.rotation;
+assert(qx && qy && qw < 1);
+const delta = p => Math.hypot(p[0] - home[0], p[1] - home[1]);
+assert(delta(paths) > 0 && delta(paths) < delta(atHit), 'cord springs back after release');
+const rate = 4 * Math.atan2(Math.hypot(qx, qy), qw);
+assert(rate > 0 && rate <= .36, 'the impact starts a gentle spin');
+for (const angle of [Math.PI / 2, Math.PI, Math.PI * 1.5, Math.PI * 2]) {
+  live.artworkPhase = (2 + angle / rate) * Math.PI / 360;
+  const q = live.recordEchoes[0].rotation;
+  assert(Math.abs(Math.hypot(...q) - 1) < 1e-9);
+  assert(Math.abs(q[3] - Math.cos(angle / 2)) < 1e-8, 'spin continues through the back face without a spring');
 }
+art.destroyArtwork();
 """
     result = subprocess.run([node, "-e", script], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=20)
@@ -761,23 +838,30 @@ artwork.artworkView={playlistId:'one'}; artwork.syncArtworkSession();
 artwork.drawingSpace={width:1120,historyHeight:340,gapHeight:112};
 artwork.waveBounds={width:1800,height:1080};
 artwork.fieldHub={x:900,y:550,r:32};
-let prev=artwork.recordEchoes, returning=false, escaped=false;
+let prev=artwork.recordEchoes;
 const counts=new Set();
+let maxVisible=0, movedCount=0;
+assert.equal(prev.length, 20);
 assert(prev[0].x<340 && prev[1].x>1460,'satellites start outside the history panel');
 for(let step=1;step<=240;step++) {
   artwork.artworkPhase=step*Math.PI/360;
   for(let i=0;i<14;i++) artwork.waveLine(i);
   const bodies=artwork.recordEchoes;
-  counts.add(bodies.filter(b=>b.opacity>.05).length);
+  const vis=bodies.filter(b=>b.opacity>.05).length;
+  counts.add(vis);
+  maxVisible=Math.max(maxVisible, vis);
   for(const [i,b] of bodies.entries()) {
-    assert(Math.hypot(b.x-prev[i].x,b.y-prev[i].y)<=10.801,'orbital speed stays bounded');
+    const travel=Math.hypot(b.x-prev[i].x,b.y-prev[i].y);
+    const emerging=Math.abs(b.opacity-prev[i].opacity)>.001;
+    if(b.opacity>0 || prev[i].opacity>0)
+      assert(travel<=(emerging?125:35),'geometric and projection motion stays bounded: '+travel);
+    if(b.opacity>.1 && travel>1) movedCount++;
     assert(b.z<0 && b.r>0 && b.opacity>=0 && b.opacity<=1);
-    if(b.opacity>.1 && Math.hypot(b.x-900,b.y-550)<290) returning=true;
-    if(returning && b.opacity>.1 && Math.abs(b.x-900)>600) escaped=true;
+    assert(b.x>=b.r && b.x<=1800-b.r && b.y>=b.r && b.y<=1080-b.r);
   }
   prev=bodies;
 }
-assert(returning && escaped && counts.size>1,'orbiting records return, escape and vary in number');
+assert(movedCount>100 && counts.size>1 && maxVisible<=8,'neutral audio keeps visible records calm and varying');
 const copies=artwork.recordEchoes;
 const sameDrawing = require('node:util').isDeepStrictEqual;
 artwork.pauseArtworkMotion();
@@ -787,7 +871,177 @@ resumed.drawingSpace=artwork.drawingSpace;
 resumed.waveBounds=artwork.waveBounds;
 resumed.fieldHub=artwork.fieldHub;
 resumed.syncArtworkSession();
-assert(sameDrawing(resumed.recordEchoes,copies),'navigation restores the same orbital positions');
+assert(sameDrawing(resumed.recordEchoes,copies),'navigation restores the same geometric positions');
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_strand_count_variation_zipping_and_mesh_strand_transitions():
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to exercise radio artwork')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+let frame, now = 0, stored;
+const math = Object.create(Math);
+const context = vm.createContext({Math: math, window, document, performance: {now: () => now},
+  requestAnimationFrame(cb) { frame = cb; return 1; }, cancelAnimationFrame() { frame = null; },
+  sessionStorage: {getItem() { return stored; }, setItem(_, v) { stored = v; }}});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js', 'utf8'), context);
+
+const makeModel = (seed, recordingId = 1) => {
+  const model = context.radioArtwork();
+  stored = JSON.stringify({playlistId: 'air', phase: 0, seed});
+  model.artworkView = {playlistId: 'air', recordingId, visible: true, moving: true, connectedSlot: 0};
+  model.waveBounds = {width: 1440, height: 900};
+  model.initArtwork();
+  model.syncArtworkMotion();
+  return model;
+};
+
+// Check varying strand counts across strand families at neutral audio.
+const strandCounts = new Set();
+for (const baseSeed of [26, 35, 20, 19, 15, 23]) {
+  for (let mult = 0; mult < 5; mult++) {
+    const model = makeModel(mult * 48 + baseSeed);
+    const active = Array.from({length: 14}, (_, i) => model.waveLine(i)).filter(l => l.opacity > .05).length;
+    strandCounts.add(active);
+    model.destroyArtwork();
+  }
+}
+assert(Math.min(...strandCounts) < 8 && Math.max(...strandCounts) >= 12 && strandCounts.size >= 4,
+  'strand seeds vary active counts widely: ' + [...strandCounts]);
+
+// Mesh seed (family 10, pleated-silk) starts with strong surface and degrades over time/variation,
+// then zips smoothly into low-count trefoil strands (family 26) without exceeding drift speed.
+const model = makeModel(10, 1);
+const drawAll = () => Array.from({length: 14}, (_, i) => model.waveLine(i));
+drawAll();
+const initialMeshSurface = model.waveInk.surfaceBands.slice(0, 13).reduce((a, b) => a + b, 0) / 13;
+assert(initialMeshSurface > .7, 'mesh seed starts with continuous surface: ' + initialMeshSurface);
+
+// Switch from mesh (10) to low-count strand seed (26) while stepping frames slowly.
+math.random = () => 0; // force minimal strand count for target or use upcoming queue with seed 26
+model.pauseArtworkMotion();
+stored = JSON.stringify({playlistId: 'air', phase: model.artworkPhase, seed: 26});
+// Force transition via timeline + recording change to seed 26 (strands: [3, 9])
+const stepFrames = (count, dtMs = 500) => {
+  for (let i = 0; i < count; i++) frame(now += dtMs);
+};
+model.destroyArtwork();
+
+// Test bidirectional transition via queue prepare + track change:
+const trans = makeModel(10, 1);
+trans.artworkView.timeline = {position: 100, duration: 120, nextId: 2, nextDuration: 150};
+trans.syncArtworkSession();
+for (let k = 0; k < 40; k++) {
+  frame(now += 500);
+  for (let i = 0; i < 14; i++) trans.waveLine(i);
+}
+const preMorphPaths = Array.from({length: 14}, (_, i) => new Float32Array(trans.waveLine(i).points));
+trans.artworkView.recordingId = 2;
+trans.artworkView.timeline = {position: 0, duration: 150};
+trans.syncArtworkSession();
+for (let step = 0; step < 6; step++) {
+  const prev = Array.from({length: 14}, (_, i) => new Float32Array(trans.waveLine(i).points));
+  frame(now += 500);
+  const next = Array.from({length: 14}, (_, i) => trans.waveLine(i));
+  for (let i = 0; i < 14; i++) {
+    for (let k = 0; k < next[i].points.length; k += 2) {
+      const d = Math.hypot(next[i].points[k] - prev[i][k], next[i].points[k+1] - prev[i][k+1]);
+      assert(d < 3.0, 'combining/zipping motion stays bounded at drift speed: ' + d);
+    }
+  }
+}
+
+// High-energy audio spreads strands into mesh webbing.
+const strandModel = makeModel(26, 1);
+for (let i = 0; i < 14; i++) strandModel.waveLine(i);
+const calmSurface = Math.max(...strandModel.waveInk.surfaceBands);
+assert(calmSurface < .15, 'calm strands have little or no mesh surface: ' + calmSurface);
+document.hasFocus = () => false;
+window.dispatchEvent(Object.assign(new Event('playback-levels'), {detail: [{
+  recording_id: 1, play_id: 'spread',
+  levels: [220, 248, 210, 250, 225, 252, 215, 248, 222, 252].map((v, i) => [i, v, Math.min(254, v + 2)]),
+}]}));
+for (let i = 0; i < 200; i++) frame(now += 100);
+for (let i = 0; i < 14; i++) strandModel.waveLine(i);
+const loudSurface = Math.max(...strandModel.waveInk.surfaceBands);
+assert(loudSurface > .3, 'energetic audio spreads strands toward mesh surfaces: ' + loudSurface);
+
+// Substituted recording IDs still feed live artwork sound levels via liveRecordingId.
+const subModel = makeModel(26, 10);
+subModel.artworkView.liveRecordingId = 999;
+for (let i = 0; i < 14; i++) subModel.waveLine(i);
+const subCalm = subModel.waveInk.surfaceBands ? Math.max(...subModel.waveInk.surfaceBands) : 0;
+document.hasFocus = () => false;
+window.dispatchEvent(Object.assign(new Event('playback-levels'), {detail: [{
+  recording_id: 999, play_id: 'sub-alt',
+  levels: [220, 248, 210, 250, 225, 252, 215, 248, 222, 252].map((v, i) => [i, v, Math.min(254, v + 2)]),
+}]}));
+for (let i = 0; i < 200; i++) frame(now += 100);
+for (let i = 0; i < 14; i++) subModel.waveLine(i);
+assert(Math.max(...subModel.waveInk.surfaceBands) > subCalm, 'liveRecordingId levels animate the active figure');
+subModel.destroyArtwork();
+
+strandModel.destroyArtwork();
+trans.destroyArtwork();
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_seed_choice_logging_and_uniform_mesh_alignment():
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to exercise radio artwork')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const logged = [];
+let stored;
+const window = new EventTarget(), document = new EventTarget();
+const context = vm.createContext({
+  Math: Object.create(Math), window, document, performance: {now: () => 0},
+  console: {info: (...args) => logged.push(args)},
+  requestAnimationFrame() { return 1; }, cancelAnimationFrame() {},
+  sessionStorage: {getItem() { return stored; }, setItem(_, v) { stored = v; }},
+});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js', 'utf8'), context);
+const model = context.radioArtwork();
+model.waveBounds = {width: 1440, height: 900};
+model.artworkView = {
+  playlistId: 'air', recordingId: 10, visible: true, moving: false,
+  timeline: {position: 5, duration: 180, nextId: 11, nextDuration: 200},
+};
+model.syncArtworkSession();
+for (let i = 0; i < 14; i++) model.waveLine(i);
+model.artworkView = {
+  playlistId: 'air', recordingId: 11, visible: true, moving: false,
+  timeline: {position: 0, duration: 200},
+};
+model.syncArtworkSession();
+model.pauseArtworkMotion();
+const saved = JSON.parse(stored);
+assert(saved.alignment.every(([off, dir]) => off === saved.alignment[0][0] && dir === saved.alignment[0][1]),
+  'alignment after morph must stay uniform across rows');
+const events = logged.filter(args => args[0] === '[radio-artwork]').map(args => ({event: args[1], ...args[2]}));
+assert.equal(events[0].event, 'init');
+assert.equal(events[1].event, 'upcoming');
+assert(events.slice(2, -1).every(e => e.event === 'upcoming-adjusted'), events);
+assert.equal(events.at(-1).event, 'active');
+for (const entry of events) {
+  assert(Number.isInteger(entry.seed) && entry.seed >= 0, entry);
+  assert(Number.isInteger(entry.family) && entry.family >= 0 && entry.family < 48, entry);
+  assert(typeof entry.name === 'string' && entry.name.length > 0, entry);
+  assert(['mesh', 'nested', 'strands'].includes(entry.kind), entry);
+  assert(Number.isInteger(entry.strands) && entry.strands >= 1, entry);
+}
+assert.equal(model.artworkFigure.seed, events.at(-1).seed);
+assert.equal(model.artworkFigure.recordingId, 11);
 """
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=20)

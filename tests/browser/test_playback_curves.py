@@ -448,6 +448,7 @@ def test_replay_brightens_only_newly_heard_buckets(live_playlist_app, tmp_path, 
     }""")
     old, gap, end = page.evaluate('opacityAt([10, 50, 80])')
     assert old == end and old > gap == 0
+    assert 'curveFill' not in row.evaluate('r => decodeURIComponent(getComputedStyle(r).backgroundImage)')
     for play, index, brighter in [('first', 10, [True, False]), ('first', 80, [True, True]),
                                   ('second', 80, [False, True])]:
         before = row.evaluate('row => getComputedStyle(row).backgroundImage')
@@ -460,6 +461,17 @@ def test_replay_brightens_only_newly_heard_buckets(live_playlist_app, tmp_path, 
         first, gap, last = page.evaluate('opacityAt([10, 50, 80])')
         assert gap == 0
         assert [first > old, last > old] == brighter
+        groups = row.evaluate("""r => {
+            const url = getComputedStyle(r).backgroundImage.slice(5, -2);
+            const svg = new DOMParser().parseFromString(decodeURIComponent(url.split(',')[1]), 'image/svg+xml');
+            return Array.from(svg.querySelectorAll('g[opacity]'), g => ({
+                opacity: g.getAttribute('opacity'),
+                shaded: g.querySelectorAll('path[fill^="url(#curveFill)"]').length,
+                stroked: g.querySelectorAll('path[fill="none"]').length,
+            }));
+        }""")
+        assert any(g['opacity'] == '0.62' and g['shaded'] == 1 and g['stroked'] == 1 for g in groups)
+        assert all(g['shaded'] == 0 and g['stroked'] == 1 for g in groups if g['opacity'] == '0.3')
 
 
 def test_merged_history_survives_resized_replay_and_next(live_playlist_app, page):
@@ -760,4 +772,27 @@ def test_search_resolves_video_only_results(music_app, store, page):
     dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
     expect(dialog.locator('.music-search-song[data-video-id="exact-song"]')).to_have_css(
         'background-image', re.compile('data:image/svg'))
+    assert not errors
+
+
+def test_live_recording_id_updates_substituted_row_curve(music_app, store, page):
+    base, _ = music_app
+    account = store.accounts.get_accounts()[0].id
+    queued_src = store.tracks.upsert_track('queued-song', 'Queued Song', 'Artist', duration_s=180, available=True)
+    store.tracks.upsert_track('alt-song', 'Alt Upload', 'Other Artist', duration_s=180, available=True)
+    actual_rec = store.tracks.recording_for_source('alt-song')
+    pid = store.playlists.upsert_playlist(account, 'PL_SUB', 'Sub Mix', 1, 'h', account)
+    store.playlists.set_playlist_tracks(pid, [queued_src])
+    errors = prepare_page(page, 1440, mock_song=False)
+    page.goto(f'{base}/playlist/{pid}')
+    row = page.locator('#playlist-track-body tr').first
+    expect(row).to_have_css('background-image', 'none')
+    row.evaluate('(el, id) => { el.dataset.liveRecordingId = String(id); }', actual_rec)
+    page.evaluate("""id => {
+        dispatchEvent(new CustomEvent('playback-levels', {detail: [{
+            recording_id: id, play_id: 'sub-play', bucket_count: 60, levels: [[0, 182, 220], [1, 190, 225]],
+        }]}));
+    }""", actual_rec)
+    expect(row).to_have_css('background-image', re.compile('spark'))
+    expect(row).to_have_css('background-image', re.compile(r'M0%20\d+H1V\d+H2'))
     assert not errors

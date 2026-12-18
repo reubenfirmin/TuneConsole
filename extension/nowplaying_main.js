@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 34; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 35; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -144,6 +144,9 @@
     // plays. Correlate the selected item with this exact player, never the page
     // URL or a guessed title, and keep playlist positions from its endpoint.
     try {
+      var normalizePlaylist = function (value) {
+        return typeof value === "string" ? value.replace(/^RDAMPL/, "").replace(/^VL/, "") : "";
+      };
       var queueHost = document.querySelector('ytmusic-player-queue');
       var queue = queueHost && (queueHost.queue || queueHost.polymerController?.queue);
       var state = queue?.store?.store?.getState?.()?.queue;
@@ -151,18 +154,42 @@
       var entry = Number.isSafeInteger(index) && index >= 0 ? state?.items?.[index] : null;
       var wrapper = entry?.playlistPanelVideoWrapperRenderer;
       var primary = entry?.playlistPanelVideoRenderer || wrapper?.primaryRenderer?.playlistPanelVideoRenderer;
-      var counterparts = wrapper?.counterpart || [];
-      var correlated = primary?.videoId === info.videoId || counterparts.some(function (item) {
-        return item?.counterpartRenderer?.playlistPanelVideoRenderer?.videoId === info.videoId;
-      });
-      var endpoint = primary?.navigationEndpoint?.watchEndpoint;
+      var counterparts = Array.isArray(wrapper?.counterpart) ? wrapper.counterpart : [];
+      var renderers = [];
+      if (primary) renderers.push(primary);
+      for (var j = 0; j < counterparts.length; j++) {
+        var counterpartRenderer = counterparts[j]?.counterpartRenderer?.playlistPanelVideoRenderer;
+        if (counterpartRenderer) renderers.push(counterpartRenderer);
+      }
+      var videoIds = [];
+      for (var j = 0; j < renderers.length && videoIds.length < 8; j++) {
+        var cid = renderers[j]?.videoId;
+        if (typeof cid === "string" && cid && cid.length <= 128 && videoIds.indexOf(cid) === -1) {
+          videoIds.push(cid);
+        }
+      }
+      var correlated = !!info.videoId && videoIds.indexOf(info.videoId) !== -1;
+      var playingList = normalizePlaylist(info.playlist);
+      var primaryEndpoint = primary?.navigationEndpoint?.watchEndpoint;
+      var primaryList = normalizePlaylist(primaryEndpoint?.playlistId);
+      var endpoint = null;
+      if (playingList && (!primaryList || primaryList === playingList)) {
+        for (var j = 0; j < renderers.length; j++) {
+          var watch = renderers[j]?.navigationEndpoint?.watchEndpoint;
+          if (normalizePlaylist(watch?.playlistId) === playingList) {
+            endpoint = watch;
+            break;
+          }
+        }
+      }
       var current = player && player.getVideoData && player.getVideoData();
       // Queue selection can lag behind the actual player after Next. It may
       // identify an occurrence only when correlated; it cannot veto audio whose
       // identity comes from the player and its matching response.
-      if (info.videoId && info.playlist && correlated && endpoint?.playlistId === info.playlist &&
-          current?.video_id === info.videoId && player.getPlaylistId() === info.playlist) {
-        info.queueItem = {videoId: primary.videoId, playlist: info.playlist};
+      if (info.videoId && playingList && correlated && endpoint &&
+          current?.video_id === info.videoId && normalizePlaylist(player.getPlaylistId()) === playingList) {
+        info.queueItem = {videoId: primary?.videoId || videoIds[0], playlist: info.playlist};
+        if (videoIds.length > 1) info.queueItem.videoIds = videoIds;
         if (Number.isSafeInteger(endpoint.index) && endpoint.index >= 0) info.queueItem.index = endpoint.index;
       }
     } catch (e) {}

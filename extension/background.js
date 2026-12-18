@@ -62,7 +62,7 @@ const tuneConsole = (() => {
     }
     if (frame && frame.type === "navigate") {
       await serializeControl(async () => {
-        if (frame.continuation !== true) await radio.cancel();
+        if (frame.continuation !== true) await releaseQueue();
         return playback.stageNavigate(frame.url, frame.radioLaunchId, frame.continuation === true,
           frame.generatedSelection === true, frame.playbackId, frame.playlistContext, frame.albumContext);
       }, run => run());
@@ -87,8 +87,15 @@ const tuneConsole = (() => {
     if (frame?.type === 'next') {
       // Commands and observations are independent. Keep browser validation and
       // execution here; the app follows the resulting media events, not a reply.
+      const desired = frame.targetVideoId && frame.targetPlaylist ? {
+        targetVideoId: frame.targetVideoId,
+        targetPlaylist: frame.targetPlaylist,
+        targetIndex: frame.targetIndex,
+        videoIds: frame.videoIds,
+        videoIdGroups: frame.videoIdGroups,
+      } : null;
       await serializeControl(() => playback.stageNext(frame.videoId, frame.brandId, frame.ratingAdvance,
-        frame.playlist, frame.queueIndex),
+        frame.playlist, frame.queueIndex, desired),
         run => run().catch(error => warn('Next failed', error)));
       return;
     }

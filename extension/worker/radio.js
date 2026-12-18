@@ -81,6 +81,7 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
   }
 
   async function cancelTab(tabId, disconnected = false) {
+    if (!chrome.scripting?.executeScript) return;
     await chrome.scripting.executeScript({
       target: {tabId}, world: "MAIN",
       func: disconnected => window.__tcRadioSession?.cancel({disconnected}),

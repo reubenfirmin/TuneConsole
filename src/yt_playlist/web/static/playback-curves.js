@@ -21,6 +21,11 @@
     return video && /^[a-zA-Z0-9_-]{1,128}$/.test(video) ? 'video:' + video : null;
   }
 
+  function liveIdentity(row) {
+    const id = Number(row.dataset.liveRecordingId);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  }
+
   function curveHeight(rms) {
     // Undo the stored -60..0 dB scale. Mean-square power of 0.1 fills
     // half the plot. Ease off above 75% so loud passages still have room.
@@ -52,8 +57,8 @@
     const accent = window.themeColor('--accent');
     let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="64" viewBox="0 0 ' +
       size + ' 64" preserveAspectRatio="none" color="' + accent + '">' +
-      '<linearGradient id="curveFill" x2="0" y2="1"><stop stop-color="currentColor"/>' +
-      '<stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient>';
+      (heard?.size ? '<linearGradient id="curveFill" x2="0" y2="1"><stop stop-color="currentColor"/>' +
+        '<stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient>' : '');
     for (let start = 0; start < size;) {
       if (data[2 * start] === 255) { start++; continue; }
       const live = heard?.has(start);
@@ -71,7 +76,7 @@
       line += 'H' + end;
       if (end < size && data[2 * end] !== 255) line += 'V' + curveHeight(data[2 * end]);
       svg += '<g opacity="' + (live ? .62 : .3) + '">' +
-        '<path fill="url(#curveFill)" opacity=".36" d="' + line + 'V64H' + start + 'Z"/>' +
+        (live ? '<path fill="url(#curveFill)" opacity=".36" d="' + line + 'V64H' + start + 'Z"/>' : '') +
         '<path fill="none" stroke="currentColor" stroke-width="1.7" vector-effect="non-scaling-stroke" d="' +
         line + '"/></g>';
       start = end;
@@ -126,8 +131,10 @@
     for (const row of visible) {
       const snapshot = snapshots.get(row);
       const id = snapshot?.id ?? identity(row);
-      if (!recordings.has(id)) continue;
-      const heard = id === current?.id ? current.heard : null;
+      const liveId = liveIdentity(row);
+      if (!recordings.has(id) && !(liveId && recordings.has(liveId))) continue;
+      const live = (id === current?.id) || (liveId && liveId === current?.id);
+      const heard = live ? current.heard : null;
       let data = snapshot?.data;
       if (heard) {
         if (data?.length !== current.size * 2) {
@@ -138,9 +145,10 @@
         snapshots.set(row, {id, data});
       }
       if (!data) continue;
-      if (!images.has(id)) images.set(id, curveImage(data, heard, heard && current.tip, from));
+      const key = `${id}:${live ? current.id : ''}`;
+      if (!images.has(key)) images.set(key, curveImage(data, heard, heard && current.tip, from));
       layout.observe(row);
-      row.style.setProperty('--playback-curve', images.get(id));
+      row.style.setProperty('--playback-curve', images.get(key));
       row.classList.add('has-playback-curve');
     }
   }
@@ -267,10 +275,11 @@
     let showLive = false;
     for (const {target: row, isIntersecting} of entries) {
       const id = identity(row);
+      const liveId = liveIdentity(row);
       if (isIntersecting && row.isConnected && id) {
         visible.add(row);
         pending.add(id);
-        if (id === current?.id) showLive = true;
+        if (id === current?.id || (liveId && liveId === current?.id)) showLive = true;
       } else {
         visible.delete(row);
         clear(row);
@@ -298,6 +307,14 @@
   const changes = new MutationObserver(records => {
     for (const record of records) {
       if (record.type === 'attributes') {
+        if (record.attributeName === 'data-live-recording-id') {
+          if (visible.has(record.target)) {
+            const repaint = new Set([identity(record.target)]);
+            if (current) repaint.add(current.id);
+            paint(repaint);
+          }
+          continue;
+        }
         if (visible.has(record.target) || record.target.matches(selector)) {
           forget(record.target);
           watch(record.target);
@@ -310,7 +327,7 @@
     if (!visible.size || retries.size) syncVisible();
   });
   changes.observe(document.body, {childList: true, subtree: true, attributeFilter: [
-    'data-curve-recording', 'data-curve-video', 'data-recording-id',
+    'data-curve-recording', 'data-curve-video', 'data-recording-id', 'data-live-recording-id',
     'data-vid', 'data-video-id',
   ]});
   document.querySelectorAll(selector).forEach(watch);

@@ -6,6 +6,7 @@ Failed requests are never cached as successful empty searches.
 """
 from collections import defaultdict
 import logging
+import re
 
 from yt_playlist.core import recording_matching as policy
 from yt_playlist.core.work_budget import WorkClosing, check_stopping
@@ -14,10 +15,28 @@ from yt_playlist.core.recording_evidence import (
 )
 from yt_playlist.controllers.recording_evidence import MatchingEvidence, lookup_failure
 from yt_playlist.providers import musicbrainz
+from yt_playlist.util.matching import artist_key, normalize
 from yt_playlist.util.recording_names import full_title, title_parts
 from yt_playlist.util.retry import with_retry
+from yt_playlist.util.song_versions import VERSION_LABEL
 
 logger = logging.getLogger(__name__)
+
+
+def _upload_descriptions(row):
+    """Yield raw metadata plus an 'Artist - Title' upload split when present."""
+    yield row
+    title = row.get('title')
+    if not isinstance(title, str):
+        return
+    parts = re.split(r'\s+[-–—]\s+', title, maxsplit=1)
+    if len(parts) != 2:
+        return
+    performer, song = (part.strip() for part in parts)
+    if not performer or not song or VERSION_LABEL.fullmatch(song):
+        return
+    base = {k: v for k, v in row.items() if k not in ('credits', 'performer_ids', 'performer_profiles')}
+    yield {**base, 'title': song, 'artist': performer, 'artists': [{'name': performer}], 'version': ''}
 
 
 class RecordingMatcher:
@@ -84,6 +103,35 @@ class RecordingMatcher:
         # Comparison stays pure. Acquisition is an explicit preceding stage,
         # shared by catalog selection, importer preparation and playlist checks.
         return self.assessment(wanted, candidate).reason
+
+    def match_context(self, playing, entries):
+        """Match playing metadata locally against queue entries, including 'Artist - Title' uploads."""
+        if not (playing.get('title') and playing.get('artist')):
+            return []
+        playing_descs = tuple(_upload_descriptions(playing))
+        entry_descs = [(entry, tuple(_upload_descriptions(entry))) for entry in entries]
+        strict = [
+            entry for entry, descs in entry_descs
+            if any(self.comparison(left, right) == 'matched'
+                   for left in playing_descs for right in descs)
+        ]
+        if strict:
+            return strict
+        def _loose_pair(left, right):
+            left_title = normalize(full_title(left))
+            right_title = normalize(full_title(right))
+            if not left_title or not right_title or left_title != right_title:
+                return False
+            if policy.performer_comparison(left, right, aliases=self.aliases, supported=False) == 'matched':
+                return True
+            left_artist = artist_key(left.get('artist') or '')
+            right_artist = artist_key(right.get('artist') or '')
+            return bool(left_artist and left_artist == right_artist)
+
+        return [
+            entry for entry, descs in entry_descs
+            if any(_loose_pair(left, right) for left in playing_descs for right in descs)
+        ]
 
     def playlist_equivalent(self, wanted, candidate):
         reason = self.comparison(wanted, candidate)

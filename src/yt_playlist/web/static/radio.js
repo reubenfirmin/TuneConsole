@@ -20,12 +20,15 @@ function radioHome(initial = {}) {
       tuningIntent = {...saved, status: saved.status === 'rejected' ? 'rejected' : 'unconfirmed'};
     }
   } catch (_) {}
+  let historyCollapsed = false;
+  try { historyCollapsed = sessionStorage.getItem('radio-history-collapsed') === '1'; } catch (_) {}
   // Cached artwork is useful; a cached session is not evidence of playback.
   const state = initial.state || {active: false};
   const seeds = initial.seedMenu && initial.seedMenu !== state.used_seed_menu && initial.seeds?.length
     ? initial.seeds : [];
   return Object.defineProperties({
     state, seeds, visible: false, loading: !seeds.length, busy: false, resolving: !!state.resolving,
+    historyCollapsed,
     playback: globalThis.window?.playbackController?.state?.(),
     bridgeStatus: globalThis.window?.playbackStatus?.snapshot || null,
     loaded: !!seeds.length, seedRequest: null,
@@ -264,7 +267,16 @@ function radioHome(initial = {}) {
       if (!status) return false;
       if (status.connected === false) return true;
       const np = status.now_playing;
-      if (np && (np.paused === true || (np.source?.kind && np.source.kind !== 'radio'))) {
+      if (!np) return false;
+      if (np.paused === true) return true;
+      const track = this.recordTrack;
+      const sameTrack = track && (
+        (np.recording_id != null && (
+          np.recording_id === (track.recordingId ?? track.recording_id) ||
+          np.recording_id === track.actualRecordingId)) ||
+        (np.video_id && np.video_id === (track.videoId ?? track.video_id))
+      );
+      if (np.source?.kind && np.source.kind !== 'radio' && !sameTrack) {
         return true;
       }
       return false;
@@ -277,6 +289,10 @@ function radioHome(initial = {}) {
         get recordingId() {
           const track = host.recordTrack;
           return track?.recordingId ?? track?.recording_id;
+        },
+        get liveRecordingId() {
+          const track = host.recordTrack;
+          return track?.actualRecordingId ?? track?.recordingId ?? track?.recording_id;
         },
         get timeline() {
           const {tracks, position, episode_id} = host.state;
@@ -607,15 +623,31 @@ function radioHome(initial = {}) {
         if (this.playlistRequest?.controller === controller) this.playlistRequest = null;
       }
     },
+    toggleHistoryCollapsed() {
+      this.historyCollapsed = !this.historyCollapsed;
+      try { sessionStorage.setItem('radio-history-collapsed', this.historyCollapsed ? '1' : '0'); } catch (_) {}
+      this.$nextTick(() => {
+        if (this.destroyed) return;
+        this.fitSpace();
+        if (!this.artworkRunning) this.drawWaves();
+      });
+    },
     markPlayingRow(state) {
       const playlist = this.$refs.playlist;
       if (this.destroyed || !playlist?.isConnected) return;
-      const current = this.currentEntry?.recordingKey;
+      const entry = this.currentEntry;
+      const current = entry?.recordingKey;
+      const liveId = entry?.actualRecordingId;
       const rows = Array.from(playlist.querySelectorAll('tr[data-vid]'));
       const playing = rows.findLast(row => row.dataset.recordingKey === current);
       rows.forEach(row => {
         const on = row === playing;
         row.classList.toggle('radio-playing', on);
+        if (on && liveId && liveId !== Number(row.dataset.recordingId)) {
+          row.dataset.liveRecordingId = String(liveId);
+        } else {
+          delete row.dataset.liveRecordingId;
+        }
         if (on) row.setAttribute('aria-current', 'true');
         else row.removeAttribute('aria-current');
       });

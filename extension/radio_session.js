@@ -5,13 +5,12 @@
 // Next only to check what Music has loaded and repair drift independently.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 41;
+  const VERSION = 42;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
   let pendingSkip = null;
   let pendingAdvance = null;
-  let lastPlayingVideo = null;
   let observedAliases = new Map();
   let lastRefresh = "";
   let lastRefreshAt = 0;
@@ -25,6 +24,15 @@
   const retiredEnforce = new Set();
   const lifetime = new AbortController();
   window.__tcRadioSession?.dispose?.();
+
+  function normalizePlaylistId(id) {
+    return typeof id === 'string' ? id.replace(/^RDAMPL/, '').replace(/^VL/, '') : '';
+  }
+
+  function samePlaylist(a, b) {
+    const na = normalizePlaylistId(a), nb = normalizePlaylistId(b);
+    return !!na && na === nb;
+  }
 
   function queueElement() {
     return document.querySelector("ytmusic-player-queue");
@@ -251,16 +259,16 @@
 
   function playlistMatches(current, native, queue = expected) {
     if (!queue) return false;
-    if (current.playlist_ytm_id === queue.playlist) return true;
+    if (samePlaylist(current.playlist_ytm_id, queue.playlist)) return true;
     // When playback starts as a bare song before playlist creation completes,
     // handleQueueUpdateCommand attaches the saved playlist to ytmusic-player-queue
     // while #movie_player.getPlaylistId() can remain "". Accept native queue
     // ownership only when the player reports no conflicting playlist and the
     // loaded queue belongs exclusively to queue.playlist.
     return current.playlist_ytm_id === "" && !!native?.available &&
-      native.selectedItem?.playlist === queue.playlist &&
+      samePlaylist(native.selectedItem?.playlist, queue.playlist) &&
       native.playlistIds.length > 0 &&
-      native.playlistIds.every(id => id === queue.playlist);
+      native.playlistIds.every(id => samePlaylist(id, queue.playlist));
   }
 
   // Music supplies the sounding video. The backend supplies its successors.
@@ -313,9 +321,9 @@
     if (!slot && !attachingSeed && !active) {
       const currentMatches = expectedIndicesFor([current.video_id]);
       const anchored = currentMatches.length === 1 &&
-        (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist)) &&
+        (!native.playlistIds || native.playlistIds.every(id => samePlaylist(id, expected.playlist))) &&
         (native.selectedItem ? !current.paused && endpointVideo === current.video_id
-          : current.playlist_ytm_id === expected.playlist);
+          : samePlaylist(current.playlist_ytm_id, expected.playlist));
       if (!anchored) {
         if (!native.available) return "native queue unavailable";
         if (!currentMatches.length && !native.selectedItem?.counterparts?.includes(current.video_id)) {
@@ -330,8 +338,8 @@
     const hasEndpointConflict =
       (endpointVideo && endpointVideo !== current.video_id) ||
       (attachingSeed
-        ? endpointPlaylist !== current.playlist_ytm_id
-        : Boolean(endpointPlaylist) && endpointPlaylist !== expected.playlist);
+        ? !samePlaylist(endpointPlaylist, current.playlist_ytm_id) && endpointPlaylist !== current.playlist_ytm_id
+        : Boolean(endpointPlaylist) && !samePlaylist(endpointPlaylist, expected.playlist));
     if (hasEndpointConflict && !active) return "waiting for current playback endpoint";
 
     const key = JSON.stringify([expected, current.video_id, mismatch]);
@@ -357,7 +365,7 @@
     // No seek, play, pause, track array, or direct store mutation is involved.
     // Do not replay a stale occurrence handle or continuation parameters
     // when the selected row lags playback or the first fetch did not converge.
-    const useFullEndpoint = slot && !refreshAttempts && !hasEndpointConflict && watchEndpoint?.playlistId === expected.playlist;
+    const useFullEndpoint = slot && !refreshAttempts && !hasEndpointConflict && samePlaylist(watchEndpoint?.playlistId, expected.playlist);
     let fetchEndpoint;
     if (useFullEndpoint) {
       const {index, startTimeSeconds, ...watch} = watchEndpoint;
@@ -384,7 +392,7 @@
   function playbackSlot(current, native, queue = expected) {
     const item = native.selectedItem;
     if (!queue || !playlistMatches(current, native, queue) || !native.available ||
-        item?.playlist !== queue.playlist || !current.video_id) return null;
+        !samePlaylist(item?.playlist, queue.playlist) || !current.video_id) return null;
     const loadedIndex = native.selectedIndex;
     const directRowMatch = item.videoId === current.video_id || item.counterparts.includes(current.video_id);
     const aliasRowMatch = !directRowMatch && queue.videoIds.some((_, i) =>
@@ -395,7 +403,7 @@
       // #movie_player without listing playerVideo in wrapper.counterpart.
       // Only accept when playerVideo uniquely identifies a saved slot on this
       // exact playlist and aligns with the selected row's position.
-      const uniqueMatches = queue === expected && native.playlistIds.every(id => id === queue.playlist)
+      const uniqueMatches = queue === expected && native.playlistIds.every(id => samePlaylist(id, queue.playlist))
         ? expectedIndicesFor([current.video_id], queue) : [];
       // A stale index cannot turn a different known song into an alias.
       if (uniqueMatches.length === 1 && !expectedIndicesFor([item.videoId], queue).length &&
@@ -429,7 +437,7 @@
       if (queue !== expected || (!directRowMatch && !aliasRowMatch) ||
           (item.videoId !== current.video_id && !aliasRowMatch) ||
           uniqueMatches.length !== 1 ||
-          !native.playlistIds.every(id => id === queue.playlist)) return null;
+          !native.playlistIds.every(id => samePlaylist(id, queue.playlist))) return null;
       savedIndex = uniqueMatches[0];
     }
     return {savedIndex, loadedIndex};
@@ -439,7 +447,7 @@
     if (!expected) return "no saved queue";
     if (!native.available) return "native queue unavailable";
     if (!playlistMatches(current, native) ||
-        native.playlistIds.some(id => id !== expected.playlist)) return "different playlist";
+        native.playlistIds.some(id => !samePlaylist(id, expected.playlist))) return "different playlist";
     if (!slot) return "selected row";
     const {savedIndex, loadedIndex} = slot;
     const offset = savedIndex - loadedIndex;
@@ -467,10 +475,28 @@
         !itemIds(state.items[i]).includes(current.video_id)) return;
     const selected = renderer(state.items[i])?.navigationEndpoint?.watchEndpoint;
     const next = renderer(state.items[i + 1])?.navigationEndpoint?.watchEndpoint;
-    if (!next?.videoId || !next.playlistId || next.playlistId !== selected?.playlistId ||
-        (current.playlist_ytm_id && current.playlist_ytm_id !== next.playlistId) ||
-        !Number.isSafeInteger(next.index) || next.index < 0) return;
-    return next;
+    if (!next?.videoId || !next.playlistId || !samePlaylist(next.playlistId, selected?.playlistId) ||
+        (current.playlist_ytm_id && !samePlaylist(current.playlist_ytm_id, next.playlistId))) return;
+    if (next.index != null && (!Number.isSafeInteger(Number(next.index)) || Number(next.index) < 0)) return;
+    const index = next.index != null ? Number(next.index) : undefined;
+    return {...next, ...(index !== undefined ? {index} : {})};
+  }
+
+  function triggerBuiltInNext() {
+    let api = document.querySelector('#movie_player');
+    if (typeof api?.nextVideo !== 'function') api = document.querySelector('ytmusic-player')?.playerApi;
+    if (typeof api?.nextVideo === 'function') {
+      api.nextVideo();
+      return true;
+    }
+    const btn = document.querySelector('ytmusic-player-bar .next-button');
+    const inner = btn && (btn.querySelector('button') || btn);
+    if (inner && !btn.disabled && !inner.disabled &&
+        btn.getAttribute?.('aria-disabled') !== 'true' && inner.getAttribute?.('aria-disabled') !== 'true') {
+      inner.click();
+      return true;
+    }
+    return false;
   }
 
   function savedSuccessor(current, slot) {
@@ -487,7 +513,6 @@
   // on the existing player samples. Never retry by pressing a relative Next.
   function rememberAdvance(target, ended, sent = true) {
     if (!expected || !target) return;
-    lastPlayingVideo = null;
     const now = Date.now();
     // A blocked natural end has issued no request yet. Start the retry
     // window only when Music can actually receive the first watch command.
@@ -495,22 +520,9 @@
       playlist: expected.playlist, playbackId: expected.seedPlayback?.playbackId, brandId: advanceFrom.brandId};
   }
 
-  // Music sometimes changes videos before delivering ended. Compare consecutive
-  // player samples against the backend order, never the selected Up Next row.
-  // A new Play, Next, account or session supersedes the previous transition.
+  // Monitor an already-requested ended or Next transition.
+  // Never invent a transition from an unprompted song change.
   function checkAdvance(sample) {
-    if (!pendingAdvance && sample && expected && advanceFrom && sample.outputReady &&
-        !sample.paused && sample.brandKnown && sample.brandId === advanceFrom.brandId) {
-      const previous = lastPlayingVideo;
-      lastPlayingVideo = sample.videoId;
-      if (previous && previous !== sample.videoId) {
-        const {target} = savedSuccessor({video_id: previous, brand_known: true, brand_id: sample.brandId});
-        if (target && !expectedMatchesId(target.index, sample.videoId) &&
-            expectedIndicesFor([sample.videoId]).some(index => index > target.index)) {
-          rememberAdvance(target, true, false);
-        }
-      }
-    }
     if (!pendingAdvance) return false;
     const {target, ended, retryAt, expires} = pendingAdvance;
     const now = Date.now();
@@ -524,7 +536,6 @@
         (!ended && moved) || (ended && !moved && !current.ended && current.video_id && !current.paused) ||
         (!ended && current.paused && !current.ended)) {
       if (expected) retiredEnforce.add(transitionKey(target));
-      lastPlayingVideo = reached && !current.ended ? current.video_id : null;
       pendingAdvance = null;
       return false;
     }
@@ -550,7 +561,6 @@
 
   function nativeNext() {
     if (!expected || !advanceFrom || document.querySelector('.ad-showing, .ad-interrupting')) return;
-    lastPlayingVideo = null;
     pendingAdvance = null;
     const current = player();
     rememberAdvance(savedSuccessor(current, playbackSlot(current, nativePlayback())).target, false);
@@ -563,16 +573,30 @@
     }));
     const current = player();
     if (!current.video_id || document.querySelector('.ad-showing, .ad-interrupting')) return;
+    const hasBackendTarget = Boolean(detail.targetVideoId && detail.targetPlaylist);
     const retry = detail.intentId && pendingSkip?.id === detail.intentId ? pendingSkip : null;
     // A worker retry that started with a backend queue must wait for that
     // queue to return. It must never fall back to Music's loaded successor.
-    if (!expected && (pendingAdvance || (retry?.owned && retry.scope))) return;
-    const {target, local} = expected
-      ? savedSuccessor(current, playbackSlot(current, nativePlayback()))
-      : {target: loadedSuccessor(current)};
+    if (!expected && !hasBackendTarget && (pendingAdvance || (retry?.owned && retry.scope))) return;
+    let target, local;
+    if (hasBackendTarget) {
+      target = {
+        videoId: detail.targetVideoId,
+        playlistId: detail.targetPlaylist,
+        index: Number.isSafeInteger(detail.targetIndex) ? detail.targetIndex : undefined,
+        endedVideoId: current.video_id,
+        videoIds: Array.isArray(detail.videoIds) ? detail.videoIds : null,
+        videoIdGroups: Array.isArray(detail.videoIdGroups) ? detail.videoIdGroups : null,
+      };
+      local = false;
+    } else {
+      ({target, local} = expected
+        ? savedSuccessor(current, playbackSlot(current, nativePlayback()))
+        : {target: loadedSuccessor(current)});
+    }
     // The worker retries a temporarily unavailable controller with the same
     // intent ID. Never let that request select a replacement queue or song.
-    const scope = JSON.stringify([expected?.playlist, expected?.seedPlayback?.playbackId,
+    const scope = JSON.stringify([expected?.playlist ?? detail.targetPlaylist, expected?.seedPlayback?.playbackId,
       current.brand_id, current.video_id]);
     const destination = target && JSON.stringify([target.playlistId, target.index, target.videoId]);
     if ((detail.videoId && current.video_id !== detail.videoId) ||
@@ -581,10 +605,21 @@
       return;
     }
     if (!local) {
-      lastPlayingVideo = null;
       if (pendingAdvance?.ended) pendingAdvance = null;
-      pendingSkip = {id: detail.intentId, scope, destination, owned: !!expected};
-      if (!target) return;
+      pendingSkip = {id: detail.intentId, scope, destination, owned: !!(expected || hasBackendTarget)};
+      if (!target) {
+        if (!expected && !hasBackendTarget) {
+          const native = nativePlayback();
+          const atLoadedEnd = native.available && native.playlistIds?.length > 0 &&
+            Number.isSafeInteger(native.selectedIndex) && native.selectedIndex >= native.videoIds.length - 1;
+          if (!atLoadedEnd && triggerBuiltInNext()) {
+            pendingSkip = null;
+            reply('accepted');
+            return;
+          }
+        }
+        return;
+      }
       if (!pendingAdvance || (pendingAdvance.expires && Date.now() >= pendingAdvance.expires) ||
           transitionKey(target) !== transitionKey(pendingAdvance.target)) {
         if (navigateNext(target, true).status !== 'navigated') return;
@@ -626,7 +661,8 @@
   }
 
   function transitionKey(target) {
-    return `${expected.playlist}:${target.index}:${target.videoId}:${target.endedVideoId || ''}`;
+    const playlist = normalizePlaylistId(expected?.playlist ?? target.playlistId ?? '');
+    return `${playlist}:${target.index}:${target.videoId}:${target.endedVideoId || ''}`;
   }
 
   // The backend can send a recovery request after Music or the extension
@@ -638,7 +674,7 @@
     const targetIds = expectedIdsAt(target.index);
     const allowed = targetIds.length ? targetIds : [target.videoId];
     const active = playingIndex(current, null) !== null;
-    if (!active && current.playlist_ytm_id && current.playlist_ytm_id !== expected.playlist)
+    if (!active && current.playlist_ytm_id && !samePlaylist(current.playlist_ytm_id, expected.playlist))
       return {status: 'different playlist playing', needed: false};
     const onPlaylist = active || playlistMatches(current, native);
     const onTarget = allowed.includes(current.video_id) && !current.ended && onPlaylist;
@@ -651,7 +687,6 @@
     if (onTarget || (pastTarget && !recovering)) {
       if (recovering) {
         pendingAdvance = null;
-        lastPlayingVideo = current.video_id;
       }
       retiredEnforce.add(enforceKey);
       if (lastEnforced === enforceKey) lastEnforced = '';
@@ -660,11 +695,38 @@
     if (document.querySelector('.ad-showing, .ad-interrupting')) return {status: 'ad playing', needed: false};
     if (recovering && pendingAdvance.expires) return {status: 'navigated', needed: true};
     const stuckOnEnded = (current.ended || current.paused) &&
-      (target.endedVideoId ? current.video_id === target.endedVideoId : current.playlist_ytm_id === expected.playlist);
-    const wrongNextOnPlaylist = current.playlist_ytm_id === expected.playlist &&
+      (target.endedVideoId ? current.video_id === target.endedVideoId : samePlaylist(current.playlist_ytm_id, expected.playlist));
+    const wrongNextOnPlaylist = samePlaylist(current.playlist_ytm_id, expected.playlist) &&
       current.video_id && !allowed.includes(current.video_id) && current.video_id !== target.endedVideoId;
     if (!stuckOnEnded && !wrongNextOnPlaylist) return {status: 'waiting', needed: false};
     return navigateNext(target, false);
+  }
+
+  function loadedTargetEndpoint(target, playlistId) {
+    const {state} = loadedQueue();
+    if (!Array.isArray(state?.items)) return null;
+    const allowed = new Set([target.videoId]);
+    if (Number.isSafeInteger(target.index)) {
+      for (const id of expectedIdsAt(target.index)) allowed.add(id);
+      if (Array.isArray(target.videoIdGroups?.[target.index])) {
+        for (const id of target.videoIdGroups[target.index]) allowed.add(id);
+      }
+    }
+    const matches = item => {
+      const watch = renderer(item)?.navigationEndpoint?.watchEndpoint;
+      return watch && allowed.has(watch.videoId) && samePlaylist(watch.playlistId, playlistId) ? watch : null;
+    };
+    const nextIdx = Number.isSafeInteger(state.selectedItemIndex) ? state.selectedItemIndex + 1 : -1;
+    const adjacent = nextIdx >= 0 ? matches(state.items[nextIdx]) : null;
+    if (adjacent) return adjacent;
+    if (Number.isSafeInteger(target.index)) {
+      for (const item of state.items) {
+        const watch = matches(item);
+        if (watch && Number(watch.index) === target.index) return watch;
+      }
+    }
+    const candidates = state.items.map(matches).filter(Boolean);
+    return candidates.length === 1 ? candidates[0] : null;
   }
 
   function navigateNext(target, direct, omitIndex = false) {
@@ -675,9 +737,32 @@
     else if (lastEnforced === enforceKey) return {status: 'navigated', needed: true};
     const app = document.querySelector('ytmusic-app');
     if (!app?.polymerController) return {status: 'unavailable', needed: true};
-    const {videoId, index} = target;
+    const {videoId} = target;
+    let index = target.index;
     const playlistId = expected?.playlist ?? target.playlistId;
-    const position = omitIndex ? {} : {index};
+    const loadedWatch = loadedTargetEndpoint(target, playlistId);
+    const hasLoadedHandles = Boolean(loadedWatch?.playlistSetVideoId || loadedWatch?.params);
+    if (hasLoadedHandles && !omitIndex) {
+      if (loadedWatch.index != null && Number.isSafeInteger(Number(loadedWatch.index)) && Number(loadedWatch.index) >= 0) {
+        index = Number(loadedWatch.index);
+      }
+    } else if (!omitIndex && Number.isSafeInteger(index) && index >= 0) {
+      const current = player();
+      const native = nativePlayback();
+      const list = expected?.videoIds || target.videoIds;
+      const uniqueTarget = Array.isArray(list) ? list.filter(id => id === videoId).length === 1 : true;
+      if (native.available && current.video_id && current.video_id !== videoId &&
+          nativeIdsAt(native, index).includes(current.video_id) &&
+          !nativeIdsAt(native, index).includes(videoId) && uniqueTarget) {
+        omitIndex = true;
+      }
+    }
+    const validIndex = !omitIndex && Number.isSafeInteger(index) && index >= 0;
+    const position = validIndex ? {index} : {};
+    const extra = hasLoadedHandles && !omitIndex ? {
+      ...(loadedWatch.playlistSetVideoId ? {playlistSetVideoId: loadedWatch.playlistSetVideoId} : {}),
+      ...(loadedWatch.params ? {params: loadedWatch.params} : {}),
+    } : {};
     const url = '/watch?' + new URLSearchParams({v: videoId, list: playlistId, ...position});
     lastEnforced = enforceKey;
     if (pendingAdvance && transitionKey(pendingAdvance.target) === enforceKey) {
@@ -685,7 +770,7 @@
       pendingAdvance.expires ??= Date.now() + 15000;
     }
     app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
-      watchEndpoint: {videoId, playlistId, ...position},
+      watchEndpoint: {videoId, playlistId, ...position, ...extra},
       commandMetadata: {webCommandMetadata: {url}},
     }}}));
     return {status: 'navigated', needed: true};
@@ -718,7 +803,7 @@
     const ids = rows.map(rowVideoId).filter(Boolean);
     return ids.length === expected.videoIds.length &&
       ids.every((id, index) => expectedMatchesId(index, id)) &&
-      rows.every(el => rowEndpoint(el)?.watchEndpoint?.playlistId === expected.playlist);
+      rows.every(el => samePlaylist(rowEndpoint(el)?.watchEndpoint?.playlistId, expected.playlist));
   }
 
   function refreshView() {
@@ -750,7 +835,7 @@
     const watch = endpoint?.watchEndpoint;
     if (!watch) return 'missing';
     if (watch.videoId && watch.videoId !== current.video_id) return 'video-mismatch';
-    if (watch.playlistId && expected && watch.playlistId !== expected.playlist) return 'playlist-mismatch';
+    if (watch.playlistId && expected && !samePlaylist(watch.playlistId, expected.playlist)) return 'playlist-mismatch';
     return watch.playlistId ? 'match' : 'no-playlist';
   }
 
@@ -789,7 +874,6 @@
         pendingAdvance.expires = Date.now() + 120000;
       }
       expected = advanceFrom = null;
-      lastPlayingVideo = null;
       lastRefresh = lastViewRefresh = '';
       lastEnforced = "";
       retiredEnforce.clear();
@@ -804,19 +888,17 @@
     },
     refresh,
     update(frame) {
-      if (expected?.playlist && (expected.playlist !== frame.playlist ||
+      if (expected?.playlist && (!samePlaylist(expected.playlist, frame.playlist) ||
           expected.seedPlayback?.playbackId !== frame.seedPlayback?.playbackId)) {
-        lastPlayingVideo = null;
         observedAliases.clear();
         lastEnforced = "";
         retiredEnforce.clear();
       }
-      if (pendingAdvance && (pendingAdvance.playlist !== frame.playlist ||
+      if (pendingAdvance && (!samePlaylist(pendingAdvance.playlist, frame.playlist) ||
           pendingAdvance.playbackId !== frame.seedPlayback?.playbackId ||
           pendingAdvance.brandId !== frame.advanceFrom?.brandId ||
           (pendingAdvance.ended && !frame.advanceFrom?.indices.includes(pendingAdvance.target.index - 1)) ||
           frame.videoIds[pendingAdvance.target.index] !== pendingAdvance.target.videoId)) pendingAdvance = null;
-      if (advanceFrom?.brandId !== frame.advanceFrom?.brandId) lastPlayingVideo = null;
       const rejoin = !expected && pendingAdvance;
       expected = {playlist: frame.playlist, videoIds: frame.videoIds,
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
@@ -827,10 +909,8 @@
       }
       const current = player();
       const native = nativePlayback();
-      if (!pendingAdvance && !lastPlayingVideo && !current.paused && current.brand_known &&
-          advanceFrom && current.brand_id === advanceFrom.brandId) lastPlayingVideo = current.video_id;
       const enforce = frame.enforceNext ? enforceNextPlayback(frame.enforceNext, current, native) : {status: 'not requested', needed: false};
-      const matching = current.playlist_ytm_id === frame.playlist || !!playbackSlot(current, native);
+      const matching = samePlaylist(current.playlist_ytm_id, frame.playlist) || !!playbackSlot(current, native);
       const autoplay = matching ? autoplayOff() : "waiting for session playlist";
       const refreshed = enforce.needed ? "enforcing next song" : (frame.refresh ? refresh(frame.forceRefresh === true) : "not requested");
       // The native refresh and browse page have independent state. Wait for the

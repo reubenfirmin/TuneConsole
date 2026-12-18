@@ -80,7 +80,7 @@ test('production worker accepts one-way rate-song frames with zero socket replie
     runtime: {onMessage: event(), onStartup: event(), onInstalled: event(),
       getManifest: () => ({version: 'test'}), getURL: name => `https://extension.test/${name}`},
     tabs: {async query() {return [{id: 7, url: 'https://music.youtube.com/'}];},
-      async sendMessage() {return {ok: true, receiverRevision: 37, mainVersion: 4, mainRevision: 34, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 38, mainVersion: 4, mainRevision: 35, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event()},
     alarms: {create() {}, onAlarm: event()},
     scripting: {async executeScript() {return [{result: {ok: true}}];}},

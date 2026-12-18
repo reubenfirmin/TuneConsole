@@ -28,7 +28,7 @@ class YouTubeControls:
         return self.player.send_control(frame, intent=intent)
 
     async def skip(self, video_id, *, brand_id=None, account_id=None, rating_advance=False,
-                   playlist=None, queue_index=None):
+                   playlist=None, queue_index=None, desired_state=None):
         playing = dict(self.player.now_playing or {})
         if not self.player.connected or not video_id:
             return {'ok': False}
@@ -58,6 +58,15 @@ class YouTubeControls:
         resolved_index = queue_index if type(queue_index) is int else (playing.get('queue_item') or {}).get('index')
         if resolved_index is not None:
             frame['queueIndex'] = resolved_index
+        if desired_state and desired_state.get('targetVideoId') and desired_state.get('playlist'):
+            frame['targetVideoId'] = desired_state['targetVideoId']
+            frame['targetPlaylist'] = desired_state['playlist']
+            if type(desired_state.get('targetIndex')) is int:
+                frame['targetIndex'] = desired_state['targetIndex']
+            if desired_state.get('videoIds'):
+                frame['videoIds'] = list(desired_state['videoIds'])
+            if desired_state.get('videoIdGroups'):
+                frame['videoIdGroups'] = [list(group) for group in desired_state['videoIdGroups']]
         return {'ok': self.player.send_control(frame) is not False}
 
     async def seek(self, video_id, position):

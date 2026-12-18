@@ -402,11 +402,15 @@ ctx.globalThis = ctx;
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio-artwork.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/radio.js', 'utf8'), ctx);
 
-const radio = vm.runInContext('radioHome({state: {active: true, playlist_id: "pl1"}})', ctx);
+const radio = vm.runInContext('radioHome({state: {active: true, playlist_id: "pl1", position: 0, tracks: [{recording_id: 11, video_id: "vid11"}]}})', ctx);
 radio.$refs = {playlist: null};
 radio.visible = true;
 radio.bridgeStatus = {connected: true, now_playing: {paused: false, source: {kind: 'radio'}}};
 assert.equal(radio.artworkView.moving, true);
+radio.syncRecordPlayback({connected: true, now_playing: {paused: false, recording_id: 11, video_id: 'vid11', source: {kind: 'album'}}});
+assert.equal(radio.artworkView.moving, true, 'playing the On Air track keeps artwork moving even with album source');
+radio.syncRecordPlayback({connected: true, now_playing: {paused: false, recording_id: 99, video_id: 'vid99', source: {kind: 'album'}}});
+assert.equal(radio.artworkView.moving, false, 'playing a different album track pauses On Air artwork');
 radio.syncArtworkMotion = () => { motionSyncs++; };
 radio.syncRecordPlayback({connected: true, now_playing: {paused: true, source: {kind: 'radio'}}});
 assert.equal(radio.artworkView.moving, false);

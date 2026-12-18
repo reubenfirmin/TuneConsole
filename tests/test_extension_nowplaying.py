@@ -540,8 +540,34 @@ queueState = {selectedItemIndex: 0, items: [{playlistPanelVideoWrapperRenderer: 
 }}]};
 tick();
 assert.equal(latest().queueItem.videoId, 'planned');
+assert.deepEqual([...latest().queueItem.videoIds], ['planned', 'playing']);
 assert.equal(latest().queueItem.playlist, 'PL_playing');
 assert.equal(latest().queueItem.index, 6);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'playing',
+    navigationEndpoint: {watchEndpoint: {videoId: 'playing', playlistId: 'VLPL_playing', index: 6}}}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'NRSAe5IKS2w'}}}]
+};
+tick();
+assert.equal(latest().queueItem.videoId, 'playing');
+assert.deepEqual([...latest().queueItem.videoIds], ['playing', 'NRSAe5IKS2w']);
+assert.equal(latest().queueItem.playlist, 'PL_playing');
+assert.equal(latest().queueItem.index, 6);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'playing'}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'NRSAe5IKS2w',
+    navigationEndpoint: {watchEndpoint: {videoId: 'NRSAe5IKS2w', playlistId: 'RDAMPLPL_playing', index: 7}}}}}]
+};
+tick();
+assert.equal(latest().queueItem.videoId, 'playing');
+assert.deepEqual([...latest().queueItem.videoIds], ['playing', 'NRSAe5IKS2w']);
+assert.equal(latest().queueItem.playlist, 'PL_playing');
+assert.equal(latest().queueItem.index, 7);
+queueState.items[0].playlistPanelVideoWrapperRenderer = {
+  primaryRenderer: {playlistPanelVideoRenderer: {videoId: 'planned',
+    navigationEndpoint: {watchEndpoint: {videoId: 'planned', playlistId: 'PL_playing', index: 6}}}},
+  counterpart: [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: 'playing'}}}]
+};
 queueState.selectedItemIndex = 1;
 tick();
 assert.equal(latest().queueItem, undefined, 'an invalid selected item cannot borrow a neighboring slot');

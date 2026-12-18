@@ -108,29 +108,55 @@ def _assert_accepted_junction_shape(session):
         return 4*(row*width+Math.floor(center*scale+x*height)-x0);
       };
       const alpha = (x,t) => rgba[pixel(x,t)+3];
-      // Sample the axial light in the open spaces between crossings.
-      const turns = Array.from({length:11}, (_,i) => (i+1)/12);
-      const beam = turns.map(t => {
-        const p = pixel(0,t);
-        return Math.max(rgba[p],rgba[p+1],rgba[p+2])*rgba[p+3]/255;
-      });
+      // Sample the axial light in the open spaces between crossings,
+      // tracking the Y-axis rotation of the helix.
+      const shift = model.artworkPhase * 60 / Math.PI;
+      const k0 = Math.ceil(shift + 1);
+      const ks = Array.from({length: 9}, (_, i) => k0 + i);
+      const turns = ks.map(k => (k - shift) / 12);
+      const flare = Math.max(...[-.02, -.01, 0, .01, .02].map(x => {
+        const p = pixel(x, .94);
+        return Math.max(rgba[p], rgba[p+1], rgba[p+2]) * rgba[p+3] / 255;
+      }));
+      const upperCenter = (() => {
+        const p = pixel(0, .2);
+        return Math.max(rgba[p], rgba[p+1], rgba[p+2]) * rgba[p+3] / 255;
+      })();
       const ribbons = turns.flatMap(t => [-1,1].map(side =>
         Math.max(...Array.from({length:Math.ceil(.024*height)}, (_, i) => alpha(side*(.028+i/height),t)))));
       // At a crossing both ribbons lie on the same side of the axis.
-      const crossings = turns.slice(0,-1).map((t,i) => {
-        const side = i%2 ? -1 : 1;
-        return Math.max(...[.01,.015,.02,.025].map(x => alpha(side*x,t+1/24)));
+      const crossings = ks.map((k, i) => {
+        const side = k % 2 ? 1 : -1;
+        return Math.max(...[.01,.015,.02,.025].map(x => alpha(side*x, turns[i]+1/24)));
       });
+      const ribbonLuma = [];
+      for (const t of turns) {
+        for (let i = 0; i < Math.ceil(.024*height); i++) {
+          for (const side of [-1, 1]) {
+            const p = pixel(side*(.028 + i/height), t);
+            if (rgba[p+3] === 255) ribbonLuma.push(Math.max(rgba[p], rgba[p+1], rgba[p+2]));
+          }
+        }
+      }
+      const hub = model.recordHub, gapHeight = card.top - top;
+      const glass = turns.flatMap(t => [-.019, .019].flatMap(x => {
+        const px = center + x * gapHeight, py = top + t * gapHeight;
+        return Math.hypot(px - hub.x, py - hub.y) > hub.radius + 4 ? [alpha(x, t)] : [];
+      }));
       const spill = new Uint8Array(4);
       gl.readPixels(Math.floor(center*scale), y0+height+1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, spill);
-      return {ribbons, crossings, beam, spill:[...spill], glass: turns.flatMap(t => [alpha(-.019,t),alpha(.019,t)]),
-        fittings: [.02,.98].map(t => alpha(0,t))};
+      return {ribbons, crossings, flare, upperCenter, spill:[...spill], glass,
+        fittings: [.02,.98].map(t => alpha(0,t)),
+        ribbonMin: Math.min(...ribbonLuma), ribbonMax: Math.max(...ribbonLuma)};
     }''')
     assert min(samples['ribbons'] + samples['crossings']) == 255, samples
     assert min(samples['fittings']) >= 235, samples
-    assert min(samples['beam']) > 105, samples['beam']
+    assert samples['flare'] > samples['upperCenter'] and samples['flare'] > 85, samples
     assert max(samples['spill'][:3]) > 125 and samples['spill'][3] > 155, samples['spill']
-    assert any(0 < a < 200 for a in samples['glass']), samples['glass']
+    if samples['glass']:
+        assert any(0 < a < 180 for a in samples['glass']), samples['glass']
+    assert samples['ribbonMin'] < 80 and samples['ribbonMax'] > 150, samples
+    return samples
 
 
 def _settle_junction(page, session):
@@ -194,7 +220,39 @@ def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(p
             queue.scroll_into_view_if_needed()
             queue.hover(force=True)
             _settle_junction(page, session)
-            _assert_accepted_junction_shape(session)
+            samples = _assert_accepted_junction_shape(session)
+            if slot in (0, 3):
+                assert samples['glass']
+            if slot == 0:
+                changed = session.evaluate('''session => {
+                  const model = Alpine.$data(session.closest('.radio-home'));
+                  const canvas = document.querySelector('canvas.radio-wave-landscape');
+                  const gl = canvas.getContext('webgl2');
+                  const card = session.querySelector('.radio-direction[data-slot="0"]').getBoundingClientRect();
+                  const top = session.querySelector('.radio-playlist').getBoundingClientRect().bottom;
+                  const scale = canvas.width/model.waveFrame.width;
+                  const height = Math.round((card.top-top)*scale);
+                  const width = 2*Math.ceil(height*.065);
+                  const x0 = Math.floor((card.left+card.width/2)*scale) - width/2;
+                  const y0 = canvas.height - Math.round(card.top*scale);
+                  const read = () => {
+                    model.drawWaves();
+                    const buf = new Uint8Array(width*height*4);
+                    gl.readPixels(x0, y0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+                    return buf;
+                  };
+                  const before = read();
+                  const saved = model.artworkPhase;
+                  model.artworkPhase = saved + 3 * 2 * Math.PI / 720;
+                  const after = read();
+                  let diff = 0;
+                  for (let i = 0; i < before.length; i += 4)
+                    if (Math.abs(before[i] - after[i]) + Math.abs(before[i+1] - after[i+1]) + Math.abs(before[i+2] - after[i+2]) > 30) diff++;
+                  return {diff, saved};
+                }''')
+                assert changed['diff'] > 50, changed
+                _assert_accepted_junction_shape(session)
+                session.evaluate('(_, p) => { Alpine.$data(document.querySelector(".radio-home")).artworkPhase = p; }', changed['saved'])
             state = _junction_snapshot(session)
             assert state['topError'] < 1 and state['bottomError'] < 1
             assert (state['slot'], state['active']) == (slot, 0)
@@ -657,3 +715,65 @@ def _exercise_preview_motion(page, session, width):
     _assert_accepted_junction_shape(session)
     assert selections == []
     page.clock.resume()
+
+
+def test_radio_track_list_collapses_to_single_track_and_expands(page, radio_ui):
+    api = radio_ui
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    page.add_style_tag(content='main { animation-name: none; }')
+    templates = web_templates()
+    tracks = [{**track, 'album': 'Night album', 'album_browse': None,
+               'year': '2001', 'genre': 'ambient', 'duration': 230, 'liked': False}
+              for track in api.tracks]
+    state = {**api.ready, 'tracks': tracks, 'position': 3, 'history_count': 4}
+    api.playlist = templates.get_template('_partials/radio_playlist.html').render(
+        session=state, tracks=tracks)
+    api.state = state
+    api.observe(tracks[3])
+    session = page.locator('.radio-session')
+    expect(session).to_be_visible(timeout=6000)
+    page.wait_for_function("Alpine.$data(document.querySelector('.radio-home')).waveLabel")
+
+    toggle = session.locator('.radio-collapse-toggle')
+    menu = session.locator('.radio-menu')
+    expect(toggle).to_be_visible()
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    tbox, mbox = toggle.bounding_box(), menu.bounding_box()
+    assert tbox['x'] + tbox['width'] <= mbox['x'] + 2 and abs(tbox['y'] - mbox['y']) < 6, (tbox, mbox)
+
+    pane = session.locator('.radio-playlist')
+    expanded_box = pane.bounding_box()
+    expanded_directions_y = session.locator('.radio-directions').bounding_box()['y']
+    expanded_junction_box = session.locator('.radio-junction-space').bounding_box()
+    expanded_toggle_y = toggle.bounding_box()['y']
+    rows = session.locator('.radio-history > tr')
+    expect(rows).to_have_count(4)
+    assert rows.evaluate_all('els => els.filter(e => getComputedStyle(e).display !== "none").length') == 4
+
+    toggle.click()
+    expect(session).to_have_class('radio-session is-history-collapsed')
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    collapsed_box = pane.bounding_box()
+    collapsed_directions_y = session.locator('.radio-directions').bounding_box()['y']
+    collapsed_junction_y = session.locator('.radio-junction-space').bounding_box()['y']
+    collapsed_toggle_y = toggle.bounding_box()['y']
+    assert abs(collapsed_directions_y - expanded_directions_y) < 1
+    assert abs(collapsed_junction_y - expanded_junction_box['y']) < 1
+    assert abs(collapsed_box['y'] - expanded_box['y']) < 1
+    assert abs(collapsed_toggle_y - expanded_toggle_y) < 1
+    assert collapsed_box['y'] + collapsed_box['height'] < expanded_box['y'] + expanded_box['height'] - 80
+    assert collapsed_box['height'] < expanded_box['height'] - 80
+    visible_rows = rows.evaluate_all(
+        'els => els.filter(e => getComputedStyle(e).display !== "none").map(e => e.dataset.recordingKey)')
+    assert visible_rows == [str(api.tracks[3]['key'])]
+    helix = session.evaluate('s => Alpine.$data(s.closest(".radio-home")).streamHelix()')
+    assert abs(helix['top'] - (collapsed_box['y'] + collapsed_box['height'])) < 2, (helix, collapsed_box)
+    assert abs((helix['top'] + helix['height']) - (expanded_junction_box['y'] + expanded_junction_box['height'])) < 2, helix
+
+    toggle.click()
+    expect(session).not_to_have_class('radio-session is-history-collapsed')
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    assert rows.evaluate_all('els => els.filter(e => getComputedStyle(e).display !== "none").length') == 4
+    restored_box = pane.bounding_box()
+    assert restored_box['y'] == pytest.approx(expanded_box['y'], abs=2)
+    assert restored_box['height'] == pytest.approx(expanded_box['height'], abs=2)

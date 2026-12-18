@@ -1330,3 +1330,55 @@ def test_live_and_unknown_deck_pevent_still_processed():
                       "videoId": "v1", "position": 1.0, "duration": 2.0, "playlist": "", "brandId": ""})
         _ws_barrier(ws, bridge)
         assert bridge.now_playing["paused"] is True
+
+
+def test_next_resolves_desired_state_for_on_air_and_saved_playlist(store):
+    account = store.accounts.upsert_account("Main", "main-brand", True)
+    src1 = store.tracks.upsert_track("v_orig_1", "Song One", "Artist One", duration_s=180, available=True)
+    store.tracks.upsert_track("v_alt_1", "Song One (Alt)", "Artist One", duration_s=180, available=True)
+    store.tracks.edit_recording_relationships("v_alt_1", "link", other_video="v_orig_1", now=10)
+    src2 = store.tracks.upsert_track("v_orig_2", "Song Two", "Artist Two", duration_s=200, available=True)
+    playlist_id = store.playlists.upsert_playlist(account, "PL_MIRROR_1", "Saved Mix", 2, "h", account)
+    store.playlists.set_playlist_tracks(playlist_id, [src1, src2])
+    entries = store.playlists.device_playlist(playlist_id)["entries"]
+    occ1, occ2 = entries[0]["id"], entries[1]["id"]
+    # Saved playlist resolution (even when playing a substituted upload for Song One):
+    bridge = Bridge()
+    app = _library_app(store, bridge=bridge)
+    with TestClient(app, base_url="http://localhost") as client, client.websocket_connect(
+            "/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        bridge.now_playing = {
+            "video_id": "v_alt_1",
+            "playlist_ytm_id": "RDAMPLPL_MIRROR_1",
+            "brand_known": True,
+            "brand_id": "main-brand",
+            "queue_item": {"index": 0},
+        }
+        assert client.post("/now-playing/next", json={"videoId": "v_alt_1"}).json() == {"ok": True}
+        frame = _receive_json(ws)
+        assert frame["type"] == "next"
+        assert frame["videoId"] == "v_alt_1"
+        assert frame["targetVideoId"] == "v_orig_2"
+        assert frame["targetPlaylist"] == "PL_MIRROR_1"
+        assert frame["targetIndex"] == 1
+        assert frame["videoIds"] == ["v_orig_1", "v_orig_2"]
+
+        # Active On Air session also resolves desired target & videoIdGroups:
+        session = type("Session", (), {
+            "local_id": playlist_id,
+            "stop": threading.Event(),
+            "stopped_by_user": False,
+            "observed_slot_videos": {occ1: ("v_alt_1",), occ2: ()},
+        })()
+        app.state.ctx.radio = type("RadioStub", (), {
+            "session": session,
+            "state": staticmethod(lambda reader=None: {"active": False}),
+            "recordings": type("RecStub", (), {"owns_output": staticmethod(lambda s, p, a: True)})(),
+        })()
+        assert client.post("/now-playing/next", json={"videoId": "v_alt_1"}).json() == {"ok": True}
+        radio_frame = _receive_json(ws)
+        assert radio_frame["targetVideoId"] == "v_orig_2"
+        assert radio_frame["targetPlaylist"] == "PL_MIRROR_1"
+        assert radio_frame["targetIndex"] == 1
+        assert radio_frame["videoIds"] == ["v_orig_1", "v_orig_2"]
+        assert radio_frame["videoIdGroups"][0] == ["v_orig_1", "v_alt_1"]
